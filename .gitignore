@@ -26,6 +26,7 @@ tests/*
 !tests/test_ui_workflows.py
 !tests/test_model_store.py
 !tests/test_video_processing.py
+!tests/test_window_geometry.py
 .pytest_cache/
 .DS_Store
 

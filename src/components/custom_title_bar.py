@@ -26,6 +26,7 @@ from constants import (
 )
 from services import ConfigService
 from services.weather_service import WeatherService
+from utils.window_geometry import save_window_state
 
 
 def _get_icon_path() -> str:
@@ -834,14 +835,7 @@ class CustomTitleBar(ft.Container):
         # 保存窗口状态
         try:
             if self.config_service:
-                self.config_service.set_config_value("window_maximized", page.window.maximized)
-                if not page.window.maximized:
-                    if page.window.left is not None and page.window.top is not None:
-                        self.config_service.set_config_value("window_left", page.window.left)
-                        self.config_service.set_config_value("window_top", page.window.top)
-                    if page.window.width is not None and page.window.height is not None:
-                        self.config_service.set_config_value("window_width", page.window.width)
-                        self.config_service.set_config_value("window_height", page.window.height)
+                save_window_state(page.window, self.config_service)
         except Exception:
             pass
         

@@ -24,12 +24,11 @@ from constants import (
     DARK_CARD_BACKGROUND,
     PADDING_SMALL,
     PRIMARY_COLOR,
-    WINDOW_HEIGHT,
-    WINDOW_WIDTH,
 )
 from services import ConfigService, GlobalHotkeyService, McpServerService
 from views.main_view import MainView
 from utils import logger
+from utils.window_geometry import configure_window, save_window_state
 from components.app_theme import build_app_theme
 
 
@@ -71,31 +70,6 @@ def main(page: ft.Page) -> None:
     else:
         page.window.title_bar_buttons_hidden = True
     
-    # 设置窗口最小大小
-    page.window.min_width = WINDOW_WIDTH
-    page.window.min_height = WINDOW_HEIGHT
-    
-    if _is_macos:
-        # macOS 由系统 NSWindow 自动记忆窗口位置和大小，不手动干预
-        page.window.width = WINDOW_WIDTH
-        page.window.height = WINDOW_HEIGHT
-    else:
-        saved_left = config_service.get_config_value("window_left")
-        saved_top = config_service.get_config_value("window_top")
-        saved_width = config_service.get_config_value("window_width")
-        saved_height = config_service.get_config_value("window_height")
-        saved_maximized = config_service.get_config_value("window_maximized", False)
-
-        page.window.width = saved_width if saved_width is not None else WINDOW_WIDTH
-        page.window.height = saved_height if saved_height is not None else WINDOW_HEIGHT
-
-        if saved_left is not None and saved_top is not None:
-            page.window.left = saved_left
-            page.window.top = saved_top
-
-        if saved_maximized:
-            page.window.maximized = True
-    
     # 强调色保留用户选择，深浅主题的表面层次保持中性。
     page.theme = build_app_theme(saved_theme_color, saved_font)
     page.dark_theme = build_app_theme(saved_theme_color, saved_font, dark=True)
@@ -113,14 +87,14 @@ def main(page: ft.Page) -> None:
     page.spacing = 0
     
     # 创建主视图实例（但不直接添加到页面）
-    main_view: MainView = MainView(page)
+    main_view: MainView = MainView(page, config_service)
     
     # 保存主视图引用到page，供路由处理器使用
     page._main_view_instance = main_view
     
     # 将主视图添加到页面（不使用 page.views，避免 page 引用丢失）
     page.add(main_view)
-    
+
     # 设置路由变更处理器（仅用于管理内容切换逻辑）
     def route_change(e):
         """处理路由变更事件。"""
@@ -152,12 +126,7 @@ def main(page: ft.Page) -> None:
     show_recommendations = config_service.get_config_value("show_recommendations_page", True)
     initial_route = "/" if show_recommendations else "/image"
     
-    async def push_initial_route():
-        await page.push_route(initial_route)
-    
-    page.run_task(push_initial_route)
-    
-    # 应用窗口透明度（在首次路由后应用）
+    # 应用窗口透明度
     if hasattr(main_view, '_pending_opacity'):
         page.window.opacity = main_view._pending_opacity
         page.update()
@@ -187,18 +156,10 @@ def main(page: ft.Page) -> None:
     def on_window_event(e):
         if _is_macos:
             main_view.title_bar.handle_mac_window_event(e.type)
-        if not _is_macos:
-            if e.type == ft.WindowEventType.MOVED:
-                if not page.window.maximized:
-                    if page.window.left is not None and page.window.top is not None:
-                        config_service.set_config_value("window_left", page.window.left)
-                        config_service.set_config_value("window_top", page.window.top)
-            elif e.type == ft.WindowEventType.RESIZED:
-                config_service.set_config_value("window_maximized", page.window.maximized)
-                if not page.window.maximized:
-                    if page.window.width is not None and page.window.height is not None:
-                        config_service.set_config_value("window_width", page.window.width)
-                        config_service.set_config_value("window_height", page.window.height)
+        if e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED,
+                      ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
+                      ft.WindowEventType.CLOSE):
+            save_window_state(page.window, config_service)
 
         if e.type in (ft.WindowEventType.FOCUS, ft.WindowEventType.BLUR):
             try:
@@ -207,7 +168,22 @@ def main(page: ft.Page) -> None:
             except Exception:
                 pass
 
-    page.window.on_event = on_window_event
+    async def open_initial_view():
+        if not page.web:
+            # macOS 切换标题栏后边界会变化，等宿主就绪再恢复普通窗口和最大化状态。
+            try:
+                await page.window.wait_until_ready_to_show()
+            except Exception as exc:
+                logger.debug("等待原生窗口就绪失败，继续校正位置: %s", exc)
+            configure_window(page, config_service)
+            page.update()
+            if config_service.get_config_value("window_maximized", False) is True:
+                page.window.maximized = True
+            page.window.on_event = on_window_event
+            page.update()
+        await page.push_route(initial_route)
+
+    page.run_task(open_initial_view)
     
 def _check_update_on_startup(page: ft.Page, config_service: ConfigService) -> None:
     """启动时检查更新。
@@ -440,8 +416,11 @@ def _show_official_group_notice(page: ft.Page, config_service: ConfigService) ->
             return
 
         def acknowledge(_=None) -> None:
+            if not dialog.open:
+                return
+            dialog.open = False
             config_service.set_config_value("official_group_seen_version", APP_VERSION)
-            page.pop_dialog()
+            dialog.update()
 
         async def copy_group_number() -> None:
             await ft.Clipboard().set(OFFICIAL_QQ_GROUP)
@@ -468,7 +447,7 @@ def _show_official_group_notice(page: ft.Page, config_service: ConfigService) ->
                     icon=ft.Icons.CONTENT_COPY,
                     on_click=lambda _: page.run_task(copy_group_number),
                 ),
-                ft.TextButton("我知道了", on_click=acknowledge),
+                ft.TextButton("我知道了", autofocus=True, on_click=acknowledge),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
         )

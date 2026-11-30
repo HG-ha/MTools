@@ -4135,32 +4135,25 @@ class SettingsView(ft.Container):
         else:
             self._show_snackbar("字体大小更新失败", ft.Colors.RED)
     
-    def _on_reset_window_position(self, e: ft.ControlEvent) -> None:
-        """重置窗口位置和大小事件处理。
-        
-        Args:
-            e: 控件事件对象
-        """
-        from constants import WINDOW_WIDTH, WINDOW_HEIGHT
-        
-        # 清除保存的窗口位置、大小和最大化状态
-        self.config_service.set_config_value("window_left", None)
-        self.config_service.set_config_value("window_top", None)
-        self.config_service.set_config_value("window_width", None)
-        self.config_service.set_config_value("window_height", None)
-        self.config_service.set_config_value("window_maximized", False)
-        
-        # 取消最大化状态
-        self._page.window.maximized = False
-        
-        # 重置窗口大小为默认值
-        self._page.window.width = WINDOW_WIDTH
-        self._page.window.height = WINDOW_HEIGHT
-        
-        # 将窗口移动到屏幕中央
-        self._page.window.center()
-        self._page.update()
-        
+    async def _on_reset_window_position(self, e: ft.ControlEvent) -> None:
+        """恢复默认尺寸并将窗口放回可用工作区中央。"""
+        from utils.window_geometry import configure_window
+
+        self.config_service.config.update(
+            window_left=None, window_top=None, window_width=None, window_height=None,
+            window_maximized=False,
+        )
+        self.config_service.save_config()
+        if not self._page.web:
+            if self._page.window.maximized or self._page.window.full_screen:
+                await self._page.window.wait_until_ready_to_show()
+                self._page.window.full_screen = False
+                self._page.window.maximized = False
+            placed = configure_window(self._page)
+            self._page.update()
+            if not placed:
+                await self._page.window.center()
+
         self._show_snackbar("窗口位置和大小已重置为默认值", ft.Colors.GREEN)
     
     def _on_create_desktop_shortcut(self, e: ft.ControlEvent) -> None:

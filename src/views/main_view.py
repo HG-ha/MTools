@@ -55,7 +55,7 @@ class MainView(ft.Column):
     - 功能视图切换
     """
 
-    def __init__(self, page: ft.Page) -> None:
+    def __init__(self, page: ft.Page, config_service: Optional[ConfigService] = None) -> None:
         """初始化主视图。
         
         Args:
@@ -67,7 +67,7 @@ class MainView(ft.Column):
         self.spacing: int = 0
         
         # 创建服务
-        self.config_service: ConfigService = ConfigService()
+        self.config_service: ConfigService = config_service or ConfigService()
         page._surface_config = self.config_service
         self.image_service: ImageService = ImageService(self.config_service)
         self.encoding_service: EncodingService = EncodingService()
