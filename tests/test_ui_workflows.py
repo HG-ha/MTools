@@ -230,7 +230,7 @@ class UIWorkflowTests(unittest.TestCase):
 
     def test_short_video_job_flushes_final_progress(self):
         view = SimpleNamespace(
-            _page=self.page, _process_output_dir=None, process_mode="mask", selected_files=[],
+            _page=self.page, _process_output_dir=None, _left_tool=False, process_mode="mask", selected_files=[],
             progress_bar=ft.ProgressBar(value=0), progress_text=ft.Text("处理中"),
             process_btn=ft.Container(ft.Button(disabled=True)), is_processing=True,
         )

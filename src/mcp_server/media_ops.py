@@ -225,16 +225,25 @@ def subtitle_remove_video(
         raise FileNotFoundError("字幕移除模型未下载")
     svc = SubtitleRemoveService(cfg)
     svc.load_model(str(encoder), str(infer), str(decoder), info.neighbor_stride, info.ref_length)
-    cap = cv2.VideoCapture(str(input_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    cap.release()
+    from services.ffmpeg_service import FFmpegService
+    from services.video_frames import process_video_frames
 
-    def mask_fn(h: int, w: int, _t: float) -> np.ndarray:
-        return _build_region_mask(h, w, region, region_height_ratio, left, top, right, bottom)
+    def transform(frames, fps):
+        mask = None
+        def mask_at(h, w, _time):
+            nonlocal mask
+            if mask is None or mask.shape != (h, w):
+                mask = _build_region_mask(h, w, region, region_height_ratio, left, top, right, bottom)
+                mask.setflags(write=False)
+            return mask
+        return svc.inpaint_video_frames(frames, fps, mask_at)
 
-    ok = svc.process_video_streaming(str(input_path), str(output_path), mask_fn, fps)
-    svc.unload_model()
-    return ok
+    try:
+        process_video_frames(FFmpegService(cfg), input_path, output_path, transform,
+                             use_gpu=cfg.get_config_value("gpu_acceleration", True))
+        return True
+    finally:
+        svc.unload_model()
 
 
 async def generate_subtitle_srt(
@@ -360,44 +369,32 @@ def video_enhance(
     max_frames: int = 0,
     scale: int = 0,
 ) -> None:
-    from constants.model_config import IMAGE_ENHANCE_MODELS
-    from PIL import Image
+    from constants.model_config import DEFAULT_ENHANCE_MODEL_KEY, IMAGE_ENHANCE_MODELS
+    from services.video_frames import process_video_frames
 
+    if model_key.lower() == DEFAULT_ENHANCE_MODEL_KEY.lower():
+        model_key = DEFAULT_ENHANCE_MODEL_KEY
     if model_key not in IMAGE_ENHANCE_MODELS:
         raise ValueError(f"未知增强模型: {model_key}")
     model = IMAGE_ENHANCE_MODELS[model_key]
     model_path = cfg.get_data_dir() / "models" / "image_enhance" / model.version / model.filename
-    if not model_path.exists():
-        raise FileNotFoundError(f"增强模型未下载: {model_path}")
     enhancer = make_image_enhancer(cfg, model_path, model)
-    out_scale = scale if scale > 0 else int(getattr(model, "scale", 4) or 4)
+    try:
+        out_scale = scale if scale > 0 else model.scale
+        # The MCP API historically accepted other integer output sizes, too.
+        enhancer.set_scale(min(max(out_scale, model.min_scale), model.max_scale))
 
-    cap = cv2.VideoCapture(str(input_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    silent = output_path.with_suffix(".silent_tmp.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    writer = cv2.VideoWriter(str(silent), fourcc, fps, (w * out_scale, h * out_scale))
-    count = 0
-    limit = max_frames if max_frames and max_frames > 0 else 10**9
-    while count < limit:
-        ret, frame = cap.read()
-        if not ret:
-            break
-        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        enhanced = enhancer.enhance_image(Image.fromarray(rgb))
-        out = cv2.cvtColor(np.array(enhanced.convert("RGB")), cv2.COLOR_RGB2BGR)
-        if out.shape[1] != w * out_scale or out.shape[0] != h * out_scale:
-            out = cv2.resize(out, (w * out_scale, h * out_scale), interpolation=cv2.INTER_CUBIC)
-        writer.write(out)
-        count += 1
-    cap.release()
-    writer.release()
-    enhancer.unload_model()
-    if count == 0:
-        silent.unlink(missing_ok=True)
-        raise RuntimeError("未处理到任何视频帧")
-    remux_audio_from_source(ff, silent, input_path, output_path)
+        def transform(frames, fps):
+            for frame in enhancer.enhance_video_frames(frames):
+                if out_scale != enhancer.get_scale():
+                    ratio = out_scale / enhancer.get_scale()
+                    frame = cv2.resize(frame, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_CUBIC)
+                yield frame
+
+        process_video_frames(ff, input_path, output_path, transform, scale=out_scale, max_frames=max_frames,
+                             use_gpu=cfg.get_config_value("gpu_acceleration", True))
+    finally:
+        enhancer.unload_model()
 
 
 def make_image_enhancer(cfg, model_path: Path, model):
@@ -452,40 +449,31 @@ def watermark_remove_ai(
     right: int = 0,
     bottom: int = 0,
 ) -> None:
-    import tempfile
+    if input_path.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv", ".webm"):
+        subtitle_remove_video(cfg, input_path, output_path, model_key=model_key,
+                              left=left, top=top, right=right, bottom=bottom)
+        return
 
-    tmp = Path(tempfile.mkdtemp()) / "out.mp4"
-    try:
-        if input_path.suffix.lower() in (".mp4", ".avi", ".mov", ".mkv", ".webm"):
-            subtitle_remove_video(
-                cfg, input_path, tmp, model_key=model_key,
-                left=left, top=top, right=right, bottom=bottom,
-            )
-            tmp.replace(output_path)
-        else:
-            from constants import SUBTITLE_REMOVE_MODELS
-            from services.subtitle_remove_service import SubtitleRemoveService
+    from constants import SUBTITLE_REMOVE_MODELS
+    from services.subtitle_remove_service import SubtitleRemoveService
 
-            info = SUBTITLE_REMOVE_MODELS.get(model_key) or list(SUBTITLE_REMOVE_MODELS.values())[0]
-            data_dir = cfg.get_data_dir() / "models" / "subtitle_remove"
-            svc = SubtitleRemoveService(cfg)
-            svc.load_model(
-                str(data_dir / info.encoder_filename),
-                str(data_dir / info.infer_filename),
-                str(data_dir / info.decoder_filename),
-            )
-            img = cv2.imdecode(np.fromfile(str(input_path), dtype=np.uint8), cv2.IMREAD_COLOR)
-            h, w = img.shape[:2]
-            mask = _build_region_mask(h, w, "bottom", 0.15, left, top, right, bottom)
-            mask3 = np.stack([mask] * 3, axis=-1)
-            _ = svc.get_inpaint_area_by_mask(h, h, mask3)
-            frames = [img]
-            out_frames = svc.inpaint(frames)
-            cv2.imencode(output_path.suffix or ".png", out_frames[0])[1].tofile(str(output_path))
-            svc.unload_model()
-    finally:
-        if tmp.exists():
-            tmp.unlink(missing_ok=True)
+    info = SUBTITLE_REMOVE_MODELS.get(model_key) or list(SUBTITLE_REMOVE_MODELS.values())[0]
+    data_dir = cfg.get_data_dir() / "models" / "subtitle_remove"
+    svc = SubtitleRemoveService(cfg)
+    svc.load_model(
+        str(data_dir / info.encoder_filename),
+        str(data_dir / info.infer_filename),
+        str(data_dir / info.decoder_filename),
+    )
+    img = cv2.imdecode(np.fromfile(str(input_path), dtype=np.uint8), cv2.IMREAD_COLOR)
+    h, w = img.shape[:2]
+    mask = _build_region_mask(h, w, "bottom", 0.15, left, top, right, bottom)
+    mask3 = np.stack([mask] * 3, axis=-1)
+    _ = svc.get_inpaint_area_by_mask(h, h, mask3)
+    frames = [img]
+    out_frames = svc.inpaint(frames)
+    cv2.imencode(output_path.suffix or ".png", out_frames[0])[1].tofile(str(output_path))
+    svc.unload_model()
 
 
 def merge_ts_files(ff, input_paths: List[Path], output_path: Path) -> Tuple[bool, str]:

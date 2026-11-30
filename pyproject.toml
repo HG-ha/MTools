@@ -12,6 +12,7 @@ authors = [
 dependencies = [
   "flet==1.0.5",
   "ffmpeg-python==0.2.0",
+  "av==16.1.0 ; sys_platform != 'win32' or platform_machine != 'ARM64'",
   "Pillow==12.0.0",
   "chardet==5.2.0",
   "opencv-python-headless==4.11.0.86",

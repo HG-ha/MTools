@@ -4,7 +4,6 @@
 使用STTN模型进行视频修复，支持去除字幕、水印等。
 """
 
-import copy
 import os
 from pathlib import Path
 from typing import List, Optional, Tuple, TYPE_CHECKING
@@ -28,32 +27,14 @@ def preprocess_frames(frames: List[np.ndarray]) -> np.ndarray:
     Returns:
         numpy数组，shape: (1, T, 3, H, W)，值范围[-1, 1]
     """
-    processed_frames = []
-    for frame in frames:
-        # 确保是RGB格式
-        if len(frame.shape) == 3 and frame.shape[2] == 3:
-            # BGR转RGB
-            frame_rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        else:
-            frame_rgb = frame
-        
-        # 归一化到[0, 1]
-        frame_norm = frame_rgb.astype(np.float32) / 255.0
-        
-        # 转换为CHW格式 (C, H, W)
-        frame_chw = np.transpose(frame_norm, (2, 0, 1))
-        processed_frames.append(frame_chw)
-    
-    # 堆叠为 (T, C, H, W)
-    frames_stacked = np.stack(processed_frames, axis=0)
-    
-    # 添加batch维度: (1, T, C, H, W)
-    frames_batch = np.expand_dims(frames_stacked, 0)
-    
-    # 归一化到[-1, 1]
-    frames_batch = frames_batch * 2 - 1
-    
-    return frames_batch
+    images = np.stack(frames)
+    if images.shape[-1] == 3:
+        images = images[..., ::-1]  # BGR → RGB
+    tensor = np.ascontiguousarray(images.transpose(0, 3, 1, 2), dtype=np.float32)
+    tensor /= 255
+    tensor *= 2
+    tensor -= 1
+    return tensor[None]
 
 
 class SubtitleRemoveService:
@@ -206,7 +187,7 @@ class SubtitleRemoveService:
                 ref_index.append(i)
         return ref_index
     
-    def inpaint(self, frames: List[np.ndarray]) -> List[np.ndarray]:
+    def inpaint(self, frames: List[np.ndarray], *, fast: bool = False) -> List[np.ndarray]:
         """使用STTN完成空洞填充。
         
         Args:
@@ -255,17 +236,16 @@ class SubtitleRemoveService:
         comp_frames = [None] * frame_length
         
         # 在设定的邻居帧步幅内循环处理视频
-        for f in range(0, frame_length, self.neighbor_stride):
-            # 计算邻近帧的ID
-            neighbor_ids = [
-                i for i in range(
-                    max(0, f - self.neighbor_stride),
-                    min(frame_length, f + self.neighbor_stride + 1)
-                )
-            ]
-            # 获取参考帧的索引
-            ref_ids = self.get_ref_index(neighbor_ids, frame_length)
-            
+        stride = self.infer_batch_size if fast else self.neighbor_stride
+        for f in range(0, frame_length, stride):
+            if fast:
+                # Predict each frame once, retaining temporal context within the window.
+                neighbor_ids = list(range(f, min(frame_length, f + stride)))
+                ref_ids = []
+            else:
+                neighbor_ids = list(range(max(0, f - stride), min(frame_length, f + stride + 1)))
+                ref_ids = self.get_ref_index(neighbor_ids, frame_length)
+
             # 选择特征: neighbor_ids + ref_ids
             all_ids = neighbor_ids + ref_ids
             selected_feats = feats_encoded[0, all_ids, :, :, :]  # (num_all_frames, C, H, W)
@@ -378,14 +358,10 @@ class SubtitleRemoveService:
         inpaint_area = []
         
         # 首先找出所有包含mask的行
-        row_has_mask = []
-        for y in range(H):
-            if np.sum(mask[y, :]) > 0:
-                row_has_mask.append(y)
-        
-        if not row_has_mask:
+        row_has_mask = np.flatnonzero(np.any(mask.reshape(H, -1), axis=1))
+        if not row_has_mask.size:
             return inpaint_area
-        
+
         # 找出连续的mask区域段
         segments = []
         start = row_has_mask[0]
@@ -435,141 +411,83 @@ class SubtitleRemoveService:
         
         return inpaint_area
     
-    def process_video_streaming(
-        self,
-        video_path: str,
-        output_path: str,
-        mask_callback: callable,
-        fps: float,
-        progress_callback: Optional[callable] = None,
-        batch_size: int = 10
-    ) -> bool:
-        """流式处理视频帧，支持按时间动态创建mask。
-        
-        Args:
-            video_path: 输入视频路径
-            output_path: 输出视频路径（临时无音频文件）
-            mask_callback: mask创建回调，参数为(height, width, current_time)，返回mask数组
-            fps: 视频帧率
-            progress_callback: 进度回调函数，参数为(current, total)
-            batch_size: 每批处理的帧数，越小内存占用越低
-        
-        Returns:
-            处理是否成功
-        
-        Raises:
-            RuntimeError: 模型未加载或处理失败
-        """
+    def inpaint_video_frames(self, frames, fps, mask_callback, *, batch_size=10, fast=False):
+        """Process consecutive frames with the same mask in bounded temporal windows."""
         if not self.is_model_loaded():
             raise RuntimeError("STTN模型未加载")
-        
-        # 打开视频获取信息
-        cap = cv2.VideoCapture(video_path)
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        W_ori = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        H_ori = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        
-        # 创建视频写入器
-        fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-        out = cv2.VideoWriter(output_path, fourcc, fps, (W_ori, H_ori))
-        
-        # 用于缓存mask对应的inpaint_area
-        split_h = int(W_ori * 3 / 16)
-        last_mask_hash = None
-        inpaint_area = []
-        mask = None
-        
-        processed_count = 0
-        
-        while True:
-            # 记录当前批次的起始帧号
-            batch_start_frame = processed_count
-            
-            # 读取一批帧
-            batch_frames = []
-            batch_times = []
-            for i in range(batch_size):
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                batch_frames.append(frame)
-                # 计算当前帧的时间
-                frame_time = (batch_start_frame + i) / fps
-                batch_times.append(frame_time)
-            
-            if not batch_frames:
-                break
-            
-            # 使用批次中间帧的时间来获取mask（同一批次使用相同mask）
-            mid_time = batch_times[len(batch_times) // 2]
-            current_mask = mask_callback(H_ori, W_ori, mid_time)
-            
-            # 处理mask
-            if len(current_mask.shape) == 3:
-                current_mask = current_mask[:, :, 0]
-            
-            _, mask_binary = cv2.threshold(current_mask, 127, 1, cv2.THRESH_BINARY)
-            
-            # 检查mask是否有变化（通过计算和值来判断）
-            mask_hash = np.sum(mask_binary)
-            
-            if mask_hash != last_mask_hash:
-                # mask有变化，重新计算inpaint_area
-                mask = mask_binary[:, :, None]
-                inpaint_area = self.get_inpaint_area_by_mask(H_ori, split_h, mask)
-                last_mask_hash = mask_hash
-                if inpaint_area:
-                    logger.info(f"时间 {mid_time:.1f}s: mask变化，{len(inpaint_area)} 个区域需要修复")
-            
-            if not inpaint_area:
-                # 没有需要修复的区域，直接写入原帧
-                for frame in batch_frames:
-                    out.write(frame)
-            else:
-                # 处理这批帧的每个区域
-                for k, (from_H, to_H) in enumerate(inpaint_area):
-                    # 提取并缩放这批帧的对应区域
-                    frames_scaled = []
-                    for frame in batch_frames:
-                        image_crop = frame[from_H:to_H, :, :]
-                        image_resize = cv2.resize(
-                            image_crop,
-                            (self.model_input_width, self.model_input_height)
-                        )
-                        frames_scaled.append(image_resize)
-                    
-                    # 修复这个区域
-                    comps = self.inpaint(frames_scaled)
-                    
-                    # 将修复结果合成回原帧
-                    for j, frame in enumerate(batch_frames):
-                        comp = cv2.resize(comps[j], (W_ori, split_h))
-                        comp = cv2.cvtColor(np.array(comp).astype(np.uint8), cv2.COLOR_BGR2RGB)
-                        mask_area = mask[from_H:to_H, :]
-                        frame[from_H:to_H, :, :] = (
-                            mask_area * comp +
-                            (1 - mask_area) * frame[from_H:to_H, :, :]
-                        )
-                    
-                    # 清理临时变量
-                    del frames_scaled
-                    del comps
-                
-                # 写入处理后的帧
-                for frame in batch_frames:
-                    out.write(frame)
-            
-            processed_count += len(batch_frames)
-            
-            if progress_callback:
-                progress_callback(processed_count, total_frames)
-            
-            # 清理这批帧
-            del batch_frames
-        
-        cap.release()
-        out.release()
-        
-        logger.info(f"视频处理完成，共 {processed_count} 帧")
-        return True
+        if batch_size <= 0 or fps <= 0:
+            raise ValueError("批量大小和帧率必须为正数")
 
+        previous_mask = None
+        binary = None
+        areas = []
+        batch = []
+
+        def repair():
+            # Overlapping strips must both see the original pixels as model input.
+            overlap = any(bottom > next_top for (_, bottom), (next_top, _) in zip(areas, areas[1:]))
+            repaired = [frame.copy() for frame in batch] if overlap else batch
+            for top, bottom in areas:
+                patches = [cv2.resize(frame[top:bottom], (self.model_input_width, self.model_input_height))
+                           for frame in batch]
+                predictions = self.inpaint(patches, fast=fast)
+                for frame, prediction in zip(repaired, predictions, strict=True):
+                    patch = cv2.resize(prediction, (frame.shape[1], bottom - top)).astype(np.uint8, copy=False)
+                    cv2.copyTo(cv2.cvtColor(patch, cv2.COLOR_RGB2BGR), binary[top:bottom], frame[top:bottom])
+            return repaired
+
+        for index, frame in enumerate(frames):
+            h, w = frame.shape[:2]
+            timestamp = getattr(frames, "timestamp", index / fps)
+            mask = mask_callback(h, w, timestamp)
+            if mask is not previous_mask and not np.array_equal(mask, previous_mask):
+                if batch:
+                    yield from repair()
+                    batch = []
+                binary = cv2.compare(mask if mask.ndim == 2 else mask[:, :, 0], 127, cv2.CMP_GT)
+                areas = self.get_inpaint_area_by_mask(h, max(1, min(h, w * 3 // 16)), binary)
+                # External callbacks may reuse and mutate a writable mask.
+                previous_mask = mask.copy() if mask.flags.writeable else mask
+            if not areas:
+                yield frame
+                continue
+            batch.append(frame.copy())
+            if len(batch) == batch_size:
+                yield from repair()
+                batch = []
+        if batch:
+            yield from repair()
+
+    def process_video_streaming(
+        self, video_path: str, output_path: str, mask_callback: callable, fps: float,
+        progress_callback: Optional[callable] = None, batch_size: int = 10,
+    ) -> bool:
+        """Write a silent video for callers that manage their own encoding."""
+        cap = cv2.VideoCapture(video_path)
+        try:
+            if not cap.isOpened():
+                raise ValueError(f"无法打开视频：{video_path}")
+            size = tuple(int(cap.get(p)) for p in (cv2.CAP_PROP_FRAME_WIDTH, cv2.CAP_PROP_FRAME_HEIGHT))
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            writer = cv2.VideoWriter(output_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, size)
+            try:
+                if not writer.isOpened():
+                    raise ValueError(f"无法创建视频：{output_path}")
+                def frames():
+                    while True:
+                        ok, frame = cap.read()
+                        if not ok:
+                            return
+                        yield frame
+
+                count = 0
+                for count, frame in enumerate(self.inpaint_video_frames(frames(), fps, mask_callback,
+                                                                         batch_size=batch_size), 1):
+                    writer.write(frame)
+                    if progress_callback:
+                        progress_callback(count, total)
+                return count > 0
+            finally:
+                writer.release()
+        finally:
+            cap.release()

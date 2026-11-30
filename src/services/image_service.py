@@ -2739,69 +2739,103 @@ class ImageEnhancer:
         
         return tiles
     
-    def _merge_tiles(self, tiles: list[tuple[np.ndarray, int, int, int, int]], 
-                     output_h: int, output_w: int) -> np.ndarray:
-        """将处理后的图像块合并成完整图像。
-        
-        Args:
-            tiles: 处理后的图像块列表
-            output_h: 输出图像高度
-            output_w: 输出图像宽度
-        
-        Returns:
-            合并后的完整图像
-        """
-        # 创建输出图像
-        if len(tiles) > 0:
-            channels = tiles[0][0].shape[2]
-        else:
-            channels = 3
-        
-        output = np.zeros((output_h, output_w, channels), dtype=np.float32)
-        weight_map = np.zeros((output_h, output_w, channels), dtype=np.float32)
-        
-        # 创建权重矩阵（用于平滑拼接边界）
-        tile_size = self.tile_size * self.model_scale
+    def _merge_tiles(self, tiles, output_h: int, output_w: int) -> np.ndarray:
+        """Blend overlaps with the same edge weights in all three channels."""
+        output = np.zeros((output_h, output_w, 3), dtype=np.float32)
+        weights = np.zeros((output_h, output_w), dtype=np.float32)
         overlap = self.tile_overlap * self.model_scale
-        
-        for processed_tile, y_start, y_end, x_start, x_end in tiles:
-            # 计算输出位置（使用模型原生倍率）
-            out_y_start = y_start * self.model_scale
-            out_y_end = y_end * self.model_scale
-            out_x_start = x_start * self.model_scale
-            out_x_end = x_end * self.model_scale
-            
-            # 获取实际tile尺寸（可能小于tile_size）
-            actual_h = (y_end - y_start) * self.model_scale
-            actual_w = (x_end - x_start) * self.model_scale
-            
-            # 裁剪处理后的tile到实际大小
-            processed_tile = processed_tile[:actual_h, :actual_w]
-            
-            # 创建当前tile的权重（中心权重高，边缘权重低，用于平滑拼接）
-            weight = np.ones((actual_h, actual_w, channels), dtype=np.float32)
-            if overlap > 0:
-                # 在重叠区域应用渐变权重
-                for i in range(min(overlap, actual_h)):
-                    weight[i, :] *= (i + 1) / (overlap + 1)
-                    weight[-(i+1), :] *= (i + 1) / (overlap + 1)
-                for j in range(min(overlap, actual_w)):
-                    weight[:, j] *= (j + 1) / (overlap + 1)
-                    weight[:, -(j+1)] *= (j + 1) / (overlap + 1)
-            
-            # 累加到输出图像
-            output[out_y_start:out_y_end, out_x_start:out_x_end] += processed_tile.astype(np.float32) * weight
-            weight_map[out_y_start:out_y_end, out_x_start:out_x_end] += weight
-        
-        # 归一化（避免重叠区域变亮）
-        weight_map = np.maximum(weight_map, 1e-8)  # 避免除零
-        output = output / weight_map
-        
-        # 转换回uint8
-        output = np.clip(output, 0, 255).astype(np.uint8)
-        
-        return output
-    
+        masks = {}
+        for tile, top, bottom, left, right in tiles:
+            y = slice(top * self.model_scale, bottom * self.model_scale)
+            x = slice(left * self.model_scale, right * self.model_scale)
+            h, w = y.stop - y.start, x.stop - x.start
+            if (h, w) not in masks:
+                mask = np.ones((h, w), dtype=np.float32)
+                for i in range(min(overlap, h)):
+                    mask[i, :] *= (i + 1) / (overlap + 1)
+                    mask[-1-i, :] *= (i + 1) / (overlap + 1)
+                for i in range(min(overlap, w)):
+                    mask[:, i] *= (i + 1) / (overlap + 1)
+                    mask[:, -1-i] *= (i + 1) / (overlap + 1)
+                masks[h, w] = mask
+            mask = masks[h, w]
+            output[y, x] += tile[:h, :w] * mask[:, :, None]
+            weights[y, x] += mask
+        np.maximum(weights, 1e-8, out=weights)
+        output /= weights[:, :, None]
+        np.clip(output, 0, 255, out=output)
+        return np.rint(output, out=output).astype(np.uint8)
+
+    def _enhance_video_tiles(self, frame, previous, previous_tiles, batch_size, cancelled):
+        tiles = self._split_into_tiles(frame)
+        results, changed = {}, {}
+        for tile, top, bottom, left, right in tiles:
+            position = (top, bottom, left, right)
+            if position in results or position in changed:
+                continue
+            region = np.s_[top:bottom, left:right]
+            if position in previous_tiles and np.array_equal(frame[region], previous[region]):
+                results[position] = previous_tiles[position]
+            else:
+                changed[position] = tile
+        positions = list(changed)
+        for start in range(0, len(positions), batch_size):
+            if cancelled is not None and cancelled():
+                raise InterruptedError("已取消视频增强")
+            batch = positions[start:start + batch_size]
+            if len(batch) == 1:
+                results[batch[0]] = self._process_tile(changed[batch[0]])
+            else:
+                enhanced = self._process_tiles_batch([changed[pos] for pos in batch], batch_size)
+                results.update(zip(batch, enhanced, strict=True))
+
+        h, w = frame.shape[:2]
+        if len(tiles) == 1:
+            output = next(iter(results.values()))[:h * self.model_scale, :w * self.model_scale]
+        else:
+            # Keep the original grid (and weighting) even when edge tiles coincide.
+            positioned = [(results[top, bottom, left, right], top, bottom, left, right)
+                          for _, top, bottom, left, right in tiles]
+            output = self._merge_tiles(positioned, h * self.model_scale, w * self.model_scale)
+        cache = results if sum(t.nbytes for t in results.values()) <= 64 * 1024**2 else {}
+        return output, cache
+
+    def enhance_video_frames(self, frames, *, cancelled=None):
+        """Yield BGR frames in order. Reuse only byte-identical inputs within this clip."""
+        scale = self.current_scale
+        previous = last_output = None
+        previous_tiles = {}
+        shape = self.sess.get_inputs()[0].shape
+        dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
+        batch_size = 1 if not self.using_gpu or shape[0] == 1 else max(1, min(8, 4096 // self.tile_size))
+        for frame in frames:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("已取消视频增强")
+            if previous is not None and np.array_equal(frame, previous):
+                yield last_output
+                continue
+
+            h, w = frame.shape[:2]
+            output = None
+            # A small rectangular frame fits the same inference memory budget as
+            # one square tile. Dynamic models can use its true image boundaries.
+            if dynamic_spatial and h * w <= self.tile_size ** 2 and h % 4 == 0 and w % 4 == 0:
+                try:
+                    output = self._process_tile(frame)
+                except RuntimeError:
+                    # Some exports advertise dynamic axes but require a fixed shape.
+                    dynamic_spatial = False
+            if output is None:
+                output, previous_tiles = self._enhance_video_tiles(frame, previous, previous_tiles,
+                                                                   batch_size, cancelled)
+            else:
+                previous_tiles = {}
+            if abs(scale - self.model_scale) > 0.01:
+                output = cv2.resize(output, (int(w * scale), int(h * scale)),
+                                    interpolation=cv2.INTER_LANCZOS4)
+            previous, last_output = frame, output
+            yield output
+
     def enhance_image(self, image: Image.Image) -> Image.Image:
         """增强单张图像（使用tile分块处理）。
         

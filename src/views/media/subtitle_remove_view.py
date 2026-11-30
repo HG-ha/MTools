@@ -4,7 +4,6 @@
 提供视频字幕/水印移除功能的用户界面。
 """
 
-import tempfile
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -28,6 +27,7 @@ from constants import (
 )
 from services import ConfigService, FFmpegService
 from services.subtitle_remove_service import SubtitleRemoveService
+from services.video_frames import process_video_frames
 from views.media.ffmpeg_install_view import FFmpegInstallView
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
@@ -93,6 +93,9 @@ class SubtitleRemoveView(ModelToolView):
         # 构建界面
         self._build_ui()
         attach_model_management(self, "inpaint")
+        if hasattr(self, "_model_selectors"):
+            self._model_selectors.extend([self.file_list_view, self.mask_options_row, self.output_mode,
+                                          self.output_dir_btn])
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
@@ -173,9 +176,10 @@ class SubtitleRemoveView(ModelToolView):
         # 处理模式选择
         self.process_mode_radio = ft.RadioGroup(
             content=ft.Row([
-                ft.Radio(value="ai", label="AI修复"),
-                ft.Radio(value="mask", label="遮挡模式"),
-            ], spacing=PADDING_MEDIUM),
+                ft.Radio(value="ai", label="AI 精细"),
+                ft.Radio(value="ai_fast", label="AI 快速", tooltip="每帧修复一次。运动边缘闪烁时可切换到精细模式。"),
+                ft.Radio(value="mask", label="遮挡"),
+            ], wrap=True, spacing=4, run_spacing=2),
             value=self.process_mode,
             on_change=self._on_process_mode_change,
         )
@@ -227,7 +231,7 @@ class SubtitleRemoveView(ModelToolView):
                     ft.Row([
                         ft.Text("处理模式:", size=14, weight=ft.FontWeight.W_500),
                         self.process_mode_radio,
-                    ], spacing=PADDING_MEDIUM),
+                    ], wrap=True, spacing=4, run_spacing=2),
                     self.mask_options_row,
                 ],
                 spacing=PADDING_SMALL,
@@ -393,7 +397,7 @@ class SubtitleRemoveView(ModelToolView):
         self.config_service.set_config_value("video_subtitle_process_mode", self.process_mode)
         
         # 切换模式时更新UI
-        is_ai_mode = self.process_mode == "ai"
+        is_ai_mode = self.process_mode != "mask"
         if not is_ai_mode:
             self.release_models()
         self.mask_options_row.visible = not is_ai_mode
@@ -583,8 +587,6 @@ class SubtitleRemoveView(ModelToolView):
             # 获取视频信息
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
             fps = cap.get(cv2.CAP_PROP_FPS)
-            frame_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            frame_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
             duration = total_frames / fps if fps > 0 else 0
             
             # 读取第一帧
@@ -596,6 +598,7 @@ class SubtitleRemoveView(ModelToolView):
                 self._show_snackbar("无法读取视频帧")
                 return
             
+            frame_height, frame_width = frame.shape[:2]
             # 显示对话框
             self._show_region_dialog(file_path, frame, total_frames, fps, frame_width, frame_height, duration)
             
@@ -718,7 +721,7 @@ class SubtitleRemoveView(ModelToolView):
         )
         
         # 绘制状态
-        draw_state = {'start_x': 0, 'start_y': 0, 'end_x': 0, 'end_y': 0}
+        draw_state = {'start_x': 0, 'start_y': 0}
         
         def refresh_preview():
             """刷新预览图"""
@@ -841,10 +844,6 @@ class SubtitleRemoveView(ModelToolView):
             end_x = max(0, min(display_width, e.local_position.x))
             end_y = max(0, min(display_height, e.local_position.y))
             
-            # 保存当前位置
-            draw_state['end_x'] = end_x
-            draw_state['end_y'] = end_y
-            
             # 更新选择框
             selection_box.left = min(draw_state['start_x'], end_x)
             selection_box.top = min(draw_state['start_y'], end_y)
@@ -855,15 +854,14 @@ class SubtitleRemoveView(ModelToolView):
         def on_pan_end(e: ft.DragEndEvent):
             selection_box.visible = False
             
-            # 使用保存的最后位置（DragEndEvent 没有 local_x/local_y）
-            end_x = draw_state['end_x']
-            end_y = draw_state['end_y']
+            end_x = e.local_position.x
+            end_y = e.local_position.y
             
             # 计算实际坐标（转换回原始尺寸）
-            x1 = int(min(draw_state['start_x'], end_x) / scale)
-            y1 = int(min(draw_state['start_y'], end_y) / scale)
-            x2 = int(max(draw_state['start_x'], end_x) / scale)
-            y2 = int(max(draw_state['start_y'], end_y) / scale)
+            x1 = int(min(draw_state['start_x'], end_x) * frame_width / display_width)
+            y1 = int(min(draw_state['start_y'], end_y) * frame_height / display_height)
+            x2 = int(max(draw_state['start_x'], end_x) * frame_width / display_width)
+            y2 = int(max(draw_state['start_y'], end_y) * frame_height / display_height)
             
             # 确保在边界内
             x1 = max(0, min(frame_width, x1))
@@ -917,16 +915,17 @@ class SubtitleRemoveView(ModelToolView):
         
         def on_time_change(e):
             frame_idx = int(e.control.value)
-            time_sec = frame_idx / fps if fps > 0 else 0
-            time_text.value = f"{int(time_sec//60):02d}:{int(time_sec%60):02d} / {int(duration//60):02d}:{int(duration%60):02d}"
-            
             try:
                 cap = cv2.VideoCapture(str(file_path))
                 cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
                 ret, new_frame = cap.read()
+                time_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
                 cap.release()
                 
                 if ret:
+                    if not np.isfinite(time_sec) or (frame_idx > 0 and time_sec <= 0):
+                        time_sec = frame_idx / fps if fps > 0 else 0
+                    time_text.value = f"{int(time_sec // 60):02d}:{time_sec % 60:04.1f} / {int(duration // 60):02d}:{duration % 60:04.1f}"
                     current_frame[0] = new_frame.copy()
                     refresh_preview()
                     status_text.value = f"已跳转到 {time_text.value.split('/')[0].strip()}"
@@ -1173,120 +1172,51 @@ class SubtitleRemoveView(ModelToolView):
         
         return mask
     
-    def _apply_mask_to_frame(self, frame: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        """使用遮挡模式处理单帧。
-        
-        Args:
-            frame: 输入帧 (BGR格式)
-            mask: 遮罩数组
-        
-        Returns:
-            处理后的帧
-        """
-        result = frame.copy()
-        height, width = frame.shape[:2]
-        
-        if self.mask_type == "blur":
-            # 模糊遮挡
-            blur_strength = max(width, height) // 15
-            blur_strength = blur_strength if blur_strength % 2 == 1 else blur_strength + 1
-            blur_strength = max(21, blur_strength)
-            blurred = cv2.GaussianBlur(frame, (blur_strength, blur_strength), 0)
-            
-            # 使用遮罩合成
-            mask_3d = mask[:, :, np.newaxis] / 255.0
-            result = (mask_3d * blurred + (1 - mask_3d) * result).astype(np.uint8)
-        else:
-            # 纯色填充
-            color_hex = self.mask_color.lstrip('#')
-            r = int(color_hex[0:2], 16)
-            g = int(color_hex[2:4], 16)
-            b = int(color_hex[4:6], 16)
-            
-            # 创建纯色图层
-            color_layer = np.zeros_like(frame)
-            color_layer[:, :] = (b, g, r)  # OpenCV使用BGR格式
-            
-            # 使用遮罩合成
-            mask_3d = mask[:, :, np.newaxis] / 255.0
-            result = (mask_3d * color_layer + (1 - mask_3d) * result).astype(np.uint8)
-        
-        return result
-    
-    def _process_video_mask_mode(
-        self,
-        file_path: Path,
-        temp_video_file: Path,
-        idx: int,
-        total: int
-    ) -> bool:
-        """使用遮挡模式处理视频。
-        
-        Args:
-            file_path: 输入视频路径
-            temp_video_file: 临时输出视频路径
-            idx: 当前文件索引
-            total: 总文件数
-        
-        Returns:
-            处理是否成功
-        """
-        try:
-            # 打开视频
-            cap = cv2.VideoCapture(str(file_path))
-            if not cap.isOpened():
-                logger.error(f"无法打开视频: {file_path}")
-                return False
-            
-            # 获取视频信息
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-            height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            
-            # 创建视频写入器
-            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-            out = cv2.VideoWriter(str(temp_video_file), fourcc, fps, (width, height))
-            
-            if not out.isOpened():
-                logger.error(f"无法创建输出视频: {temp_video_file}")
-                cap.release()
-                return False
-            
-            frame_idx = 0
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-                
-                # 计算当前时间
-                current_time = frame_idx / fps if fps > 0 else 0
-                
-                # 创建遮罩
-                mask = self._create_mask(height, width, file_path, current_time)
-                
-                # 应用遮挡效果
-                if np.any(mask > 0):
-                    frame = self._apply_mask_to_frame(frame, mask)
-                
-                out.write(frame)
-                frame_idx += 1
-                
-                # 更新进度
-                if frame_idx % 30 == 0:  # 每30帧更新一次
-                    progress = (idx + frame_idx / total_frames) / total
-                    self._pending_progress = (progress, None)
-            
-            cap.release()
-            out.release()
-            
-            logger.info(f"遮挡模式处理完成: {file_path.name}, 共 {frame_idx} 帧")
-            return True
-            
-        except Exception as e:
-            logger.error(f"遮挡模式处理失败: {e}", exc_info=True)
-            return False
-    
+    def _video_mask(self, file_path):
+        regions = self.file_regions.get(str(file_path), ())
+        previous_key = mask = None
+
+        def mask_at(height, width, timestamp):
+            nonlocal previous_key, mask
+            active = tuple(i for i, region in enumerate(regions)
+                           if region.get("start_time", 0) <= timestamp <= region.get("end_time", float("inf")))
+            key = (height, width, active)
+            if key != previous_key:
+                mask = self._create_mask(height, width, file_path, timestamp)
+                mask.setflags(write=False)
+                previous_key = key
+            return mask
+        return mask_at
+
+    def _masked_frames(self, frames, fps, mask_at):
+        previous_mask = bounds = None
+        for index, frame in enumerate(frames):
+            h, w = frame.shape[:2]
+            timestamp = getattr(frames, "timestamp", index / fps)
+            mask = mask_at(h, w, timestamp)
+            if mask is not previous_mask:
+                bounds = cv2.boundingRect(mask)
+                previous_mask = mask
+            x, y, width, height = bounds
+            if not width or not height:
+                yield frame
+                continue
+            result = frame.copy()
+            roi = result[y:y+height, x:x+width]
+            active = mask[y:y+height, x:x+width]
+            if self.mask_type == "blur":
+                kernel = max(21, (max(w, h) // 15) | 1)
+                # Include the blur halo so the masked edges match full-frame GaussianBlur.
+                pad = kernel // 2
+                top, left = max(0, y-pad), max(0, x-pad)
+                area = frame[top:y+height+pad, left:x+width+pad]
+                blurred = cv2.GaussianBlur(area, (kernel, kernel), 0)
+                cv2.copyTo(blurred[y-top:y-top+height, x-left:x-left+width], active, roi)
+            else:
+                rgb = bytes.fromhex(self.mask_color.lstrip("#"))
+                roi[active != 0] = tuple(reversed(rgb))
+            yield result
+
     @model_action
     async def _start_processing(self, e=None) -> None:
         """开始处理。"""
@@ -1305,6 +1235,7 @@ class SubtitleRemoveView(ModelToolView):
         
         self.is_processing = True
         self.process_btn.content.disabled = True
+        self.progress_text.color = None
         self.progress_bar.visible = True
         self.progress_text.visible = True
         self._page.update()
@@ -1326,6 +1257,8 @@ class SubtitleRemoveView(ModelToolView):
         async def _poll():
             # Flush the final update even if the worker beats the polling loop.
             while not self._task_finished or self._pending_progress is not None:
+                if self._left_tool:
+                    return
                 if self._pending_progress is not None:
                     bar_val, text_val = self._pending_progress
                     if bar_val is not None:
@@ -1337,183 +1270,43 @@ class SubtitleRemoveView(ModelToolView):
                 await asyncio.sleep(0.3)
         
         def _do_process():
-            import ffmpeg
-            temp_audio_file = None
-            temp_video_file = None
-            
-            try:
-                total = len(files)
-                
-                for idx, file_path in enumerate(files):
-                    # 更新进度
-                    self._pending_progress = (idx / total, f"处理中: {file_path.name} ({idx + 1}/{total})")
-                    
-                    # 获取视频信息
-                    video_info = self.ffmpeg_service.safe_probe(str(file_path))
-                    if not video_info:
-                        logger.error(f"无法获取视频信息: {file_path}")
-                        continue
-                    
-                    # 检查是否有音频流
-                    has_audio = any(
-                        s.get('codec_type') == 'audio' 
-                        for s in video_info.get('streams', [])
-                    )
-                    
-                    # 步骤1：如果有音频，先提取音频
-                    if has_audio:
-                        temp_audio_file = Path(tempfile.gettempdir()) / f"temp_audio_{file_path.stem}.aac"
-                        logger.info(f"提取音频到: {temp_audio_file}")
-                        
-                        try:
-                            ffmpeg_path = self.ffmpeg_service.get_ffmpeg_path()
-                            audio_stream = ffmpeg.input(str(file_path)).output(
-                                str(temp_audio_file),
-                                acodec='copy',
-                                vn=None
-                            ).global_args('-hide_banner', '-loglevel', 'error')
-                            
-                            ffmpeg.run(audio_stream, cmd=ffmpeg_path, overwrite_output=True)
-                        except Exception as e:
-                            logger.error(f"提取音频失败: {e}")
-                            temp_audio_file = None
-                    
-                    # 步骤2：处理视频（流式处理，减少内存使用）
-                    # 读取视频信息
-                    cap = cv2.VideoCapture(str(file_path))
-                    if not cap.isOpened():
-                        logger.error(f"无法打开视频: {file_path}")
-                        continue
-                    
-                    # 获取视频信息
-                    fps = cap.get(cv2.CAP_PROP_FPS)
-                    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-                    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-                    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-                    cap.release()
-                    
-                    logger.info(f"视频信息: {width}x{height}, {fps}fps, {total_frames}帧")
-                    
-                    # 步骤3：处理视频
-                    temp_video_file = Path(tempfile.gettempdir()) / f"temp_video_{file_path.stem}.mp4"
-                    
-                    if process_mode == "mask":
-                        # 遮挡模式：不使用AI模型
-                        success = self._process_video_mask_mode(
-                            file_path=file_path,
-                            temp_video_file=temp_video_file,
-                            idx=idx,
-                            total=total
-                        )
-                    else:
-                        # AI修复模式
-                        current_file_path = file_path  # 捕获当前文件路径
-                        def mask_callback(h: int, w: int, current_time: float) -> np.ndarray:
-                            return self._create_mask(h, w, current_file_path, current_time)
-                        
-                        def update_progress(current, total_f):
-                            progress = (idx + current / total_f) / total
-                            self._pending_progress = (progress, None)
-                        
-                        success = self.subtitle_service.process_video_streaming(
-                            video_path=str(file_path),
-                            output_path=str(temp_video_file),
-                            mask_callback=mask_callback,
-                            fps=fps,
-                            progress_callback=update_progress,
-                            batch_size=10
-                        )
-                    
-                    if not success:
-                        logger.error(f"视频处理失败: {file_path}")
-                        continue
-                    
-                    logger.info(f"临时视频保存到: {temp_video_file}")
-                    
-                    # 步骤4：确定最终输出路径
-                    if output_dir:
-                        output_path = output_dir / f"{file_path.stem}_no_subtitle{file_path.suffix}"
-                    else:
-                        output_path = file_path.parent / f"{file_path.stem}_no_subtitle{file_path.suffix}"
-                    
-                    # 根据全局设置决定是否添加序号
-                    add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                    output_path = get_unique_path(output_path, add_sequence=add_sequence)
-                    
-                    # 步骤5：如果有音频，使用FFmpeg合并视频和音频
-                    if has_audio and temp_audio_file and temp_audio_file.exists():
-                        logger.info("合并视频和音频...")
-                        try:
-                            ffmpeg_path = self.ffmpeg_service.get_ffmpeg_path()
-                            
-                            # 使用FFmpeg合并视频和音频
-                            video_input = ffmpeg.input(str(temp_video_file))
-                            audio_input = ffmpeg.input(str(temp_audio_file))
-                            
-                            # 获取GPU编码器（如果可用）
-                            use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-                            gpu_encoder = None
-                            if use_gpu:
-                                gpu_encoder = self.ffmpeg_service.get_preferred_gpu_encoder()
-                            
-                            # 选择编码器
-                            if gpu_encoder:
-                                vcodec = gpu_encoder
-                                logger.info(f"使用GPU编码器: {vcodec}")
-                            else:
-                                vcodec = 'libx264'
-                                logger.info("使用CPU编码器: libx264")
-                            
-                            output_stream = ffmpeg.output(
-                                video_input,
-                                audio_input,
-                                str(output_path),
-                                vcodec=vcodec,
-                                acodec='copy',
-                                crf=23,
-                                preset='medium'
-                            ).global_args('-hide_banner', '-loglevel', 'error')
-                            
-                            ffmpeg.run(output_stream, cmd=ffmpeg_path, overwrite_output=True)
-                            logger.info(f"保存完成: {output_path}")
-                        except Exception as e:
-                            logger.error(f"合并音视频失败: {e}")
-                            # 如果合并失败，直接使用无音频的视频
-                            import shutil
-                            shutil.copy(temp_video_file, output_path)
-                            logger.info(f"保存无音频视频: {output_path}")
-                    else:
-                        # 没有音频，直接复制临时视频文件
-                        import shutil
-                        shutil.copy(temp_video_file, output_path)
-                        logger.info(f"保存完成: {output_path}")
-                    
-                    # 清理临时文件
-                    if temp_audio_file and temp_audio_file.exists():
-                        temp_audio_file.unlink()
-                    if temp_video_file and temp_video_file.exists():
-                        temp_video_file.unlink()
-                
-                # 完成
-                self._pending_progress = (1.0, "处理完成！")
-                
-            except Exception as e:
-                logger.error(f"处理失败: {type(e).__name__}: {e}", exc_info=True)
-                self._pending_progress = (None, f"处理失败（{type(e).__name__}）: {str(e)}")
-                self._process_error = True
-            finally:
-                # 确保清理临时文件
-                if temp_audio_file and Path(temp_audio_file).exists():
-                    try:
-                        Path(temp_audio_file).unlink()
-                    except Exception:
-                        pass
-                if temp_video_file and Path(temp_video_file).exists():
-                    try:
-                        Path(temp_video_file).unlink()
-                    except Exception:
-                        pass
-        
+            failures = []
+            for idx, file_path in enumerate(files):
+                if self._left_tool:
+                    return
+                try:
+                    self._pending_progress = (idx / len(files), f"处理中：{file_path.name}")
+                    mask_at = self._video_mask(file_path)
+
+                    def transform(frames, fps):
+                        if process_mode == "mask":
+                            return self._masked_frames(frames, fps, mask_at)
+                        return self.subtitle_service.inpaint_video_frames(frames, fps, mask_at,
+                                                                         fast=process_mode == "ai_fast")
+
+                    def progress(count, total):
+                        if self._left_tool:
+                            raise InterruptedError("已退出视频去水印")
+                        if count == 1 or count % 10 == 0:
+                            fraction = min(count / total, 1) if total else 0
+                            self._pending_progress = ((idx + fraction) / len(files),
+                                                      f"{file_path.name} · {count}/{total or '…'} 帧")
+
+                    target = (output_dir or file_path.parent) / f"{file_path.stem}_no_subtitle{file_path.suffix}"
+                    target = get_unique_path(target, add_sequence=self.config_service.get_config_value("output_add_sequence", False))
+                    process_video_frames(self.ffmpeg_service, file_path, target, transform, progress=progress,
+                                         use_gpu=self.config_service.get_config_value("gpu_acceleration", True),
+                                         cancelled=lambda: self._left_tool)
+                except InterruptedError:
+                    if self._left_tool:
+                        return
+                    raise
+                except Exception as exc:
+                    logger.error(f"视频处理失败 {file_path.name}: {exc}")
+                    failures.append(f"{file_path.name}: {exc}")
+            self._process_error = bool(failures)
+            self._pending_progress = (1.0, "处理完成！" if not failures else f"{len(failures)} 个文件失败：{failures[0]}")
+
         poll = asyncio.create_task(_poll())
         try:
             await asyncio.to_thread(_do_process)
@@ -1521,10 +1314,12 @@ class SubtitleRemoveView(ModelToolView):
             self._task_finished = True
             await poll
         
+        self.is_processing = False
+        if self._left_tool:
+            return
         if self._process_error:
             self.progress_text.color = ft.Colors.ERROR
         
-        self.is_processing = False
         self._update_process_button_state()
         self._page.update()
     
