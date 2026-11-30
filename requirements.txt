@@ -12,7 +12,7 @@
 # 主要依赖配置请编辑 pyproject.toml
 # ============================================
 
-flet==0.84.0
+flet==1.0.5
 ffmpeg-python==0.2.0
 Pillow==12.0.0
 chardet==5.2.0
@@ -26,7 +26,7 @@ onnxruntime==1.24.4 ; sys_platform == 'linux'  # Linux (可手动改为 onnxrunt
 onnxruntime>=1.22.0 ; sys_platform == 'darwin'  # macOS (1.24.4 无 x86_64 wheel，用 >=1.22 兼容 universal build)
 # 完整加速独立环境，无需用户手动配置cuda和cudnn，直接使用onnxruntime-gpu[cuda,cudnn]==1.16.1即可，但是会导致依赖包体积增大，不推荐使用
 
-websockets==12.0  # 避免弃用警告，等待 flet 更新
+websockets==13.1  # Flet 1.0.5 的 Web 组件需要 >=13
 qrcode[pil]==7.4.2
 sherpa-onnx==1.12.35  # 语音识别
 pyclipper==1.4.0  # OCR 文本框扩展

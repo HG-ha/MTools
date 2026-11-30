@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -68,20 +73,11 @@ class EncodingConvertView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("编码转换", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('编码转换', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -124,7 +120,7 @@ class EncodingConvertView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=300,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -143,7 +139,7 @@ class EncodingConvertView(ft.Container):
             on_change=self._on_auto_detect_change,
         )
         
-        self.source_encoding_dropdown: ft.Dropdown = ft.Dropdown(
+        self.source_encoding_dropdown: ft.Dropdown = workspace_dropdown(
             label="源编码",
             options=[
                 ft.dropdown.Option(enc) for enc in self.encoding_service.SUPPORTED_ENCODINGS
@@ -153,7 +149,7 @@ class EncodingConvertView(ft.Container):
             expand=True,
         )
         
-        self.target_encoding_dropdown: ft.Dropdown = ft.Dropdown(
+        self.target_encoding_dropdown: ft.Dropdown = workspace_dropdown(
             label="目标编码",
             options=[
                 ft.dropdown.Option(enc) for enc in self.encoding_service.SUPPORTED_ENCODINGS
@@ -213,7 +209,7 @@ class EncodingConvertView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -273,34 +269,11 @@ class EncodingConvertView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content: ft.Column = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Row(
-                    controls=[
-                        encoding_options,
-                        output_options,
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                self.progress_bar,
-                self.progress_text,
-                self.convert_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
-        )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
+        encoding_options.content.controls[3].content.controls[1].expand = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [encoding_options, output_options], self.convert_button,
+            status=ft.Column([self.progress_bar, self.progress_text], spacing=4),
         )
         
         # 初始化空状态

@@ -9,6 +9,7 @@ import asyncio
 import threading
 
 import flet as ft
+from components.workspace_ui import tool_header, compact_scroll_sections
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -57,20 +58,8 @@ class ImageToolsInstallView(ft.Container):
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
-        # 标题
-        title_row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda e: self.on_back(e) if self.on_back else None,
-                ),
-                ft.Icon(ft.Icons.DOWNLOAD, size=32, color=ft.Colors.BLUE),
-                ft.Text("安装图片压缩工具", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
+        title_row = tool_header("安装图片压缩工具", "", lambda e: self.on_back(e) if self.on_back else None)
+
         # 说明文本
         description = ft.Container(
             content=ft.Column(
@@ -204,6 +193,9 @@ class ImageToolsInstallView(ft.Container):
             horizontal_alignment=ft.CrossAxisAlignment.CENTER,
         )
         
+        compact_scroll_sections(content)
+        content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        content.spacing = 10
         self.content = content
     
     def _on_install_click(self, e) -> None:

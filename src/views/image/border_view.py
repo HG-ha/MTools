@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import List, Optional, Dict, Tuple
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 from PIL import Image, ImageDraw
 
 from constants import (
@@ -79,20 +84,11 @@ class ImageBorderView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片边框", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('图片边框', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -135,7 +131,7 @@ class ImageBorderView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=240,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -174,7 +170,7 @@ class ImageBorderView(ft.Container):
         )
         
         # 统一边框宽度
-        self.uniform_width_field = ft.TextField(
+        self.uniform_width_field = workspace_text_field(
             label="边框宽度 (px)",
             hint_text="例如: 20",
             value="20",
@@ -183,7 +179,7 @@ class ImageBorderView(ft.Container):
         )
         
         # 分别设置四边宽度
-        self.top_width_field = ft.TextField(
+        self.top_width_field = workspace_text_field(
             label="上边框 (px)",
             hint_text="20",
             value="20",
@@ -191,7 +187,7 @@ class ImageBorderView(ft.Container):
             width=120,
             visible=False,
         )
-        self.bottom_width_field = ft.TextField(
+        self.bottom_width_field = workspace_text_field(
             label="下边框 (px)",
             hint_text="20",
             value="20",
@@ -199,7 +195,7 @@ class ImageBorderView(ft.Container):
             width=120,
             visible=False,
         )
-        self.left_width_field = ft.TextField(
+        self.left_width_field = workspace_text_field(
             label="左边框 (px)",
             hint_text="20",
             value="20",
@@ -207,7 +203,7 @@ class ImageBorderView(ft.Container):
             width=120,
             visible=False,
         )
-        self.right_width_field = ft.TextField(
+        self.right_width_field = workspace_text_field(
             label="右边框 (px)",
             hint_text="20",
             value="20",
@@ -217,7 +213,7 @@ class ImageBorderView(ft.Container):
         )
         
         # 圆角设置
-        self.corner_radius_field = ft.TextField(
+        self.corner_radius_field = workspace_text_field(
             label="圆角半径 (px)",
             hint_text="0 表示直角",
             value="0",
@@ -248,7 +244,7 @@ class ImageBorderView(ft.Container):
             border=ft.Border.all(2, ft.Colors.OUTLINE),
         )
         
-        self.color_hex_field = ft.TextField(
+        self.color_hex_field = workspace_text_field(
             label="颜色值",
             hint_text="#000000",
             value="#000000",
@@ -365,14 +361,14 @@ class ImageBorderView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             hint_text="例如: _bordered",
             value="_bordered",
             width=200,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             hint_text="选择输出目录",
             value=str(self.config_service.get_output_dir()),
@@ -454,36 +450,17 @@ class ImageBorderView(ft.Container):
         self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                self.gif_info_banner,
-                ft.Row(
-                    controls=[
-                        self.border_options,
-                        self.output_options,
-                    ],
-                    spacing=PADDING_LARGE,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                ),
-                self.progress_bar,
-                self.progress_text,
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
-        )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
+        self.corner_radius_tip.width = 200
+        self.corner_radius_tip.content.controls[1].expand = True
+        self.transparent_tip.content.controls[1].expand = True
+        for option in self.border_options.content.controls:
+            if isinstance(option, ft.Row) and not any(getattr(c, "expand", False) for c in option.controls):
+                option.wrap = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [self.border_options, self.output_options], self.process_button,
+            status=ft.Column([self.gif_info_banner, self.progress_bar, self.progress_text], spacing=4),
+            options_width=500,
         )
         
         # 初始化文件列表
@@ -1342,12 +1319,6 @@ class ImageBorderView(ft.Container):
         self.progress_text.value = f"✅ 完成！成功: {success_count}, 失败: {fail_count}"
         self.update()
         
-        # 3秒后清除消息
-        import time
-        time.sleep(3)
-        self.progress_text.value = ""
-        self.update()
-    
     def add_files(self, files: list) -> None:
         """从拖放添加文件。"""
         added_count = 0

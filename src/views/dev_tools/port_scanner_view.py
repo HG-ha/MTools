@@ -9,6 +9,9 @@ import socket
 from typing import Callable, Optional, List, Tuple
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -85,23 +88,11 @@ class PortScannerView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("端口扫描工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('端口扫描工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 控制面板区域
         control_panel = ft.Container(
@@ -110,7 +101,7 @@ class PortScannerView(ft.Container):
                     # 第一行：主机地址、模式选择、扫描按钮
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.host_input,
                                 label="主机地址",
                                 hint_text="example.com 或 192.168.1.1",
@@ -120,7 +111,7 @@ class PortScannerView(ft.Container):
                                 text_size=14,
                                 content_padding=10,
                             ),
-                            ft.Dropdown(
+                            workspace_dropdown(
                                 ref=self.mode_selector,
                                 label="扫描模式",
                                 width=180,
@@ -157,7 +148,7 @@ class PortScannerView(ft.Container):
                         visible=False,
                         content=ft.Row(
                             controls=[
-                                ft.TextField(
+                                workspace_text_field(
                                     ref=self.port_input,
                                     label="目标端口",
                                     hint_text="例如: 80",
@@ -180,7 +171,7 @@ class PortScannerView(ft.Container):
                         visible=False,
                         content=ft.Row(
                             controls=[
-                                ft.TextField(
+                                workspace_text_field(
                                     ref=self.start_port_input,
                                     label="起始端口",
                                     value="1",
@@ -191,7 +182,7 @@ class PortScannerView(ft.Container):
                                     content_padding=10,
                                 ),
                                 ft.Text("-", size=20, weight=ft.FontWeight.BOLD),
-                                ft.TextField(
+                                workspace_text_field(
                                     ref=self.end_port_input,
                                     label="结束端口",
                                     value="1000",
@@ -211,7 +202,7 @@ class PortScannerView(ft.Container):
                     ft.Container(
                         ref=self.custom_input_container,
                         visible=False,
-                        content=ft.TextField(
+                        content=workspace_text_field(
                             ref=self.port_list_input,
                             label="端口列表",
                             hint_text="例如: 80, 443, 8080, 3306 (使用逗号或空格分隔)",
@@ -255,7 +246,7 @@ class PortScannerView(ft.Container):
                         bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.PRIMARY),
                     ),
                     ft.Container(
-                        content=ft.TextField(
+                        content=workspace_text_field(
                             ref=self.log_output,
                             multiline=True,
                             read_only=True,

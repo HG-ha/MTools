@@ -12,6 +12,13 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import compact_choices
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, batch_file_workspace
 import ffmpeg
 import numpy as np
 
@@ -30,8 +37,7 @@ from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
-
-class VideoInterpolationView(ft.Container):
+class VideoInterpolationView(ModelToolView):
     
     SUPPORTED_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v'}
     """视频插帧视图类。
@@ -66,7 +72,6 @@ class VideoInterpolationView(ft.Container):
         
         self.selected_files: List[Path] = []
         self.interpolator: Optional[FrameInterpolationService] = None
-        self.is_model_loading: bool = False
         self.is_processing: bool = False
         self.should_cancel: bool = False
         self.is_destroyed: bool = False
@@ -89,11 +94,9 @@ class VideoInterpolationView(ft.Container):
             bottom=PADDING_MEDIUM
         )
         
-        # 获取模型路径
-        self.model_path: Path = self._get_model_path()
-        
         # 构建界面
         self._build_ui()
+        attach_model_management(self, "interpolation")
     
     def _get_model_path(self) -> Path:
         """获取模型文件路径。"""
@@ -140,20 +143,11 @@ class VideoInterpolationView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频插帧", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频插帧', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
@@ -199,36 +193,12 @@ class VideoInterpolationView(ft.Container):
                                 ],
                                 spacing=8,
                             ),
-                            ft.Row(
-                                controls=[
-                                    ft.Icon(ft.Icons.INFO_OUTLINED, size=16, color=ft.Colors.BLUE),
-                                    ft.Text(
-                                        "提示：如需更快的处理速度，建议使用 ",
-                                        size=11,
-                                        color=ft.Colors.BLUE,
-                                    ),
-                                    ft.TextButton(
-                                        "Video2X",
-                                        url="https://github.com/k4yt3x/video2x/releases",
-                                        style=ft.ButtonStyle(
-                                            padding=0,
-                                            color=ft.Colors.BLUE,
-                                        ),
-                                    ),
-                                    ft.Text(
-                                        "（目前我们的代码还未优化）",
-                                        size=11,
-                                        color=ft.Colors.BLUE,
-                                    ),
-                                ],
-                                spacing=4,
-                            ),
                         ],
                         spacing=4,
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=220,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -248,7 +218,7 @@ class VideoInterpolationView(ft.Container):
             for key, model in FRAME_INTERPOLATION_MODELS.items()
         ]
         
-        self.model_selector = ft.Dropdown(
+        self.model_selector = workspace_dropdown(
             options=model_options,
             value=self.current_model_key,
             label="选择RIFE模型",
@@ -267,72 +237,15 @@ class VideoInterpolationView(ft.Container):
         )
         
         # 模型状态显示
-        self.model_status_icon = ft.Icon(
-            ft.Icons.CLOUD_DOWNLOAD,
-            size=20,
-            color=ft.Colors.ORANGE,
-        )
-        
-        self.model_status_text = ft.Text(
-            "未下载",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
+
         # 下载模型按钮
-        self.download_model_button = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_model,
-            visible=False,
-        )
         
         # 加载模型按钮
-        self.load_model_button = ft.Button(
-            "加载模型",
-            icon=ft.Icons.UPLOAD,
-            on_click=self._on_load_model,
-            visible=False,
-        )
         
         # 卸载模型按钮（与背景移除一致）
-        self.unload_model_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            on_click=self._on_unload_model,
-            visible=False,
-        )
         
         # 删除模型按钮
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
-        
-        model_status_row = ft.Row(
-            controls=[
-                self.model_status_icon,
-                self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.delete_model_button,
-            ],
-            spacing=PADDING_SMALL,
-        )
-        
-        # 自动加载模型设置
-        auto_load_model = self.config_service.get_config_value("video_interpolation_auto_load_model", True)
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
+
         model_section = ft.Container(
             content=ft.Column(
                 controls=[
@@ -340,8 +253,7 @@ class VideoInterpolationView(ft.Container):
                     self.model_selector,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    self.auto_load_checkbox,
+
                 ],
                 spacing=PADDING_SMALL,
             ),
@@ -351,7 +263,6 @@ class VideoInterpolationView(ft.Container):
         )
         
         # 初始化模型状态（异步检查）
-        self._page.run_task(self._check_model_status_async)
         
         # 插帧倍率选择
         saved_multiplier = self.config_service.get_config_value("video_interpolation_multiplier", 2.0)
@@ -378,7 +289,7 @@ class VideoInterpolationView(ft.Container):
         )
         
         # 自定义倍数输入
-        self.custom_multiplier_field = ft.TextField(
+        self.custom_multiplier_field = workspace_text_field(
             label="自定义倍数 (例如: 1.5, 2.5, 5)",
             value=str(saved_multiplier) if radio_value == "custom" else "2.0",
             width=250,
@@ -444,7 +355,7 @@ class VideoInterpolationView(ft.Container):
         )
         
         # 输出格式
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             options=[
                 ft.dropdown.Option(key="same", text="保持原格式"),
@@ -473,7 +384,7 @@ class VideoInterpolationView(ft.Container):
         # 输出目录设置
         default_output = self.config_service.get_output_dir() / "video_interpolation"
         
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             read_only=True,
@@ -587,46 +498,18 @@ class VideoInterpolationView(ft.Container):
             visible=False,
         )
         
-        # 主布局（上下结构，类似人声分离）
-        main_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Row(
-                    controls=[
-                        ft.Container(
-                            content=model_section,
-                            expand=True,
-                            height=340,  # 固定高度让两边对齐
-                        ),
-                        ft.Container(
-                            content=interpolation_section,
-                            expand=True,
-                            height=340,  # 固定高度让两边对齐
-                        ),
-                    ],
-                    spacing=PADDING_MEDIUM,
-                ),
-                output_section,
-                progress_section,
-                self.process_button,
-                self.cancel_button,
-            ],
-            spacing=PADDING_MEDIUM,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
+        self.model_selector.width = None
+        for radio in self.fps_multiplier_radio.content.controls:
+            radio.tooltip = radio.label
+            radio.label = radio.label.split(' (')[0]
+        self.fps_multiplier_radio.content = compact_choices(self.fps_multiplier_radio.content.controls)
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [model_section, interpolation_section, output_section], self.process_button,
+            status=ft.Column([progress_section, self.cancel_button], spacing=4),
+            options_width=420,
         )
-        
-        # 组装视图
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                main_content,
-            ],
-            spacing=0,
-            expand=True,
-        )
-    
+
     def _on_ffmpeg_installed(self) -> None:
         """FFmpeg安装成功回调。"""
         # 重新构建UI
@@ -650,84 +533,7 @@ class VideoInterpolationView(ft.Container):
             f"精度: {self.current_model.precision.upper()} | "
             f"显存: {self.current_model.vram_usage}"
         )
-    
-    async def _check_model_status_async(self) -> None:
-        """异步检查模型状态。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        self._check_model_status()
-    
-    def _check_model_status(self) -> None:
-        """检查模型状态并根据设置自动加载。"""
-        auto_load = self.config_service.get_config_value("video_interpolation_auto_load_model", True)
-        
-        if self.model_path.exists():
-            if auto_load and not self.interpolator:
-                # 自动加载模型
-                self._update_model_status("loading", "正在加载模型...")
-                self._page.run_task(self._load_model_async)
-            elif self.interpolator:
-                device_info = self.interpolator.get_device_info()
-                self._update_model_status("ready", f"模型就绪 ({device_info})")
-            else:
-                self._update_model_status("downloaded", "模型已下载，未加载")
-        else:
-            self._update_model_status("need_download", "模型未下载")
-    
-    def _update_model_status(self, status: str, message: str) -> None:
-        """更新模型状态显示。"""
-        if self.is_destroyed:
-            return
-        
-        if status == "loading":
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "downloading":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "ready":
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = True
-            self.delete_model_button.visible = True
-        elif status == "downloaded":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
-            self.model_status_icon.color = ft.Colors.GREY
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = True
-        elif status == "need_download":
-            self.model_status_icon.name = ft.Icons.WARNING
-            self.model_status_icon.color = ft.Colors.ORANGE
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "error":
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.RED
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        
-        self.model_status_text.value = message
-        try:
-            self._page.update()
-        except Exception:
-            pass
-    
+
     def _on_model_select(self, e: ft.ControlEvent) -> None:
         """模型选择变化事件。"""
         new_model_key = e.control.value
@@ -743,212 +549,9 @@ class VideoInterpolationView(ft.Container):
             self.config_service.set_config_value("video_interpolation_model_key", new_model_key)
             
             # 更新模型路径和UI
-            self.model_path = self._get_model_path()
             self.model_info_text.value = self._get_model_info_text()
-            self._check_model_status()
             self._update_process_button()
-    
-    def _on_download_model(self, e: ft.ControlEvent) -> None:
-        """下载模型按钮点击事件。"""
-        self._update_model_status("downloading", "正在下载模型...")
-        self._page.run_task(self._download_model_async)
-    
-    async def _download_model_async(self) -> None:
-        """异步下载模型。"""
-        import asyncio
-        self._download_finished = False
-        self._pending_download_progress: Optional[str] = None
-        
-        async def _poll_download():
-            while not self._download_finished:
-                if self._pending_download_progress is not None:
-                    self.model_status_text.value = self._pending_download_progress
-                    self._pending_download_progress = None
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-        
-        def _do_download():
-            import httpx
-            url = self.current_model.url
-            logger.info(f"开始下载RIFE模型: {url}")
-            self.model_path.parent.mkdir(parents=True, exist_ok=True)
-            with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-                response.raise_for_status()
-                total_size = int(response.headers.get('content-length', 0))
-                downloaded = 0
-                with open(self.model_path, 'wb') as f:
-                    for chunk in response.iter_bytes(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                progress = downloaded / total_size
-                                self._pending_download_progress = f"下载中... {progress*100:.1f}%"
-        
-        try:
-            poll_task = asyncio.create_task(_poll_download())
-            await asyncio.to_thread(_do_download)
-            self._download_finished = True
-            await poll_task
-            
-            logger.info(f"✓ 模型下载完成: {self.model_path}")
-            self._update_model_status("downloaded", "模型已下载，点击加载")
-            self._show_snackbar("模型下载成功", ft.Colors.GREEN)
-            
-        except Exception as e:
-            self._download_finished = True
-            logger.error(f"下载模型失败: {e}")
-            self._update_model_status("error", f"下载失败: {str(e)}")
-            self._show_snackbar(f"下载失败: {str(e)}", ft.Colors.RED)
-    
-    def _on_load_model(self, e: ft.ControlEvent) -> None:
-        """加载模型按钮点击事件。"""
-        if self.model_path.exists() and not self.interpolator:
-            self._update_model_status("loading", "正在加载模型...")
-            self._page.run_task(self._load_model_async)
-        elif self.interpolator:
-            self._show_snackbar("模型已加载", ft.Colors.ORANGE)
-        else:
-            self._show_snackbar("模型文件不存在", ft.Colors.RED)
-    
-    async def _load_model_async(self) -> None:
-        """异步加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        try:
-            def _do_load():
-                self.interpolator = FrameInterpolationService(
-                    model_name=self.current_model_key,
-                    config_service=self.config_service
-                )
-                self.interpolator.load_model(self.model_path)
 
-            await asyncio.to_thread(_do_load)
-
-            # UI updates on event loop
-            device_info = self.interpolator.get_device_info()
-            self._update_model_status("ready", f"模型就绪 ({device_info})")
-            self._update_process_button()
-            self._show_snackbar(f"模型加载成功，使用设备: {device_info}", ft.Colors.GREEN)
-            
-        except Exception as e:
-            logger.error(f"加载模型失败: {e}")
-            self.interpolator = None
-            self._update_model_status("error", f"加载失败: {str(e)}")
-            self._show_snackbar(f"加载失败: {str(e)}", ft.Colors.RED)
-    
-    def _on_unload_model(self, e: ft.ControlEvent) -> None:
-        """卸载模型按钮点击事件。"""
-        def confirm_unload(confirm_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-            
-            if self.interpolator:
-                self.interpolator.unload_model()
-                self.interpolator = None
-                gc.collect()
-                self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-                self._update_model_status("downloaded", "模型已下载，未加载")
-                self._update_process_button()
-            else:
-                self._show_snackbar("模型未加载", ft.Colors.ORANGE)
-        
-        def cancel_unload(cancel_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-        
-        estimated_memory = int(self.current_model.size_mb * 1.2)
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认卸载模型"),
-            content=ft.Column(
-                controls=[
-                    ft.Text("确定要卸载插帧模型吗？", size=14),
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Text(f"此操作将释放约{estimated_memory}MB内存，不会删除模型文件。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("需要时可以重新加载。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                ],
-                tight=True,
-                spacing=PADDING_SMALL,
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_unload),
-                ft.Button("卸载", icon=ft.Icons.POWER_SETTINGS_NEW, on_click=confirm_unload),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型复选框变化事件。"""
-        auto_load = self.auto_load_checkbox.value
-        self.config_service.set_config_value("video_interpolation_auto_load_model", auto_load)
-        
-        # 如果启用自动加载且模型文件存在但未加载，则加载模型
-        if auto_load and self.model_path.exists() and not self.interpolator:
-            self._update_model_status("loading", "正在加载模型...")
-            self._page.run_task(self._load_model_async)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。"""
-        def confirm_delete(confirm_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-            
-            # 如果模型已加载，先卸载
-            if self.interpolator:
-                self.interpolator.unload_model()
-                self.interpolator = None
-                gc.collect()
-            
-            # 删除模型文件
-            try:
-                if self.model_path.exists():
-                    self.model_path.unlink()
-                    self._show_snackbar("模型文件已删除", ft.Colors.GREEN)
-                    self._update_model_status("need_download", "模型未下载")
-                    self._update_process_button()
-                else:
-                    self._show_snackbar("模型文件不存在", ft.Colors.ORANGE)
-            except Exception as ex:
-                self._show_snackbar(f"删除模型失败: {ex}", ft.Colors.RED)
-        
-        def cancel_delete(cancel_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除模型文件"),
-            content=ft.Column(
-                controls=[
-                    ft.Text("确定要删除插帧模型文件吗？", size=14),
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Text("此操作将：", size=13, weight=ft.FontWeight.W_500),
-                    ft.Text(f"• 删除模型文件（约{self.current_model.size_mb}MB）", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("• 如果模型已加载，将先卸载", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Text("删除后需要重新下载才能使用。", size=12, color=ft.Colors.ERROR),
-                ],
-                tight=True,
-                spacing=PADDING_SMALL,
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.Button(
-                    "删除",
-                    icon=ft.Icons.DELETE,
-                    bgcolor=ft.Colors.ERROR,
-                    color=ft.Colors.ON_ERROR,
-                    on_click=confirm_delete,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
     async def _on_select_files(self) -> None:
         """选择文件按钮点击事件。"""
         files = await pick_files(
@@ -1124,7 +727,7 @@ class VideoInterpolationView(ft.Container):
         
         try:
             button = self.process_button.content
-            button.disabled = not (self.selected_files and self.interpolator)
+            button.disabled = not (self.selected_files)
             self._page.update()
         except Exception:
             pass
@@ -1232,7 +835,8 @@ class VideoInterpolationView(ft.Container):
         except Exception:
             pass
     
-    def _on_process(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_process(self, e: ft.ControlEvent) -> None:
         """开始处理按钮点击事件。"""
         if not self.selected_files:
             self._show_snackbar("请先选择视频文件", ft.Colors.ORANGE)
@@ -1271,7 +875,7 @@ class VideoInterpolationView(ft.Container):
         # 在事件循环中处理
         async def _task():
             await self._process_task(self.selected_files[:], output_dir)
-        self._page.run_task(_task)
+        await _task()
     
     def _on_cancel(self, e: ft.ControlEvent) -> None:
         """取消处理。"""
@@ -1755,7 +1359,6 @@ class VideoInterpolationView(ft.Container):
                     except Exception as e:
                         logger.error(f"插帧失败: {e}")
 
-                
                 if write_error.is_set() or self.should_cancel:
                     break
                 
@@ -2007,7 +1610,18 @@ class VideoInterpolationView(ft.Container):
             self._show_snackbar("视频插帧不支持该格式", ft.Colors.ORANGE)
         self._page.update()
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        if self.interpolator is not None:
+            self.interpolator.unload_model()
+            self.interpolator = None
+
+    async def prepare_models(self):
+        import asyncio
+        if self.interpolator is None:
+            self.interpolator = FrameInterpolationService(model_name=self.current_model_key, config_service=self.config_service)
+            await asyncio.to_thread(self.interpolator.load_model, self._get_model_path())
+
+    def _dispose_tool(self) -> None:
         """清理资源。"""
         logger.info("清理视频插帧视图...")
         self.is_destroyed = True

@@ -9,6 +9,10 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -63,23 +67,11 @@ class TimestampToolView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("时间工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('时间工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 当前时间显示
         current_time_section = ft.Container(
@@ -134,14 +126,14 @@ class TimestampToolView(ft.Container):
                     ft.Text("时间戳 → 日期时间", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.timestamp_input,
                                 key="timestamp_input",
                                 label="时间戳",
                                 hint_text="例如: 1699999999",
                                 expand=True,
                             ),
-                            ft.Dropdown(
+                            workspace_dropdown(
                                 ref=self.timestamp_unit,
                                 label="单位",
                                 width=120,
@@ -159,7 +151,7 @@ class TimestampToolView(ft.Container):
                         ],
                         spacing=PADDING_SMALL,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.datetime_result,
                         label="结果",
                         read_only=True,
@@ -184,7 +176,7 @@ class TimestampToolView(ft.Container):
                     ft.Text("日期时间 → 时间戳", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.datetime_input,
                                 label="日期时间",
                                 hint_text="例如: 2024-12-08 15:30:00",
@@ -198,7 +190,7 @@ class TimestampToolView(ft.Container):
                         ],
                         spacing=PADDING_SMALL,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.timestamp_result,
                         label="结果 (秒)",
                         read_only=True,
@@ -221,14 +213,14 @@ class TimestampToolView(ft.Container):
             content=ft.Column(
                 controls=[
                     ft.Text("时间计算", weight=ft.FontWeight.BOLD, size=15),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.calc_start_date,
                         label="起始日期时间",
                         hint_text="例如: 2024-12-08 15:30:00 (留空使用当前时间)",
                     ),
                     ft.Row(
                         controls=[
-                            ft.Dropdown(
+                            workspace_dropdown(
                                 ref=self.calc_operation,
                                 label="操作",
                                 width=100,
@@ -238,13 +230,13 @@ class TimestampToolView(ft.Container):
                                 ],
                                 value="+",
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.calc_value,
                                 label="数值",
                                 hint_text="例如: 30",
                                 expand=True,
                             ),
-                            ft.Dropdown(
+                            workspace_dropdown(
                                 ref=self.calc_unit,
                                 label="单位",
                                 width=120,
@@ -264,7 +256,7 @@ class TimestampToolView(ft.Container):
                         ],
                         spacing=PADDING_SMALL,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.calc_result,
                         label="结果",
                         read_only=True,
@@ -282,6 +274,11 @@ class TimestampToolView(ft.Container):
             border_radius=8,
         )
         
+        for section in (timestamp_to_datetime_section, datetime_to_timestamp_section, time_calc_section):
+            section.content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+            for row in section.content.controls:
+                if isinstance(row, ft.Row) and not any(c.expand for c in row.controls):
+                    row.wrap = True
         # 布局
         content_area = ft.Column(
             controls=[
@@ -303,6 +300,8 @@ class TimestampToolView(ft.Container):
         )
         
         # 主列
+        compact_scroll_sections(content_area)
+        compact_scroll_sections(ft.Column([timestamp_to_datetime_section, datetime_to_timestamp_section]))
         main_column = ft.Column(
             controls=[
                 header,

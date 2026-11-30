@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import List, Optional, Dict
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import file_workspace, input_borders, tool_header
 from PIL import Image
 
 from constants import (
@@ -78,20 +83,11 @@ class ImageResizeView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("尺寸调整", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('尺寸调整', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -134,9 +130,9 @@ class ImageResizeView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
-                    height=280,  # 文件列表高度
+                    expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=BORDER_RADIUS_MEDIUM,
                     padding=PADDING_MEDIUM,
@@ -144,23 +140,20 @@ class ImageResizeView(ft.Container):
             ],
             spacing=PADDING_MEDIUM,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            expand=True,
         )
         
         # 调整模式选项
-        self.resize_mode = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="percentage", label="按百分比缩放"),
-                    ft.Radio(value="width", label="按宽度调整（保持宽高比）"),
-                    ft.Radio(value="height", label="按高度调整（保持宽高比）"),
-                    ft.Radio(value="custom", label="自定义宽度和高度"),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            value="percentage",
-            on_change=self._on_resize_mode_change,
+        self.resize_mode = workspace_dropdown(
+            value="percentage", dense=True, filled=True,
+            fill_color=ft.Colors.SURFACE_CONTAINER_HIGH, border=input_borders(),
+            on_select=self._on_resize_mode_change,
+            options=[ft.DropdownOption(key="percentage", text="按百分比缩放"),
+                     ft.DropdownOption(key="width", text="按宽度调整（保持比例）"),
+                     ft.DropdownOption(key="height", text="按高度调整（保持比例）"),
+                     ft.DropdownOption(key="custom", text="自定义宽度和高度")],
         )
-        
+
         # 百分比输入
         self.percentage_slider = ft.Slider(
             min=10,
@@ -174,21 +167,21 @@ class ImageResizeView(ft.Container):
         self.percentage_text = ft.Text("缩放比例: 100%", size=14)
         
         # 宽度输入
-        self.width_field = ft.TextField(
+        self.width_field = workspace_text_field(
             label="宽度 (px)",
             hint_text="例如: 1920",
             keyboard_type=ft.KeyboardType.NUMBER,
             visible=False,
-            width=200,
+            width=140,
         )
         
         # 高度输入
-        self.height_field = ft.TextField(
+        self.height_field = workspace_text_field(
             label="高度 (px)",
             hint_text="例如: 1080",
             keyboard_type=ft.KeyboardType.NUMBER,
             visible=False,
-            width=200,
+            width=140,
         )
         
         # 保持宽高比选项
@@ -203,7 +196,6 @@ class ImageResizeView(ft.Container):
                 controls=[
                     ft.Text("调整模式:", size=14, weight=ft.FontWeight.W_500),
                     self.resize_mode,
-                    ft.Container(height=PADDING_MEDIUM),
                     self.percentage_text,
                     self.percentage_slider,
                     ft.Row(
@@ -225,27 +217,23 @@ class ImageResizeView(ft.Container):
         )
         
         # 输出选项
-        self.output_mode = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="overwrite", label="覆盖原文件"),
-                    ft.Radio(value="new_file", label="保存为新文件"),
-                    ft.Radio(value="custom_dir", label="保存到指定目录"),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            value="new_file",
-            on_change=self._on_output_mode_change,
+        self.output_mode = workspace_dropdown(
+            value="new_file", dense=True, filled=True,
+            fill_color=ft.Colors.SURFACE_CONTAINER_HIGH, border=input_borders(),
+            on_select=self._on_output_mode_change,
+            options=[ft.DropdownOption(key="new_file", text="保存为新文件"),
+                     ft.DropdownOption(key="custom_dir", text="保存到指定目录"),
+                     ft.DropdownOption(key="overwrite", text="覆盖原文件")],
         )
-        
-        self.file_suffix = ft.TextField(
+
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             hint_text="例如: _resized",
             value="_resized",
             width=200,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             hint_text="选择输出目录",
             value=str(self.config_service.get_output_dir()),
@@ -303,63 +291,21 @@ class ImageResizeView(ft.Container):
             visible=False,
         )
         
-        # 底部按钮 - 大号主按钮
         self.resize_button = ft.Container(
-            content=ft.Button(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.PHOTO_SIZE_SELECT_LARGE, size=24),
-                        ft.Text("开始调整", size=18, weight=ft.FontWeight.W_600),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=PADDING_MEDIUM,
-                ),
-                on_click=self._on_resize,
-                style=ft.ButtonStyle(
-                    padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
-                    shape=ft.RoundedRectangleBorder(radius=BORDER_RADIUS_MEDIUM),
-                ),
-            ),
-            alignment=ft.Alignment.CENTER,
+            content=ft.FilledButton("开始调整", icon=ft.Icons.PHOTO_SIZE_SELECT_LARGE,
+                                    on_click=self._on_resize),
         )
-        
+
         # 进度显示
         self.progress_bar = ft.ProgressBar(visible=False)
         self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                self.gif_info_banner,
-                ft.Row(
-                    controls=[
-                        self.resize_options,
-                        self.output_options,
-                    ],
-                    spacing=PADDING_LARGE,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                ),
-                self.progress_bar,
-                self.progress_text,
-                self.resize_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        self.content = file_workspace(
+            header, file_select_area, [self.resize_options, self.output_options],
+            self.resize_button, self.progress_bar, self.progress_text,
+            notices=[self.gif_info_banner],
         )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
-        )
-        
+
         # 初始化文件列表
         self._init_empty_state()
     
@@ -820,12 +766,6 @@ class ImageResizeView(ft.Container):
         self.progress_text.value = f"✅ 完成！成功: {success_count}, 失败: {fail_count}"
         self.update()
         
-        # 3秒后清除消息
-        import time
-        time.sleep(3)
-        self.progress_text.value = ""
-        self.update()
-    
     def add_files(self, files: list) -> None:
         """从拖放添加文件。"""
         added_count = 0

@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from services.model_store import vocal_model_path
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -22,8 +29,7 @@ from utils import format_file_size, logger
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
-
-class VocalExtractionView(ft.Container):
+class VocalExtractionView(ModelToolView):
     
     SUPPORTED_EXTENSIONS = {'.mp3', '.wav', '.flac', '.aac', '.ogg', '.m4a', '.wma', '.aiff', '.ape'}
     """人声提取视图类。
@@ -76,10 +82,10 @@ class VocalExtractionView(ft.Container):
         )
         self.model_loading: bool = False
         self.model_loaded: bool = False
-        self.auto_load_model: bool = self.config_service.get_config_value("vocal_auto_load_model", True)
         
         # 构建界面
         self._build_ui()
+        attach_model_management(self, "vocal")
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
@@ -97,20 +103,11 @@ class VocalExtractionView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("人声提取", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('人声提取', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
@@ -156,7 +153,7 @@ class VocalExtractionView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=220,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -178,7 +175,7 @@ class VocalExtractionView(ft.Container):
                 ft.dropdown.Option(key=model_key, text=option_text)
             )
         
-        self.model_dropdown = ft.Dropdown(
+        self.model_dropdown = workspace_dropdown(
             options=model_options,
             value=DEFAULT_VOCAL_MODEL_KEY,
             label="选择模型",
@@ -210,55 +207,17 @@ class VocalExtractionView(ft.Container):
         )
         
         # 下载模型按钮
-        self.download_model_button = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_model,
-            visible=False,
-        )
-        
-        self.load_model_button = ft.Button(
-            "加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model_click,
-            visible=False,
-        )
-
-        self.unload_model_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型",
-            on_click=self._on_unload_model_click,
-            visible=False,
-        )
 
         # 删除模型按钮
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
         
         model_status_row = ft.Row(
             controls=[
                 self.model_status_icon,
                 self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.delete_model_button,
             ],
             spacing=PADDING_SMALL,
         )
 
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=self.auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
         model_section = ft.Container(
             content=ft.Column(
                 controls=[
@@ -266,8 +225,7 @@ class VocalExtractionView(ft.Container):
                     self.model_dropdown,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    self.auto_load_checkbox,
+
                 ],
                 spacing=PADDING_SMALL,
             ),
@@ -278,8 +236,6 @@ class VocalExtractionView(ft.Container):
         
         # 初始化模型状态
         self._init_model_status()
-        if self.auto_load_model:
-            self._try_auto_load_model()
         
         # 输出设置区域
         self.output_vocals_checkbox = ft.Checkbox(
@@ -293,7 +249,7 @@ class VocalExtractionView(ft.Container):
         )
         
         # 输出格式选择
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             options=[
                 ft.dropdown.Option(key="original", text="跟随原文件"),
@@ -310,7 +266,7 @@ class VocalExtractionView(ft.Container):
         )
         
         # 采样率设置
-        self.sample_rate_dropdown = ft.Dropdown(
+        self.sample_rate_dropdown = workspace_dropdown(
             label="采样率",
             options=[
                 ft.dropdown.Option(key="original", text="跟随原文件"),
@@ -325,7 +281,7 @@ class VocalExtractionView(ft.Container):
         )
         
         # MP3 码率设置（默认隐藏）
-        self.mp3_bitrate_dropdown = ft.Dropdown(
+        self.mp3_bitrate_dropdown = workspace_dropdown(
             label="MP3 码率",
             options=[
                 ft.dropdown.Option(key="original", text="跟随原文件"),
@@ -342,7 +298,7 @@ class VocalExtractionView(ft.Container):
         )
         
         # OGG 质量设置（默认隐藏）
-        self.ogg_quality_dropdown = ft.Dropdown(
+        self.ogg_quality_dropdown = workspace_dropdown(
             label="OGG 质量",
             options=[
                 ft.dropdown.Option(key="original", text="跟随原文件"),
@@ -374,7 +330,7 @@ class VocalExtractionView(ft.Container):
         # 输出目录设置
         default_output = self.config_service.get_output_dir() / "vocal_extraction"
         
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             read_only=True,
@@ -503,34 +459,17 @@ class VocalExtractionView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                model_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_LARGE),
-                progress_section,
-                ft.Container(height=PADDING_MEDIUM),
-                button_row,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条，但仍可滚动
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
+        self.model_dropdown.width = 450
+        model_status_row.wrap = True
+        self.model_status_text.width = 280
+        for option in output_section.content.controls[:4]:
+            if isinstance(option, ft.Row):
+                option.wrap = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [model_section, output_section], self.process_button,
+            status=ft.Column([progress_section, button_row], spacing=4),
+            options_width=500,
         )
     
     def _init_empty_state(self) -> None:
@@ -664,7 +603,8 @@ class VocalExtractionView(ft.Container):
         self.selected_files.clear()
         self._update_file_list()
     
-    def _on_process_click(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_process_click(self, e: ft.ControlEvent) -> None:
         """开始处理按钮点击事件。"""
         if not self.selected_files:
             return
@@ -684,7 +624,7 @@ class VocalExtractionView(ft.Container):
         self._page.update()
         
         # 在异步任务中处理
-        self._page.run_task(self._process_files_async)
+        await self._process_files_async()
     
     def _on_cancel_click(self, e: ft.ControlEvent) -> None:
         """取消按钮点击事件。"""
@@ -753,7 +693,7 @@ class VocalExtractionView(ft.Container):
 
                 # 加载模型
                 model_info = VOCAL_SEPARATION_MODELS[model_key]
-                model_path = self.vocal_service.model_dir / model_info.filename
+                model_path = vocal_model_path(self.config_service, model_info.filename)
 
                 if not model_path.exists():
                     self._pending_process_snackbar = ("请先下载模型!", ft.Colors.ERROR)
@@ -901,14 +841,12 @@ class VocalExtractionView(ft.Container):
     def _on_model_change(self, e: ft.ControlEvent) -> None:
         """模型选择变化事件。"""
         self._init_model_status()
-        if self.auto_load_model:
-            self._try_auto_load_model()
     
     def _init_model_status(self) -> None:
         """初始化模型状态（不调用 update）。"""
         model_key = self.model_dropdown.value
         model_info = VOCAL_SEPARATION_MODELS[model_key]
-        model_path = self.vocal_service.model_dir / model_info.filename
+        model_path = vocal_model_path(self.config_service, model_info.filename)
         
         # 更新模型信息显示
         self.model_info_text.value = f"质量: {model_info.quality} | 特点: {model_info.performance}"
@@ -924,104 +862,26 @@ class VocalExtractionView(ft.Container):
             message = f"{model_info.display_name} 未下载 (需下载 {model_info.size_mb}MB)"
             self._update_model_status("need_download", message)
 
-    def _try_auto_load_model(self) -> None:
-        """尝试自动加载已下载的模型。"""
-        if not self.auto_load_model or self.model_loading:
-            return
-
-        model_key = self.model_dropdown.value
-        model_info = VOCAL_SEPARATION_MODELS[model_key]
-        model_path = self.vocal_service.model_dir / model_info.filename
-
-        if not model_path.exists():
-            return
-
-        if self.vocal_service.current_model == model_info.filename and self.model_loaded:
-            return
-
-        self.model_loading = True
-        self._update_model_status("loading", "自动加载模型...")
-        self._page.run_task(self._load_model_async, model_key, False)
-
-    async def _load_model_async(self, model_key: str, show_success_snackbar: bool = False) -> None:
-        """异步加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-
-        model_info = VOCAL_SEPARATION_MODELS[model_key]
-        model_path = self.vocal_service.model_dir / model_info.filename
-
-        def _do_load():
-            self.vocal_service.load_model(
-                model_path,
-                invert_output=model_info.invert_output
-            )
-            return self.vocal_service.get_device_info()
-
-        try:
-            device_info = await asyncio.to_thread(_do_load)
-            message = f"{model_info.display_name} 已加载 ({device_info})"
-            self._update_model_status("ready", message)
-            if show_success_snackbar:
-                self._show_snackbar(f"模型加载完成，使用: {device_info}", ft.Colors.GREEN)
-        except Exception as exc:
-            prefix = "自动加载" if not show_success_snackbar else "加载"
-            self._update_model_status("error", f"{prefix}失败: {exc}")
-            self._show_snackbar(f"{prefix}模型失败: {exc}", ft.Colors.ERROR)
-        finally:
-            self.model_loading = False
-
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载复选框变化事件。"""
-        self.auto_load_model = bool(e.control.value)
-        self.config_service.set_config_value("vocal_auto_load_model", self.auto_load_model)
-        if self.auto_load_model:
-            self._try_auto_load_model()
-    
     def _update_model_status(self, status: str, message: str) -> None:
         """更新模型状态图标和按钮显示。"""
         if status == "loading":
             self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
             self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
         elif status == "ready":
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = True
-            self.delete_model_button.visible = True
         elif status == "unloaded":
             self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
             self.model_status_icon.color = ft.Colors.GREY
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = True
         elif status == "need_download":
             self.model_status_icon.name = ft.Icons.WARNING
             self.model_status_icon.color = ft.Colors.ORANGE
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
         elif status == "error":
             self.model_status_icon.name = ft.Icons.ERROR
             self.model_status_icon.color = ft.Colors.RED
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
         else:
             self.model_status_icon.name = ft.Icons.HELP_OUTLINE
             self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
 
         self.model_status_text.value = message
         self.model_loaded = (status == "ready")
@@ -1029,152 +889,7 @@ class VocalExtractionView(ft.Container):
             self._page.update()
         except Exception:
             pass
-    
-    def _on_download_model(self, e: ft.ControlEvent) -> None:
-        """下载模型按钮点击事件。"""
-        # 禁用按钮和模型选择
-        self.download_model_button.disabled = True
-        self.download_model_button.text = "下载中..."
-        self.model_dropdown.disabled = True
 
-        # 显示进度条
-        self.progress_bar.visible = True
-        self.progress_bar.value = 0
-        self.progress_text.visible = True
-        self.progress_text.value = "正在连接服务器..."
-        self._page.update()
-
-        self._page.run_task(self._download_model_async, self.model_dropdown.value)
-
-    async def _download_model_async(self, model_key: str) -> None:
-        """异步下载模型，使用轮询更新进度。"""
-        import asyncio
-
-        model_info = VOCAL_SEPARATION_MODELS[model_key]
-        self._download_finished = False
-        self._pending_download_progress = None
-
-        async def _poll_progress():
-            while not self._download_finished:
-                if self._pending_download_progress is not None:
-                    progress, message = self._pending_download_progress
-                    self._pending_download_progress = None
-                    self.progress_bar.value = progress
-                    self.progress_text.value = message
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-
-        def _do_download():
-            def progress_callback(progress: float, message: str):
-                self._pending_download_progress = (progress, message)
-
-            self.vocal_service.download_model(
-                model_key,
-                model_info,
-                progress_callback
-            )
-
-        poll_task = asyncio.create_task(_poll_progress())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as ex:
-            self._download_finished = True
-            await poll_task
-            self._show_snackbar(f"模型下载失败: {ex}", ft.Colors.ERROR)
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            self.download_model_button.disabled = False
-            self.download_model_button.text = "下载模型"
-            self.model_dropdown.disabled = False
-            self._page.update()
-            return
-
-        self._download_finished = True
-        await poll_task
-
-        # 下载成功 - 更新UI（在事件循环中）
-        self._init_model_status()
-        self._show_snackbar("模型下载成功!", ft.Colors.GREEN)
-
-        # 短暂延迟后隐藏进度条
-        await asyncio.sleep(1)
-        self.progress_bar.visible = False
-        self.progress_text.visible = False
-        self.download_model_button.disabled = False
-        self.download_model_button.text = "下载模型"
-        self.model_dropdown.disabled = False
-        self._page.update()
-
-        # 自动加载模型
-        if self.auto_load_model:
-            self._try_auto_load_model()
-
-    def _on_load_model_click(self, e: ft.ControlEvent) -> None:
-        """加载模型按钮点击事件。"""
-        if self.model_loading or self.model_loaded:
-            return
-
-        model_key = self.model_dropdown.value
-        model_info = VOCAL_SEPARATION_MODELS[model_key]
-        model_path = self.vocal_service.model_dir / model_info.filename
-
-        if not model_path.exists():
-            self._show_snackbar("请先下载模型", ft.Colors.ERROR)
-            return
-
-        self.model_loading = True
-        self._update_model_status("loading", "正在加载模型...")
-        self._page.run_task(self._load_model_async, model_key, True)
-
-    def _on_unload_model_click(self, e: ft.ControlEvent) -> None:
-        """卸载模型按钮点击事件。"""
-        if not self.model_loaded:
-            return
-
-        self.vocal_service.unload_model()
-        self._init_model_status()
-        self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。"""
-        model_key = self.model_dropdown.value
-        model_info = VOCAL_SEPARATION_MODELS[model_key]
-        model_path = self.vocal_service.model_dir / model_info.filename
-        
-        def on_confirm(confirmed: bool):
-            if confirmed and model_path.exists():
-                try:
-                    model_path.unlink()
-                    self._init_model_status()
-                    if self.auto_load_model:
-                        self._try_auto_load_model()
-                    self._show_snackbar("模型已删除", ft.Colors.GREEN)
-                except Exception as ex:
-                    self._show_snackbar(f"删除失败: {ex}", ft.Colors.ERROR)
-        
-        # 显示确认对话框
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除"),
-            content=ft.Text(f"确定要删除模型 {model_info.display_name} 吗？"),
-            actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.TextButton(
-                    "删除",
-                    on_click=lambda _: (
-                        on_confirm(True),
-                        self._page.pop_dialog(),
-                    )
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
     def _on_output_mode_change(self, e: ft.ControlEvent) -> None:
         """输出模式变化事件。"""
         mode = e.control.value
@@ -1242,7 +957,11 @@ class VocalExtractionView(ft.Container):
             self._page.show_dialog(snackbar)
         self._page.update()
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.vocal_service.unload_model()
+        self.model_loaded = False
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。
         
         在视图被销毁时调用，确保所有资源被正确释放。

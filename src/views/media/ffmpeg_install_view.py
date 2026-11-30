@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -65,21 +66,8 @@ class FFmpegInstallView(ft.Container):
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
-        # 顶部：标题和返回按钮（与 VideoCompressView 保持一致）
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ) if self.on_back else None,
-                ft.Text("FFmpeg 安装", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        # 过滤掉 None 值
-        header.controls = [c for c in header.controls if c is not None]
-        
+        header = tool_header("FFmpeg 安装", "", self._on_back_click)
+
         # 下载进度控件
         self.download_progress_bar = ft.ProgressBar(value=0, visible=False, width=400)
         self.download_progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
@@ -91,7 +79,7 @@ class FFmpegInstallView(ft.Container):
             on_click=self._on_auto_install_ffmpeg,
             style=ft.ButtonStyle(
                 bgcolor=ft.Colors.PRIMARY,
-                color=ft.Colors.WHITE,
+                color=ft.Colors.ON_PRIMARY,
             ),
         )
         
@@ -106,8 +94,8 @@ class FFmpegInstallView(ft.Container):
         main_content = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Icon(ft.Icons.WARNING_AMBER, size=64, color=ft.Colors.ORANGE),
-                    ft.Text("FFmpeg 未安装", size=24, weight=ft.FontWeight.BOLD, ),
+                    ft.Icon(ft.Icons.DOWNLOAD, size=40, color=ft.Colors.ORANGE),
+                    ft.Text("FFmpeg 未安装", size=20, weight=ft.FontWeight.BOLD, ),
                     ft.Container(height=PADDING_MEDIUM),
                     ft.Text(
                         f"{self.tool_name}需要 FFmpeg 支持",

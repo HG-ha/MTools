@@ -8,6 +8,13 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from services.model_store import vocal_model_path
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -32,8 +39,7 @@ from utils import format_file_size, logger, segments_to_srt, segments_to_vtt, se
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
-
-class AudioToTextView(ft.Container):
+class AudioToTextView(ModelToolView):
     """音视频转文字视图类。
     
     提供音视频语音识别功能，包括："""
@@ -113,7 +119,6 @@ class AudioToTextView(ft.Container):
         )
         self.model_loading: bool = False
         self.model_loaded: bool = False
-        self.auto_load_model: bool = self.config_service.get_config_value("whisper_auto_load_model", True)
         
         # 标点恢复设置
         self.punctuation_loaded: bool = False
@@ -169,8 +174,8 @@ class AudioToTextView(ft.Container):
         
         # 构建界面
         self._build_ui()
-    
-    
+        attach_model_management(self, "speech")
+
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 检查 FFmpeg 是否可用
@@ -187,20 +192,11 @@ class AudioToTextView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("音视频转文字", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('音视频转文字', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -245,7 +241,7 @@ class AudioToTextView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=220,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -270,13 +266,13 @@ class AudioToTextView(ft.Container):
         )
         
         # 模型选择区域（根据引擎动态生成）
-        self.model_dropdown = ft.Dropdown(
+        self.model_dropdown = workspace_dropdown(
             options=[],  # 初始为空，由 _update_model_options 填充
             value=self.current_model_key,
             label="选择模型",
             hint_text="选择语音识别模型",
             on_select=self._on_model_change,
-            width=690,
+            width=450,
             dense=True,
             text_size=13,
         )
@@ -305,65 +301,19 @@ class AudioToTextView(ft.Container):
         )
         
         # 下载模型按钮
-        self.download_model_button = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_model,
-            visible=False,
-        )
-        
-        self.load_model_button = ft.Button(
-            "加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model_click,
-            visible=False,
-        )
-
-        self.unload_model_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型",
-            on_click=self._on_unload_model_click,
-            visible=False,
-        )
 
         # 重载模型按钮
-        self.reload_model_button = ft.IconButton(
-            icon=ft.Icons.REFRESH,
-            icon_color=ft.Colors.BLUE,
-            tooltip="重新加载模型",
-            on_click=self._on_reload_model_click,
-            visible=False,
-        )
 
         # 删除模型按钮
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件（如果模型损坏，可删除后重新下载）",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
         
         model_status_row = ft.Row(
             controls=[
                 self.model_status_icon,
                 self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.reload_model_button,
-                self.delete_model_button,
             ],
             spacing=PADDING_SMALL,
         )
 
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=self.auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
         # === VAD 模型设置 ===
         self.vad_checkbox = ft.Checkbox(
             label="启用 VAD 智能分片",
@@ -381,26 +331,11 @@ class AudioToTextView(ft.Container):
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.vad_download_btn = ft.TextButton(
-            "下载",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_vad,
-            visible=False,
-        )
-        self.vad_load_btn = ft.TextButton(
-            "加载",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_vad,
-            visible=False,
-        )
         
         vad_row = ft.Row(
             controls=[
                 self.vad_checkbox,
-                self.vad_status_icon,
-                self.vad_status_text,
-                self.vad_download_btn,
-                self.vad_load_btn,
+
             ],
             spacing=PADDING_SMALL,
         )
@@ -427,7 +362,7 @@ class AudioToTextView(ft.Container):
                 ft.dropdown.Option(key=model_key, text=option_text)
             )
         
-        self.vocal_model_dropdown = ft.Dropdown(
+        self.vocal_model_dropdown = workspace_dropdown(
             options=vocal_model_options,
             value=self.current_vocal_model_key,
             label="降噪模型",
@@ -449,25 +384,10 @@ class AudioToTextView(ft.Container):
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.vocal_download_btn = ft.TextButton(
-            "下载",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_vocal,
-            visible=False,
-        )
-        self.vocal_load_btn = ft.TextButton(
-            "加载",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_vocal,
-            visible=False,
-        )
         
         vocal_status_row = ft.Row(
             controls=[
-                self.vocal_status_icon,
-                self.vocal_status_text,
-                self.vocal_download_btn,
-                self.vocal_load_btn,
+
             ],
             spacing=PADDING_SMALL,
         )
@@ -501,7 +421,7 @@ class AudioToTextView(ft.Container):
             on_change=self._on_ai_fix_change,
         )
         
-        self.ai_fix_base_url_field = ft.TextField(
+        self.ai_fix_base_url_field = workspace_text_field(
             label="Base URL",
             value=self.ai_fix_base_url,
             hint_text="https://api.openai.com/v1",
@@ -512,7 +432,7 @@ class AudioToTextView(ft.Container):
             disabled=not self.use_ai_fix,
         )
 
-        self.ai_fix_api_key_field = ft.TextField(
+        self.ai_fix_api_key_field = workspace_text_field(
             label="API Key",
             value=self.ai_fix_api_key,
             password=True,
@@ -525,7 +445,7 @@ class AudioToTextView(ft.Container):
             disabled=not self.use_ai_fix,
         )
 
-        self.ai_fix_model_field = ft.TextField(
+        self.ai_fix_model_field = workspace_text_field(
             label="模型名称",
             value=self.ai_fix_model,
             hint_text="gpt-4o-mini",
@@ -571,26 +491,11 @@ class AudioToTextView(ft.Container):
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.punctuation_download_btn = ft.TextButton(
-            "下载",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_punctuation,
-            visible=False,
-        )
-        self.punctuation_load_btn = ft.TextButton(
-            "加载",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_punctuation,
-            visible=False,
-        )
         
         punctuation_status_row = ft.Row(
             controls=[
                 self.punctuation_checkbox,
-                self.punctuation_status_icon,
-                self.punctuation_status_text,
-                self.punctuation_download_btn,
-                self.punctuation_load_btn,
+
             ],
             spacing=PADDING_SMALL,
         )
@@ -645,8 +550,7 @@ class AudioToTextView(ft.Container):
                     self.model_dropdown,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    self.auto_load_checkbox,
+
                     ft.Divider(height=1, color=ft.Colors.with_opacity(0.2, ft.Colors.ON_SURFACE)),
                     preprocess_section,
                 ],
@@ -659,11 +563,9 @@ class AudioToTextView(ft.Container):
         
         # 初始化模型状态
         self._init_model_status()
-        if self.auto_load_model:
-            self._try_auto_load_model()
         
         # 输出设置区域
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             hint_text="选择输出文件格式",
             value="txt",
@@ -679,7 +581,7 @@ class AudioToTextView(ft.Container):
         
         # 语言选择
         saved_language = self.config_service.get_config_value("whisper_language", "auto")
-        self.language_dropdown = ft.Dropdown(
+        self.language_dropdown = workspace_dropdown(
             label="音频语言",
             hint_text="选择音频语言",
             value=saved_language,
@@ -704,7 +606,7 @@ class AudioToTextView(ft.Container):
         
         # 任务类型选择（Whisper 专用）
         saved_task = self.config_service.get_config_value("whisper_task", "transcribe")
-        self.task_dropdown = ft.Dropdown(
+        self.task_dropdown = workspace_dropdown(
             label="任务类型",
             hint_text="选择识别任务",
             value=saved_task,
@@ -864,7 +766,7 @@ class AudioToTextView(ft.Container):
         )
         
         default_output = self.config_service.get_output_dir() / "audio_to_text"
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             disabled=True,
@@ -946,33 +848,20 @@ class AudioToTextView(ft.Container):
             spacing=PADDING_SMALL,
         )
         
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                model_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                ft.Container(height=PADDING_SMALL),
-                progress_section,
-                ft.Container(height=PADDING_LARGE),  # 底部留白
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条，但仍可滚动
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
+        # Keep long model options and status actions usable in the side panel.
+        self.engine_selector.content.wrap = True
+        for row in (model_status_row, vad_row, vocal_status_row, punctuation_status_row):
+            row.wrap = True
+        preprocess_hint.content.controls[1].expand = True
+        engine_hint_row.controls[0].expand = True
+        for hint in self.engine_hint.content.controls:
+            hint.content.controls[1].expand = True
+        format_hint.content.controls[1].expand = True
+        subtitle_settings.content.controls[1].wrap = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [model_section, output_section], self.process_button,
+            status=progress_section, options_width=500,
         )
     
     def _init_empty_state(self) -> None:
@@ -1049,30 +938,17 @@ class AudioToTextView(ft.Container):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.delete_model_button.visible = True
-            self.reload_model_button.visible = False  # 只有加载后才显示
         else:
             # 模型未下载或不完整
             self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.delete_model_button.visible = False
-            self.reload_model_button.visible = False
         
         try:
             self._page.update()
         except Exception:
             pass
-    
-    def _try_auto_load_model(self) -> None:
-        """尝试自动加载模型。"""
-        if self._check_all_model_files_exist() and not self.model_loaded:
-            self._page.run_task(self._load_model_async)
-    
+
     def _update_model_options(self) -> None:
         """根据当前引擎更新模型选项列表。"""
         model_options = []
@@ -1172,103 +1048,7 @@ class AudioToTextView(ft.Container):
         
         # 更新模型状态
         self._init_model_status()
-        
-        # 如果启用自动加载，尝试加载新模型
-        if self.auto_load_model:
-            self._try_auto_load_model()
-    
-    def _on_download_model(self, e: ft.ControlEvent) -> None:
-        """下载模型按钮点击事件。"""
-        if self.model_loading:
-            return
-        
-        self._page.run_task(self._download_model_async)
-    
-    async def _download_model_async(self) -> None:
-        """异步下载模型。"""
-        import asyncio
-        try:
-            self.model_loading = True
-            
-            # 更新UI
-            self.download_model_button.disabled = True
-            self.model_status_icon.name = ft.Icons.DOWNLOADING
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.model_status_text.value = "正在下载..."
-            self._page.update()
-            
-            self._download_finished = False
-            self._pending_progress = None
-            
-            async def _poll():
-                while not self._download_finished:
-                    if self._pending_progress is not None:
-                        message = self._pending_progress
-                        self.model_status_text.value = message
-                        self._page.update()
-                        self._pending_progress = None
-                    await asyncio.sleep(0.3)
-            
-            def _do_download():
-                # 下载进度回调
-                def progress_callback(progress: float, message: str):
-                    self._pending_progress = message
-                
-                # 根据模型类型下载
-                if isinstance(self.current_model, SenseVoiceModelInfo):
-                    model_path, tokens_path = self.speech_service.download_sensevoice_model(
-                        self.current_model_key,
-                        self.current_model,
-                        progress_callback
-                    )
-                    logger.info(f"模型下载完成: {model_path.name}, {tokens_path.name}")
-                elif isinstance(self.current_model, WhisperModelInfo):
-                    encoder_path, decoder_path, config_path = self.speech_service.download_model(
-                        self.current_model_key,
-                        self.current_model,
-                        progress_callback
-                    )
-                    logger.info(f"模型下载完成: {encoder_path.name}, {decoder_path.name}, {config_path.name}")
-            
-            poll_task = asyncio.create_task(_poll())
-            try:
-                await asyncio.to_thread(_do_download)
-            finally:
-                self._download_finished = True
-                await poll_task
-            
-            # 更新状态
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.model_status_text.value = f"下载完成 ({self.current_model.size_mb}MB)"
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.delete_model_button.visible = True
-            self.reload_model_button.visible = False
-            
-            # 如果启用自动加载，立即加载模型
-            if self.auto_load_model:
-                await self._load_model_async()
-            
-        except Exception as e:
-            logger.error(f"下载模型失败: {e}")
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.ERROR
-            self.model_status_text.value = f"下载失败: {str(e)}"
-            self.download_model_button.visible = True
-        
-        finally:
-            self.model_loading = False
-            self.download_model_button.disabled = False
-            self._page.update()
-    
-    def _on_load_model_click(self, e: ft.ControlEvent) -> None:
-        """加载模型按钮点击事件。"""
-        if self.model_loading or self.model_loaded:
-            return
-        
-        self._page.run_task(self._load_model_async)
-    
+
     async def _load_model_async(self) -> None:
         """异步加载模型。"""
         import asyncio
@@ -1277,7 +1057,6 @@ class AudioToTextView(ft.Container):
             self.model_loading = True
             
             # 更新UI
-            self.load_model_button.disabled = True
             self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
             self.model_status_icon.color = ft.Colors.BLUE
             self.model_status_text.value = "正在加载..."
@@ -1325,9 +1104,6 @@ class AudioToTextView(ft.Container):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已加载 ({device_info})"
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = True
-            self.reload_model_button.visible = True
             
             logger.info(f"{engine_name}模型加载完成, 设备: {device_info}")
             
@@ -1340,41 +1116,9 @@ class AudioToTextView(ft.Container):
         
         finally:
             self.model_loading = False
-            self.load_model_button.disabled = False
             self._update_process_button()
             self._page.update()
-    
-    def _on_unload_model_click(self, e: ft.ControlEvent) -> None:
-        """卸载模型按钮点击事件。"""
-        self._unload_model()
-    
-    def _on_reload_model_click(self, e: ft.ControlEvent) -> None:
-        """重载模型按钮点击事件。"""
-        if self.model_loading:
-            return
-        
-        self._page.run_task(self._reload_model_async)
-    
-    async def _reload_model_async(self) -> None:
-        """异步重载模型。"""
-        import asyncio
-        try:
-            logger.info("开始重载模型...")
-            
-            # 先卸载模型
-            if self.model_loaded:
-                self._unload_model()
-            
-            # 短暂延迟,确保资源释放
-            await asyncio.sleep(0.5)
-            
-            # 重新加载模型
-            await self._load_model_async()
-            
-        except Exception as e:
-            logger.error(f"重载模型失败: {e}")
-            self._show_error("重载失败", f"无法重载模型: {str(e)}")
-    
+
     def _unload_model(self) -> None:
         """卸载模型。"""
         if not self.model_loaded:
@@ -1388,9 +1132,6 @@ class AudioToTextView(ft.Container):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
-            self.load_model_button.visible = True
-            self.unload_model_button.visible = False
-            self.reload_model_button.visible = False
             
             logger.info("模型已卸载")
             
@@ -1403,109 +1144,6 @@ class AudioToTextView(ft.Container):
                 self._page.update()
             except Exception:
                 pass
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。"""
-        def confirm_delete(e):
-            self._page.pop_dialog()
-            self._do_delete_model()
-        
-        def cancel_delete(e):
-            self._page.pop_dialog()
-        
-        # 显示确认对话框
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除模型"),
-            content=ft.Text(
-                "确定要删除此模型吗？\n\n"
-                "删除后，您可以重新下载模型。\n"
-                "如果模型损坏或加载失败（如 Protobuf parsing failed 错误），"
-                "删除后重新下载可以解决问题。",
-                size=14
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.TextButton("删除", on_click=confirm_delete),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
-    def _do_delete_model(self) -> None:
-        """执行删除模型操作。"""
-        # 先卸载模型
-        if self.model_loaded:
-            self._unload_model()
-        
-        # 获取模型目录
-        model_dir = self.speech_service.get_model_dir(self.current_model_key)
-        
-        # 根据模型类型删除对应的文件
-        if isinstance(self.current_model, SenseVoiceModelInfo):
-            # SenseVoice/Paraformer 单文件结构
-            files_to_delete = [
-                model_dir / self.current_model.model_filename,
-                model_dir / self.current_model.tokens_filename,
-            ]
-        elif isinstance(self.current_model, WhisperModelInfo):
-            # Whisper encoder-decoder 结构
-            files_to_delete = [
-                model_dir / self.current_model.encoder_filename,
-                model_dir / self.current_model.decoder_filename,
-                model_dir / self.current_model.config_filename,
-            ]
-            # 添加外部权重文件（如果有）
-            if hasattr(self.current_model, 'encoder_weights_filename') and self.current_model.encoder_weights_filename:
-                files_to_delete.append(model_dir / self.current_model.encoder_weights_filename)
-            if hasattr(self.current_model, 'decoder_weights_filename') and self.current_model.decoder_weights_filename:
-                files_to_delete.append(model_dir / self.current_model.decoder_weights_filename)
-        else:
-            files_to_delete = []
-        
-        try:
-            deleted_files = []
-            for file_path in files_to_delete:
-                if file_path.exists():
-                    file_path.unlink()
-                    deleted_files.append(file_path.name)
-            
-            if deleted_files:
-                logger.info(f"模型文件已删除: {', '.join(deleted_files)}")
-            
-            # 如果模型目录为空,也删除目录
-            try:
-                if model_dir.exists() and not any(model_dir.iterdir()):
-                    model_dir.rmdir()
-                    logger.info(f"模型目录已删除: {model_dir.name}")
-            except Exception:
-                pass
-            
-            # 更新状态
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
-            self.model_status_icon.color = ft.Colors.ORANGE
-            self.model_status_text.value = "未下载"
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.reload_model_button.visible = False
-            self.delete_model_button.visible = False
-            
-        except Exception as e:
-            logger.error(f"删除模型文件失败: {e}")
-            self._show_error("删除失败", f"无法删除模型文件: {str(e)}")
-        
-        try:
-            self._page.update()
-        except Exception:
-            pass
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型选项变更事件。"""
-        self.auto_load_model = e.control.value
-        self.config_service.set_config_value("whisper_auto_load_model", self.auto_load_model)
-    
 
     def _on_vad_change(self, e: ft.ControlEvent) -> None:
         """VAD 选项变更事件。"""
@@ -1563,94 +1201,27 @@ class AudioToTextView(ft.Container):
             self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vad_status_icon.color = ft.Colors.GREEN
             self.vad_status_text.value = "已下载"
-            self.vad_download_btn.visible = False
-            self.vad_load_btn.visible = True
             
-            # 自动加载 VAD 模型
-            if self.use_vad and not self.vad_loaded:
-                async def _auto_load_vad():
-                    import asyncio
-                    await asyncio.sleep(0.3)
-                    self._load_vad_model()
-                self._page.run_task(_auto_load_vad)
         else:
             self.vad_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.vad_status_icon.color = ft.Colors.ORANGE
             self.vad_status_text.value = f"未下载 ({vad_model_info.size_mb}MB)"
-            self.vad_download_btn.visible = True
-            self.vad_load_btn.visible = False
     
     def _init_vocal_status(self) -> None:
         """初始化人声分离模型状态。"""
         vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-        model_path = self.vocal_service.model_dir / vocal_model_info.filename
+        model_path = vocal_model_path(self.config_service, vocal_model_info.filename)
         
         if model_path.exists():
             self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vocal_status_icon.color = ft.Colors.GREEN
             self.vocal_status_text.value = "已下载"
-            self.vocal_download_btn.visible = False
-            self.vocal_load_btn.visible = True
             
-            # 自动加载人声分离模型
-            if self.use_vocal_separation and not self.vocal_loaded:
-                async def _auto_load_vocal():
-                    import asyncio
-                    await asyncio.sleep(0.3)
-                    self._load_vocal_model()
-                self._page.run_task(_auto_load_vocal)
         else:
             self.vocal_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.vocal_status_icon.color = ft.Colors.ORANGE
             self.vocal_status_text.value = f"未下载 ({vocal_model_info.size_mb}MB)"
-            self.vocal_download_btn.visible = True
-            self.vocal_load_btn.visible = False
-    
-    def _on_download_vad(self, e: ft.ControlEvent) -> None:
-        """下载 VAD 模型。"""
-        self.vad_download_btn.visible = False
-        self.vad_status_text.value = "下载中..."
-        self._page.update()
-        
-        def download_task():
-            try:
-                vad_model_info = VAD_MODELS[DEFAULT_VAD_MODEL_KEY]
-                
-                def progress_callback(progress: float, message: str):
-                    self.vad_status_text.value = message
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                
-                self.vad_service.download_model(
-                    DEFAULT_VAD_MODEL_KEY,
-                    vad_model_info,
-                    progress_callback
-                )
-                
-                self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
-                self.vad_status_icon.color = ft.Colors.GREEN
-                self.vad_status_text.value = "已下载"
-                self.vad_load_btn.visible = True
-                self._page.update()
-                
-                # 自动加载
-                self._load_vad_model()
-                
-            except Exception as ex:
-                self.vad_status_icon.name = ft.Icons.ERROR
-                self.vad_status_icon.color = ft.Colors.ERROR
-                self.vad_status_text.value = f"下载失败: {ex}"
-                self.vad_download_btn.visible = True
-                self._page.update()
-        
-        self._page.run_thread(download_task)
-    
-    def _on_load_vad(self, e: ft.ControlEvent) -> None:
-        """加载 VAD 模型。"""
-        self._load_vad_model()
-    
+
     def _load_vad_model(self) -> None:
         """加载 VAD 模型。"""
         try:
@@ -1670,64 +1241,18 @@ class AudioToTextView(ft.Container):
             self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vad_status_icon.color = ft.Colors.GREEN
             self.vad_status_text.value = "已加载"
-            self.vad_load_btn.visible = False
             self._page.update()
             
         except Exception as ex:
             self.vad_status_text.value = f"加载失败: {ex}"
             self.vad_status_icon.color = ft.Colors.ERROR
             self._page.update()
-    
-    def _on_download_vocal(self, e: ft.ControlEvent) -> None:
-        """下载人声分离模型。"""
-        self.vocal_download_btn.visible = False
-        self.vocal_status_text.value = "下载中..."
-        self._page.update()
-        
-        def download_task():
-            try:
-                vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-                
-                def progress_callback(progress: float, message: str):
-                    self.vocal_status_text.value = message
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                
-                self.vocal_service.download_model(
-                    self.current_vocal_model_key,
-                    vocal_model_info,
-                    progress_callback
-                )
-                
-                self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
-                self.vocal_status_icon.color = ft.Colors.GREEN
-                self.vocal_status_text.value = "已下载"
-                self.vocal_load_btn.visible = True
-                self._page.update()
-                
-                # 自动加载
-                self._load_vocal_model()
-                
-            except Exception as ex:
-                self.vocal_status_icon.name = ft.Icons.ERROR
-                self.vocal_status_icon.color = ft.Colors.ERROR
-                self.vocal_status_text.value = f"下载失败: {ex}"
-                self.vocal_download_btn.visible = True
-                self._page.update()
-        
-        self._page.run_thread(download_task)
-    
-    def _on_load_vocal(self, e: ft.ControlEvent) -> None:
-        """加载人声分离模型。"""
-        self._load_vocal_model()
-    
+
     def _load_vocal_model(self) -> None:
         """加载人声分离模型。"""
         try:
             vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-            model_path = self.vocal_service.model_dir / vocal_model_info.filename
+            model_path = vocal_model_path(self.config_service, vocal_model_info.filename)
             
             self.vocal_service.load_model(
                 model_path,
@@ -1738,7 +1263,6 @@ class AudioToTextView(ft.Container):
             self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vocal_status_icon.color = ft.Colors.GREEN
             self.vocal_status_text.value = "已加载"
-            self.vocal_load_btn.visible = False
             self._page.update()
             
         except Exception as ex:
@@ -1763,141 +1287,25 @@ class AudioToTextView(ft.Container):
             self.punctuation_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.punctuation_status_icon.color = ft.Colors.GREEN
             self.punctuation_status_text.value = "已下载"
-            self.punctuation_download_btn.visible = False
-            self.punctuation_load_btn.visible = True
             
-            # 自动加载标点恢复模型
-            if self.use_punctuation and not self.punctuation_loaded:
-                async def _auto_load_punctuation():
-                    import asyncio
-                    await asyncio.sleep(0.3)
-                    self._load_punctuation_model()
-                self._page.run_task(_auto_load_punctuation)
         else:
             self.punctuation_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.punctuation_status_icon.color = ft.Colors.ORANGE
             self.punctuation_status_text.value = f"未下载 ({punctuation_model_info.size_mb}MB)"
-            self.punctuation_download_btn.visible = True
-            self.punctuation_load_btn.visible = False
-    
-    def _on_download_punctuation(self, e: ft.ControlEvent) -> None:
-        """下载标点恢复模型。"""
-        self.punctuation_download_btn.visible = False
-        self.punctuation_status_text.value = "下载中..."
-        self._page.update()
-        
-        def download_task():
-            try:
-                import httpx
-                
-                punctuation_model_info = PUNCTUATION_MODELS[DEFAULT_PUNCTUATION_MODEL_KEY]
-                
-                model_dir = self.punctuation_model_dir / punctuation_model_info.name
-                model_dir.mkdir(parents=True, exist_ok=True)
-                
-                model_path = model_dir / punctuation_model_info.model_filename
-                tokens_path = model_dir / punctuation_model_info.tokens_filename
-                
-                self.punctuation_status_text.value = "下载模型文件..."
-                try:
-                    self._page.update()
-                except Exception:
-                    pass
-                
-                with httpx.stream("GET", punctuation_model_info.model_url, follow_redirects=True, timeout=120.0) as response:
-                    response.raise_for_status()
-                    total_size = int(response.headers.get('content-length', 0))
-                    downloaded = 0
-                    
-                    with open(model_path, 'wb') as f:
-                        for chunk in response.iter_bytes(chunk_size=8192):
-                            if chunk:
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                if total_size > 0:
-                                    progress = downloaded / total_size * 100
-                                    self.punctuation_status_text.value = f"下载模型... {progress:.0f}%"
-                                    try:
-                                        self._page.update()
-                                    except Exception:
-                                        pass
-                
-                self.punctuation_status_text.value = "下载 tokens 文件..."
-                try:
-                    self._page.update()
-                except Exception:
-                    pass
-                
-                with httpx.stream("GET", punctuation_model_info.tokens_url, follow_redirects=True, timeout=60.0) as response:
-                    response.raise_for_status()
-                    with open(tokens_path, 'wb') as f:
-                        for chunk in response.iter_bytes(chunk_size=8192):
-                            f.write(chunk)
-                
-                self.punctuation_status_icon.name = ft.Icons.CHECK_CIRCLE
-                self.punctuation_status_icon.color = ft.Colors.GREEN
-                self.punctuation_status_text.value = "已下载"
-                self.punctuation_load_btn.visible = True
-                self._page.update()
-                
-                # 自动加载
-                self._load_punctuation_model()
-                
-            except Exception as ex:
-                logger.error(f"下载标点恢复模型失败: {ex}")
-                self.punctuation_status_icon.name = ft.Icons.ERROR
-                self.punctuation_status_icon.color = ft.Colors.ERROR
-                self.punctuation_status_text.value = f"下载失败: {ex}"
-                self.punctuation_download_btn.visible = True
-                self._page.update()
-        
-        self._page.run_thread(download_task)
-    
-    def _on_load_punctuation(self, e: ft.ControlEvent) -> None:
-        """加载标点恢复模型。"""
-        self._load_punctuation_model()
-    
-    def _load_punctuation_model(self) -> None:
-        """加载标点恢复模型。"""
-        try:
-            punctuation_model_info = PUNCTUATION_MODELS[DEFAULT_PUNCTUATION_MODEL_KEY]
-            model_dir = self.punctuation_model_dir / punctuation_model_info.name
-            
-            self.speech_service.load_punctuation_model(
-                model_path=model_dir,
-                num_threads=4
-            )
-            
-            self.punctuation_loaded = True
-            self.punctuation_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.punctuation_status_icon.color = ft.Colors.GREEN
-            self.punctuation_status_text.value = "已加载"
-            self.punctuation_load_btn.visible = False
-            self._page.update()
-            
-        except Exception as ex:
-            logger.error(f"加载标点恢复模型失败: {ex}")
-            self.punctuation_status_text.value = f"加载失败: {ex}"
-            self.punctuation_status_icon.color = ft.Colors.ERROR
-            self._page.update()
-    
+
     def _on_language_change(self, e: ft.ControlEvent) -> None:
         """语言选择变更事件。"""
         language = e.control.value
         self.config_service.set_config_value("whisper_language", language)
         
-        # 如果当前有模型加载，提示需要重新加载
-        if self.model_loaded:
-            self._show_info("提示", "音频语言已更改，需要重新加载模型才能生效。")
+        self.release_models()
     
     def _on_task_change(self, e: ft.ControlEvent) -> None:
         """任务类型变更事件。"""
         task = e.control.value
         self.config_service.set_config_value("whisper_task", task)
         
-        # 如果当前有模型加载，提示需要重新加载
-        if self.model_loaded:
-            self._show_info("提示", "任务类型已更改，需要重新加载模型才能生效。")
+        self.release_models()
     
     def _on_subtitle_split_change(self, e: ft.ControlEvent) -> None:
         """字幕标点分段选项变更事件。"""
@@ -2092,18 +1500,19 @@ class AudioToTextView(ft.Container):
     def _update_process_button(self) -> None:
         """更新处理按钮状态。"""
         button = self.process_button.content
-        button.disabled = not (self.selected_files and self.model_loaded and not self.is_processing)
+        button.disabled = not (self.selected_files and not self.is_processing)
         try:
             self._page.update()
         except Exception:
             pass
     
-    def _on_process(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_process(self, e: ft.ControlEvent) -> None:
         """开始处理按钮点击事件。"""
         if self.is_processing or not self.selected_files or not self.model_loaded:
             return
         
-        self._page.run_task(self._process_files_async)
+        await self._process_files_async()
     
     async def _process_files_async(self) -> None:
         """异步处理文件。"""
@@ -2406,7 +1815,35 @@ class AudioToTextView(ft.Container):
             self._page.show_dialog(snackbar)
         self._page.update()
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.speech_service.unload_model()
+        self.vad_service.cleanup()
+        self.vocal_service.unload_model()
+        self.model_loaded = self.vad_loaded = self.vocal_loaded = False
+        self.punctuation_loaded = False
+
+    async def prepare_models(self):
+        import asyncio
+        if not self.model_loaded:
+            await self._load_model_async()
+            if not self.model_loaded:
+                raise RuntimeError(self.model_status_text.value)
+        if self.use_vad and not self.vad_loaded:
+            await asyncio.to_thread(self._load_vad_model)
+            if not self.vad_loaded:
+                raise RuntimeError(self.vad_status_text.value)
+        if self.use_vocal_separation and not self.vocal_loaded:
+            await asyncio.to_thread(self._load_vocal_model)
+            if not self.vocal_loaded:
+                raise RuntimeError(self.vocal_status_text.value)
+        if self.use_punctuation and not self.speech_service.is_punctuation_model_loaded():
+            from constants.model_config import DEFAULT_PUNCTUATION_MODEL_KEY, PUNCTUATION_MODELS
+            info = PUNCTUATION_MODELS[DEFAULT_PUNCTUATION_MODEL_KEY]
+            directory = self.config_service.get_data_dir() / "models" / "punctuation" / info.name
+            await asyncio.to_thread(self.speech_service.load_punctuation_model, directory)
+            self.punctuation_loaded = True
+
+    def _dispose_tool(self) -> None:
         """清理资源，释放内存。"""
         import gc
         # 清理文件列表

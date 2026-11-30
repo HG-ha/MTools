@@ -11,6 +11,12 @@ from typing import Callable, List, Optional, Dict
 from utils import logger
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BACKGROUND_REMOVAL_MODELS,
@@ -27,8 +33,7 @@ from services.image_service import BackgroundRemover
 from utils import format_file_size, GifUtils, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 
-
-class ImageBackgroundView(ft.Container):
+class ImageBackgroundView(ModelToolView):
     """图片背景移除视图类。
     
     提供图片背景移除功能，包括：
@@ -67,7 +72,6 @@ class ImageBackgroundView(ft.Container):
         
         self.selected_files: List[Path] = []
         self.bg_remover: Optional[BackgroundRemover] = None
-        self.is_model_loading: bool = False
         
         # GIF 文件的帧选择映射：{文件路径: 帧索引}
         self.gif_frame_selection: Dict[str, int] = {}
@@ -88,9 +92,6 @@ class ImageBackgroundView(ft.Container):
             bottom=PADDING_MEDIUM
         )
         
-        # 获取模型路径
-        self.model_path: Path = self._get_model_path()
-        
         # 标记UI是否已构建
         self._ui_built: bool = False
         
@@ -100,6 +101,7 @@ class ImageBackgroundView(ft.Container):
         # 直接构建UI（只创建控件对象，不涉及耗时操作）
         self._build_ui()
         self._ui_built = True
+        attach_model_management(self, "background")
     
     def _get_model_path(self) -> Path:
         """获取当前选择的模型文件路径。
@@ -116,29 +118,15 @@ class ImageBackgroundView(ft.Container):
         # 目录会在需要时（下载/加载模型）自动创建
         
         return models_dir / self.current_model.filename
-    
-    def _ensure_model_dir(self) -> None:
-        """确保模型目录存在。"""
-        model_dir = self.model_path.parent
-        model_dir.mkdir(parents=True, exist_ok=True)
-    
+
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("背景移除", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('背景移除', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -181,7 +169,7 @@ class ImageBackgroundView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -214,7 +202,7 @@ class ImageBackgroundView(ft.Container):
                 )
             )
         
-        self.model_selector: ft.Dropdown = ft.Dropdown(
+        self.model_selector: ft.Dropdown = workspace_dropdown(
             options=model_options,
             value=self.current_model_key,
             label="选择模型",
@@ -233,72 +221,15 @@ class ImageBackgroundView(ft.Container):
         )
         
         # 模型状态显示
-        self.model_status_icon: ft.Icon = ft.Icon(
-            ft.Icons.HOURGLASS_EMPTY,
-            size=20,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        self.model_status_text: ft.Text = ft.Text(
-            "正在初始化...",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
+
         # 下载按钮（初始隐藏）
-        self.download_model_button: ft.Button = ft.Button(
-            content="下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._start_download_model,
-            visible=False,
-        )
         
         # 加载模型按钮（初始隐藏）
-        self.load_model_button: ft.Button = ft.Button(
-            content="加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model,
-            visible=False,
-        )
         
         # 卸载模型按钮（初始隐藏）
-        self.unload_model_button: ft.IconButton = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            on_click=self._on_unload_model,
-            visible=False,
-        )
         
         # 删除模型按钮（初始隐藏）
-        self.delete_model_button: ft.IconButton = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
-        
-        model_status_row: ft.Row = ft.Row(
-            controls=[
-                self.model_status_icon,
-                self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.delete_model_button,
-            ],
-            spacing=PADDING_MEDIUM // 2,
-        )
-        
-        # 自动加载模型设置
-        auto_load_model = self.config_service.get_config_value("background_auto_load_model", True)
-        self.auto_load_checkbox: ft.Checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
+
         # 处理选项（右侧区域）
         self.output_mode_radio: ft.RadioGroup = ft.RadioGroup(
             content=ft.Column(
@@ -312,7 +243,7 @@ class ImageBackgroundView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_data_dir() / "background_removed"),
             disabled=True,
@@ -364,12 +295,10 @@ class ImageBackgroundView(ft.Container):
         process_options: ft.Container = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("处理选项:", size=14, weight=ft.FontWeight.W_500),
                     self.model_selector,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    self.auto_load_checkbox,
+
                     self.output_mode_radio,
                     ft.Row(
                         controls=[
@@ -440,347 +369,17 @@ class ImageBackgroundView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                main_content,
-                ft.Container(height=PADDING_MEDIUM),
-                self.gif_options,
-                ft.Container(height=PADDING_LARGE),
-                progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view, [process_options],
+            self.process_button, status=ft.Column([self.gif_options, progress_container], spacing=4),
+            options_width=440,
         )
         
         # 初始化文件列表空状态
         self._update_file_list()
         
         # 延迟检查模型状态，避免阻塞界面初始化
-        self._page.run_task(self._check_model_status_async)
-    
-    async def _check_model_status_async(self) -> None:
-        """异步检查模型状态，避免阻塞界面初始化。"""
-        import asyncio
-        await asyncio.sleep(0.3)  # 等待 UI 渲染完成
-        
-        self._check_model_status()
-    
-    def _check_model_status(self) -> None:
-        """检查模型状态。"""
-        auto_load = self.config_service.get_config_value("background_auto_load_model", True)
-        
-        if self.model_path.exists():
-            # 模型存在
-            if auto_load:
-                # 自动加载模型
-                self._update_model_status("loading", "正在加载模型...")
-                self._page.run_task(self._load_model_async)
-            else:
-                # 不自动加载，显示模型已存在但未加载
-                self._update_model_status("unloaded", "模型已下载，未加载")
-        else:
-            # 模型不存在，显示下载按钮
-            self._update_model_status("need_download", "需要下载模型才能使用")
-    
-    async def _load_model_async(self) -> None:
-        """异步加载模型。"""
-        import asyncio
-        
-        # 等待 UI 渲染"正在加载模型..."状态后再开始加载
-        await asyncio.sleep(0.3)
-        
-        try:
-            def _do_load():
-                self.bg_remover = BackgroundRemover(
-                    self.model_path,
-                    config_service=self.config_service
-                )
-            await asyncio.to_thread(_do_load)
-            self._on_model_loaded(True, None)
-        except Exception as e:
-            self._on_model_loaded(False, str(e))
-    
-    def _start_download_model(self, e: ft.ControlEvent = None) -> None:
-        """开始下载模型文件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        if self.is_model_loading:
-            return
-        
-        self.is_model_loading = True
-        self._update_model_status("downloading", f"正在下载模型（约{self.current_model.size_mb}MB），请稍候...")
-        
-        # 显示下载进度条
-        self.progress_bar.visible = True
-        self.progress_bar.value = 0
-        self.progress_text.visible = True
-        self.progress_text.value = "准备下载..."
-        try:
-            self._page.update()
-        except Exception:
-            pass
-        
-        self._page.run_task(self._download_model_task)
-    
-    async def _download_model_task(self) -> None:
-        """异步下载模型文件并加载。"""
-        import asyncio
 
-        self._download_finished = False
-        self._pending_progress = None
-
-        async def _poll_progress():
-            while not self._download_finished:
-                if self._pending_progress:
-                    progress_val, progress_text_val, status_text_val = self._pending_progress
-                    self._pending_progress = None
-                    self.progress_bar.value = progress_val
-                    self.progress_text.value = progress_text_val
-                    self.model_status_text.value = status_text_val
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-
-        def _do_download():
-            # 确保模型目录存在
-            self._ensure_model_dir()
-            
-            import httpx
-            
-            # 使用 httpx 流式下载
-            with httpx.stream("GET", self.current_model.url, follow_redirects=True) as response:
-                response.raise_for_status()
-                
-                total_size = int(response.headers.get('content-length', 0))
-                downloaded = 0
-                
-                with open(self.model_path, 'wb') as f:
-                    for chunk in response.iter_bytes(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            
-                            if total_size > 0:
-                                percent = min(downloaded * 100 / total_size, 100)
-                                progress = percent / 100
-                                
-                                # 格式化文件大小
-                                downloaded_mb = downloaded / (1024 * 1024)
-                                total_mb = total_size / (1024 * 1024)
-                                
-                                # 设置待更新的进度数据（由 poll 协程在主线程更新 UI）
-                                self._pending_progress = (
-                                    progress,
-                                    f"下载中: {downloaded_mb:.1f}MB / {total_mb:.1f}MB ({percent:.1f}%)",
-                                    f"正在下载模型... {percent:.1f}%",
-                                )
-
-        poll_task = asyncio.create_task(_poll_progress())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as e:
-            self._download_finished = True
-            await poll_task
-            # 下载失败，隐藏进度条
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            try:
-                self._page.update()
-            except Exception:
-                pass
-            self._on_download_failed(str(e))
-            return
-        
-        self._download_finished = True
-        await poll_task
-        
-        # 下载完成，隐藏进度条
-        self.progress_bar.visible = False
-        self.progress_text.visible = False
-        try:
-            self._page.update()
-        except Exception:
-            pass
-        
-        # 加载模型
-        try:
-            def _do_load():
-                self.bg_remover = BackgroundRemover(
-                    self.model_path,
-                    config_service=self.config_service
-                )
-            await asyncio.to_thread(_do_load)
-            self._on_model_loaded(True, None)
-        except Exception as e:
-            self._on_download_failed(str(e))
-    
-    def _on_model_loaded(self, success: bool, error: Optional[str]) -> None:
-        """模型加载完成回调。
-        
-        Args:
-            success: 是否成功
-            error: 错误信息
-        """
-        self.is_model_loading = False
-        
-        if not success:
-            logger.error(f"模型加载失败: {error}")
-        else:
-            logger.info("模型加载成功")
-        
-        if success:
-            # 获取设备信息
-            device_info = "未知设备"
-            if self.bg_remover:
-                device_info = self.bg_remover.get_device_info()
-            
-            self._update_model_status("ready", f"模型就绪 ({device_info})")
-            self._update_process_button()
-            self._show_snackbar(f"模型加载成功，使用设备: {device_info}", ft.Colors.GREEN)
-        else:
-            self._update_model_status("error", f"模型加载失败: {error}")
-            self._show_snackbar(f"模型加载失败: {error}", ft.Colors.RED)
-    
-    def _on_download_failed(self, error: str) -> None:
-        """模型下载失败回调。
-        
-        Args:
-            error: 错误信息
-        """
-        self.is_model_loading = False
-        self._update_model_status("need_download", "下载失败，请重试")
-        self._show_snackbar(f"模型下载失败: {error}", ft.Colors.RED)
-        
-        # 显示手动下载对话框
-        self._show_manual_download_dialog(error)
-    
-    def _update_model_status(self, status: str, message: str) -> None:
-        """更新模型状态显示。
-        
-        Args:
-            status: 状态 ("loading", "downloading", "ready", "unloaded", "error", "need_download")
-            message: 状态消息
-        """
-        if status == "loading":
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "downloading":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "ready":
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = True  # 模型就绪时显示卸载按钮
-            self.delete_model_button.visible = True  # 模型就绪时显示删除按钮
-        elif status == "unloaded":
-            # 模型文件存在但未加载到内存
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
-            self.model_status_icon.color = ft.Colors.GREY
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True   # 显示加载按钮
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = True  # 显示删除按钮
-        elif status == "error":
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.RED
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "need_download":
-            self.model_status_icon.name = ft.Icons.WARNING
-            self.model_status_icon.color = ft.Colors.ORANGE
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        
-        self.model_status_text.value = message
-        
-        # 只有控件已添加到页面时才更新
-        try:
-            self._page.update()
-        except Exception:
-            pass  # 控件还未添加到页面，忽略
-    
-    def _show_manual_download_dialog(self, error: str) -> None:
-        """显示手动下载对话框。
-        
-        Args:
-            error: 错误信息
-        """
-        def close_dialog(e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-        
-        def open_url_and_close(e: ft.ControlEvent) -> None:
-            webbrowser.open(self.current_model.url)
-            close_dialog(e)
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("自动下载失败"),
-            content=ft.Column(
-                controls=[
-                    ft.Text(f"自动下载模型失败: {error}", color=ft.Colors.RED),
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Text("请手动下载模型文件：", weight=ft.FontWeight.W_500),
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    ft.Text("1. 点击「打开下载链接」按钮"),
-                    ft.Text(f"2. 在浏览器中下载模型文件 ({self.current_model.filename})"),
-                    ft.Text("3. 将下载的文件移动到以下位置："),
-                    ft.Container(
-                        content=ft.Text(
-                            str(self.model_path),
-                            size=11,
-                            selectable=True,
-                        ),
-                        padding=PADDING_MEDIUM,
-                        bgcolor=ft.Colors.SECONDARY_CONTAINER,
-                        border_radius=BORDER_RADIUS_MEDIUM,
-                    ),
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    ft.Text("4. 重新打开此界面即可使用", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
-                ],
-                tight=True,
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=close_dialog),
-                ft.Button("打开下载链接", icon=ft.Icons.OPEN_IN_BROWSER, on_click=open_url_and_close),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。
         
@@ -791,53 +390,11 @@ class ImageBackgroundView(ft.Container):
             self.on_back()
     
     def _on_model_select_change(self, e: ft.ControlEvent) -> None:
-        """模型选择变化事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        new_model_key = e.control.value
-        if new_model_key == self.current_model_key:
-            return
-        
-        # 如果当前有模型加载，提示用户切换模型会卸载当前模型
-        if self.bg_remover:
-            def confirm_switch(confirm_e: ft.ControlEvent) -> None:
-                """确认切换模型。"""
-                self._page.pop_dialog()
-                self._switch_model(new_model_key)
-            
-            def cancel_switch(cancel_e: ft.ControlEvent) -> None:
-                """取消切换，恢复原选择。"""
-                self._page.pop_dialog()
-                self.model_selector.value = self.current_model_key
-                self.model_selector.update()
-                self._page.update()
-            
-            dialog = ft.AlertDialog(
-                modal=True,
-                title=ft.Text("确认切换模型"),
-                content=ft.Column(
-                    controls=[
-                        ft.Text("切换模型将卸载当前已加载的模型。", size=14),
-                        ft.Container(height=PADDING_SMALL),
-                        ft.Text("是否继续？", size=13, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ],
-                    tight=True,
-                    spacing=PADDING_SMALL,
-                ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_switch),
-                ft.Button("切换", on_click=confirm_switch),
-            ],
-                actions_alignment=ft.MainAxisAlignment.END,
-            )
-            
-            self._page.show_dialog(dialog)
-        else:
-            # 没有加载模型，直接切换
-            self._switch_model(new_model_key)
-    
+        key = e.control.value
+        if key != self.current_model_key:
+            self.release_models()
+            self._switch_model(key)
+
     def _switch_model(self, new_model_key: str) -> None:
         """切换到新模型。
         
@@ -856,170 +413,16 @@ class ImageBackgroundView(ft.Container):
         # 保存到配置
         self.config_service.set_config_value("background_model_key", new_model_key)
         
-        # 更新模型路径
-        self.model_path = self._get_model_path()
-        
         # 更新模型信息显示
         self.model_info_text.value = f"质量: {self.current_model.quality} | 性能: {self.current_model.performance}"
-        self.model_info_text.update()
         
         # 检查新模型状态
-        self._check_model_status()
         
         # 更新处理按钮状态
         self._update_process_button()
         
         self._show_snackbar(f"已切换到: {self.current_model.display_name}", ft.Colors.GREEN)
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型复选框变化事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        auto_load = self.auto_load_checkbox.value
-        self.config_service.set_config_value("background_auto_load_model", auto_load)
-        
-        # 如果启用自动加载且模型文件存在但未加载，则加载模型
-        if auto_load and self.model_path.exists() and not self.bg_remover:
-            self._update_model_status("loading", "正在加载模型...")
-            self._page.run_task(self._load_model_async)
-    
-    def _on_load_model(self, e: ft.ControlEvent) -> None:
-        """加载模型按钮点击事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        if self.model_path.exists() and not self.bg_remover:
-            self._update_model_status("loading", "正在加载模型...")
-            self._page.run_task(self._load_model_async)
-        elif self.bg_remover:
-            self._show_snackbar("模型已加载", ft.Colors.ORANGE)
-        else:
-            self._show_snackbar("模型文件不存在", ft.Colors.RED)
-    
-    def _on_unload_model(self, e: ft.ControlEvent) -> None:
-        """卸载模型按钮点击事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        def confirm_unload(confirm_e: ft.ControlEvent) -> None:
-            """确认卸载。"""
-            self._page.pop_dialog()
-            
-            # 卸载模型（释放内存）
-            if self.bg_remover:
-                self.bg_remover = None
-                gc.collect()
-                self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-                
-                # 更新状态为已下载但未加载
-                self._update_model_status("unloaded", "模型已下载，未加载")
-                self._update_process_button()
-            else:
-                self._show_snackbar("模型未加载", ft.Colors.ORANGE)
-        
-        def cancel_unload(cancel_e: ft.ControlEvent) -> None:
-            """取消卸载。"""
-            self._page.pop_dialog()
-        
-        # 显示确认对话框
-        # 计算内存占用（模型文件大小的近似值，实际内存可能略大）
-        estimated_memory = int(self.current_model.size_mb * 1.2)  # 估算内存为文件大小的1.2倍
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认卸载模型"),
-            content=ft.Column(
-                controls=[
-                    ft.Text("确定要卸载背景移除模型吗？", size=14),
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    ft.Text(f"此操作将释放约{estimated_memory}MB内存，不会删除模型文件。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("需要时可以重新加载。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                ],
-                tight=True,
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_unload),
-                ft.Button(
-                    "卸载",
-                    icon=ft.Icons.POWER_SETTINGS_NEW,
-                    on_click=confirm_unload,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        def confirm_delete(confirm_e: ft.ControlEvent) -> None:
-            """确认删除。"""
-            self._page.pop_dialog()
-            
-            # 如果模型已加载，先卸载
-            if self.bg_remover:
-                self.bg_remover = None
-                gc.collect()
-            
-            # 删除模型文件
-            try:
-                if self.model_path.exists():
-                    self.model_path.unlink()
-                    self._show_snackbar("模型文件已删除", ft.Colors.GREEN)
-                    
-                    # 更新状态为需要下载
-                    self._update_model_status("need_download", "需要下载模型才能使用")
-                    self._update_process_button()
-                else:
-                    self._show_snackbar("模型文件不存在", ft.Colors.ORANGE)
-            except Exception as ex:
-                self._show_snackbar(f"删除模型失败: {ex}", ft.Colors.RED)
-        
-        def cancel_delete(cancel_e: ft.ControlEvent) -> None:
-            """取消删除。"""
-            self._page.pop_dialog()
-        
-        # 显示确认对话框
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除模型文件"),
-                content=ft.Column(
-                    controls=[
-                        ft.Text("确定要删除背景移除模型文件吗？", size=14),
-                        ft.Container(height=PADDING_MEDIUM // 2),
-                        ft.Text("此操作将：", size=13, weight=ft.FontWeight.W_500),
-                        ft.Text(f"• 删除模型文件（约{self.current_model.size_mb}MB）", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                        ft.Text("• 如果模型已加载，将先卸载", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                        ft.Container(height=PADDING_MEDIUM // 2),
-                        ft.Text("删除后需要重新下载才能使用。", size=12, color=ft.Colors.ERROR),
-                    ],
-                    tight=True,
-                    spacing=PADDING_MEDIUM // 2,
-                ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.Button(
-                    "删除",
-                    icon=ft.Icons.DELETE,
-                    bgcolor=ft.Colors.ERROR,
-                    color=ft.Colors.ON_ERROR,
-                    on_click=confirm_delete,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
+
     async def _on_select_files(self, e: ft.ControlEvent) -> None:
         """选择文件按钮点击事件。
         
@@ -1181,7 +584,7 @@ class ImageBackgroundView(ft.Container):
                     self.gif_frame_selection[str(gif_file)] = 0
                 
                 # 创建帧选择控件
-                frame_input = ft.TextField(
+                frame_input = workspace_text_field(
                     value=str(self.gif_frame_selection[str(gif_file)] + 1),
                     width=50,
                     text_align=ft.TextAlign.CENTER,
@@ -1295,10 +698,11 @@ class ImageBackgroundView(ft.Container):
         """更新处理按钮状态。"""
         # 只有当有文件且模型已加载时才启用按钮
         button = self.process_button.content
-        button.disabled = not (self.selected_files and self.bg_remover)
+        button.disabled = not (self.selected_files)
         self.process_button.update()
     
-    def _on_process(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_process(self, e: ft.ControlEvent) -> None:
         """开始处理按钮点击事件。
         
         Args:
@@ -1336,7 +740,7 @@ class ImageBackgroundView(ft.Container):
         
         # 保存处理参数供异步方法使用
         self._process_output_dir = output_dir
-        self._page.run_task(self._process_images_task)
+        await self._process_images_task()
     
     async def _process_images_task(self) -> None:
         """异步处理图片任务，使用 asyncio.to_thread 和进度轮询。"""
@@ -1585,7 +989,17 @@ class ImageBackgroundView(ft.Container):
         except Exception:
             pass
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        if self.bg_remover is not None:
+            self.bg_remover.unload_model()
+            self.bg_remover = None
+
+    async def prepare_models(self):
+        import asyncio
+        if self.bg_remover is None:
+            self.bg_remover = await asyncio.to_thread(BackgroundRemover, self._get_model_path(), config_service=self.config_service)
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。
         
         在视图被销毁时调用，确保所有资源被正确释放。

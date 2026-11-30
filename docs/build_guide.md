@@ -12,7 +12,7 @@
 uv sync
 
 # 2. 安装 flet CLI
-pip install flet-cli==1.0.3
+pip install flet-cli==1.0.5
 
 # 3. 编译
 python flet_build.py windows
@@ -30,7 +30,7 @@ python flet_build.py windows
 uv sync
 
 # 2. 安装 flet CLI
-pip install flet-cli==1.0.3
+pip install flet-cli==1.0.5
 
 # 3. 切换为 CUDA FULL onnxruntime
 python scripts/prepare_cuda_variant.py cuda_full
@@ -50,7 +50,7 @@ python flet_build.py windows
 |------|------|------|
 | **Python 3.12** | ✅ | 运行 `python --version` 验证 |
 | **uv 包管理器** | ✅ | 推荐的依赖管理工具 |
-| **flet-cli 1.0.3** | ✅ | `pip install flet-cli==1.0.3` |
+| **flet-cli 1.0.5** | ✅ | `pip install flet-cli==1.0.5` |
 | **Visual Studio Build Tools** | ✅ (Windows) | 需要 C++ 桌面开发工作负载 |
 | **Flutter SDK** | ❌ | flet-cli 会自动下载并管理 |
 
@@ -67,7 +67,7 @@ pip install uv
 
 **2. 安装 flet-cli**
 ```bash
-pip install flet-cli==1.0.3
+pip install flet-cli==1.0.5
 ```
 
 **3. Visual Studio Build Tools（Windows）**

@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import image_canvas
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel
 
 from constants import (
     PADDING_LARGE,
@@ -23,7 +27,7 @@ from utils.file_utils import save_file
 
 class Base64ToImageView(ft.Container):
     """Base64转图片视图类。
-    
+
     提供Base64编码转图片的功能，包括：
     - 支持纯Base64和Data URI格式
     - 自动识别图片格式（PNG/JPEG/GIF/BMP/WebP等）
@@ -39,7 +43,7 @@ class Base64ToImageView(ft.Container):
         on_back: Optional[Callable] = None
     ) -> None:
         """初始化Base64转图片视图。
-        
+
         Args:
             page: Flet页面对象
             config_service: 配置服务实例
@@ -50,39 +54,29 @@ class Base64ToImageView(ft.Container):
         self.config_service: ConfigService = config_service
         self.on_back: Optional[Callable] = on_back
         self.expand: bool = True
-        
+
         self.image_data: Optional[bytes] = None
         self.image_format: str = "png"
-        
+
         # 创建UI组件
         self._build_ui()
-    
+
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("Base64转图片", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
+        header: ft.Row = tool_header('Base64转图片', "", self._on_back_click)
+
         # Base64输入区域
-        self.base64_input = ft.TextField(
+        self.base64_input = workspace_text_field(
             key="base64_input",
-            label="Base64编码",
+
             hint_text="粘贴Base64编码或Data URI格式 (data:image/...;base64,...)",
             multiline=True,
             min_lines=8,
             max_lines=15,
             value="",
         )
-        
+
         input_section = ft.Container(
             content=ft.Column(
                 controls=[
@@ -102,7 +96,7 @@ class Base64ToImageView(ft.Container):
             border=ft.Border.all(1, ft.Colors.OUTLINE),
             border_radius=8,
         )
-        
+
         # 解码和预览按钮
         decode_button = ft.Button(
             content="解码并预览",
@@ -113,7 +107,7 @@ class Base64ToImageView(ft.Container):
                 bgcolor=ft.Colors.BLUE,
             ),
         )
-        
+
         # 预览区域
         self.preview_image = ft.Image(
             "",
@@ -122,40 +116,20 @@ class Base64ToImageView(ft.Container):
             width=400,
             height=400,
         )
-        
+
         self.preview_info = ft.Text(
             "",
             size=12,
             color=ft.Colors.ON_SURFACE_VARIANT,
             visible=False,
         )
-        
-        preview_section = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("图片预览", size=16, weight=ft.FontWeight.BOLD),
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Container(
-                        content=self.preview_image,
-                        alignment=ft.Alignment.CENTER,
-                        border=ft.Border.all(1, ft.Colors.OUTLINE),
-                        border_radius=8,
-                        padding=PADDING_LARGE,
-                    ),
-                    self.preview_info,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
-            visible=False,
-        )
-        
+
+        preview_section = ft.Container(visible=False)
+
         self.preview_section = preview_section
-        
+
         # 保存区域
-        self.format_dropdown = ft.Dropdown(
+        self.format_dropdown = workspace_dropdown(
             label="保存格式",
             width=200,
             options=[
@@ -167,16 +141,16 @@ class Base64ToImageView(ft.Container):
             ],
             value="png",
         )
-        
+
         save_button = ft.Button(
             content="保存图片",
             icon=ft.Icons.SAVE,
             on_click=self._on_save,
             visible=False,
         )
-        
+
         self.save_button = save_button
-        
+
         save_section = ft.Container(
             content=ft.Column(
                 controls=[
@@ -198,91 +172,103 @@ class Base64ToImageView(ft.Container):
             border_radius=8,
             visible=False,
         )
-        
+
         self.save_section = save_section
-        
+
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                input_section,
-                ft.Container(height=PADDING_MEDIUM),
-                decode_button,
-                ft.Container(height=PADDING_MEDIUM),
-                preview_section,
-                ft.Container(height=PADDING_MEDIUM),
-                save_section,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        decode_button.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
         )
-        
-        # 组装视图 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-        
+        input_section.border = None
+        input_section.padding = 0
+        input_section.content.expand = True
+        self.base64_input.expand = True
+        self.base64_input.fit_parent_size = True
+        self.base64_input.text_vertical_align = ft.VerticalAlignment.START
+        self.base64_input.min_lines = None
+        self.base64_input.max_lines = None
+        preview_section.border = None
+        preview_section.padding = 0
+        save_section.border = None
+        save_section.padding = 0
+        preview_section.content = ft.Column([
+            image_canvas(self.preview_image), self.preview_info,
+        ], expand=True, spacing=8)
+        preview_section.expand = True
+        preview_section.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
+        save_section.content = ft.Row([self.format_dropdown, save_button], wrap=True, spacing=8)
+        self.format_dropdown.width = 130
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([input_section.content, decode_button], expand=True, spacing=12), expand=True),
+                workspace_panel(ft.Column([
+                    ft.Stack([
+                        ft.Container(ft.Text('解码后在这里预览图片', size=12,
+                                             color=ft.Colors.ON_SURFACE_VARIANT), alignment=ft.Alignment.CENTER),
+                        preview_section,
+                    ], fit=ft.StackFit.EXPAND, expand=True), save_section,
+                ], spacing=12, expand=True), expand=True),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
+
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
             top=PADDING_MEDIUM,
             bottom=PADDING_MEDIUM,
         )
-    
+
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
         if self.on_back:
             self.on_back()
-    
+
     def _on_decode(self, e: ft.ControlEvent) -> None:
         """解码按钮点击事件。"""
         base64_str = self.base64_input.value.strip()
-        
+
         if not base64_str:
             self._show_message("请输入Base64编码", ft.Colors.ERROR)
             return
-        
+
         try:
             # 检查是否是Data URI格式
             data_uri_pattern = r'^data:image/(\w+);base64,(.+)$'
             match = re.match(data_uri_pattern, base64_str, re.DOTALL)
-            
+
             if match:
                 # Data URI格式，提取Base64数据
                 base64_data = match.group(2)
             else:
                 # 纯Base64格式
                 base64_data = base64_str
-            
+
             # 解码Base64
             self.image_data = base64.b64decode(base64_data)
-            
+
             # 使用PIL自动识别图片格式
             from PIL import Image
             import io
-            
+
             img = Image.open(io.BytesIO(self.image_data))
             detected_format = img.format.lower() if img.format else "png"
-            
+
             # 标准化格式名称
             format_map = {
                 "jpeg": "jpg",
             }
             self.image_format = format_map.get(detected_format, detected_format)
-            
+
             # 获取图片尺寸
             width, height = img.size
-            
+
             # 显示预览
             self.preview_image.src = base64.b64encode(self.image_data).decode('utf-8')
             self.preview_image.visible = True
             self.preview_image.update()
-            
+
             # 显示信息
             size_kb = len(self.image_data) / 1024
             self.preview_info.value = (
@@ -292,15 +278,15 @@ class Base64ToImageView(ft.Container):
             )
             self.preview_info.visible = True
             self.preview_info.update()
-            
+
             # 显示预览和保存区域
             self.preview_section.visible = True
             self.preview_section.update()
-            
+
             self.save_section.visible = True
             self.save_button.visible = True
             self.save_section.update()
-            
+
             # 设置默认保存格式为检测到的格式
             if self.image_format in ["jpg", "jpeg"]:
                 self.format_dropdown.value = "jpg"
@@ -310,9 +296,9 @@ class Base64ToImageView(ft.Container):
                 # 如果是不支持的格式，默认为PNG
                 self.format_dropdown.value = "png"
             self.format_dropdown.update()
-            
+
             self._show_message(f"解码成功！检测到格式: {self.image_format.upper()}", ft.Colors.GREEN)
-        
+
         except Exception as ex:
             self._show_message(f"解码失败: {str(ex)}", ft.Colors.ERROR)
             # 隐藏预览和保存区域
@@ -320,37 +306,37 @@ class Base64ToImageView(ft.Container):
             self.save_section.visible = False
             self.preview_section.update()
             self.save_section.update()
-    
+
     async def _on_save(self, e: ft.ControlEvent) -> None:
         """保存按钮点击事件。"""
         if not self.image_data:
             self._show_message("请先解码Base64", ft.Colors.ERROR)
             return
-        
+
         # 获取默认文件名和扩展名
         format_ext = self.format_dropdown.value
         default_name = f"image.{format_ext}"
-        
+
         result = await save_file(
             self._page,
             dialog_title="保存图片",
             file_name=default_name,
             allowed_extensions=[format_ext],
         )
-        
+
         if result:
             try:
                 save_path = Path(result)
-                
+
                 # 如果需要转换格式
                 selected_format = self.format_dropdown.value
                 if selected_format != self.image_format:
                     # 需要用PIL转换格式
                     from PIL import Image
                     import io
-                    
+
                     img = Image.open(io.BytesIO(self.image_data))
-                    
+
                     # 如果是JPEG，需要转换RGBA为RGB
                     if selected_format == "jpg" and img.mode in ("RGBA", "LA", "P"):
                         rgb_img = Image.new("RGB", img.size, (255, 255, 255))
@@ -358,22 +344,22 @@ class Base64ToImageView(ft.Container):
                             img = img.convert("RGBA")
                         rgb_img.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
                         img = rgb_img
-                    
+
                     # 保存转换后的图片
                     img.save(save_path, format=selected_format.upper())
                 else:
                     # 直接保存原始数据
                     with open(save_path, "wb") as f:
                         f.write(self.image_data)
-                
+
                 self._show_message(f"图片已保存到: {save_path}", ft.Colors.GREEN)
-            
+
             except Exception as ex:
                 self._show_message(f"保存失败: {str(ex)}", ft.Colors.ERROR)
-    
+
     def _show_message(self, message: str, color: str) -> None:
         """显示消息提示。
-        
+
         Args:
             message: 消息内容
             color: 消息颜色
@@ -383,10 +369,10 @@ class Base64ToImageView(ft.Container):
             bgcolor=color,
         )
         self._page.show_dialog(snackbar)
-    
+
     def add_files(self, files: list) -> None:
         """从拖放添加文件，读取文件内容作为 Base64 输入。
-        
+
         Args:
             files: 文件路径列表（Path 对象）
         """
@@ -397,17 +383,17 @@ class Base64ToImageView(ft.Container):
             if f.is_file() and (f.suffix.lower() in text_exts or f.suffix == ''):
                 text_file = f
                 break
-        
+
         if not text_file:
             # 尝试读取任意文件
             for f in files:
                 if f.is_file():
                     text_file = f
                     break
-        
+
         if not text_file:
             return
-        
+
         try:
             content = text_file.read_text(encoding='utf-8').strip()
             self.base64_input.value = content
@@ -423,7 +409,7 @@ class Base64ToImageView(ft.Container):
                 self._show_message(f"读取文件失败: {e}", ft.Colors.RED)
         except Exception as e:
             self._show_message(f"读取文件失败: {e}", ft.Colors.RED)
-    
+
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc

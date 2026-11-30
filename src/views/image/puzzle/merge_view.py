@@ -4,7 +4,6 @@
 提供多图合并功能的用户界面。
 """
 
-import io
 import os
 import threading
 import time
@@ -12,14 +11,18 @@ from pathlib import Path
 from typing import Callable, List, Optional, Dict
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import compact_choices, image_picker_prompt, workspace_panel
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 from PIL import Image
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
-    PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
-    PADDING_XLARGE,
 )
 from services import ConfigService, ImageService
 from utils import format_file_size, GifUtils
@@ -65,6 +68,7 @@ class ImagePuzzleMergeView(ft.Container):
         
         self.selected_files: List[Path] = []
         self.preview_image: Optional[Image.Image] = None
+        self._preview_revision = 0
         self.is_processing: bool = False
         
         # GIF 文件映射：{文件路径: (是否GIF, 帧数, 选择的帧索引)}
@@ -89,17 +93,7 @@ class ImagePuzzleMergeView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("多图合并", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('多图合并', "", self._on_back_click)
         
         # 实时预览复选框（需要在 file_select_area 之前定义）
         self.auto_preview_checkbox: ft.Checkbox = ft.Checkbox(
@@ -118,66 +112,18 @@ class ImagePuzzleMergeView(ft.Container):
         )
         
         # 左侧：文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
         
-        file_select_area: ft.Column = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("选择图片:", size=14, weight=ft.FontWeight.W_500),
-                        ft.Button(
-                            "选择文件",
-                            icon=ft.Icons.FILE_UPLOAD,
-                            on_click=self._on_select_files,
-                        ),
-                        ft.TextButton(
-                            "清空",
-                            icon=ft.Icons.CLEAR_ALL,
-                            on_click=self._on_clear_files,
-                        ),
-                        ft.Container(width=PADDING_MEDIUM),  # 间隔
-                        ft.Column(
-                            controls=[
-                                self.auto_preview_checkbox,
-                                self.keep_gif_animation,
-                            ],
-                            spacing=0,
-                        ),
-                    ],
-                    spacing=PADDING_MEDIUM,
-                ),
-                ft.Container(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text(
-                                "至少选择2张图片进行合并",
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                    ),
-                    margin=ft.Margin.only(left=4, bottom=4),
-                ),
-                ft.Container(
-                    content=self.file_list_view,
-                    expand=True,
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=BORDER_RADIUS_MEDIUM,
-                    padding=PADDING_MEDIUM,
-                    on_click=self._on_select_files,
-                    tooltip="点击选择图片",
-                    ink=True,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-        )
-        
+        self.source_toolbar = ft.Row([
+            ft.Text("图片顺序", size=14, weight=ft.FontWeight.W_600, expand=True),
+            ft.TextButton("添加", icon=ft.Icons.ADD, on_click=self._on_select_files),
+            ft.TextButton("清空", on_click=self._on_clear_files),
+        ], spacing=4, visible=False)
+        self.file_list_panel = SurfaceContainer(self.file_list_view, expand=True, visible=False)
         # 中间：合并选项
         self.merge_direction: ft.RadioGroup = ft.RadioGroup(
             content=ft.Row(
@@ -192,7 +138,7 @@ class ImagePuzzleMergeView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.merge_spacing_input: ft.TextField = ft.TextField(
+        self.merge_spacing_input: ft.TextField = workspace_text_field(
             label="图片间距",
             value="10",
             width=100,
@@ -201,7 +147,7 @@ class ImagePuzzleMergeView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.merge_cols: ft.TextField = ft.TextField(
+        self.merge_cols: ft.TextField = workspace_text_field(
             label="网格列数",
             value="3",
             width=80,
@@ -210,7 +156,7 @@ class ImagePuzzleMergeView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.merge_bg_color: ft.Dropdown = ft.Dropdown(
+        self.merge_bg_color: ft.Dropdown = workspace_dropdown(
             label="背景色",
             value="white",
             options=[
@@ -224,7 +170,7 @@ class ImagePuzzleMergeView(ft.Container):
         )
         
         # RGB颜色输入
-        self.custom_color_r: ft.TextField = ft.TextField(
+        self.custom_color_r: ft.TextField = workspace_text_field(
             label="R",
             value="255",
             width=60,
@@ -233,7 +179,7 @@ class ImagePuzzleMergeView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.custom_color_g: ft.TextField = ft.TextField(
+        self.custom_color_g: ft.TextField = workspace_text_field(
             label="G",
             value="255",
             width=60,
@@ -242,7 +188,7 @@ class ImagePuzzleMergeView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.custom_color_b: ft.TextField = ft.TextField(
+        self.custom_color_b: ft.TextField = workspace_text_field(
             label="B",
             value="255",
             width=60,
@@ -286,121 +232,44 @@ class ImagePuzzleMergeView(ft.Container):
             text_align=ft.TextAlign.CENTER,
         )
         
-        preview_area: ft.Container = ft.Container(
-            content=ft.Stack(
-                controls=[
-                    ft.Container(
-                        content=self.preview_info_text,
-                        alignment=ft.Alignment.CENTER,
-                    ),
-                    ft.Container(
-                        content=self.preview_image_widget,
-                        alignment=ft.Alignment.CENTER,
-                    ),
-                ],
-            ),
-            expand=1,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            bgcolor=ft.Colors.SURFACE,
-            on_click=self._on_preview_click,
-            tooltip="点击用系统查看器打开",
+        self.picker = ft.Container(
+            image_picker_prompt("选择图片", "可拖入多张图片，至少两张可以拼接", self._on_select_files),
+            alignment=ft.Alignment.CENTER, on_click=self._on_select_files,
         )
-        
-        # 上部：左右各一半显示文件列表和预览图
-        top_row: ft.Row = ft.Row(
-            controls=[
-                ft.Container(
-                    content=file_select_area,
-                    expand=1,
-                    height=400,
-                ),
-                ft.Container(
-                    content=preview_area,
-                    expand=1,
-                    height=400,
-                ),
-            ],
-            spacing=PADDING_LARGE,
-        )
-        
-        # 下部：参数设置
-        bottom_content: ft.Container = ft.Container(
-            content=options_area,
-            padding=PADDING_MEDIUM,
-        )
-        
-        # 底部：按钮行（生成预览 + 保存结果）
-        self.preview_button: ft.Button = ft.Button(
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.PREVIEW, size=20),
-                    ft.Text("生成预览", size=14),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=8,
-            ),
-            on_click=self._on_generate_preview,
-            style=ft.ButtonStyle(
-                padding=ft.Padding.symmetric(horizontal=PADDING_LARGE, vertical=PADDING_MEDIUM),
-            ),
-        )
-        
-        self.save_button: ft.Button = ft.Button(
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.SAVE, size=20),
-                    ft.Text("保存结果", size=14),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=8,
-            ),
-            on_click=self._on_save_result,
-            disabled=True,
-            style=ft.ButtonStyle(
-                padding=ft.Padding.symmetric(horizontal=PADDING_LARGE, vertical=PADDING_MEDIUM),
-            ),
-        )
-        
-        # 按钮行
-        buttons_row: ft.Row = ft.Row(
-            controls=[
-                self.preview_button,
-                self.save_button,
-            ],
-            spacing=PADDING_MEDIUM,
-            alignment=ft.MainAxisAlignment.CENTER,
-        )
-        
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                ft.Container(height=PADDING_LARGE),
-                top_row,
-                ft.Container(height=PADDING_LARGE),
-                bottom_content,
-                ft.Container(height=PADDING_MEDIUM),
-                buttons_row,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-        
-        # 更新文件列表
+        self.source_image = ft.Image("", fit=ft.BoxFit.CONTAIN, visible=False)
+        self.result_canvas = ft.Container(self.preview_image_widget, visible=False, alignment=ft.Alignment.CENTER,
+                                          on_click=self._on_preview_click, tooltip="用系统查看器打开拼接预览")
+        self.preview_button = ft.OutlinedButton("生成预览", icon=ft.Icons.PREVIEW,
+                                               disabled=True, on_click=self._on_generate_preview)
+        self.save_button = ft.FilledButton("保存结果", icon=ft.Icons.SAVE_OUTLINED,
+                                          disabled=True, on_click=self._on_save_result)
+        self.preview_info_text.expand = True
+        self.preview_info_text.text_align = ft.TextAlign.START
+        self.merge_direction.content = compact_choices(self.merge_direction.content.controls)
+        parameters = options_area.controls[0]
+        parameters.controls.remove(self.merge_direction)
+        parameters.wrap = True
+        parameters.scroll = None
+        parameters.spacing = parameters.run_spacing = 8
+        self.result_actions = ft.Row([self.preview_info_text, self.preview_button, self.save_button],
+                                     spacing=8, visible=False)
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([
+                    ft.Stack([self.source_image, self.result_canvas, self.picker], fit=ft.StackFit.EXPAND, expand=True),
+                    self.result_actions,
+                ], spacing=8, expand=True), expand=True),
+                workspace_panel(ft.Column([
+                    self.source_toolbar, self.file_list_panel,
+                    ft.Text("合并设置", size=15, weight=ft.FontWeight.W_600),
+                    self.merge_direction, parameters,
+                    compact_choices([self.auto_preview_checkbox, self.keep_gif_animation]),
+                ], expand=True, spacing=8), width=320),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
         self._update_file_list()
-    
+
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
         if self.on_back:
@@ -408,6 +277,7 @@ class ImagePuzzleMergeView(ft.Container):
     
     def _schedule_auto_preview(self) -> None:
         """安排自动预览更新（使用防抖机制）。"""
+        self._clear_preview()
         # 取消之前的定时器
         if self._update_timer is not None:
             self._update_timer.cancel()
@@ -428,17 +298,6 @@ class ImagePuzzleMergeView(ft.Container):
     def _on_auto_preview_toggle(self, e: ft.ControlEvent) -> None:
         """自动预览开关切换事件。"""
         self._auto_preview_enabled = self.auto_preview_checkbox.value
-        
-        # 更新提示文本
-        if not self.preview_image:
-            if self._auto_preview_enabled:
-                self.preview_info_text.value = "选择图片后将自动生成预览"
-            else:
-                self.preview_info_text.value = "选择图片后，点击「生成预览」查看效果"
-            try:
-                self._page.update()
-            except Exception:
-                pass
         
         # 如果打开了自动预览，立即生成一次预览
         if self._auto_preview_enabled and len(self.selected_files) >= 2:
@@ -511,27 +370,12 @@ class ImagePuzzleMergeView(ft.Container):
         # 检查是否有GIF文件，用于控制"保留 GIF 动画"选项的显示
         has_gif = False
         
-        if not self.selected_files:
-            # 空状态提示（明确设置高度以实现居中）
-            self.file_list_view.controls.append(
-                ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Icon(ft.Icons.IMAGE_OUTLINED, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text("未选择文件", color=ft.Colors.ON_SURFACE_VARIANT, size=14),
-                            ft.Text("点击选择文件按钮或点击此处选择图片", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
-                        ],
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        alignment=ft.MainAxisAlignment.CENTER,
-                        spacing=PADDING_MEDIUM // 2,
-                    ),
-                    height=332,  # 400(父容器高度) - 2*34(标题+提示区域高度) = 332
-                    alignment=ft.Alignment.CENTER,
-                    on_click=self._on_select_files,
-                    tooltip="点击选择图片",
-                )
-            )
-        else:
+        self.result_actions.visible = bool(self.selected_files)
+        self.picker.visible = not self.selected_files
+        self.source_toolbar.visible = self.file_list_panel.visible = bool(self.selected_files)
+        self.preview_button.disabled = self.is_processing or len(self.selected_files) < 2
+        self._clear_preview(update=False)
+        if self.selected_files:
             for i, file_path in enumerate(self.selected_files):
                 file_info = self.image_service.get_image_info(file_path)
                 
@@ -591,7 +435,7 @@ class ImagePuzzleMergeView(ft.Container):
                                 on_click=lambda e, fp=file_path: self._on_gif_prev_frame(fp),
                                 tooltip="上一帧",
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 value=str(current_frame + 1),
                                 width=60,
                                 text_align=ft.TextAlign.CENTER,
@@ -788,20 +632,20 @@ class ImagePuzzleMergeView(ft.Container):
             self._show_snackbar("请输入有效的数字", ft.Colors.ORANGE)
             self._update_file_list()
     
-    def _clear_preview(self) -> None:
+    def _clear_preview(self, update=True) -> None:
         """清空预览。"""
+        self._preview_revision += 1
         self.preview_image = None
-        self.preview_image_widget.src = None  # 清空图片源
-        self.preview_image_widget.visible = False
-        
-        # 根据是否启用自动预览更新提示文本
-        if self._auto_preview_enabled:
-            self.preview_info_text.value = "选择图片后将自动生成预览"
-        else:
-            self.preview_info_text.value = "选择图片后，点击「生成预览」查看效果"
-        
+        self.preview_image_widget.src = ""
+        self.preview_image_widget.visible = self.result_canvas.visible = False
+        self.source_image.visible = bool(self.selected_files)
+        self.source_image.src = str(self.selected_files[0]) if self.selected_files else ""
+        self.preview_info_text.value = ("再添加一张即可拼接" if len(self.selected_files) == 1
+                                        else f"已选 {len(self.selected_files)} 张图片" if self.selected_files else "")
         self.preview_info_text.visible = True
         self.save_button.disabled = True
+        if not update:
+            return
         try:
             self._page.update()
         except Exception:
@@ -850,7 +694,9 @@ class ImagePuzzleMergeView(ft.Container):
             self._show_snackbar("请输入有效的网格列数", ft.Colors.RED)
             return
         
+        revision = self._preview_revision
         self.is_processing = True
+        self.save_button.disabled = self.preview_button.disabled = True
         
         # 隐藏预览图，显示处理中提示
         self.preview_image_widget.visible = False
@@ -864,6 +710,7 @@ class ImagePuzzleMergeView(ft.Container):
         
         async def _process_task():
             import asyncio
+            failed = False
             try:
                 # 检查是否保留GIF动画
                 keep_animation = self.keep_gif_animation.value
@@ -878,13 +725,13 @@ class ImagePuzzleMergeView(ft.Container):
                     result_frames, duration = await asyncio.to_thread(
                         self._merge_as_gif, direction, spacing, grid_cols, bg_color, custom_rgb
                     )
+                    if revision != self._preview_revision:
+                        return
                     if result_frames:
                         # 将 GIF 帧列表传递给预览，以显示动态 GIF
                         self._update_preview_gif(result_frames, duration)
                         # 保存完整GIF供后续保存使用
                         self.preview_image = result_frames  # 保存为帧列表
-                        if not is_auto:  # 只在手动预览时显示提示
-                            self._show_snackbar(f"预览生成成功 (GIF动画, {len(result_frames)}帧)", ft.Colors.GREEN)
                     else:
                         raise Exception("生成GIF动画失败")
                 else:
@@ -910,15 +757,24 @@ class ImagePuzzleMergeView(ft.Container):
                     result = await asyncio.to_thread(_do_merge)
                     
                     # 更新预览
+                    if revision != self._preview_revision:
+                        return
                     self._update_preview(result)
-                    if not is_auto:  # 只在手动预览时显示提示
-                        self._show_snackbar("预览生成成功", ft.Colors.GREEN)
             except Exception as ex:
+                failed = True
+                if revision != self._preview_revision:
+                    return
                 if not is_auto:  # 只在手动预览时显示错误提示
                     self._show_snackbar(f"生成预览失败: {ex}", ft.Colors.RED)
                 self._clear_preview()
             finally:
                 self.is_processing = False
+                if self.content is not None:
+                    ready = len(self.selected_files) >= 2
+                    self.preview_button.disabled = not ready
+                    if ready and self._auto_preview_enabled and revision != self._preview_revision and self.preview_image is None and not failed:
+                        self._schedule_auto_preview()
+                    self._page.update()
         
         self._page.run_task(_process_task)
     
@@ -1089,7 +945,7 @@ class ImagePuzzleMergeView(ft.Container):
         self.preview_image = image
         
         # 保存临时预览图片，使用时间戳避免缓存
-        temp_dir = Path("storage/temp")
+        temp_dir = self.config_service.get_temp_dir()
         temp_dir.mkdir(parents=True, exist_ok=True)
         
         # 使用时间戳作为文件名，避免 Flet 缓存
@@ -1113,7 +969,10 @@ class ImagePuzzleMergeView(ft.Container):
         # 直接使用文件路径显示
         self.preview_image_widget.src = str(preview_path)
         self.preview_image_widget.visible = True
-        self.preview_info_text.visible = False
+        self.result_canvas.visible = True
+        self.source_image.visible = False
+        self.preview_info_text.value = "拼接预览"
+        self.preview_info_text.visible = True
         self.save_button.disabled = False
         
         try:
@@ -1126,7 +985,7 @@ class ImagePuzzleMergeView(ft.Container):
         self.preview_image = frames
         
         # 保存临时预览 GIF，使用时间戳避免缓存
-        temp_dir = Path("storage/temp")
+        temp_dir = self.config_service.get_temp_dir()
         temp_dir.mkdir(parents=True, exist_ok=True)
         
         # 使用时间戳作为文件名，避免 Flet 缓存
@@ -1171,7 +1030,10 @@ class ImagePuzzleMergeView(ft.Container):
         # 直接使用文件路径显示
         self.preview_image_widget.src = str(preview_path)
         self.preview_image_widget.visible = True
-        self.preview_info_text.visible = False
+        self.result_canvas.visible = True
+        self.source_image.visible = False
+        self.preview_info_text.value = "拼接预览"
+        self.preview_info_text.visible = True
         self.save_button.disabled = False
         
         try:
@@ -1448,6 +1310,9 @@ class ImagePuzzleMergeView(ft.Container):
         import gc
         if hasattr(self, 'selected_files'):
             self.selected_files.clear()
+        self._preview_revision += 1
+        if self._update_timer is not None:
+            self._update_timer.cancel()
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

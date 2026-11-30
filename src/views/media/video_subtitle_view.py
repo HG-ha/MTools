@@ -10,6 +10,13 @@ from pathlib import Path
 from typing import Callable, List, Optional, Dict, Any
 
 import flet as ft
+from components.surface import SurfaceContainer
+from services.model_store import vocal_model_path
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -33,8 +40,7 @@ from utils.file_utils import pick_files, get_directory_path
 from utils.subtitle_utils import segments_to_srt
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
-
-class VideoSubtitleView(ft.Container):
+class VideoSubtitleView(ModelToolView):
     
     SUPPORTED_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v'}
     """视频配字幕视图类。
@@ -88,7 +94,6 @@ class VideoSubtitleView(ft.Container):
         
         self.model_loaded: bool = False
         self.model_loading: bool = False
-        self.auto_load_model: bool = self.config_service.get_config_value("video_subtitle_auto_load_model", True)
         
         # 初始化服务
         model_dir = self.config_service.get_data_dir() / "models" / "whisper"
@@ -171,6 +176,7 @@ class VideoSubtitleView(ft.Container):
         
         # 构建界面
         self._build_ui()
+        attach_model_management(self, "speech")
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
@@ -187,20 +193,11 @@ class VideoSubtitleView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频配字幕", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频配字幕', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -239,7 +236,7 @@ class VideoSubtitleView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=150,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -275,7 +272,7 @@ class VideoSubtitleView(ft.Container):
                 for k, v in WHISPER_MODELS.items()
             ]
         
-        self.model_dropdown = ft.Dropdown(
+        self.model_dropdown = workspace_dropdown(
             label="选择模型",
             width=420,
             options=model_options,
@@ -294,60 +291,15 @@ class VideoSubtitleView(ft.Container):
             size=13,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.model_download_btn = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            visible=False,
-            on_click=self._on_download_model,
-        )
-        self.model_load_btn = ft.Button(
-            "加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            visible=False,
-            on_click=self._on_load_model,
-        )
-        self.model_unload_btn = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型",
-            visible=False,
-            on_click=self._on_unload_model,
-        )
-        
-        self.model_reload_btn = ft.IconButton(
-            icon=ft.Icons.REFRESH,
-            tooltip="重新加载模型",
-            visible=False,
-            on_click=self._on_load_model,
-        )
-        
-        self.model_delete_btn = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件（如果模型损坏，可删除后重新下载）",
-            visible=False,
-            on_click=self._on_delete_model,
-        )
-        
+
         model_status_row = ft.Row(
             controls=[
                 self.model_status_icon,
                 self.model_status_text,
-                self.model_download_btn,
-                self.model_load_btn,
-                self.model_unload_btn,
-                self.model_reload_btn,
-                self.model_delete_btn,
             ],
             spacing=PADDING_SMALL,
         )
-        
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=self.auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
+
         recognition_area = ft.Container(
             content=ft.Column(
                 controls=[
@@ -357,8 +309,7 @@ class VideoSubtitleView(ft.Container):
                         controls=[self.model_dropdown],
                         spacing=PADDING_MEDIUM,
                     ),
-                    model_status_row,
-                    self.auto_load_checkbox,
+
                 ],
                 spacing=PADDING_SMALL,
             ),
@@ -385,26 +336,11 @@ class VideoSubtitleView(ft.Container):
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.vad_download_btn = ft.TextButton(
-            "下载",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_vad,
-            visible=False,
-        )
-        self.vad_load_btn = ft.TextButton(
-            "加载",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_vad,
-            visible=False,
-        )
         
         vad_row = ft.Row(
             controls=[
                 self.vad_checkbox,
-                self.vad_status_icon,
-                self.vad_status_text,
-                self.vad_download_btn,
-                self.vad_load_btn,
+
             ],
             spacing=PADDING_SMALL,
         )
@@ -431,7 +367,7 @@ class VideoSubtitleView(ft.Container):
                 ft.dropdown.Option(key=model_key, text=option_text)
             )
         
-        self.vocal_model_dropdown = ft.Dropdown(
+        self.vocal_model_dropdown = workspace_dropdown(
             options=vocal_model_options,
             value=self.current_vocal_model_key,
             label="降噪模型",
@@ -453,25 +389,10 @@ class VideoSubtitleView(ft.Container):
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
-        self.vocal_download_btn = ft.TextButton(
-            "下载",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_vocal,
-            visible=False,
-        )
-        self.vocal_load_btn = ft.TextButton(
-            "加载",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_vocal,
-            visible=False,
-        )
         
         vocal_status_row = ft.Row(
             controls=[
-                self.vocal_status_icon,
-                self.vocal_status_text,
-                self.vocal_download_btn,
-                self.vocal_load_btn,
+
             ],
             spacing=PADDING_SMALL,
         )
@@ -504,7 +425,7 @@ class VideoSubtitleView(ft.Container):
             on_change=self._on_ai_fix_change,
         )
         
-        self.ai_fix_base_url_field = ft.TextField(
+        self.ai_fix_base_url_field = workspace_text_field(
             label="Base URL",
             value=self.ai_fix_base_url,
             hint_text="https://api.openai.com/v1",
@@ -515,7 +436,7 @@ class VideoSubtitleView(ft.Container):
             disabled=not self.use_ai_fix,
         )
 
-        self.ai_fix_api_key_field = ft.TextField(
+        self.ai_fix_api_key_field = workspace_text_field(
             label="API Key",
             value=self.ai_fix_api_key,
             password=True,
@@ -528,7 +449,7 @@ class VideoSubtitleView(ft.Container):
             disabled=not self.use_ai_fix,
         )
 
-        self.ai_fix_model_field = ft.TextField(
+        self.ai_fix_model_field = workspace_text_field(
             label="模型名称",
             value=self.ai_fix_model,
             hint_text="gpt-4o-mini",
@@ -691,10 +612,9 @@ class VideoSubtitleView(ft.Container):
             padding=ft.Padding.symmetric(horizontal=PADDING_MEDIUM, vertical=PADDING_SMALL),
             border_radius=BORDER_RADIUS_MEDIUM,
         )
-        
-        
+
         # 字体大小
-        self.font_size_field = ft.TextField(
+        self.font_size_field = workspace_text_field(
             label="字号",
             value="24",
             width=80,
@@ -702,7 +622,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 字体颜色
-        self.font_color_dropdown = ft.Dropdown(
+        self.font_color_dropdown = workspace_dropdown(
             label="颜色",
             width=120,
             options=[
@@ -717,7 +637,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 字体粗细
-        self.font_weight_dropdown = ft.Dropdown(
+        self.font_weight_dropdown = workspace_dropdown(
             label="粗细",
             width=100,
             options=[
@@ -729,7 +649,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 描边宽度（支持无描边）
-        self.outline_width_dropdown = ft.Dropdown(
+        self.outline_width_dropdown = workspace_dropdown(
             label="描边",
             width=100,
             options=[
@@ -743,7 +663,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 描边颜色
-        self.outline_color_dropdown = ft.Dropdown(
+        self.outline_color_dropdown = workspace_dropdown(
             label="描边颜色",
             width=110,
             options=[
@@ -755,7 +675,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 字幕位置
-        self.position_dropdown = ft.Dropdown(
+        self.position_dropdown = workspace_dropdown(
             label="位置",
             width=100,
             options=[
@@ -767,7 +687,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 边距
-        self.margin_field = ft.TextField(
+        self.margin_field = workspace_text_field(
             label="边距",
             value="20",
             width=70,
@@ -776,7 +696,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 最大宽度（自动换行）
-        self.max_width_field = ft.TextField(
+        self.max_width_field = workspace_text_field(
             label="最大宽度",
             value="80",
             width=90,
@@ -846,7 +766,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 翻译引擎选择
-        self.translate_engine_dropdown = ft.Dropdown(
+        self.translate_engine_dropdown = workspace_dropdown(
             label="翻译引擎",
             width=150,
             options=[
@@ -871,7 +791,7 @@ class VideoSubtitleView(ft.Container):
             for code, name in SUPPORTED_LANGUAGES.items()
         ]
         
-        self.target_lang_dropdown = ft.Dropdown(
+        self.target_lang_dropdown = workspace_dropdown(
             label="目标语言",
             width=150,
             options=language_options,
@@ -881,7 +801,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 翻译模式选项
-        self.translate_mode_dropdown = ft.Dropdown(
+        self.translate_mode_dropdown = workspace_dropdown(
             label="字幕模式",
             width=180,
             options=[
@@ -895,7 +815,7 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 双语字幕行距
-        self.bilingual_spacing_field = ft.TextField(
+        self.bilingual_spacing_field = workspace_text_field(
             label="行距",
             value=str(self.bilingual_line_spacing),
             width=80,
@@ -940,7 +860,7 @@ class VideoSubtitleView(ft.Container):
         
         default_output_dir = str(self.config_service.get_output_dir())
         
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=default_output_dir,
             disabled=True,
@@ -963,7 +883,7 @@ class VideoSubtitleView(ft.Container):
             tooltip="导出独立的字幕文件，方便二次编辑",
         )
         
-        self.subtitle_format_dropdown = ft.Dropdown(
+        self.subtitle_format_dropdown = workspace_dropdown(
             label="字幕格式",
             width=120,
             options=[
@@ -1040,7 +960,7 @@ class VideoSubtitleView(ft.Container):
                     alignment=ft.MainAxisAlignment.CENTER,
                     spacing=PADDING_MEDIUM,
                 ),
-                on_click=lambda _: self._start_processing(),
+                on_click=self._start_processing,
                 disabled=True,
                 style=ft.ButtonStyle(
                     padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
@@ -1051,48 +971,35 @@ class VideoSubtitleView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                recognition_area,
-                preprocess_area,
-                subtitle_style_area,
-                translate_settings_area,
-                output_settings_area,
-                self.progress_text,
-                self.progress_bar,
-                ft.Container(
-                    content=self.process_btn,
-                    padding=ft.Padding.only(top=PADDING_MEDIUM),
-                ),
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        self.engine_selector.content.wrap = True
+        model_status_row.wrap = True
+        vad_row.wrap = True
+        vocal_status_row.wrap = True
+        preprocess_hint.content.controls[1].expand = True
+        preprocess_area.content.controls[-3].wrap = True
+        for row in style_left_column.controls:
+            row.wrap = True
+        style_right_column.expand = None
+        subtitle_style_area.content.controls[1] = ft.Column(
+            [style_left_column, style_right_column], spacing=12,
         )
-        
-        # 主布局
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-            expand=True,
+        translate_settings_area.content.controls[1].wrap = True
+        output_settings_area.content.controls[4].wrap = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [recognition_area, preprocess_area, subtitle_style_area,
+             translate_settings_area, output_settings_area],
+            self.process_btn, status=ft.Column([self.progress_text, self.progress_bar], spacing=4),
+            options_width=500,
         )
         
         # 初始化模型状态
         self._init_model_status()
         
-        # 初始化 VAD 和人声分离 UI 状态（并自动加载已下载的模型）
-        self._init_vad_status(auto_load=True)
-        self._init_vocal_status(auto_load=True)
+        # 初始化 VAD 和人声分离 UI 状态
+        self._init_vad_status()
+        self._init_vocal_status()
         
-        # 自动加载模型
-        if self.auto_load_model:
-            self._try_auto_load_model()
-    
     def _init_empty_state(self) -> None:
         """初始化空文件列表状态。"""
         self.file_list_view.controls.clear()
@@ -1126,8 +1033,7 @@ class VideoSubtitleView(ft.Container):
                 ink=True,
             )
         )
-    
-    
+
     def _on_back_click(self, e: ft.ControlEvent = None) -> None:
         """返回按钮点击事件。"""
         if self.on_back:
@@ -1945,7 +1851,7 @@ class VideoSubtitleView(ft.Container):
             self._page.update()
         
         # 字体搜索框
-        font_search_field = ft.TextField(
+        font_search_field = workspace_text_field(
             hint_text="搜索字体...",
             prefix_icon=ft.Icons.SEARCH,
             height=36,
@@ -2143,7 +2049,7 @@ class VideoSubtitleView(ft.Container):
         ], spacing=4)
         
         # 创建设置控件（添加 on_change 回调）
-        font_size_field = ft.TextField(
+        font_size_field = workspace_text_field(
             label="字号",
             value=settings["font_size"],
             width=80,
@@ -2151,7 +2057,7 @@ class VideoSubtitleView(ft.Container):
             on_change=on_setting_change,
         )
         
-        font_weight_dropdown = ft.Dropdown(
+        font_weight_dropdown = workspace_dropdown(
             label="粗细",
             width=100,
             options=[
@@ -2163,7 +2069,7 @@ class VideoSubtitleView(ft.Container):
             on_select=on_setting_change,
         )
         
-        outline_width_dropdown = ft.Dropdown(
+        outline_width_dropdown = workspace_dropdown(
             label="描边",
             width=100,
             options=[
@@ -2177,7 +2083,7 @@ class VideoSubtitleView(ft.Container):
             on_select=on_setting_change,
         )
         
-        position_dropdown = ft.Dropdown(
+        position_dropdown = workspace_dropdown(
             label="位置",
             width=90,
             options=[
@@ -2189,7 +2095,7 @@ class VideoSubtitleView(ft.Container):
             on_select=on_setting_change,
         )
         
-        margin_field = ft.TextField(
+        margin_field = workspace_text_field(
             label="边距",
             value=settings["margin"],
             width=70,
@@ -2198,7 +2104,7 @@ class VideoSubtitleView(ft.Container):
             on_change=on_setting_change,
         )
         
-        max_width_field = ft.TextField(
+        max_width_field = workspace_text_field(
             label="最大宽度",
             value=settings["max_width"],
             width=90,
@@ -2371,10 +2277,6 @@ class VideoSubtitleView(ft.Container):
         self._init_model_status()
         self._page.update()
         
-        # 如果启用自动加载，尝试加载新模型
-        if self.auto_load_model:
-            self._try_auto_load_model()
-    
     def _on_model_change(self, e: ft.ControlEvent) -> None:
         """模型选择变更。"""
         new_key = e.control.value
@@ -2390,10 +2292,6 @@ class VideoSubtitleView(ft.Container):
         self.model_loaded = False
         self._init_model_status()
         
-        # 如果启用自动加载，尝试加载新模型
-        if self.auto_load_model:
-            self._try_auto_load_model()
-    
     def _check_all_model_files_exist(self) -> bool:
         """检查当前模型的所有必需文件是否存在。"""
         model_dir = self.speech_service.get_model_dir(self.current_model_key)
@@ -2435,31 +2333,16 @@ class VideoSubtitleView(ft.Container):
                 self.model_status_icon.color = ft.Colors.GREEN
                 self.model_status_text.value = "模型已加载"
                 self.model_status_text.color = ft.Colors.GREEN
-                self.model_download_btn.visible = False
-                self.model_load_btn.visible = False
-                self.model_unload_btn.visible = True
-                self.model_reload_btn.visible = True
-                self.model_delete_btn.visible = True
             else:
                 self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
                 self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
                 self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
                 self.model_status_text.color = ft.Colors.ON_SURFACE_VARIANT
-                self.model_download_btn.visible = False
-                self.model_load_btn.visible = True
-                self.model_unload_btn.visible = False
-                self.model_reload_btn.visible = False
-                self.model_delete_btn.visible = True
         else:
             self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = f"模型未下载 ({self.current_model.size_mb}MB)"
             self.model_status_text.color = ft.Colors.ORANGE
-            self.model_download_btn.visible = True
-            self.model_load_btn.visible = False
-            self.model_unload_btn.visible = False
-            self.model_reload_btn.visible = False
-            self.model_delete_btn.visible = False
         
         self._update_process_button()
         
@@ -2468,12 +2351,8 @@ class VideoSubtitleView(ft.Container):
         except Exception:
             pass
     
-    def _init_vad_status(self, auto_load: bool = False) -> None:
-        """初始化 VAD 模型状态。
-        
-        Args:
-            auto_load: 是否自动加载模型（如果已下载且已启用）
-        """
+    def _init_vad_status(self) -> None:
+        """初始化VAD模型状态。"""
         vad_model_info = VAD_MODELS[DEFAULT_VAD_MODEL_KEY]
         model_dir = self.vad_service.get_model_dir(DEFAULT_VAD_MODEL_KEY)
         model_path = model_dir / vad_model_info.filename
@@ -2483,57 +2362,35 @@ class VideoSubtitleView(ft.Container):
                 self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
                 self.vad_status_icon.color = ft.Colors.GREEN
                 self.vad_status_text.value = "已加载"
-                self.vad_download_btn.visible = False
-                self.vad_load_btn.visible = False
             else:
                 self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
                 self.vad_status_icon.color = ft.Colors.GREEN
                 self.vad_status_text.value = "已下载"
-                self.vad_download_btn.visible = False
-                self.vad_load_btn.visible = True
                 
-                # 自动加载（如果启用且未加载）
-                if auto_load and self.use_vad:
-                    self._page.run_task(self._load_vad_model_async)
         else:
             self.vad_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.vad_status_icon.color = ft.Colors.ORANGE
             self.vad_status_text.value = f"未下载 ({vad_model_info.size_mb}MB)"
-            self.vad_download_btn.visible = True
-            self.vad_load_btn.visible = False
     
-    def _init_vocal_status(self, auto_load: bool = False) -> None:
-        """初始化人声分离模型状态。
-        
-        Args:
-            auto_load: 是否自动加载模型（如果已下载且已启用）
-        """
+    def _init_vocal_status(self) -> None:
+        """初始化人声分离模型状态。"""
         vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-        model_path = self.vocal_service.model_dir / vocal_model_info.filename
+        model_path = vocal_model_path(self.config_service, vocal_model_info.filename)
         
         if model_path.exists():
             if self.vocal_loaded:
                 self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
                 self.vocal_status_icon.color = ft.Colors.GREEN
                 self.vocal_status_text.value = "已加载"
-                self.vocal_download_btn.visible = False
-                self.vocal_load_btn.visible = False
             else:
                 self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
                 self.vocal_status_icon.color = ft.Colors.GREEN
                 self.vocal_status_text.value = "已下载"
-                self.vocal_download_btn.visible = False
-                self.vocal_load_btn.visible = True
                 
-                # 自动加载（如果启用且未加载）
-                if auto_load and self.use_vocal_separation:
-                    self._page.run_task(self._load_vocal_model_async)
         else:
             self.vocal_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.vocal_status_icon.color = ft.Colors.ORANGE
             self.vocal_status_text.value = f"未下载 ({vocal_model_info.size_mb}MB)"
-            self.vocal_download_btn.visible = True
-            self.vocal_load_btn.visible = False
     
     def _on_vad_change(self, e: ft.ControlEvent) -> None:
         """VAD 选项变更事件。"""
@@ -2609,76 +2466,7 @@ class VideoSubtitleView(ft.Container):
         self.subtitle_keep_ending_punctuation = e.control.value
         self.config_service.set_config_value("video_subtitle_keep_ending_punctuation", self.subtitle_keep_ending_punctuation)
         self.speech_service.set_subtitle_settings(keep_ending_punctuation=self.subtitle_keep_ending_punctuation)
-    
-    def _on_download_vad(self, e: ft.ControlEvent) -> None:
-        """下载 VAD 模型。"""
-        self.vad_download_btn.visible = False
-        self.vad_status_text.value = "下载中..."
-        self._page.update()
-        
-        self._page.run_task(self._download_vad_async)
-    
-    async def _download_vad_async(self) -> None:
-        """异步下载 VAD 模型。"""
-        import asyncio
-        
-        self._task_finished = False
-        self._pending_progress = None
-        
-        def _do_download():
-            vad_model_info = VAD_MODELS[DEFAULT_VAD_MODEL_KEY]
-            
-            def progress_callback(progress: float, message: str):
-                self._pending_progress = message
-            
-            self.vad_service.download_model(
-                DEFAULT_VAD_MODEL_KEY,
-                vad_model_info,
-                progress_callback
-            )
-        
-        async def _poll():
-            while not self._task_finished:
-                if self._pending_progress:
-                    val = self._pending_progress
-                    self._pending_progress = None
-                    self.vad_status_text.value = val
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-        
-        poll_task = asyncio.create_task(_poll())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as ex:
-            self._task_finished = True
-            await poll_task
-            self.vad_status_icon.name = ft.Icons.ERROR
-            self.vad_status_icon.color = ft.Colors.ERROR
-            self.vad_status_text.value = f"下载失败: {ex}"
-            self.vad_download_btn.visible = True
-            self._page.update()
-            return
-        finally:
-            self._task_finished = True
-            if not poll_task.done():
-                await poll_task
-        
-        self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
-        self.vad_status_icon.color = ft.Colors.GREEN
-        self.vad_status_text.value = "已下载"
-        self.vad_load_btn.visible = True
-        self._page.update()
-        
-        # 自动加载
-        await self._load_vad_model_async()
-    
-    def _on_load_vad(self, e: ft.ControlEvent) -> None:
-        """加载 VAD 模型。"""
-        self._page.run_task(self._load_vad_model_async)
-    
+
     async def _load_vad_model_async(self) -> None:
         """异步加载 VAD 模型。"""
         import asyncio
@@ -2703,89 +2491,19 @@ class VideoSubtitleView(ft.Container):
             self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vad_status_icon.color = ft.Colors.GREEN
             self.vad_status_text.value = "已加载"
-            self.vad_load_btn.visible = False
             self._page.update()
             
         except Exception as ex:
             self.vad_status_text.value = f"加载失败: {ex}"
             self.vad_status_icon.color = ft.Colors.ERROR
             self._page.update()
-    
-    def _on_download_vocal(self, e: ft.ControlEvent) -> None:
-        """下载人声分离模型。"""
-        self.vocal_download_btn.visible = False
-        self.vocal_status_text.value = "下载中..."
-        self._page.update()
-        
-        self._page.run_task(self._download_vocal_async)
-    
-    async def _download_vocal_async(self) -> None:
-        """异步下载人声分离模型。"""
-        import asyncio
-        
-        self._task_finished = False
-        self._pending_progress = None
-        
-        def _do_download():
-            vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-            
-            def progress_callback(progress: float, message: str):
-                self._pending_progress = message
-            
-            self.vocal_service.download_model(
-                self.current_vocal_model_key,
-                vocal_model_info,
-                progress_callback
-            )
-        
-        async def _poll():
-            while not self._task_finished:
-                if self._pending_progress:
-                    val = self._pending_progress
-                    self._pending_progress = None
-                    self.vocal_status_text.value = val
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-        
-        poll_task = asyncio.create_task(_poll())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as ex:
-            self._task_finished = True
-            await poll_task
-            self.vocal_status_icon.name = ft.Icons.ERROR
-            self.vocal_status_icon.color = ft.Colors.ERROR
-            self.vocal_status_text.value = f"下载失败: {ex}"
-            self.vocal_download_btn.visible = True
-            self._page.update()
-            return
-        finally:
-            self._task_finished = True
-            if not poll_task.done():
-                await poll_task
-        
-        self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
-        self.vocal_status_icon.color = ft.Colors.GREEN
-        self.vocal_status_text.value = "已下载"
-        self.vocal_load_btn.visible = True
-        self._page.update()
-        
-        # 自动加载
-        await self._load_vocal_model_async()
-    
-    def _on_load_vocal(self, e: ft.ControlEvent) -> None:
-        """加载人声分离模型。"""
-        self._page.run_task(self._load_vocal_model_async)
-    
+
     async def _load_vocal_model_async(self) -> None:
         """异步加载人声分离模型。"""
         import asyncio
         try:
             vocal_model_info = VOCAL_SEPARATION_MODELS[self.current_vocal_model_key]
-            model_path = self.vocal_service.model_dir / vocal_model_info.filename
+            model_path = vocal_model_path(self.config_service, vocal_model_info.filename)
             
             def _do_load():
                 self.vocal_service.load_model(
@@ -2799,57 +2517,13 @@ class VideoSubtitleView(ft.Container):
             self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.vocal_status_icon.color = ft.Colors.GREEN
             self.vocal_status_text.value = "已加载"
-            self.vocal_load_btn.visible = False
             self._page.update()
             
         except Exception as ex:
             self.vocal_status_text.value = f"加载失败: {ex}"
             self.vocal_status_icon.color = ft.Colors.ERROR
             self._page.update()
-    
-    def _try_auto_load_model(self) -> None:
-        """尝试自动加载模型。"""
-        if self._check_all_model_files_exist() and not self.model_loaded:
-            self._page.run_task(self._auto_load_async)
-    
-    async def _auto_load_async(self) -> None:
-        """异步自动加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        try:
-            def _do_load():
-                model_dir = self.speech_service.get_model_dir(self.current_model_key)
-                
-                if isinstance(self.current_model, SenseVoiceModelInfo):
-                    model_path = model_dir / self.current_model.model_filename
-                    tokens_path = model_dir / self.current_model.tokens_filename
-                    
-                    self.speech_service.load_sensevoice_model(
-                        model_path=model_path,
-                        tokens_path=tokens_path,
-                        language="auto",
-                        model_type=self.current_model.model_type,
-                    )
-                elif isinstance(self.current_model, WhisperModelInfo):
-                    encoder_path = model_dir / self.current_model.encoder_filename
-                    decoder_path = model_dir / self.current_model.decoder_filename
-                    config_path = model_dir / self.current_model.config_filename
-                    
-                    self.speech_service.load_model(
-                        encoder_path,
-                        decoder_path,
-                        config_path,
-                        language="auto",
-                    )
 
-            await asyncio.to_thread(_do_load)
-
-            self.model_loaded = True
-            self._init_model_status()
-            
-        except Exception as ex:
-            logger.error(f"自动加载模型失败: {ex}")
-    
     def _open_font_selector_dialog(self, e: ft.ControlEvent = None) -> None:
         """打开字体选择对话框。"""
         # 分页参数
@@ -2858,7 +2532,7 @@ class VideoSubtitleView(ft.Container):
         self.filtered_fonts = list(self.system_fonts)
         
         # 搜索框
-        self.font_search_field = ft.TextField(
+        self.font_search_field = workspace_text_field(
             hint_text="搜索字体...",
             prefix_icon=ft.Icons.SEARCH,
             on_change=self._filter_font_list,
@@ -3117,179 +2791,7 @@ class VideoSubtitleView(ft.Container):
         except Exception as ex:
             logger.error(f"加载字体文件失败: {ex}")
             self._show_snackbar(f"加载字体失败: {ex}")
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型选项变更事件。"""
-        self.auto_load_model = e.control.value
-        self.config_service.set_config_value("video_subtitle_auto_load_model", self.auto_load_model)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。"""
-        def confirm_delete(e):
-            self._page.pop_dialog()
-            self._do_delete_model()
-        
-        def cancel_delete(e):
-            self._page.pop_dialog()
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除"),
-            content=ft.Text(f"确定要删除模型 {self.current_model.display_name} 吗？\n\n删除后需要重新下载才能使用。"),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.Button("删除", on_click=confirm_delete, bgcolor=ft.Colors.ERROR, color=ft.Colors.WHITE),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        self._page.show_dialog(dialog)
-    
-    def _do_delete_model(self) -> None:
-        """执行删除模型操作。"""
-        # 先卸载模型
-        if self.model_loaded:
-            self.speech_service.unload_model()
-            self.model_loaded = False
-        
-        model_dir = self.speech_service.get_model_dir(self.current_model_key)
-        
-        try:
-            # 删除模型文件
-            if isinstance(self.current_model, SenseVoiceModelInfo):
-                files_to_delete = [
-                    model_dir / self.current_model.model_filename,
-                    model_dir / self.current_model.tokens_filename,
-                ]
-            elif isinstance(self.current_model, WhisperModelInfo):
-                files_to_delete = [
-                    model_dir / self.current_model.encoder_filename,
-                    model_dir / self.current_model.decoder_filename,
-                    model_dir / self.current_model.config_filename,
-                ]
-                if hasattr(self.current_model, 'encoder_weights_filename') and self.current_model.encoder_weights_filename:
-                    files_to_delete.append(model_dir / self.current_model.encoder_weights_filename)
-                if hasattr(self.current_model, 'decoder_weights_filename') and self.current_model.decoder_weights_filename:
-                    files_to_delete.append(model_dir / self.current_model.decoder_weights_filename)
-            else:
-                files_to_delete = []
-            
-            for file_path in files_to_delete:
-                if file_path.exists():
-                    file_path.unlink()
-                    logger.info(f"已删除模型文件: {file_path.name}")
-            
-            # 如果模型目录为空，也删除目录
-            try:
-                if model_dir.exists() and not any(model_dir.iterdir()):
-                    model_dir.rmdir()
-                    logger.info(f"模型目录已删除: {model_dir.name}")
-            except Exception:
-                pass
-            
-            # 更新状态
-            self._init_model_status()
-            
-        except Exception as e:
-            logger.error(f"删除模型文件失败: {e}")
-            self._show_snackbar(f"删除失败: {str(e)}")
-    
-    def _on_download_model(self, e: ft.ControlEvent) -> None:
-        """下载模型。"""
-        if self.model_loading:
-            return
-        
-        self.model_loading = True
-        self.model_download_btn.disabled = True
-        self.model_status_text.value = "正在下载模型..."
-        self._page.update()
-        
-        self._page.run_task(self._download_model_async)
-    
-    async def _download_model_async(self) -> None:
-        """异步下载模型。"""
-        import asyncio
-        
-        self._task_finished = False
-        self._pending_progress = None
-        
-        def _do_download():
-            def progress_callback(progress: float, message: str):
-                self._pending_progress = f"下载中: {message} ({progress:.1%})"
-            
-            # 根据模型类型下载
-            if isinstance(self.current_model, SenseVoiceModelInfo):
-                # 下载 SenseVoice/Paraformer 单文件模型
-                model_path, tokens_path = self.speech_service.download_sensevoice_model(
-                    self.current_model_key,
-                    self.current_model,
-                    progress_callback
-                )
-                logger.info(f"模型下载完成: {model_path.name}, {tokens_path.name}")
-            elif isinstance(self.current_model, WhisperModelInfo):
-                # 下载 Whisper 模型
-                encoder_path, decoder_path, config_path = self.speech_service.download_model(
-                    self.current_model_key,
-                    self.current_model,
-                    progress_callback
-                )
-                logger.info(f"模型下载完成: {encoder_path.name}, {decoder_path.name}, {config_path.name}")
-        
-        async def _poll():
-            while not self._task_finished:
-                if self._pending_progress:
-                    val = self._pending_progress
-                    self._pending_progress = None
-                    self.model_status_text.value = val
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-                await asyncio.sleep(0.3)
-        
-        poll_task = asyncio.create_task(_poll())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as ex:
-            self._task_finished = True
-            await poll_task
-            self.model_status_text.value = f"下载失败: {ex}"
-            self.model_status_text.color = ft.Colors.ERROR
-            self.model_download_btn.disabled = False
-            self.model_loading = False
-            try:
-                self._page.update()
-            except Exception:
-                pass
-            return
-        finally:
-            self._task_finished = True
-            if not poll_task.done():
-                await poll_task
-        
-        self.model_status_text.value = "下载完成"
-        self._init_model_status()
-        self.model_loading = False
-        try:
-            self._page.update()
-        except Exception:
-            pass
-        
-        # 如果启用自动加载，立即加载模型
-        if self.auto_load_model:
-            await self._auto_load_async()
-    
-    def _on_load_model(self, e: ft.ControlEvent) -> None:
-        """加载模型。"""
-        if self.model_loading:
-            return
-        
-        self.model_loading = True
-        self.model_load_btn.disabled = True
-        self.model_status_text.value = "正在加载模型..."
-        self._page.update()
-        
-        self._page.run_task(self._load_model_async)
-    
+
     async def _load_model_async(self) -> None:
         """异步加载模型。"""
         import asyncio
@@ -3328,25 +2830,17 @@ class VideoSubtitleView(ft.Container):
         except Exception as ex:
             self.model_status_text.value = f"加载失败: {ex}"
             self.model_status_text.color = ft.Colors.ERROR
-            self.model_load_btn.disabled = False
         finally:
             self.model_loading = False
             try:
                 self._page.update()
             except Exception:
                 pass
-    
-    def _on_unload_model(self, e: ft.ControlEvent) -> None:
-        """卸载模型。"""
-        self.speech_service.unload_model()
-        self.model_loaded = False
-        self._init_model_status()
-    
+
     def _update_process_button(self) -> None:
         """更新处理按钮状态。"""
         can_process = (
             len(self.selected_files) > 0 and
-            self.model_loaded and
             not self.is_processing
         )
         self.process_btn.content.disabled = not can_process
@@ -3748,15 +3242,12 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         
         return "\\N".join(lines)
     
-    def _start_processing(self) -> None:
+    @model_action
+    async def _start_processing(self, e=None) -> None:
         """开始处理。"""
         if self.is_processing or not self.selected_files:
             return
-        
-        if not self.model_loaded:
-            self._show_snackbar("请先加载模型")
-            return
-        
+
         # 检查输出目录
         output_dir = None
         if self.output_mode.value == "custom":
@@ -3773,7 +3264,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         self.progress_text.visible = True
         self._page.update()
         
-        self._page.run_task(self._process_task_async, output_dir)
+        await self._process_task_async(output_dir)
     
     async def _process_task_async(self, output_dir) -> None:
         """异步处理视频任务。"""
@@ -4156,7 +3647,33 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             snackbar = ft.SnackBar(content=ft.Text("视频字幕不支持该格式"), bgcolor=ft.Colors.ORANGE)
             self._page.show_dialog(snackbar)
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.speech_service.unload_model()
+        self.vad_service.cleanup()
+        self.vocal_service.unload_model()
+        self.model_loaded = self.vad_loaded = self.vocal_loaded = False
+
+    async def prepare_models(self):
+        import asyncio
+        if not self.model_loaded:
+            await self._load_model_async()
+            if not self.model_loaded:
+                raise RuntimeError(self.model_status_text.value)
+        if self.use_vad and not self.vad_loaded:
+            await self._load_vad_model_async()
+            if not self.vad_loaded:
+                raise RuntimeError(self.vad_status_text.value)
+        if self.use_vocal_separation and not self.vocal_loaded:
+            await self._load_vocal_model_async()
+            if not self.vocal_loaded:
+                raise RuntimeError(self.vocal_status_text.value)
+        if self.use_punctuation and not self.speech_service.is_punctuation_model_loaded():
+            from constants.model_config import DEFAULT_PUNCTUATION_MODEL_KEY, PUNCTUATION_MODELS
+            info = PUNCTUATION_MODELS[DEFAULT_PUNCTUATION_MODEL_KEY]
+            directory = self.config_service.get_data_dir() / "models" / "punctuation" / info.name
+            await asyncio.to_thread(self.speech_service.load_punctuation_model, directory)
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
         # 清理文件列表

@@ -4,7 +4,6 @@
 提供单图切分（九宫格）功能的用户界面。
 """
 
-import io
 import os
 import threading
 import time
@@ -12,17 +11,19 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import compact_choices, image_picker_prompt, workspace_panel
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 from PIL import Image
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
-    PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
-    PADDING_XLARGE,
 )
 from services import ConfigService, ImageService
-from utils import format_file_size, GifUtils
+from utils import GifUtils
 from utils.file_utils import pick_files, save_file, get_directory_path
 
 
@@ -65,6 +66,7 @@ class ImagePuzzleSplitView(ft.Container):
         
         self.selected_file: Optional[Path] = None
         self.preview_image: Optional[Image.Image] = None
+        self._preview_revision = 0
         self.is_processing: bool = False
         
         # GIF 支持
@@ -91,17 +93,7 @@ class ImagePuzzleSplitView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("单图切分", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('单图切分', "", self._on_back_click)
         
         # 左侧：文件选择和预览
         # 自动预览复选框（需要在 file_select_area 之前定义）
@@ -120,7 +112,7 @@ class ImagePuzzleSplitView(ft.Container):
         )
         
         # 输出模式选择
-        self.output_mode: ft.Dropdown = ft.Dropdown(
+        self.output_mode: ft.Dropdown = workspace_dropdown(
             label="输出模式",
             value="merged",
             options=[
@@ -132,19 +124,14 @@ class ImagePuzzleSplitView(ft.Container):
             tooltip="选择是输出拼接后的单张图片，还是导出所有切块为单独文件",
         )
         
-        # 空状态提示
-        self.empty_state_widget: ft.Column = ft.Column(
-            controls=[
-                ft.Icon(ft.Icons.IMAGE_OUTLINED, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
-                ft.Text("未选择文件", color=ft.Colors.ON_SURFACE_VARIANT, size=14),
-                ft.Text("点击选择文件按钮或点击此处选择图片", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
-            ],
-            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            alignment=ft.MainAxisAlignment.CENTER,
-            spacing=PADDING_MEDIUM // 2,
-            visible=True,
+        self.empty_state_widget = ft.Container(
+            image_picker_prompt("选择图片", "也可以将图片或 GIF 拖到这里", self._on_select_file),
+            alignment=ft.Alignment.CENTER, on_click=self._on_select_file,
         )
-        
+        self.source_name = ft.Text("", size=13, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+        self.change_source = ft.TextButton("更换图片", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_file)
+        self.source_bar = ft.Row([self.source_name, self.change_source], visible=False)
+
         # 原图预览
         self.original_image_widget: ft.Image = ft.Image(
             "",
@@ -152,69 +139,8 @@ class ImagePuzzleSplitView(ft.Container):
             fit=ft.BoxFit.CONTAIN,
         )
         
-        file_select_area: ft.Column = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("原图预览:", size=14, weight=ft.FontWeight.W_500),
-                        ft.Button(
-                            "选择文件",
-                            icon=ft.Icons.FILE_UPLOAD,
-                            on_click=self._on_select_file,
-                        ),
-                    ],
-                    spacing=PADDING_MEDIUM,
-                ),
-                ft.Row(
-                    controls=[
-                        self.auto_preview_switch,
-                        self.split_shuffle,
-                        self.output_mode,
-                    ],
-                    spacing=PADDING_MEDIUM,
-                ),
-                ft.Container(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text(
-                                "选择一张图片进行切分拼接",
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                    ),
-                    margin=ft.Margin.only(left=4, bottom=4),
-                ),
-                ft.Container(
-                    content=ft.Stack(
-                        controls=[
-                            ft.Container(
-                                content=self.empty_state_widget,
-                                alignment=ft.Alignment.CENTER,
-                            ),
-                            ft.Container(
-                                content=self.original_image_widget,
-                                alignment=ft.Alignment.CENTER,
-                            ),
-                        ],
-                    ),
-                    expand=True,
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=BORDER_RADIUS_MEDIUM,
-                    bgcolor=ft.Colors.SURFACE,
-                    on_click=self._on_select_file,
-                    tooltip="点击选择图片",
-                    ink=True,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-        )
-        
         # GIF 帧选择器
-        self.gif_frame_input: ft.TextField = ft.TextField(
+        self.gif_frame_input: ft.TextField = workspace_text_field(
             value="1",
             width=60,
             text_align=ft.TextAlign.CENTER,
@@ -285,7 +211,7 @@ class ImagePuzzleSplitView(ft.Container):
         )
         
         # 参数输入
-        self.split_rows: ft.TextField = ft.TextField(
+        self.split_rows: ft.TextField = workspace_text_field(
             label="行数",
             value="3",
             width=68,
@@ -294,7 +220,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.split_cols: ft.TextField = ft.TextField(
+        self.split_cols: ft.TextField = workspace_text_field(
             label="列数",
             value="3",
             width=68,
@@ -303,7 +229,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.split_spacing_input: ft.TextField = ft.TextField(
+        self.split_spacing_input: ft.TextField = workspace_text_field(
             label="切块间距",
             value="5",
             width=80,
@@ -312,7 +238,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.corner_radius_input: ft.TextField = ft.TextField(
+        self.corner_radius_input: ft.TextField = workspace_text_field(
             label="切块圆角",
             value="0",
             width=80,
@@ -321,7 +247,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.overall_corner_radius_input: ft.TextField = ft.TextField(
+        self.overall_corner_radius_input: ft.TextField = workspace_text_field(
             label="整体圆角",
             value="0",
             width=80,
@@ -331,7 +257,7 @@ class ImagePuzzleSplitView(ft.Container):
         )
         
         # 背景色选择（预设+自定义+背景图片）
-        self.split_bg_color: ft.Dropdown = ft.Dropdown(
+        self.split_bg_color: ft.Dropdown = workspace_dropdown(
             label="背景",
             value="white",
             options=[
@@ -359,7 +285,7 @@ class ImagePuzzleSplitView(ft.Container):
         self.bg_image_path: Optional[Path] = None
         
         # RGB颜色输入
-        self.custom_color_r: ft.TextField = ft.TextField(
+        self.custom_color_r: ft.TextField = workspace_text_field(
             label="R",
             value="255",
             width=60,
@@ -368,7 +294,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.custom_color_g: ft.TextField = ft.TextField(
+        self.custom_color_g: ft.TextField = workspace_text_field(
             label="G",
             value="255",
             width=60,
@@ -377,7 +303,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.custom_color_b: ft.TextField = ft.TextField(
+        self.custom_color_b: ft.TextField = workspace_text_field(
             label="B",
             value="255",
             width=60,
@@ -387,7 +313,7 @@ class ImagePuzzleSplitView(ft.Container):
         )
         
         # 不透明度控制
-        self.piece_opacity_input: ft.TextField = ft.TextField(
+        self.piece_opacity_input: ft.TextField = workspace_text_field(
             label="切块不透明度",
             value="100",
             width=100,
@@ -396,7 +322,7 @@ class ImagePuzzleSplitView(ft.Container):
             on_change=self._on_option_change,
         )
         
-        self.bg_opacity_input: ft.TextField = ft.TextField(
+        self.bg_opacity_input: ft.TextField = workspace_text_field(
             label="背景不透明度",
             value="100",
             width=100,
@@ -433,142 +359,45 @@ class ImagePuzzleSplitView(ft.Container):
             fit=ft.BoxFit.CONTAIN,
         )
         
-        # 原图显示区域 - 使用Container居中
-        self.original_image_container: ft.Container = ft.Container(
-            content=self.original_image_widget,
-            alignment=ft.Alignment.CENTER,
-            expand=True,
-        )
-        
-        self.preview_info_text: ft.Text = ft.Text(
-            "选择图片后将自动生成预览",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-            text_align=ft.TextAlign.CENTER,
-        )
-        
-        # 将预览区域改为可点击的容器
-        preview_content = ft.Stack(
-            controls=[
-                ft.Container(
-                    content=self.preview_info_text,
-                    alignment=ft.Alignment.CENTER,
-                ),
-                ft.Container(
-                    content=self.preview_image_widget,
-                    alignment=ft.Alignment.CENTER,
-                ),
-            ],
-        )
-        
-        preview_area: ft.Container = ft.Container(
-            content=preview_content,
-            expand=1,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            bgcolor=ft.Colors.SURFACE,
-            on_click=self._on_preview_click,
-            tooltip="点击用系统查看器打开",
-        )
-        
-        # 上部：左右各一半显示原图和预览图
-        top_row: ft.Row = ft.Row(
-            controls=[
-                ft.Container(
-                    content=file_select_area,
-                    expand=1,
-                    height=400,
-                ),
-                ft.Container(
-                    content=preview_area,
-                    expand=1,
-                    height=400,
-                ),
-            ],
-            spacing=PADDING_LARGE,
-        )
-        
-        # 下部：参数设置
-        bottom_content: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    self.gif_frame_selector,
-                    self.performance_warning,
-                    options_area,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_MEDIUM,
-        )
-        
-        # 底部：按钮行（生成预览 + 保存结果）
-        self.preview_button: ft.Button = ft.Button(
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.PREVIEW, size=20),
-                    ft.Text("生成预览", size=14),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=8,
-            ),
-            on_click=self._on_generate_preview,
-            style=ft.ButtonStyle(
-                padding=ft.Padding.symmetric(horizontal=PADDING_LARGE, vertical=PADDING_MEDIUM),
-            ),
-        )
-        
-        self.save_button: ft.Button = ft.Button(
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.SAVE, size=20),
-                    ft.Text("保存结果", size=14),
-                ],
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=8,
-            ),
-            on_click=self._on_save_result,
-            disabled=True,
-            style=ft.ButtonStyle(
-                padding=ft.Padding.symmetric(horizontal=PADDING_LARGE, vertical=PADDING_MEDIUM),
-            ),
-        )
-        
-        # 按钮行
-        buttons_row: ft.Row = ft.Row(
-            controls=[
-                self.preview_button,
-                self.save_button,
-            ],
-            spacing=PADDING_MEDIUM,
-            alignment=ft.MainAxisAlignment.CENTER,
-        )
-        
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                ft.Container(height=PADDING_LARGE),
-                top_row,
-                ft.Container(height=PADDING_LARGE),
-                bottom_content,
-                ft.Container(height=PADDING_MEDIUM),
-                buttons_row,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-    
+        self.preview_info_text = ft.Text("", size=12, expand=True, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.original_image_container = ft.Container(self.original_image_widget, alignment=ft.Alignment.CENTER)
+        self.result_canvas = ft.Container(self.preview_image_widget, visible=False,
+                                          alignment=ft.Alignment.CENTER, on_click=self._on_preview_click,
+                                          tooltip="用系统查看器打开切分预览")
+        canvas = ft.Stack([
+            self.original_image_container,
+            self.result_canvas,
+            self.empty_state_widget,
+        ], fit=ft.StackFit.EXPAND, expand=True)
+        self.preview_button = ft.OutlinedButton("生成预览", icon=ft.Icons.PREVIEW,
+                                               on_click=self._on_generate_preview, disabled=True)
+        self.save_button = ft.FilledButton("保存结果", icon=ft.Icons.SAVE_OUTLINED,
+                                           on_click=self._on_save_result, disabled=True)
+        self.gif_frame_selector.content = compact_choices(self.gif_frame_selector.content.controls)
+        self.performance_warning.content.controls[-1].expand = True
+        self.output_mode.width = None
+        for field in options_area.controls:
+            if isinstance(field, (ft.TextField, ft.Dropdown)):
+                field.col = 6
+                field.width = None
+        self.result_actions = ft.Row([self.preview_info_text, self.preview_button, self.save_button],
+                                     spacing=8, visible=False)
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([
+                    self.source_bar, canvas,
+                    self.result_actions,
+                ], spacing=6, expand=True), expand=True),
+                workspace_panel(ft.Column([
+                    ft.Text("切分设置", size=15, weight=ft.FontWeight.W_600),
+                    self.output_mode, compact_choices([self.auto_preview_switch, self.split_shuffle]),
+                    self.gif_frame_selector, self.performance_warning,
+                    ft.ResponsiveRow(options_area.controls, spacing=8, run_spacing=8),
+                ], horizontal_alignment=ft.CrossAxisAlignment.STRETCH, spacing=10), scroll=ft.ScrollMode.AUTO, width=320),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
+
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
         if self.on_back:
@@ -623,10 +452,10 @@ class ImagePuzzleSplitView(ft.Container):
         
         # 更新保存按钮文本
         if is_individual_mode:
-            self.save_button.content.controls[1].value = "导出所有切块"
+            self.save_button.content = "导出所有切块"
             self.save_button.tooltip = "将所有切块导出为单独的文件到指定目录"
         else:
-            self.save_button.content.controls[1].value = "保存结果"
+            self.save_button.content = "保存结果"
             self.save_button.tooltip = "保存拼接后的结果图片"
         
         # 在单独导出模式下，不需要预览也可以保存
@@ -648,6 +477,7 @@ class ImagePuzzleSplitView(ft.Container):
     
     def _schedule_auto_preview(self) -> None:
         """安排自动预览更新（使用防抖机制）。"""
+        self._clear_preview()
         # 取消之前的定时器
         if self._update_timer is not None:
             self._update_timer.cancel()
@@ -668,17 +498,6 @@ class ImagePuzzleSplitView(ft.Container):
     def _on_auto_preview_toggle(self, e: ft.ControlEvent) -> None:
         """自动预览开关切换事件。"""
         self._auto_preview_enabled = self.auto_preview_switch.value
-        
-        # 更新提示文本
-        if not self.preview_image:
-            if self._auto_preview_enabled:
-                self.preview_info_text.value = "选择图片后将自动生成预览"
-            else:
-                self.preview_info_text.value = "选择图片后，点击「生成预览」查看效果"
-            try:
-                self._page.update()
-            except Exception:
-                pass
         
         # 如果打开了自动预览，立即生成一次预览
         if self._auto_preview_enabled and self.selected_file:
@@ -739,22 +558,14 @@ class ImagePuzzleSplitView(ft.Container):
             self.selected_file = Path(result[0].path)
             self._update_file_info()
             
-            # 更新保存按钮状态（单独导出模式下选择文件后即可保存）
-            if self.output_mode.value == "individual":
-                self.save_button.disabled = False
-                try:
-                    self._page.update()
-                except Exception:
-                    pass
-            
-            # 选择文件后自动生成首次预览
-            if self._auto_preview_enabled:
+            self._clear_preview()
+            if self._auto_preview_enabled and self.original_image_widget.visible:
                 self._schedule_auto_preview()
-            else:
-                self._clear_preview()
-    
+
     def _update_file_info(self) -> None:
         """更新文件信息显示（包括原图预览）。"""
+        self.source_bar.visible = self.result_actions.visible = bool(self.selected_file)
+        self.source_name.value = self.selected_file.name if self.selected_file else ""
         if not self.selected_file:
             self.empty_state_widget.visible = True
             self.original_image_widget.visible = False
@@ -764,8 +575,8 @@ class ImagePuzzleSplitView(ft.Container):
             if 'error' in file_info:
                 # 错误时显示空状态
                 self.empty_state_widget.visible = True
-                self.empty_state_widget.controls[1].value = "加载失败"
-                self.empty_state_widget.controls[2].value = f"错误: {file_info['error']}"
+                self.empty_state_widget.content.controls[1].content = "重新选择图片"
+                self.empty_state_widget.content.controls[2].value = f"错误: {file_info['error']}"
                 self.original_image_widget.visible = False
             else:
                 # 检测是否为动态 GIF
@@ -809,8 +620,8 @@ class ImagePuzzleSplitView(ft.Container):
                             raise Exception("无法提取 GIF 帧")
                     except Exception as e:
                         self.empty_state_widget.visible = True
-                        self.empty_state_widget.controls[1].value = "GIF 加载失败"
-                        self.empty_state_widget.controls[2].value = f"无法提取 GIF 帧: {e}"
+                        self.empty_state_widget.content.controls[1].content = "重新选择图片"
+                        self.empty_state_widget.content.controls[2].value = f"无法提取 GIF 帧: {e}"
                         self.original_image_widget.visible = False
                         self.gif_frame_selector.visible = False
                 else:
@@ -818,13 +629,13 @@ class ImagePuzzleSplitView(ft.Container):
                     self.gif_frame_selector.visible = False
                     # 显示原图预览
                     try:
-                        self.original_image_widget.src = self.selected_file
+                        self.original_image_widget.src = str(self.selected_file)
                         self.original_image_widget.visible = True
                         self.empty_state_widget.visible = False
                     except Exception as e:
                         self.empty_state_widget.visible = True
-                        self.empty_state_widget.controls[1].value = "加载失败"
-                        self.empty_state_widget.controls[2].value = f"无法加载图片: {e}"
+                        self.empty_state_widget.content.controls[1].content = "重新选择图片"
+                        self.empty_state_widget.content.controls[2].value = f"无法加载图片: {e}"
                         self.original_image_widget.visible = False
         
         try:
@@ -834,18 +645,18 @@ class ImagePuzzleSplitView(ft.Container):
     
     def _clear_preview(self) -> None:
         """清空预览。"""
+        self._preview_revision += 1
         self.preview_image = None
-        self.preview_image_widget.src = None  # 清空图片源
+        self.preview_image_widget.src = ""
         self.preview_image_widget.visible = False
         
-        # 根据是否启用实时预览，显示不同的提示文本
-        if self._auto_preview_enabled:
-            self.preview_info_text.value = "选择图片后将自动生成预览"
-        else:
-            self.preview_info_text.value = "选择图片后，点击「生成预览」查看效果"
-        
+        self.result_canvas.visible = False
+        self.original_image_container.visible = True
+        ready = bool(self.selected_file and self.original_image_widget.visible)
+        self.preview_button.disabled = self.is_processing or not ready
+        self.preview_info_text.value = "原图" if ready else ""
         self.preview_info_text.visible = True
-        self.save_button.disabled = True
+        self.save_button.disabled = not (ready and self.output_mode.value == "individual")
         try:
             self._page.update()
         except Exception:
@@ -915,7 +726,9 @@ class ImagePuzzleSplitView(ft.Container):
                 self._show_snackbar("请输入有效的数字", ft.Colors.RED)
             return
         
+        revision = self._preview_revision
         self.is_processing = True
+        self.save_button.disabled = self.preview_button.disabled = True
         
         # 隐藏预览图，显示处理中提示
         self.preview_image_widget.visible = False
@@ -929,6 +742,7 @@ class ImagePuzzleSplitView(ft.Container):
         
         async def _process_task():
             import asyncio
+            failed = False
             try:
                 # 检查是否需要生成 GIF 动画预览
                 keep_animation = self.is_animated_gif and self.keep_gif_animation.value
@@ -945,11 +759,11 @@ class ImagePuzzleSplitView(ft.Container):
                         bg_color, custom_rgb, piece_opacity, bg_opacity
                     )
                     
+                    if revision != self._preview_revision:
+                        return
                     if result_frames:
                         # 更新为 GIF 动画预览
                         self._update_preview_gif(result_frames, durations, bg_color, custom_rgb, bg_opacity)
-                        if not is_auto:
-                            self._show_snackbar(f"预览生成成功 (GIF动画, {len(result_frames)}帧)", ft.Colors.GREEN)
                     else:
                         raise Exception("生成GIF动画失败")
                 else:
@@ -974,17 +788,25 @@ class ImagePuzzleSplitView(ft.Container):
                     result, _ = await asyncio.to_thread(_do_split)
                     
                     # 更新预览
+                    if revision != self._preview_revision:
+                        return
                     self._update_preview(result)
                     
-                    # 只在手动点击时显示成功提示
-                    if not is_auto:
-                        self._show_snackbar("预览生成成功", ft.Colors.GREEN)
             except Exception as ex:
+                failed = True
+                if revision != self._preview_revision:
+                    return
                 if not is_auto:
                     self._show_snackbar(f"生成预览失败: {ex}", ft.Colors.RED)
                 self._clear_preview()
             finally:
                 self.is_processing = False
+                if self.content is not None:
+                    ready = bool(self.selected_file and self.original_image_widget.visible)
+                    self.preview_button.disabled = not ready
+                    if ready and self._auto_preview_enabled and revision != self._preview_revision and self.preview_image is None and not failed:
+                        self._schedule_auto_preview()
+                    self._page.update()
         
         self._page.run_task(_process_task)
     
@@ -1309,7 +1131,7 @@ class ImagePuzzleSplitView(ft.Container):
         self.preview_image = image
         
         # 保存临时预览图片，使用时间戳避免缓存
-        temp_dir = Path("storage/temp")
+        temp_dir = self.config_service.get_temp_dir()
         temp_dir.mkdir(parents=True, exist_ok=True)
         
         # 使用时间戳作为文件名，避免 Flet 缓存
@@ -1333,7 +1155,10 @@ class ImagePuzzleSplitView(ft.Container):
         # 直接使用文件路径显示
         self.preview_image_widget.src = str(preview_path)
         self.preview_image_widget.visible = True
-        self.preview_info_text.visible = False
+        self.result_canvas.visible = True
+        self.original_image_container.visible = False
+        self.preview_info_text.value = "切分预览"
+        self.preview_info_text.visible = True
         self.save_button.disabled = False
         
         try:
@@ -1354,7 +1179,7 @@ class ImagePuzzleSplitView(ft.Container):
         self.preview_image = frames
         
         # 保存临时预览 GIF，使用时间戳避免缓存
-        temp_dir = Path("storage/temp")
+        temp_dir = self.config_service.get_temp_dir()
         temp_dir.mkdir(parents=True, exist_ok=True)
         
         # 使用时间戳作为文件名，避免 Flet 缓存
@@ -1428,7 +1253,10 @@ class ImagePuzzleSplitView(ft.Container):
         # 直接使用文件路径显示
         self.preview_image_widget.src = str(preview_path)
         self.preview_image_widget.visible = True
-        self.preview_info_text.visible = False
+        self.result_canvas.visible = True
+        self.original_image_container.visible = False
+        self.preview_info_text.value = "切分预览"
+        self.preview_info_text.visible = True
         self.save_button.disabled = False
         
         try:
@@ -2128,6 +1956,9 @@ class ImagePuzzleSplitView(ft.Container):
             if path.suffix.lower() in self.SUPPORTED_EXTENSIONS:
                 self.selected_file = path
                 self._update_file_info()
+                self._clear_preview()
+                if self._auto_preview_enabled:
+                    self._schedule_auto_preview()
                 self._show_snackbar(f"已加载: {path.name}", ft.Colors.GREEN)
                 self._page.update()
                 return
@@ -2139,6 +1970,9 @@ class ImagePuzzleSplitView(ft.Container):
         import gc
         if hasattr(self, 'selected_file'):
             self.selected_file = None
+        self._preview_revision += 1
+        if self._update_timer is not None:
+            self._update_timer.cancel()
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

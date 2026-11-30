@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -87,20 +92,11 @@ class AudioCompressView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("音频压缩", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('音频压缩', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
@@ -132,7 +128,7 @@ class AudioCompressView(ft.Container):
                     ],
                     spacing=PADDING_SMALL,
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=250,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -171,8 +167,8 @@ class AudioCompressView(ft.Container):
         )
         
         # 采样率设置
-        self.sample_rate_dropdown = ft.Dropdown(
-            width=200,
+        self.sample_rate_dropdown = workspace_dropdown(
+            expand=True,
             value="44100",
             options=[
                 ft.dropdown.Option("8000", "8 kHz"),
@@ -196,8 +192,8 @@ class AudioCompressView(ft.Container):
         )
         
         # 声道设置
-        self.channel_dropdown = ft.Dropdown(
-            width=200,
+        self.channel_dropdown = workspace_dropdown(
+            expand=True,
             value="original",
             options=[
                 ft.dropdown.Option("1", "单声道 (Mono)"),
@@ -235,7 +231,7 @@ class AudioCompressView(ft.Container):
         )
         
         # 输出设置
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             read_only=True,
@@ -337,34 +333,11 @@ class AudioCompressView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                compress_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                output_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_area,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条，但仍可滚动
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [compress_settings, output_settings], self.process_button, status=progress_area,
         )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
-        )
-    
+
     def _init_empty_state(self) -> None:
         """初始化空状态。"""
         self.file_list_view.controls.clear()

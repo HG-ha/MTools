@@ -6,7 +6,7 @@
 一款功能强大、界面精美的现代化桌面工具集
 
 [![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
-[![Flet](https://img.shields.io/badge/Flet-1.0.3-brightgreen.svg)](https://flet.dev/)
+[![Flet](https://img.shields.io/badge/Flet-1.0.5-brightgreen.svg)](https://flet.dev/)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Downloads](https://img.shields.io/github/downloads/HG-ha/MTools/total?style=flat-square)](https://github.com/HG-ha/MTools/releases)

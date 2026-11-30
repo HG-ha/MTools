@@ -7,6 +7,7 @@
 from typing import Callable, Optional, Union
 
 import flet as ft
+from components.surface import SurfaceContainer
 
 from constants import (
     BORDER_RADIUS_LARGE,
@@ -21,7 +22,7 @@ from constants import (
 )
 
 
-class FeatureCard(ft.Container):
+class FeatureCard(SurfaceContainer):
     """功能卡片组件类。
     
     提供美观的功能卡片，包含：
@@ -59,7 +60,7 @@ class FeatureCard(ft.Container):
             on_pin_change: 置顶状态变化回调 (tool_id, is_pinned) -> None
             card_key: 测试用稳定标识；缺省时使用 tool_id
         """
-        super().__init__()
+        super().__init__(surface_role="card")
         self.icon_name: str = icon
         self.card_title: str = title
         self.card_description: str = description
@@ -75,138 +76,54 @@ class FeatureCard(ft.Container):
         self._build_card()
     
     def _build_card(self) -> None:
-        """构建卡片UI。"""
-        # 图标容器（带渐变背景）
-        icon_container: ft.Container = ft.Container(
-            content=ft.Icon(
-                icon=self.icon_name,
-                size=ICON_SIZE_LARGE,
-                color=ft.Colors.WHITE if self.gradient_colors else PRIMARY_COLOR,
-            ),
-            width=80,
-            height=80,
-            border_radius=BORDER_RADIUS_LARGE,
-            gradient=ft.LinearGradient(
-                begin=ft.Alignment.TOP_LEFT,
-                end=ft.Alignment.BOTTOM_RIGHT,
-                colors=[
-                    self.gradient_colors[0] if self.gradient_colors else PRIMARY_COLOR,
-                    self.gradient_colors[1] if self.gradient_colors else PRIMARY_COLOR,
-                ],
-            ) if self.gradient_colors else None,
-            bgcolor=None if self.gradient_colors else f"{PRIMARY_COLOR}20",
+        """构建紧凑的工具入口，保留拖放与置顶行为。"""
+        icon_color = ft.Colors.PRIMARY
+        icon = ft.Container(
+            content=ft.Icon(self.icon_name, size=22, color=icon_color),
+            width=42, height=42, border_radius=11,
+            bgcolor=ft.Colors.with_opacity(0.13, icon_color),
             alignment=ft.Alignment.CENTER,
         )
-        
-        # 置顶图标（如果已置顶则显示）
-        self.pin_icon = ft.Icon(
-            icon=ft.Icons.PUSH_PIN,
-            size=16,
-            color=ft.Colors.AMBER,
-            visible=self.is_pinned,
-        )
-        
-        # 图标行（图标 + 置顶标记）
-        icon_row = ft.Stack(
-            controls=[
-                icon_container,
-                ft.Container(
-                    content=self.pin_icon,
-                    right=0,
-                    top=0,
-                ),
-            ],
-            width=80,
-            height=80,
-        )
-        
-        # 标题
-        title_text: ft.Text = ft.Text(
-            self.card_title,
-            size=18,
-            weight=ft.FontWeight.W_600,
-            # color=TEXT_PRIMARY,  # 移除硬编码颜色，使用默认主题色(ON_SURFACE)
-        )
-        
-        # 描述
-        description_text: ft.Text = ft.Text(
-            self.card_description,
-            size=14,
-            # color=TEXT_SECONDARY, # 移除硬编码颜色，使用默认次要颜色
-            color=ft.Colors.ON_SURFACE_VARIANT, # 使用语义化颜色适应深色模式
-            max_lines=2,
-            overflow=ft.TextOverflow.ELLIPSIS,
-        )
-        
-        # 卡片内容 - 左对齐布局
-        card_content: ft.Column = ft.Column(
-            controls=[
-                icon_row,
-                ft.Container(height=PADDING_MEDIUM),
-                title_text,
-                ft.Container(height=PADDING_MEDIUM // 2),
-                description_text,
-            ],
-            horizontal_alignment=ft.CrossAxisAlignment.START,
-            spacing=0,
-        )
-        
-        # padding 放在内容包装器上（而非 FeatureCard 自身），
-        # 确保 ink=True 的 Material 表面覆盖整个卡片区域
+        self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14,
+                                color=ft.Colors.PRIMARY, visible=self.is_pinned)
+        details = ft.Column(controls=[
+            ft.Row(controls=[
+                ft.Text(self.card_title, size=15, weight=ft.FontWeight.W_600,
+                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                self.pin_icon,
+            ], spacing=4),
+            ft.Text(self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                    max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+        ], spacing=5, expand=True)
         padded_content = ft.Container(
-            content=card_content,
-            padding=PADDING_LARGE,
+            content=ft.Row(controls=[icon, details], spacing=12,
+                           vertical_alignment=ft.CrossAxisAlignment.START),
+            padding=16,
         )
-
-        if self.tool_id:
-            self.content = ft.GestureDetector(
-                content=padded_content,
-                on_secondary_tap_up=self._on_right_click,
-            )
-        else:
-            self.content = padded_content
-        
-        # 所有视觉样式直接在 FeatureCard 自身（单层容器）
+        self.content = (ft.GestureDetector(content=padded_content,
+                                           on_secondary_tap_up=self._on_right_click)
+                        if self.tool_id else padded_content)
         self.width = 280
-        self.height = 220
-        self.border_radius = BORDER_RADIUS_LARGE
-        self.shadow = ft.BoxShadow(
-            spread_radius=0,
-            blur_radius=3,
-            color=ft.Colors.with_opacity(0.08, ft.Colors.BLACK),
-            offset=ft.Offset(0, 4),
-        )
-        self.animate = ft.Animation(200, ft.AnimationCurve.EASE_OUT)
-        self.animate_scale = ft.Animation(200, ft.AnimationCurve.EASE_OUT)
-        self.ink = True if self.click_handler else False
+        self.height = 96
+        self.border_radius = 12
+        self.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
+        self.border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+        self.animate = ft.Animation(160, ft.AnimationCurve.EASE_OUT)
+        self.ink = bool(self.click_handler)
         self.on_click = self.click_handler
         self.on_hover = self._on_hover
         self.margin = self.card_margin
         resolved_key = self.card_key or self.tool_id
         if resolved_key:
             self.key = resolved_key
-    
+
     def _on_hover(self, e: ft.HoverEvent) -> None:
-        """悬停事件处理。"""
-        if e.data == "true":
-            self.scale = 1.02
-            self.shadow = ft.BoxShadow(
-                spread_radius=0,
-                blur_radius=5,
-                color=ft.Colors.with_opacity(0.12, ft.Colors.BLACK),
-                offset=ft.Offset(0, 3),
-            )
-        else:
-            self.scale = 1.0
-            self.shadow = ft.BoxShadow(
-                spread_radius=0,
-                blur_radius=3,
-                color=ft.Colors.with_opacity(0.08, ft.Colors.BLACK),
-                offset=ft.Offset(0, 1),
-            )
+        """用表面层次反馈悬停，不改变卡片位置。"""
+        hovered = e.data == "true"
+        self.bgcolor = ft.Colors.SURFACE_CONTAINER_HIGH if hovered else ft.Colors.SURFACE_CONTAINER_LOW
         if self.page:
-            self.page.update()
-    
+            self.update()
+
     def _on_right_click(self, e: ft.TapEvent) -> None:
         """右键点击事件处理（显示上下文菜单）。
         

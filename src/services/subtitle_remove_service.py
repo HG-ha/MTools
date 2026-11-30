@@ -62,8 +62,9 @@ class SubtitleRemoveService:
     使用STTN ONNX模型进行视频修复。
     """
     
-    def __init__(self):
+    def __init__(self, config_service=None):
         """初始化服务。"""
+        self.config_service = config_service
         self.encoder_session = None  # Optional[ort.InferenceSession]
         self.infer_session = None   # Optional[ort.InferenceSession]
         self.decoder_session = None # Optional[ort.InferenceSession]
@@ -121,9 +122,9 @@ class SubtitleRemoveService:
             decoder_path_obj = Path(decoder_path)
             
             # 加载三个模型
-            self.encoder_session = create_onnx_session(encoder_path_obj)
-            self.infer_session = create_onnx_session(infer_path_obj)
-            self.decoder_session = create_onnx_session(decoder_path_obj)
+            self.encoder_session = create_onnx_session(encoder_path_obj, self.config_service)
+            self.infer_session = create_onnx_session(infer_path_obj, self.config_service)
+            self.decoder_session = create_onnx_session(decoder_path_obj, self.config_service)
             
             # 获取模型期望的batch size
             encoder_input_shape = self.encoder_session.get_inputs()[0].shape

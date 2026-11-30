@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -88,20 +93,11 @@ class VideoExtractAudioView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("提取音频", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('提取音频', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
@@ -133,7 +129,7 @@ class VideoExtractAudioView(ft.Container):
                     ],
                     spacing=PADDING_SMALL,
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=250,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -147,7 +143,7 @@ class VideoExtractAudioView(ft.Container):
         
         # 音频设置区域
         # 输出格式
-        self.format_dropdown = ft.Dropdown(
+        self.format_dropdown = workspace_dropdown(
             width=200,
             value="mp3",
             options=[
@@ -204,7 +200,7 @@ class VideoExtractAudioView(ft.Container):
         )
         
         # 采样率设置
-        self.sample_rate_dropdown = ft.Dropdown(
+        self.sample_rate_dropdown = workspace_dropdown(
             width=200,
             value="original",
             options=[
@@ -225,7 +221,7 @@ class VideoExtractAudioView(ft.Container):
         )
         
         # 声道设置
-        self.channel_dropdown = ft.Dropdown(
+        self.channel_dropdown = workspace_dropdown(
             width=200,
             value="original",
             options=[
@@ -265,7 +261,7 @@ class VideoExtractAudioView(ft.Container):
         )
         
         # 输出设置
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             read_only=True,
@@ -367,35 +363,11 @@ class VideoExtractAudioView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                audio_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                output_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_area,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [audio_settings, output_settings], self.process_button, status=progress_area,
         )
-        
-        # 组装视图
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                ft.Container(height=PADDING_SMALL),
-                scrollable_content,
-            ],
-            spacing=0,
-            expand=True,
-        )
-    
+
     def _init_empty_state(self) -> None:
         """初始化空状态。"""
         self.file_list_view.controls.clear()

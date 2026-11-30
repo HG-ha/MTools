@@ -12,6 +12,10 @@ import re
 from typing import Callable, Optional, Tuple
 
 import flet as ft
+from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header
 from PIL import Image
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -80,23 +84,11 @@ class ColorToolView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("颜色工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('颜色工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 颜色显示区
         color_display_section = ft.Container(
@@ -162,7 +154,7 @@ class ColorToolView(ft.Container):
                     ft.Text("HEX 格式", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.hex_input,
                                 key="color_hex",
                                 label="HEX",
@@ -193,19 +185,19 @@ class ColorToolView(ft.Container):
                     ft.Text("RGB 格式", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.rgb_r,
                                 label="R (0-255)",
                                 width=100,
                                 on_change=self._on_rgb_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.rgb_g,
                                 label="G (0-255)",
                                 width=100,
                                 on_change=self._on_rgb_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.rgb_b,
                                 label="B (0-255)",
                                 width=100,
@@ -234,19 +226,19 @@ class ColorToolView(ft.Container):
                     ft.Text("HSL 格式", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.hsl_h,
                                 label="H (0-360)",
                                 width=100,
                                 on_change=self._on_hsl_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.hsl_s,
                                 label="S (0-100)",
                                 width=100,
                                 on_change=self._on_hsl_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.hsl_l,
                                 label="L (0-100)",
                                 width=100,
@@ -275,25 +267,25 @@ class ColorToolView(ft.Container):
                     ft.Text("CMYK 格式", weight=ft.FontWeight.BOLD, size=15),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.cmyk_c,
                                 label="C (0-100)",
                                 width=100,
                                 on_change=self._on_cmyk_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.cmyk_m,
                                 label="M (0-100)",
                                 width=100,
                                 on_change=self._on_cmyk_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.cmyk_y,
                                 label="Y (0-100)",
                                 width=100,
                                 on_change=self._on_cmyk_change,
                             ),
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.cmyk_k,
                                 label="K (0-100)",
                                 width=100,
@@ -335,41 +327,27 @@ class ColorToolView(ft.Container):
             border_radius=8,
         )
         
-        # 布局
-        content_area = ft.Column(
-            controls=[
-                color_display_section,
-                ft.Container(height=PADDING_SMALL),
-                picker_section,
-                ft.Container(height=PADDING_SMALL),
-                hex_section,
-                ft.Container(height=PADDING_SMALL),
-                rgb_section,
-                ft.Container(height=PADDING_SMALL),
-                hsl_section,
-                ft.Container(height=PADDING_SMALL),
-                cmyk_section,
-                ft.Container(height=PADDING_SMALL),
-                preset_colors_section,
-            ],
-            spacing=0,
-            expand=True,
-            scroll=ft.ScrollMode.AUTO,
-        )
-        
-        # 主列
-        main_column = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                content_area,
-            ],
-            spacing=0,
-            expand=True,
-        )
-        
-        self.content = main_column
-    
+        color_display_section.content.controls[1].height = 64
+        formats = [hex_section, rgb_section, hsl_section, cmyk_section, preset_colors_section]
+        compact_scroll_sections(ft.Column(formats + [picker_section]))
+        for section in formats:
+            section.content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+            for row in section.content.controls:
+                if isinstance(row, ft.Row):
+                    for field in row.controls:
+                        if isinstance(field, ft.TextField) and field.width == 100:
+                            field.width = None
+                            field.expand = True
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                ft.Column([color_display_section, picker_section], expand=True, spacing=12,
+                          scroll=ft.ScrollMode.AUTO, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                ft.Column(formats, expand=True, spacing=16, scroll=ft.ScrollMode.AUTO,
+                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
+
     def _build_preset_colors(self):
         """构建预设颜色按钮。"""
         preset_colors = [
@@ -694,48 +672,19 @@ class ColorToolView(ft.Container):
         self.current_image.save(img_buffer, format='PNG')
         img_base64 = base64.b64encode(img_buffer.getvalue()).decode()
         
-        # 容器固定尺寸
-        container_width = 800
-        container_height = 300
-        
-        # 计算图片在容器中的显示区域（CONTAIN 模式）
-        self._calculate_image_display_bounds(container_width, container_height)
-        
-        # 创建一个 Stack 来叠加图片和点击区域
-        clickable_stack = ft.GestureDetector(
-            content=ft.Stack(
-                controls=[
-                    # 背景容器（用于定位）
-                    ft.Container(
-                        width=container_width,
-                        height=container_height,
-                        bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                        border=ft.Border.all(1, ft.Colors.OUTLINE),
-                        border_radius=4,
-                    ),
-                    # 图片（使用 CONTAIN 模式）
-                    ft.Container(
-                        content=ft.Image(
-                            ref=self.picker_image,
-                            src=img_base64,
-                            fit=ft.BoxFit.CONTAIN,
-                        ),
-                        width=container_width,
-                        height=container_height,
-                    ),
-                ],
-                width=container_width,
-                height=container_height,
-            ),
+        self.picker_container.current.content = ft.GestureDetector(
+            content=ft.Image(ref=self.picker_image, src=img_base64,
+                             fit=ft.BoxFit.CONTAIN, width=float("inf"), height=300),
             on_tap_down=self._on_image_click,
+            on_size_change=self._on_picker_size_change,
         )
-        
-        # 更新容器内容
-        self.picker_container.current.content = clickable_stack
-        self.picker_container.current.height = container_height
-        self.picker_container.current.alignment = None
+        self.picker_container.current.height = 300
         self.update()
-    
+
+    def _on_picker_size_change(self, e):
+        if e.width > 0 and e.height > 0:
+            self._calculate_image_display_bounds(e.width, e.height)
+
     def _calculate_image_display_bounds(self, canvas_width: int, canvas_height: int):
         """计算图片在画布中的实际显示位置和大小（CONTAIN 模式）。"""
         if not self.current_image:

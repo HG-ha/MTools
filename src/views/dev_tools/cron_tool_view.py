@@ -8,6 +8,9 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 from croniter import croniter
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -55,28 +58,16 @@ class CronToolView(ft.Container):
     
     def _build_ui(self):
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("Cron 表达式工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('Cron 表达式工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 操作栏
         operation_bar = ft.Row(
             controls=[
-                ft.TextField(
+                workspace_text_field(
                     ref=self.cron_input,
                     key="cron_input",
                     label="Cron 表达式",
@@ -84,7 +75,7 @@ class CronToolView(ft.Container):
                     width=250,
                     text_style=ft.TextStyle(font_family="Consolas,Monospace"),
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.template_dropdown,
                     label="常用模板",
                     width=180,
@@ -107,62 +98,6 @@ class CronToolView(ft.Container):
             spacing=PADDING_SMALL,
         )
         
-        # Cron字段说明卡片
-        info_card = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("Cron 表达式格式", size=14, weight=ft.FontWeight.BOLD),
-                    ft.Container(height=5),
-                    ft.Row(
-                        controls=[
-                            ft.Container(
-                                content=ft.Text("分钟", size=12, text_align=ft.TextAlign.CENTER),
-                                width=60,
-                                bgcolor=ft.Colors.PRIMARY_CONTAINER,
-                                padding=5,
-                                border_radius=4,
-                            ),
-                            ft.Container(
-                                content=ft.Text("小时", size=12, text_align=ft.TextAlign.CENTER),
-                                width=60,
-                                bgcolor=ft.Colors.SECONDARY_CONTAINER,
-                                padding=5,
-                                border_radius=4,
-                            ),
-                            ft.Container(
-                                content=ft.Text("日期", size=12, text_align=ft.TextAlign.CENTER),
-                                width=60,
-                                bgcolor=ft.Colors.TERTIARY_CONTAINER,
-                                padding=5,
-                                border_radius=4,
-                            ),
-                            ft.Container(
-                                content=ft.Text("月份", size=12, text_align=ft.TextAlign.CENTER),
-                                width=60,
-                                bgcolor=ft.Colors.ERROR_CONTAINER,
-                                padding=5,
-                                border_radius=4,
-                            ),
-                            ft.Container(
-                                content=ft.Text("星期", size=12, text_align=ft.TextAlign.CENTER),
-                                width=60,
-                                bgcolor=ft.Colors.PRIMARY_CONTAINER,
-                                padding=5,
-                                border_radius=4,
-                            ),
-                        ],
-                        spacing=10,
-                    ),
-                    ft.Container(height=5),
-                    ft.Text("示例: 0 9 * * 1-5 (每个工作日早上9点)", size=11, color=ft.Colors.OUTLINE),
-                ],
-            ),
-            padding=PADDING_SMALL,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=8,
-            bgcolor=ft.Colors.with_opacity(0.02, ft.Colors.ON_SURFACE),
-        )
-        
         # 输出区域
         output_section = ft.Column(
             controls=[
@@ -179,7 +114,7 @@ class CronToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=18,
@@ -200,6 +135,12 @@ class CronToolView(ft.Container):
             expand=True,
         )
         
+        info_card = ft.Row([
+            ft.Text('* * * * *', size=14, font_family='monospace', color=ft.Colors.PRIMARY),
+            ft.Text('分钟 · 小时 · 日期 · 月份 · 星期', size=12,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Text('例：0 9 * * 1-5', size=12, tooltip='每个工作日早上 9 点'),
+        ], wrap=True, spacing=12)
         self.content = ft.Column(
             controls=[
                 header,

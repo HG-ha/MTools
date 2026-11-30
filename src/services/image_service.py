@@ -2423,43 +2423,11 @@ class ImageEnhancer:
             cache_path = model_path.with_suffix('.optimized.onnx')
             sess_options.optimized_model_filepath = str(cache_path)
         
-        # 选择执行提供者（GPU或CPU）
-        providers = []
-        self.using_gpu = False
-        
-        if use_gpu:
-            available_providers = ort.get_available_providers()
-            
-            # 按优先级尝试 GPU 提供者
-            # 1. CUDA (NVIDIA GPU)
-            if 'CUDAExecutionProvider' in available_providers:
-                providers.append(('CUDAExecutionProvider', {
-                    'device_id': gpu_device_id,
-                    # kSameAsRequested: 精确分配所需内存，减少浪费
-                    # kNextPowerOfTwo: 分配2的幂次方大小，可能浪费内存
-                    'arena_extend_strategy': 'kSameAsRequested',
-                    'gpu_mem_limit': gpu_memory_limit * 1024 * 1024,
-                    # HEURISTIC: 启发式快速选择算法，显存占用低
-                    # EXHAUSTIVE: 尝试所有算法找最快的，但需要大量额外显存（不推荐）
-                    'cudnn_conv_algo_search': 'HEURISTIC',
-                    'do_copy_in_default_stream': True,
-                }))
-                self.using_gpu = True
-            # 2. DirectML (Windows 通用 GPU)
-            elif 'DmlExecutionProvider' in available_providers:
-                providers.append('DmlExecutionProvider')
-                self.using_gpu = True
-            # 3. CoreML (macOS Apple Silicon，onnxruntime 内置)
-            elif 'CoreMLExecutionProvider' in available_providers:
-                providers.append('CoreMLExecutionProvider')
-                self.using_gpu = True
-            # 4. ROCm (AMD GPU)
-            elif 'ROCMExecutionProvider' in available_providers:
-                providers.append('ROCMExecutionProvider')
-                self.using_gpu = True
-        
-        # CPU作为后备
-        providers.append('CPUExecutionProvider')
+        from utils.onnx_helper import create_provider_options
+        providers = create_provider_options(
+            use_gpu, gpu_device_id, gpu_memory_limit,
+            allowed_providers=("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "ROCMExecutionProvider"),
+        )
         
         try:
             self.sess = ort.InferenceSession(
@@ -3101,3 +3069,25 @@ class ImageEnhancer:
             return results
         finally:
             self._clear_memory()
+
+
+def make_image_enhancer(cfg, model_path: Path, model):
+    """使用全局推理设置创建图像或视频增强器。"""
+    if not model_path.exists():
+        raise FileNotFoundError(f"增强模型未下载: {model_path}")
+    data_name = getattr(model, "data_filename", None)
+    data_path = model_path.parent / data_name if data_name else None
+    if data_path is not None and not data_path.exists():
+        raise FileNotFoundError(f"增强模型数据未下载: {data_path}")
+    return ImageEnhancer(
+        model_path,
+        data_path=data_path,
+        use_gpu=bool(cfg.get_config_value("gpu_acceleration", True)),
+        gpu_device_id=int(cfg.get_config_value("gpu_device_id", 0) or 0),
+        gpu_memory_limit=int(cfg.get_config_value("gpu_memory_limit", 8192) or 8192),
+        enable_memory_arena=bool(cfg.get_config_value("gpu_enable_memory_arena", False)),
+        scale=int(getattr(model, "scale", 4) or 4),
+        cpu_threads=int(cfg.get_config_value("onnx_cpu_threads", 0) or 0),
+        execution_mode=str(cfg.get_config_value("onnx_execution_mode", "sequential") or "sequential"),
+        enable_model_cache=bool(cfg.get_config_value("onnx_enable_model_cache", False)),
+    )

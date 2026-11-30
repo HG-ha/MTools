@@ -38,7 +38,7 @@ WINDOW_MIN_WIDTH: Final[int] = 800
 WINDOW_MIN_HEIGHT: Final[int] = 600
 
 # 颜色配置 - 柔和的Material Design调色板
-PRIMARY_COLOR: Final[str] = "#667EEA"  # 柔和的蓝紫色
+PRIMARY_COLOR: Final[str] = "#4779BF"  # 深浅主题共用的蓝色强调色
 PRIMARY_LIGHT: Final[str] = "#9FA8EA"  # 浅色主色
 PRIMARY_DARK: Final[str] = "#4C5FD5"   # 深色主色
 SECONDARY_COLOR: Final[str] = "#64B5F6"  # 柔和的蓝色

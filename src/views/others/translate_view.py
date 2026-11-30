@@ -9,6 +9,9 @@ import threading
 from typing import Optional, TYPE_CHECKING
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -77,22 +80,7 @@ class TranslateView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 返回按钮和标题
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self.on_back() if self.on_back else None,
-                ),
-                ft.Text(
-                    "文本翻译",
-                    size=20,
-                    weight=ft.FontWeight.BOLD,
-                ),
-            ],
-            alignment=ft.MainAxisAlignment.START,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        )
+        header: ft.Row = tool_header('文本翻译', "", lambda _: self.on_back() if self.on_back else None)
         
         # 翻译引擎选择
         self.engine_selector: ft.RadioGroup = ft.RadioGroup(
@@ -108,14 +96,14 @@ class TranslateView(ft.Container):
         )
         
         # AI 配置区域（OpenAI 兼容）
-        self.ai_base_url_field: ft.TextField = ft.TextField(
+        self.ai_base_url_field: ft.TextField = workspace_text_field(
             label="Base URL",
             hint_text="https://api.openai.com/v1",
             value=self.config_service.get_config_value("ai_translate_base_url", ""),
             on_change=self._on_ai_config_change,
             expand=True,
         )
-        self.ai_api_key_field: ft.TextField = ft.TextField(
+        self.ai_api_key_field: ft.TextField = workspace_text_field(
             label="API Key",
             hint_text="sk-...",
             password=True,
@@ -124,7 +112,7 @@ class TranslateView(ft.Container):
             on_change=self._on_ai_config_change,
             expand=True,
         )
-        self.ai_model_field: ft.TextField = ft.TextField(
+        self.ai_model_field: ft.TextField = workspace_text_field(
             label="模型名称",
             hint_text="gpt-4o-mini",
             value=self.config_service.get_config_value("ai_translate_model", ""),
@@ -132,12 +120,13 @@ class TranslateView(ft.Container):
             expand=True,
         )
 
+        ai_fields = [self.ai_base_url_field, self.ai_api_key_field, self.ai_model_field]
+        for field in ai_fields:
+            field.expand = None
         self.ai_config_container: ft.Container = ft.Container(
             content=ft.Column(
                 controls=[
-                    self.ai_base_url_field,
-                    self.ai_api_key_field,
-                    self.ai_model_field,
+                    ft.ResponsiveRow([ft.Container(field, col={"xs": 12, "md": 4}) for field in ai_fields]),
                     ft.Text(
                         "使用兼容 OpenAI 的 Chat Completions 接口（/v1/chat/completions）",
                         size=12,
@@ -156,7 +145,7 @@ class TranslateView(ft.Container):
         for code, name in SUPPORTED_LANGUAGES.items():
             source_lang_options.append(ft.dropdown.Option(code, name))
         
-        self.source_lang_dropdown: ft.Dropdown = ft.Dropdown(
+        self.source_lang_dropdown: ft.Dropdown = workspace_dropdown(
             label="源语言",
             options=source_lang_options,
             value="",
@@ -168,7 +157,7 @@ class TranslateView(ft.Container):
         for code, name in SUPPORTED_LANGUAGES.items():
             target_lang_options.append(ft.dropdown.Option(code, name))
         
-        self.target_lang_dropdown: ft.Dropdown = ft.Dropdown(
+        self.target_lang_dropdown: ft.Dropdown = workspace_dropdown(
             label="目标语言",
             options=target_lang_options,
             value="zh-Hans",
@@ -194,7 +183,7 @@ class TranslateView(ft.Container):
         )
         
         # 输入文本框
-        self.input_text: ft.TextField = ft.TextField(
+        self.input_text: ft.TextField = workspace_text_field(
             label="输入文本",
             hint_text="在此输入或粘贴要翻译的文本...",
             multiline=True,
@@ -258,7 +247,7 @@ class TranslateView(ft.Container):
         )
         
         # 输出文本框
-        self.output_text: ft.TextField = ft.TextField(
+        self.output_text: ft.TextField = workspace_text_field(
             label="翻译结果",
             hint_text="翻译结果将显示在这里...",
             multiline=True,
@@ -305,15 +294,22 @@ class TranslateView(ft.Container):
             expand=True,
         )
         
+        for panel in (input_area, output_area):
+            panel.padding = 0
+            panel.bgcolor = None
+        self.engine_selector.content.wrap = False
+        self.input_text.label = None
+        self.output_text.label = None
+        input_area.content.controls.insert(0, ft.Text("原文", size=14, weight=ft.FontWeight.W_500))
+        output_area.content.controls.insert(0, ft.Text("译文", size=14, weight=ft.FontWeight.W_500))
+
         # 主内容
         self.content = ft.Column(
             controls=[
                 header,
-                ft.Divider(height=1),
                 ft.Container(
                     content=ft.Column(
                         controls=[
-                            ft.Text("翻译引擎", weight=ft.FontWeight.W_500),
                             self.engine_selector,
                             self.ai_config_container,
                         ],

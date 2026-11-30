@@ -16,6 +16,10 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
 
 import flet as ft
+from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 import ffmpeg
 
 from constants import (
@@ -460,17 +464,7 @@ class ScreenRecordView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("屏幕录制", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('屏幕录制', "", self._on_back_click)
         
         # 录制计时显示
         self.timer_text = ft.Text(
@@ -572,87 +566,27 @@ class ScreenRecordView(ft.Container):
         )
         
         # 兼容旧代码的隐藏变量
-        self.area_dropdown = ft.Dropdown(
+        self.area_dropdown = workspace_dropdown(
             label="录制目标",
             value="fullscreen",
             options=area_options,
             width=200,
             visible=False,  # 隐藏，用新的三合一按钮替代
         )
-        self.window_dropdown = ft.Dropdown(visible=False)
+        self.window_dropdown = workspace_dropdown(visible=False)
         self.refresh_windows_btn = ft.IconButton(icon=ft.Icons.REFRESH, visible=False)
         self.window_row = ft.Row(visible=False)
-        self.offset_x = ft.TextField(value="0", visible=False)
-        self.offset_y = ft.TextField(value="0", visible=False)
-        self.width_field = ft.TextField(value="1920", visible=False)
-        self.height_field = ft.TextField(value="1080", visible=False)
+        self.offset_x = workspace_text_field(value="0", visible=False)
+        self.offset_y = workspace_text_field(value="0", visible=False)
+        self.width_field = workspace_text_field(value="1920", visible=False)
+        self.height_field = workspace_text_field(value="1080", visible=False)
         self.custom_area_row = ft.Row(visible=False)
         self.pick_region_btn = ft.Button(visible=False)
         self.pick_region_hint = ft.Text(visible=False)
         
-        # 录制源信息卡片（现代化设计）
-        source_area = ft.Container(
-            content=ft.Row(
-                controls=[
-                    ft.Container(
-                        content=ft.Icon(ft.Icons.VIDEOCAM, size=28, color=ft.Colors.WHITE),
-                        padding=12,
-                        bgcolor=ft.Colors.RED_600,
-                        border_radius=10,
-                    ),
-                    ft.Column(
-                        controls=[
-                            ft.Text("录制区域选择", size=15, weight=ft.FontWeight.W_600),
-                            ft.Row(
-                                controls=[
-                                    ft.Container(
-                                        content=ft.Text("🖥️ 全屏", size=11),
-                                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                                        bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.PRIMARY),
-                                        border_radius=4,
-                                    ),
-                                    ft.Container(
-                                        content=ft.Text("🪟 窗口", size=11),
-                                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                                        bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.PRIMARY),
-                                        border_radius=4,
-                                    ),
-                                    ft.Container(
-                                        content=ft.Text("📐 区域", size=11),
-                                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                                        bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.PRIMARY),
-                                        border_radius=4,
-                                    ),
-                                ],
-                                spacing=8,
-                            ),
-                            ft.Text(
-                                "点击开始录制后，在屏幕上选择要录制的区域",
-                                size=11,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                italic=True,
-                            ),
-                        ],
-                        spacing=6,
-                        expand=True,
-                    ),
-                ],
-                spacing=PADDING_LARGE,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=PADDING_LARGE,
-            border_radius=12,
-            gradient=ft.LinearGradient(
-                begin=ft.Alignment.TOP_LEFT,
-                end=ft.Alignment.BOTTOM_RIGHT,
-                colors=[
-                    ft.Colors.with_opacity(0.05, ft.Colors.PRIMARY),
-                    ft.Colors.with_opacity(0.02, ft.Colors.SECONDARY),
-                ],
-            ),
-            border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.PRIMARY)),
-        )
-        
+        source_area = ft.Text("开始录制后选择全屏、窗口或指定区域", size=12,
+                              color=ft.Colors.ON_SURFACE_VARIANT)
+
         # ===== 音频设置 =====
         # 麦克风录制
         self.record_mic = ft.Checkbox(
@@ -661,7 +595,7 @@ class ScreenRecordView(ft.Container):
             on_change=self._on_mic_checkbox_change,
         )
         
-        self.mic_device_dropdown = ft.Dropdown(
+        self.mic_device_dropdown = workspace_dropdown(
             label="麦克风设备",
             width=280,
             visible=False,
@@ -690,7 +624,7 @@ class ScreenRecordView(ft.Container):
             on_change=self._on_system_audio_checkbox_change,
         )
         
-        self.system_audio_dropdown = ft.Dropdown(
+        self.system_audio_dropdown = workspace_dropdown(
             label="音频输出设备",
             width=280,
             visible=False,
@@ -771,27 +705,28 @@ class ScreenRecordView(ft.Container):
         # 帧率选择
         # 注意：Windows gdigrab 实际最高只能稳定达到 30-60 FPS
         # 高于 60 FPS 的选项仅在录制游戏窗口或高刷显示器时有意义
-        self.fps_dropdown = ft.Dropdown(
+        self.fps_dropdown = workspace_dropdown(
             label="帧率 (FPS)",
             value="30",
             options=[
-                ft.dropdown.Option("15", "15 FPS - 省资源"),
-                ft.dropdown.Option("24", "24 FPS - 电影"),
-                ft.dropdown.Option("30", "30 FPS - 标准 (推荐)"),
-                ft.dropdown.Option("60", "60 FPS - 流畅"),
+                ft.dropdown.Option("15", "15 FPS（省资源）"),
+                ft.dropdown.Option("24", "24 FPS（电影）"),
+                ft.dropdown.Option("30", "30 FPS（标准）"),
+                ft.dropdown.Option("60", "60 FPS（流畅）"),
             ],
             width=180,
         )
         
         # 帧率提示
         self.fps_hint = ft.Text(
-            "提示：Windows 屏幕录制实际帧率受限于 GDI 抓屏效率，通常最高 30-60 FPS",
+            "Windows 录屏通常支持 30–60 FPS，实际帧率取决于录制区域和系统性能。",
+            visible=platform == "windows",
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
         
         # 输出格式
-        self.format_dropdown = ft.Dropdown(
+        self.format_dropdown = workspace_dropdown(
             label="输出格式",
             value="mp4",
             options=[
@@ -839,9 +774,9 @@ class ScreenRecordView(ft.Container):
             if "hevc_qsv" in gpu_encoders:
                 encoder_options.insert(1, ft.dropdown.Option("hevc_qsv", "H.265 (QSV) - Intel ⚡"))
             if "h264_videotoolbox" in gpu_encoders:
-                encoder_options.insert(0, ft.dropdown.Option("h264_videotoolbox", "H.264 (VideoToolbox) - Apple ⚡"))
+                encoder_options.insert(0, ft.dropdown.Option("h264_videotoolbox", "H.264 · Apple GPU"))
             if "hevc_videotoolbox" in gpu_encoders:
-                encoder_options.insert(1, ft.dropdown.Option("hevc_videotoolbox", "H.265 (VideoToolbox) - Apple ⚡"))
+                encoder_options.insert(1, ft.dropdown.Option("hevc_videotoolbox", "H.265 · Apple GPU"))
         
         # 默认选择 GPU 编码器（如果可用）
         default_encoder = "libx264"
@@ -854,7 +789,7 @@ class ScreenRecordView(ft.Container):
         elif "h264_qsv" in gpu_encoders:
             default_encoder = "h264_qsv"
         
-        self.encoder_dropdown = ft.Dropdown(
+        self.encoder_dropdown = workspace_dropdown(
             label="视频编码器",
             value=default_encoder,
             options=encoder_options,
@@ -907,7 +842,7 @@ class ScreenRecordView(ft.Container):
             ]
             default_preset = "fast"
         
-        self.preset_dropdown = ft.Dropdown(
+        self.preset_dropdown = workspace_dropdown(
             label="编码预设",
             value=default_preset,
             options=preset_options,
@@ -936,6 +871,8 @@ class ScreenRecordView(ft.Container):
                 gpu_list.append("AMD")
             if any("qsv" in e for e in gpu_encoders):
                 gpu_list.append("Intel")
+            if any("videotoolbox" in e for e in gpu_encoders):
+                gpu_list.append("Apple")
             gpu_status = f"✅ 已检测到 GPU 加速: {', '.join(gpu_list)}"
         else:
             gpu_status = "⚠️ 未检测到 GPU 加速，将使用 CPU 编码"
@@ -991,7 +928,7 @@ class ScreenRecordView(ft.Container):
             if not default_output.exists():
                 default_output = Path.home()
         
-        self.output_path_field = ft.TextField(
+        self.output_path_field = workspace_text_field(
             label="保存位置",
             value=str(default_output),
             expand=True,
@@ -1091,33 +1028,28 @@ class ScreenRecordView(ft.Container):
             padding=ft.Padding.symmetric(horizontal=PADDING_MEDIUM),
         )
         
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                timer_area,
-                source_area,
-                audio_area,
-                video_area,
-                output_area,
-                platform_note,
-                control_area,  # 放到最后
-            ],
-            scroll=ft.ScrollMode.AUTO,
-            spacing=PADDING_MEDIUM,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
-        )
-    
+        for section in (audio_area, video_area, output_area):
+            section.border = None
+            section.padding = 0
+            section.bgcolor = None
+            for row in section.content.controls:
+                if isinstance(row, ft.Row) and not any(c.expand for c in row.controls):
+                    row.wrap = True
+        self.timer_text.size = 28
+        self.record_btn.content.height = 42
+        self.record_btn.content.content.tight = True
+        left_settings = ft.Column([source_area, audio_area, output_area], spacing=16,
+                                  col={"xs": 12, "md": 5},
+                                  horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        video_area.col = {"xs": 12, "md": 7}
+        self.content = ft.Column([
+            header,
+            ft.Column([ft.ResponsiveRow([left_settings, video_area], spacing=24, run_spacing=16)],
+                      expand=True, scroll=ft.ScrollMode.AUTO),
+            ft.Row([self.recording_indicator, self.timer_text, self.status_text,
+                    ft.Container(expand=True), self.record_btn], spacing=12),
+        ], expand=True, spacing=16)
+
     def _on_back_click(self, e=None) -> None:
         """处理返回按钮点击。"""
         # 如果正在录制，先停止

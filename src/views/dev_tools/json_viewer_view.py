@@ -9,10 +9,14 @@ import json
 from typing import Any, Callable, Dict, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from utils import logger
+
+
+from components.workspace_ui import tool_header, workspace_text_field
 
 
 class JsonTreeNode(ft.Container):
@@ -935,63 +939,15 @@ class JsonViewerView(ft.Container):
     
     def _build_ui(self):
         """构建用户界面。"""
-        # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self.on_back() if self.on_back else None,
-                ),
-                ft.Text("JSON 查看器", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
-        # 操作按钮组
-        action_buttons = ft.Row(
-            controls=[
-                ft.Button(
-                    "格式化",
-                    icon=ft.Icons.AUTO_AWESOME,
-                    on_click=self._on_format_click,
-                    tooltip="格式化JSON并显示树形结构",
-                ),
-                ft.Button(
-                    "压缩",
-                    icon=ft.Icons.COMPRESS,
-                    on_click=self._on_compress_click,
-                    tooltip="压缩JSON为单行",
-                ),
-                ft.Button(
-                    "全部展开",
-                    icon=ft.Icons.UNFOLD_MORE,
-                    on_click=self._on_expand_all_click,
-                    tooltip="智能展开节点（大数据时限制深度以保证性能）",
-                ),
-                ft.Button(
-                    "全部收起",
-                    icon=ft.Icons.UNFOLD_LESS,
-                    on_click=self._on_collapse_all_click,
-                    tooltip="收起所有树节点",
-                ),
-                ft.Button(
-                    "加载示例",
-                    icon=ft.Icons.LIGHTBULB_OUTLINE,
-                    on_click=self._on_load_example_click,
-                    tooltip="加载示例JSON",
-                ),
-                ft.Button(
-                    "清空",
-                    icon=ft.Icons.CLEAR,
-                    on_click=self._on_clear_click,
-                    tooltip="清空所有内容",
-                ),
-            ],
-            spacing=PADDING_SMALL,
-            wrap=True,
-        )
-        
+        header = tool_header("JSON 查看器", "格式化数据并浏览树形结构", lambda _: self.on_back() if self.on_back else None)
+
+        action_buttons = ft.Row(controls=[
+            ft.FilledButton("格式化并查看", icon=ft.Icons.AUTO_AWESOME, on_click=self._on_format_click),
+            ft.OutlinedButton("压缩", icon=ft.Icons.COMPRESS, on_click=self._on_compress_click),
+            ft.TextButton("加载示例", icon=ft.Icons.LIGHTBULB_OUTLINE, on_click=self._on_load_example_click),
+            ft.TextButton("清空", icon=ft.Icons.CLEAR, on_click=self._on_clear_click),
+        ], spacing=8, wrap=True)
+
         # 错误提示
         error_section = ft.Container(
             ref=self.error_container,
@@ -1005,7 +961,7 @@ class JsonViewerView(ft.Container):
         )
         
         # 左侧：JSON 输入区域
-        left_panel = ft.Container(
+        left_panel = SurfaceContainer(
             ref=self.left_panel_ref,
             content=ft.Column(
                 controls=[
@@ -1014,17 +970,17 @@ class JsonViewerView(ft.Container):
                         size=16,
                         weight=ft.FontWeight.BOLD,
                     ),
-                    ft.Container(
-                        content=ft.TextField(
+                    SurfaceContainer(
+                        content=workspace_text_field(
                             ref=self.input_text,
                             multiline=True,
-                            min_lines=25,
+                            min_lines=5,
                             hint_text='粘贴或输入 JSON 数据...\n\n✅ 支持标准 JSON: {"name": "value"}\n✅ 支持单引号: {\'name\': \'value\'}\n✅ 支持 Python 字典格式',
                             text_size=13,
                             expand=True,
                             border=ft.InputBorder.NONE,
                         ),
-                        border=ft.Border.all(1, ft.Colors.GREY_400),
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                         border_radius=8,
                         padding=PADDING_SMALL,
                         expand=True,
@@ -1034,6 +990,8 @@ class JsonViewerView(ft.Container):
                 expand=True,
             ),
             padding=PADDING_MEDIUM,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=8,
             expand=self.left_flex,
         )
         
@@ -1065,16 +1023,16 @@ class JsonViewerView(ft.Container):
         )
         
         # 右侧：树形视图区域
-        right_panel = ft.Container(
+        right_panel = SurfaceContainer(
             ref=self.right_panel_ref,
             content=ft.Column(
                 controls=[
-                    ft.Text(
-                        "树形视图",
-                        size=16,
-                        weight=ft.FontWeight.BOLD,
-                    ),
-                    ft.Container(
+                    ft.Row(controls=[
+                        ft.Text("树形视图", size=16, weight=ft.FontWeight.BOLD, expand=True),
+                        ft.IconButton(icon=ft.Icons.UNFOLD_MORE, tooltip="全部展开", on_click=self._on_expand_all_click),
+                        ft.IconButton(icon=ft.Icons.UNFOLD_LESS, tooltip="全部收起", on_click=self._on_collapse_all_click),
+                    ], spacing=0),
+                    SurfaceContainer(
                         content=ft.Column(
                             ref=self.tree_view,
                             controls=[
@@ -1112,10 +1070,9 @@ class JsonViewerView(ft.Container):
                             scroll=ft.ScrollMode.AUTO,
                             expand=True,
                         ),
-                        border=ft.Border.all(1, ft.Colors.GREY_400),
                         border_radius=8,
                         padding=PADDING_MEDIUM,
-                        bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                         expand=True,
                     ),
                 ],
@@ -1123,6 +1080,8 @@ class JsonViewerView(ft.Container):
                 expand=True,
             ),
             padding=PADDING_MEDIUM,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=8,
             expand=self.right_flex,
         )
         
@@ -1138,7 +1097,6 @@ class JsonViewerView(ft.Container):
         main_column = ft.Column(
             controls=[
                 header,
-                ft.Divider(),
                 ft.Container(
                     content=action_buttons,
                     padding=ft.Padding.only(top=PADDING_SMALL, bottom=PADDING_SMALL),

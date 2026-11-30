@@ -333,7 +333,8 @@ def create_provider_options(
     use_gpu: bool = True,
     gpu_device_id: int = 0,
     gpu_memory_limit: int = 8192,
-    config_service: Optional['ConfigService'] = None
+    config_service: Optional['ConfigService'] = None,
+    allowed_providers: Optional[tuple[str, ...]] = None,
 ) -> List[Union[str, Tuple[str, dict]]]:
     """创建统一的Execution Provider配置。
     
@@ -348,6 +349,7 @@ def create_provider_options(
             - 仅对 CUDA Provider 有效
             - DirectML (Windows) 不支持此参数，显存由系统自动管理
         config_service: 配置服务实例（可选，用于读取gpu_acceleration配置）
+        allowed_providers: 模型支持的加速后端，CPU 始终可用
         
     Returns:
         Provider列表
@@ -370,6 +372,8 @@ def create_provider_options(
     
     if use_gpu:
         available_providers = ort.get_available_providers()
+        if allowed_providers is not None:
+            available_providers = [p for p in available_providers if p in allowed_providers]
         
         # 1. CUDA (NVIDIA GPU) - 支持完整的设备配置
         if 'CUDAExecutionProvider' in available_providers:

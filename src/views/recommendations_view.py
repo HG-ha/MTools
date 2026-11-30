@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Optional, List
 
 import flet as ft
+from components.workspace_ui import tool_grid, tool_grid_index
 import flet_dropzone as ftd  # type: ignore[import-untyped]
 
 from components import FeatureCard
@@ -49,6 +50,7 @@ class RecommendationsView(ft.Container):
         self.on_tool_click_handler: Optional[callable] = on_tool_click
         
         self.expand: bool = True
+        self._scroll_offset_y = 0
         self.padding: ft.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
@@ -71,7 +73,7 @@ class RecommendationsView(ft.Container):
         # 组装内容 - 只显示工具卡片
         self.content = ft.Column(
             controls=[
-                ft.Row(
+                tool_grid(
                     controls=recommended_cards if recommended_cards else [
                         ft.Text("暂无推荐工具，右键点击任意工具卡片可置顶", color=ft.Colors.ON_SURFACE_VARIANT)
                     ],
@@ -82,6 +84,7 @@ class RecommendationsView(ft.Container):
                 ),
             ],
             scroll=ft.ScrollMode.AUTO,
+            on_scroll=lambda e: setattr(self, "_scroll_offset_y", e.pixels or 0),
             horizontal_alignment=ft.CrossAxisAlignment.START,
             alignment=ft.MainAxisAlignment.START,
             expand=True,
@@ -273,32 +276,16 @@ class RecommendationsView(ft.Container):
         
         # 调整坐标
         local_x = x - nav_width - PADDING_MEDIUM
-        local_y = y - title_height - PADDING_MEDIUM
+        local_y = y - title_height - PADDING_MEDIUM + self._scroll_offset_y
         
         if local_x < 0 or local_y < 0:
             self._show_snackbar("请将文件拖放到工具卡片上")
             return
         
-        # 卡片布局参数
-        card_margin_left = 5
-        card_margin_top = 5
-        card_margin_bottom = 10
-        card_width = 280
-        card_height = 220
-        card_step_x = card_margin_left + card_width + 0 + PADDING_LARGE
-        card_step_y = card_margin_top + card_height + card_margin_bottom + PADDING_LARGE
-        
-        # 计算行列
-        col = int(local_x // card_step_x)
-        row = int(local_y // card_step_y)
-        
-        # 根据窗口宽度计算每行卡片数
         window_width = getattr(self._saved_page.window, 'width', None) or 1000
         content_width = window_width - nav_width - PADDING_MEDIUM * 2
-        cols_per_row = max(1, int(content_width // card_step_x))
-        
-        index = row * cols_per_row + col
-        
+        index = tool_grid_index(window_width, content_width, local_x, local_y)
+
         if index < 0 or index >= len(tool_ids):
             self._show_snackbar("请将文件拖放到工具卡片上")
             return

@@ -11,6 +11,10 @@ import uuid
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -57,23 +61,11 @@ class UuidGeneratorView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("UUID/随机数生成器", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('UUID/随机数生成器', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # UUID 生成器
         uuid_section = ft.Container(
@@ -95,7 +87,7 @@ class UuidGeneratorView(ft.Container):
                         ],
                         spacing=PADDING_SMALL,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.uuid_result,
                         label="生成结果",
                         read_only=True,
@@ -120,13 +112,13 @@ class UuidGeneratorView(ft.Container):
                     ft.Text("随机字符串生成器", weight=ft.FontWeight.BOLD, size=16),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.random_length,
                                 label="长度",
                                 value="16",
                                 width=100,
                             ),
-                            ft.Dropdown(
+                            workspace_dropdown(
                                 ref=self.random_charset,
                                 label="字符集",
                                 width=250,
@@ -148,7 +140,7 @@ class UuidGeneratorView(ft.Container):
                         ],
                         spacing=PADDING_SMALL,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.random_result,
                         label="生成结果",
                         read_only=True,
@@ -173,7 +165,7 @@ class UuidGeneratorView(ft.Container):
                     ft.Text("随机密码生成器", weight=ft.FontWeight.BOLD, size=16),
                     ft.Row(
                         controls=[
-                            ft.TextField(
+                            workspace_text_field(
                                 ref=self.password_length,
                                 label="长度",
                                 value="16",
@@ -212,7 +204,7 @@ class UuidGeneratorView(ft.Container):
                             ),
                         ],
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.password_result,
                         label="生成结果",
                         read_only=True,
@@ -232,33 +224,29 @@ class UuidGeneratorView(ft.Container):
             border_radius=8,
         )
         
-        # 布局
-        content_area = ft.Column(
-            controls=[
-                uuid_section,
-                ft.Container(height=PADDING_SMALL),
-                random_string_section,
-                ft.Container(height=PADDING_SMALL),
-                password_section,
-            ],
-            spacing=0,
-            expand=True,
-            scroll=ft.ScrollMode.AUTO,
-        )
-        
-        # 主列
-        main_column = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                content_area,
-            ],
-            spacing=0,
-            expand=True,
-        )
-        
-        self.content = main_column
-    
+        for section in (uuid_section, random_string_section, password_section):
+            section.border = None
+            section.padding = 0
+            section.content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+            for row in section.content.controls:
+                if isinstance(row, ft.Row):
+                    row.wrap = True
+            section.col = {"xs": 12, "md": 6}
+        password_section.col = 12
+        password_options = password_section.content.controls[1]
+        password_options.controls = [
+            ft.Container(checkbox, width=180) if isinstance(checkbox, ft.Checkbox) else checkbox
+            for checkbox in password_options.controls
+        ]
+        self.content = ft.Column([
+            header,
+            ft.Column([
+                ft.ResponsiveRow([uuid_section, random_string_section, password_section],
+                                 spacing=24, run_spacing=24),
+            ], expand=True, scroll=ft.ScrollMode.AUTO,
+               horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=16)
+
     def _generate_uuid(self, version: int):
         """生成 UUID。"""
         if version == 1:

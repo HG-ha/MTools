@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.workspace_ui import image_picker_prompt
+from components.workspace_ui import image_canvas, compact_choices
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel
 from PIL import Image, ImageSequence
 
 from constants import (
@@ -73,17 +78,7 @@ class ImageRotateView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片旋转/翻转", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('图片旋转/翻转', "", self._on_back_click)
         
         # 文件选择区域
         self.file_list_text = ft.Text(
@@ -92,8 +87,8 @@ class ImageRotateView(ft.Container):
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
         
-        select_button = ft.Button(
-            content="选择图片",
+        select_button = ft.TextButton(
+            content="更换图片",
             icon=ft.Icons.IMAGE_OUTLINED,
             on_click=self._on_select_files,
         )
@@ -171,7 +166,7 @@ class ImageRotateView(ft.Container):
             on_change=self._on_angle_slider_change,
         )
         
-        self.custom_angle_field = ft.TextField(
+        self.custom_angle_field = workspace_text_field(
             label="角度",
             hint_text="0-360",
             value="45",
@@ -188,7 +183,7 @@ class ImageRotateView(ft.Container):
             border=ft.Border.all(2, ft.Colors.OUTLINE),
         )
         
-        self.fill_color_field = ft.TextField(
+        self.fill_color_field = workspace_text_field(
             label="RGBA值",
             hint_text="RGB(255,255,255) 不透明度100%",
             value="RGB(255,255,255) 不透明度100%",
@@ -255,7 +250,7 @@ class ImageRotateView(ft.Container):
         self.custom_angle_hint = operation_section.content.controls[-1]
         
         # 输出设置
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             width=200,
             options=[
@@ -281,7 +276,7 @@ class ImageRotateView(ft.Container):
         )
         
         default_output = self.config_service.get_output_dir() / "rotated_images"
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             disabled=True,
@@ -344,80 +339,8 @@ class ImageRotateView(ft.Container):
             text_align=ft.TextAlign.CENTER,
         )
         
-        preview_section = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("实时预览", size=16, weight=ft.FontWeight.BOLD),
-                    ft.Container(height=PADDING_SMALL),
-                    # 左右对比区域
-                    ft.Row(
-                        controls=[
-                            # 左侧：原图
-                            ft.Container(
-                                content=ft.Column(
-                                    controls=[
-                                        ft.Text(
-                                            "原图",
-                                            size=14,
-                                            weight=ft.FontWeight.W_500,
-                                            text_align=ft.TextAlign.CENTER,
-                                        ),
-                                        ft.Container(height=PADDING_SMALL),
-                                        ft.Container(
-                                            content=self.original_image,
-                                            alignment=ft.Alignment.CENTER,
-                                            border=ft.Border.all(1, ft.Colors.OUTLINE),
-                                            border_radius=8,
-                                            padding=PADDING_MEDIUM,
-                                            height=370,
-                                        ),
-                                    ],
-                                    spacing=0,
-                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                ),
-                                expand=True,
-                            ),
-                            ft.Container(width=PADDING_LARGE),
-                            # 右侧：效果图
-                            ft.Container(
-                                content=ft.Column(
-                                    controls=[
-                                        ft.Text(
-                                            "效果图",
-                                            size=14,
-                                            weight=ft.FontWeight.W_500,
-                                            text_align=ft.TextAlign.CENTER,
-                                        ),
-                                        ft.Container(height=PADDING_SMALL),
-                                        ft.Container(
-                                            content=self.preview_image,
-                                            alignment=ft.Alignment.CENTER,
-                                            border=ft.Border.all(1, ft.Colors.OUTLINE),
-                                            border_radius=8,
-                                            padding=PADDING_MEDIUM,
-                                            height=370,
-                                        ),
-                                    ],
-                                    spacing=0,
-                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                ),
-                                expand=True,
-                            ),
-                        ],
-                        spacing=0,
-                        alignment=ft.MainAxisAlignment.CENTER,
-                    ),
-                    ft.Container(height=PADDING_SMALL),
-                    self.preview_status_text,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
-            visible=False,
-        )
-        
+        preview_section = ft.Container(visible=False)
+
         self.preview_section = preview_section
         
         # 处理按钮
@@ -454,36 +377,48 @@ class ImageRotateView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_section,
-                ft.Container(height=PADDING_MEDIUM),
-                preview_section,
-                ft.Container(height=PADDING_MEDIUM),
-                operation_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_SMALL),
-                self.progress_text,
-                self.progress_bar,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        for section in (file_section, preview_section, operation_section, output_section):
+            section.border = None
+            section.padding = 0
+        self.file_list_text.expand = True
+        file_section.content.controls[-1].content.controls[1].expand = True
+        self.custom_angle_section.content.controls[2].wrap = True
+        self.process_button.content.content.tight = True
+        self.process_button.content.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
         )
-        
-        # 组装视图 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-        
+        self.process_button.alignment = ft.Alignment.CENTER_RIGHT
+        self.operation_radio.content = compact_choices([
+            radio for row in self.operation_radio.content.controls for radio in row.controls
+        ])
+        self.custom_angle_section.content.controls[0] = ft.Row([
+            ft.Container(self.custom_angle_slider, expand=True), self.custom_angle_field,
+        ])
+        self.custom_angle_section.content.controls[2].spacing = 8
+        preview_section.content = ft.Column([
+            ft.Row([
+                ft.Column([ft.Text('原图', size=12), image_canvas(self.original_image)], expand=True),
+                ft.Column([ft.Text('效果', size=12), image_canvas(self.preview_image)], expand=True),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.preview_status_text,
+        ], expand=True, spacing=8)
+        preview_section.expand = True
+        file_section.content.controls = file_section.content.controls[2:]
+        self.source_bar = file_section
+        self.source_bar.visible = False
+        self.picker = image_picker_prompt("选择图片", "支持多选，也可将图片拖到这里", self._on_select_files)
+        self.picker.expand = True
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([self.picker, file_section, preview_section], expand=True, spacing=10), expand=True),
+                workspace_panel(ft.Column([operation_section, output_section], spacing=12), scroll=ft.ScrollMode.AUTO, width=320),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_text, self.progress_bar, self.process_button,
+        ], expand=True, spacing=10)
+
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
@@ -780,6 +715,8 @@ class ImageRotateView(ft.Container):
             self._page.update()
             
             # 显示预览区域并自动生成预览
+            self.picker.visible = False
+            self.source_bar.visible = True
             self.preview_section.visible = True
             self._page.update()
             self._update_preview()
@@ -1114,19 +1051,15 @@ class ImageRotateView(ft.Container):
                     continue
             
             # 完成进度显示
-            self.progress_text.value = "处理完成！"
+            self.progress_text.value = f"处理完成：成功 {success_count}/{total} 个文件"
             self.progress_bar.value = 1.0
-            self._page.update()
-            
-            # 延迟隐藏进度条，让用户看到完成状态
-            import time
-            time.sleep(0.5)
-            
-            self.progress_text.visible = False
             self.progress_bar.visible = False
             self._page.update()
             
-            self._show_message(f"处理完成！成功处理 {success_count}/{total} 个文件", ft.Colors.GREEN)
+            self._show_message(
+                f"处理完成！成功处理 {success_count}/{total} 个文件",
+                ft.Colors.GREEN if success_count == total else ft.Colors.ORANGE,
+            )
         
         except Exception as ex:
             self.progress_text.visible = False
@@ -1178,6 +1111,8 @@ class ImageRotateView(ft.Container):
             else:
                 self.file_list_text.value = f"已选择 {count} 个文件"
             # 显示预览区域并自动生成预览
+            self.picker.visible = False
+            self.source_bar.visible = True
             self.preview_section.visible = True
             self._update_preview()
             self._show_message(f"已添加 {added_count} 个文件", ft.Colors.GREEN)

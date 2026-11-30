@@ -1,0 +1,1506 @@
+{
+  "review_date": "2026-11-30",
+  "overall_status": "Round 2: all 76 view entries and 12 settings sections visually reviewed in native macOS at a 940px window width; layout findings corrected and affected layouts rechecked. Selected local workflows exercised; not all features, dynamic states, platforms or AI models are accepted as tested.",
+  "construction_method": "Offline initialization with temporary configuration and a fake page; background tasks and threads suppressed. Does not validate rendering or workflow behavior.",
+  "control_call_scan": "All src/views and src/components input/dropdown calls scanned; ordinary inputs routed through workspace factories. Custom borderless editors and fixed-size controls retain intentional styling.",
+  "common_component_visual_review": "Flet web QA, dark and light: normal/focused/error/disabled fields, dropdown menu, multiline input, external labels. Not every per-page size or dynamic state reviewed. Latest native retest: watermark output path enabled/disabled in light/dark; explicit disabled outline now retains the same corner geometry.",
+  "view_count": 76,
+  "construction_passed": 76,
+  "views": [
+    {
+      "file": "src/views/dev_tools/base64_to_image_view.py",
+      "class": "Base64ToImageView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: round trip, format detection, invalid input resets preview.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Removed a redundant vertically centered editor label; top-aligned hint and full-height editor.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Equal expandable input/preview; centered decoded image, save controls stay visible. Native valid decode checked."
+    },
+    {
+      "file": "src/views/dev_tools/color_tool_view.py",
+      "class": "ColorToolView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native file picker, image load, clicking image at normal and 940px widths; coordinate regression test.",
+      "shared_input_calls": {
+        "text_fields": 11,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Preview and editable formats moved side by side. Replaced fixed 800px click-coordinate mapping with rendered canvas size. Native file picker/image load and yellow/blue pixel sampling at normal/narrow width verified.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/cron_tool_view.py",
+      "class": "CronToolView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fix fills the result area instead of a narrow column.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Compact format reference releases vertical space for parsing results; help remains available."
+    },
+    {
+      "file": "src/views/dev_tools/crypto_tool_view.py",
+      "class": "CryptoToolView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native MD5 input/compute success.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fix fills both editors; native MD5 of abc produced 900150983cd24fb0d6963f7d28e17f72.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/dev_tools_view.py",
+      "class": "DevToolsView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive full-width grid; native narrow layout checked."
+    },
+    {
+      "file": "src/views/dev_tools/dns_lookup_view.py",
+      "class": "DnsLookupView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/encoder_decoder_view.py",
+      "class": "EncoderDecoderView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fill and top alignment applied.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/encoding_convert_view.py",
+      "class": "EncodingConvertView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/format_convert_view.py",
+      "class": "FormatConvertView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fill and top alignment applied.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/http_client_view.py",
+      "class": "HttpClientView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 11,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Request method/URL boundaries use neutral theme outlines; send action follows PRIMARY/ON_PRIMARY.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/json_viewer_view.py",
+      "class": "JsonViewerView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/jwt_tool_view.py",
+      "class": "JwtToolView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native test JWT Header/Payload decode.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Token input beside scrollable decoded sections, shortened hint. Native test token decoded Header/Payload.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Header, payload and signature have bounded expandable editors and fit the viewport together; native narrow layout checked."
+    },
+    {
+      "file": "src/views/dev_tools/markdown_viewer_view.py",
+      "class": "MarkdownViewerView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/port_scanner_view.py",
+      "class": "PortScannerView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 6,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fix fills log area. No external port scan performed.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/regex_tester_view.py",
+      "class": "RegexTesterView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Expression uses full width, options wrap, shared editor width fix applied.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Checkboxes wrap in bounded containers without scaling; native narrow layout checked."
+    },
+    {
+      "file": "src/views/dev_tools/sql_formatter_view.py",
+      "class": "SqlFormatterView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared editor width fix applied.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/text_diff_view.py",
+      "class": "TextDiffView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Actions and bounded choices occupy separate wrapping rows. Native input/compare/ignore-case checked."
+    },
+    {
+      "file": "src/views/dev_tools/timestamp_tool_view.py",
+      "class": "TimestampToolView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 7,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Result sections stretch to the panel width; non-flex parameter rows wrap.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/uuid_generator_view.py",
+      "class": "UuidGeneratorView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native UUID v4, random string, password generation.",
+      "shared_input_calls": {
+        "text_fields": 5,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "UUID/random-string share a row, password settings use a full-width row. Native generation actions verified; targeted narrow-layout check.",
+      "targeted_visual_retest": "Passed: native dark/light and 940px width; generator checkbox sizing and AI config expansion checked.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/dev_tools/websocket_client_view.py",
+      "class": "WebSocketClientView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Shared multiline fill fixes narrow header editor. Live connection not exercised in this pass.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/background_view.py",
+      "class": "ImageBackgroundView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/border_view.py",
+      "class": "ImageBorderView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 9,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/color_space_view.py",
+      "class": "ColorSpaceView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/compress_view.py",
+      "class": "ImageCompressView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/crop_view.py",
+      "class": "ImageCropView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/depth_view.py",
+      "class": "ImageDepthView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Replaced fixed 420px/vertical layout with file/scrollable-options workspace and persistent action. Model inference not run.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/enhance_view.py",
+      "class": "ImageEnhanceView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/format_view.py",
+      "class": "ImageFormatView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/gif_adjustment_view.py",
+      "class": "GifAdjustmentView",
+      "construction": "passed",
+      "visual_review": "Native macOS light/dark, empty/selected/scrolled parameter panel at 1070px width; normal preview also checked with the user-configured wallpaper.",
+      "interaction_review": "Native file picker loaded a synthetic GIF; cover frame, speed, reverse, trim and custom path changed; real GIF export completed. Pillow confirmed 3 frames, 160x100, 60ms/frame after 2x speed. Regression also covers a rejected static GIF without losing the current animation.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Primary canvas fills remaining width; fixed 340px adjustment panel, 88x66 cover thumbnail; export stays visible, format/path choices stay on one row, custom path only appears when selected.",
+      "remaining_limits": [
+        "MP4 and Live Photo export were not revalidated in this pass.",
+        "Native drag/drop was not revalidated."
+      ],
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/image_tools_install_view.py",
+      "class": "ImageToolsInstallView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Compact consistent header and flattened installation sections; installation not triggered.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/image_view.py",
+      "class": "ImageView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive full-width grid; native narrow layout checked."
+    },
+    {
+      "file": "src/views/image/info_view.py",
+      "class": "ImageInfoView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: image metadata and web preview.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Metadata groups use the detail pane as one column, preventing character-by-character value wrapping; native loaded JPEG checked."
+    },
+    {
+      "file": "src/views/image/ocr_view.py",
+      "class": "OCRView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/puzzle/merge_view.py",
+      "class": "ImagePuzzleMergeView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 6,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "320px file/parameter sidebar and expanding result canvas, persistent preview/save actions; native two-image preview and PNG save checked."
+    },
+    {
+      "file": "src/views/image/puzzle/puzzle_view.py",
+      "class": "ImagePuzzleView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive entry cards fill the content width; native dark narrow layout checked."
+    },
+    {
+      "file": "src/views/image/puzzle/split_view.py",
+      "class": "ImagePuzzleSplitView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 11,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "320px source/parameter sidebar and expanding result canvas, persistent actions; native source and 3x3 preview checked. File replacement clears stale preview and individual mode remains exportable; regression covered."
+    },
+    {
+      "file": "src/views/image/qrcode_view.py",
+      "class": "QRCodeGeneratorView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: generated preview/save state and image.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Removed redundant centered content label; shared top-aligned editor.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "360px input/options and expanding preview, folded WiFi help, visible save action; native generation checked."
+    },
+    {
+      "file": "src/views/image/remove_exif_view.py",
+      "class": "ImageRemoveExifView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: output metadata removed while dimensions preserved.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Replaced nearly empty output side panel with one flat workspace; process action disabled until files selected.",
+      "targeted_visual_retest": "Passed: native light 940px file-selected state, flat output section.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/resize_view.py",
+      "class": "ImageResizeView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/rotate_view.py",
+      "class": "ImageRotateView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Expandable side-by-side source/result with 320px options; native custom rotation and JPEG export checked."
+    },
+    {
+      "file": "src/views/image/search_view.py",
+      "class": "ImageSearchView",
+      "construction": "passed",
+      "visual_review": "Native macOS light/dark: compact query panel and dedicated result workspace; empty, loading, populated and empty-page states inspected.",
+      "interaction_review": "Native local synthetic selection, search, next-page empty state, previous-page recovery, clear, source switch, invalid URL disable and Enter-to-search checked using local mocked service responses. Failure recovery, URL preview reset and busy drop protection are regression tested.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "280px query panel groups source, preview and search; opaque workspaces preserve readability with wallpaper; unframed result rows replace nested cards. A URL search needs one action.",
+      "remaining_limits": [
+        "No request was submitted to the live Sogou search API.",
+        "Native result-link launch, clipboard and drag/drop were not revalidated."
+      ],
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/to_base64_view.py",
+      "class": "ImageToBase64View",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: Data URI output and round trip.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Removed redundant centered result label; shared top-aligned full-size editor.",
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/watermark_remove_view.py",
+      "class": "ImageWatermarkRemoveView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native mask-mode annotation drag/save/process 1/1.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Native test: load fixture, switch to mask mode, open annotation dialog, drag rectangle, save, process 1/1 successfully.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/image/watermark_view.py",
+      "class": "ImageWatermarkView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Local regression test: live watermark preview.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; light initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Compact file list above expandable preview, 380px settings; empty watermark shows source. Native typed text and preview checked; source reset regression covered."
+    },
+    {
+      "file": "src/views/main_view.py",
+      "class": "MainView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default native shell and bottom-right search visible; shortcut/callback regression tests.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/audio_compress_view.py",
+      "class": "AudioCompressView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/audio_format_view.py",
+      "class": "AudioFormatView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/audio_speed_view.py",
+      "class": "AudioSpeedView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/audio_to_text_view.py",
+      "class": "AudioToTextView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 5
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/ffmpeg_install_view.py",
+      "class": "FFmpegInstallView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Compact consistent header and ON_PRIMARY action contrast; installation not triggered.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/media_view.py",
+      "class": "MediaView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive full-width grid; native dark narrow layout checked."
+    },
+    {
+      "file": "src/views/media/screen_record_view.py",
+      "class": "ScreenRecordView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 5,
+        "dropdowns": 8
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Audio/output alongside video settings; timer/action remain visible. Added Apple GPU status and Windows-only hint condition. Recording permission not requested.",
+      "targeted_visual_retest": "Passed: native 940px dark two-column layout, Apple GPU label, complete timer/action visibility. No capture started.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/subtitle_convert_view.py",
+      "class": "SubtitleConvertView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Format/conversion notes collapsed; native SRT-to-VTT conversion checked."
+    },
+    {
+      "file": "src/views/media/subtitle_remove_view.py",
+      "class": "SubtitleRemoveView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native mask-mode load/start/process/completion verified. Regression tests cover completion polling and mask/AI button states; AI inference not run.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Native tests found and fixed final-progress polling race and mask mode disabled after adding files. Final native rerun: add video in saved mask mode, start directly, shows 处理完成！ and 100; output is 320x240 with audio, duration 2.112 seconds.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/text_to_speech_view.py",
+      "class": "TextToSpeechView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Full-height editor beside scrollable model/output settings, persistent primary action. Model missing state reviewed.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/ts_merge_view.py",
+      "class": "TSMergeView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_compress_view.py",
+      "class": "VideoCompressView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 9,
+        "dropdowns": 7
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_convert_view.py",
+      "class": "VideoConvertView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_enhance_view.py",
+      "class": "VideoEnhanceView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Removed verbose implementation notes from file toolbar, retained output-resolution limitation.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_extract_audio_view.py",
+      "class": "VideoExtractAudioView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_interpolation_view.py",
+      "class": "VideoInterpolationView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Fixed-height stacked layout replaced with batch workspace; removed implementation notes from toolbar. Real inference not run.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Compact multiplier choices preserve values/callbacks; native custom choice and light/dark states checked."
+    },
+    {
+      "file": "src/views/media/video_repair_view.py",
+      "class": "VideoRepairView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Repair help folded so output options appear earlier; native dark loaded-file layout checked."
+    },
+    {
+      "file": "src/views/media/video_speed_view.py",
+      "class": "VideoSpeedView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 2,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_subtitle_view.py",
+      "class": "VideoSubtitleView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 13,
+        "dropdowns": 14
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_vocal_separation_view.py",
+      "class": "VideoVocalSeparationView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 3
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/video_watermark_view.py",
+      "class": "VideoWatermarkView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 4
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/media/vocal_extraction_view.py",
+      "class": "VocalExtractionView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 5
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/file_to_url_view.py",
+      "class": "FileToUrlView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/icp_query_view.py",
+      "class": "ICPQueryView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Previous Flet web checks + controlled response regression tests for pagination/empty/error/copy.",
+      "shared_input_calls": {
+        "text_fields": 3,
+        "dropdowns": 1
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/id_photo_view.py",
+      "class": "IDPhotoView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 5,
+        "dropdowns": 4
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/image_to_url_view.py",
+      "class": "ImageToUrlView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "file_workspace_validation": {
+        "backend": "Flet web with the actual MainView sidebar; native dropzone replaced only in the isolated QA harness",
+        "viewport": "1070 x 740 including a temporary QA toolbar",
+        "empty": "passed: placeholder fills the available file-list region",
+        "selected": "passed: added a local image/audio/video/text/subtitle fixture through add_files",
+        "cleared": "passed: clearing restores the expanding placeholder",
+        "scope": "Does not imply that every processing function, native picker or drag-and-drop path was exercised."
+      },
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/others_view.py",
+      "class": "OthersView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive full-width grid; native right-click pin checked."
+    },
+    {
+      "file": "src/views/others/translate_view.py",
+      "class": "TranslateView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native Bing/AI engine switching and config expansion; no remote request.",
+      "shared_input_calls": {
+        "text_fields": 5,
+        "dropdowns": 2
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "Editors fill height, duplicate panel framing removed; AI configuration uses a responsive row. Engine/config state switched natively; live translation not sent.",
+      "targeted_visual_retest": "Passed: native dark/light and 940px width; generator checkbox sizing and AI config expansion checked.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/others/windows_update_view.py",
+      "class": "WindowsUpdateView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Native macOS unsupported state; year validation regression test, no Windows system action.",
+      "shared_input_calls": {
+        "text_fields": 1,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    },
+    {
+      "file": "src/views/recommendations_view.py",
+      "class": "RecommendationsView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default rendering checked; no complete feature workflow exercised in this pass.",
+      "shared_input_calls": {
+        "text_fields": 0,
+        "dropdowns": 0
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied.",
+      "round2_changes_and_checks": "Responsive grid with matching drop geometry and scroll offset; native pinned item and maximized four-column grid checked."
+    },
+    {
+      "file": "src/views/settings_view.py",
+      "class": "SettingsView",
+      "construction": "passed",
+      "visual_review": "Native macOS default dark layout reviewed; no claim of all dynamic/scrolled/light states.",
+      "interaction_review": "Default/section visual checks; titlebar neutrality/theme regression test. System-affecting toggles not exercised.",
+      "shared_input_calls": {
+        "text_fields": 4,
+        "dropdowns": 4
+      },
+      "source_review_scope": "Shared input compatibility scan plus actual native default layout review.",
+      "review_notes": "All 12 section builders opened natively. Default blue color label no longer truncates; common multiline fix fills MCP config editor. Optional/system services not enabled.",
+      "targeted_visual_retest": "Passed: native 940px theme-color section, selected blue name/checkmark visible.",
+      "round2_layout_review": "Native default layout reviewed at 940px; dark initial pass. Full workflow coverage is not implied."
+    }
+  ],
+  "native_review_method": "Actual Flet 1.0.5 desktop rendering using the compiled dropzone/markdown client, isolated configuration and synthetic fixtures. Background tasks/threads suppressed only while constructing each view to avoid model downloads and automatic services. Real updates/events used after mounting. This is a source-synced QA bundle, not a clean release build.",
+  "native_visual_review": "Default dark state of every view at 1160x780. Targeted second pass at 1120x760 and 940x760. Initial viewport reviewed for each view; not every scrolled panel or dynamic state was visually accepted.",
+  "settings_sections_reviewed": [
+    "hotkey",
+    "data_dir",
+    "output_settings",
+    "theme_mode",
+    "theme_color",
+    "appearance",
+    "interface",
+    "mcp",
+    "gpu_acceleration",
+    "performance_optimization",
+    "font",
+    "about"
+  ],
+  "remaining_validation": [
+    "AI inference/download/load/unload with real models",
+    "External translation, DNS/HTTP/WebSocket services, upload hosts and ICP responses in live conditions",
+    "Screen capture with OS permission and audio devices",
+    "Windows-only update controls on Windows",
+    "Every page in light mode, every narrow-window/scrolled/dynamic state",
+    "Clean packaged release build"
+  ],
+  "regression_tests": "33 unittest workflow/model-store checks passed; targeted Python compileall and git diff --check passed.",
+  "qa_bundle_note": "Re-signing the temporary QA copy initially dropped its existing file-picker entitlement. The generated Release.entitlements was restored to the test signature and native picking then worked. Production build defaults already contain it; no new production entitlement was added.",
+  "final_native_processing_evidence": {
+    "image_mask": "Native annotation drag/save/process: success 1/1. Output 320x240 and pixel difference confirmed.",
+    "video_mask": "Native completion message and 100% shown. ffprobe confirms 320x240 video and audio, duration 2.112s.",
+    "color_picker": "Native file picker/load, yellow #F2CC8F and blue #4679BF sampled correctly, including resized window."
+  },
+  "latest_review": {
+    "date": "2026-11-30",
+    "file_workspace_pages": 35,
+    "file_workspace_states_checked": [
+      "empty",
+      "file selected",
+      "cleared"
+    ],
+    "model_tool_integrations": 14,
+    "production_model_catalog": {
+      "families": 13,
+      "models": 59,
+      "resources": 128
+    },
+    "model_interactions": [
+      "Actual ModelScope downloads of Real-ESRGAN Anime Video V3 and Real-ESRGAN x4plus; complete multi-file inventory and actual disk use displayed.",
+      "Real-ESRGAN x4plus loaded on CPU through the tool UI; processed sample.jpg from 320x240 to a valid 1280x960 JPEG; UI completed successfully at 1/1.",
+      "Closing the manager preserves the tool file list; a controlled local download continued after the manager closed and appeared as downloaded when reopened.",
+      "Controlled slow HTTP transfer: cancel, retry, compact progress and accessible cancel action verified.",
+      "Bulk select filtered results, start 3 controlled downloads, observe 2 active and 1 queued, cancel all 3, and recover retry actions verified in the UI.",
+      "Bulk delete confirmation lists only 2 installed models; confirmation cancelled in the UI. Actual deletion, shared-file protection and loaded-model protection exercised against temporary files in regression tests.",
+      "Loaded model shows tool-in-use status and its delete action is disabled.",
+      "Settings entry opens the model manager. Settings and manager show the same configured data root and models child directory; configured-path aliases and directory changes also covered by regression tests."
+    ],
+    "storage_behavior": "Models follow ConfigService.get_models_dir(); canonical paths are used only for cache identity. Data-directory changes wait for active or queued downloads to stop.",
+    "regression_tests": {
+      "command": "PYTHONPATH=src /tmp/mtools-flet-upgrade-venv/bin/python -m unittest discover -s tests -q",
+      "passed": 33
+    },
+    "native_latest_changes": "LaunchServices open -n restored visible native QA windows. The normal source-synced preview was updated and opened to the new GIF page. This pass verifies GIF/search layouts and selected workflows plus shared disabled input borders; it does not promote the earlier web model-manager checks to exhaustive native acceptance.",
+    "remaining_limits": [
+      "Not all 59 models were loaded or used for inference.",
+      "Live Sogou search, MP4/Live Photo export, native drag/drop and Windows behavior were not revalidated in this pass.",
+      "Every page in every theme, size, scrolled and dynamic state is still not fully accepted.",
+      "QA previews are source-synced signed copies, not a clean release build."
+    ],
+    "focused_layout_corrections": [
+      "GIF primary canvas and compact adjustment sidebar",
+      "Image search query/result workflow and opaque surfaces",
+      "Explicit disabled input outline with consistent corner radius"
+    ]
+  },
+  "round2_review": {
+    "date": "2026-11-30",
+    "environment": "Flet 1.0.5 native macOS; isolated /tmp configuration and synthetic images, GIF, audio, video, subtitles. Normal 100px navigation space approximated by a 90px audit rail.",
+    "scope": "Default native layout pass across 76 views, plus 12 settings sections. Image/media file-capable views also received synthetic fixtures where add_files exists. Developer/image initial pass in light mode; main/media/other/settings in dark mode. Selected corrected layouts rechecked after changes.",
+    "corrected": "Responsive category grids; narrow file toolbars; compact wrapped choices; single-column image metadata; bounded primary preview canvases for merge/split/rotate/watermark/QR/Base64; compact Cron/format/repair help; visible JWT output sections; split file replacement/export state; watermark source preview before content is entered.",
+    "native_workflows": [
+      "Base64 image decode: empty input validation, valid 120x80 PNG preview, format/save controls visible at 940px.",
+      "Text diff: typed two two-line texts and compared; toggling ignore-case changed the result to two equal lines.",
+      "Image metadata: loaded synthetic JPEG; labels and values remain horizontal at 940px.",
+      "Image merge: native file picker added a second image; generated preview and saved PNG, verified 650x240.",
+      "Image split: loaded source and generated 3x3 preview; corrected source path rendering; individual export mode enables the export action without generating a merged preview.",
+      "QR: typed content, generated QR and verified preview/save action.",
+      "Rotate: loaded source, switched to custom 45 degrees, observed preview and exported JPEG; verified 396x396.",
+      "Watermark: loaded source, typed text, generated preview; after correction an empty watermark shows the original source image.",
+      "Subtitle conversion: switched SRT to VTT, converted fixture, verified WEBVTT header and text.",
+      "Video interpolation: selected custom multiplier; field enabled; light/dark layout checked. No model inference run.",
+      "Categories: light/dark, 940px and maximized four-column grid; native right-click pin appeared in recommendations after normal registry initialization.",
+      "Final normal-app verification: 1070px image category fills three columns; opened QR through normal navigation, typed MTools and generated preview/save action. Latest preview left open on this page."
+    ],
+    "settings_sections": [
+      "hotkey",
+      "data_dir",
+      "output_settings",
+      "theme_mode",
+      "theme_color",
+      "appearance",
+      "interface",
+      "mcp",
+      "gpu_acceleration",
+      "performance_optimization",
+      "font",
+      "about"
+    ],
+    "limits": [
+      "Audit suppresses construction-time threads and scheduled tasks to prevent downloads and OS/service side effects. Initial model checking states in that harness do not establish model initialization failures.",
+      "Does not claim all light/dark, scrolled, error, busy, large-file or custom-font states for every page.",
+      "No new full AI inference/model download, live external upload/search/translation, screen recording, or Windows-specific operation in this round.",
+      "Windows native drop fallback geometry covered by a regression test; actual Windows file dragging not exercised on macOS."
+    ],
+    "automated_tests": 36,
+    "output_files": {
+      "round2_merge.png": {
+        "format": "PNG",
+        "size": [
+          650,
+          240
+        ]
+      },
+      "sample_rotated.jpg": {
+        "format": "JPEG",
+        "size": [
+          396,
+          396
+        ]
+      },
+      "sample.vtt": {
+        "header": "WEBVTT",
+        "text": "MTools test"
+      }
+    },
+    "grid_widths_verified": {
+      "940px": 2,
+      "1070px": 3,
+      "maximized_1470px": 4
+    }
+  },
+  "component_opacity_review": {
+    "date": "2026-11-30",
+    "scope": "Background alpha by component category: FeatureCard, shared work panels/file surfaces, shared TextField and Dropdown. Foregrounds, borders, image pixels and dropdown popup surfaces retain their existing opacity.",
+    "native_checks": [
+      "Independent 60% card / 40% panel / 20% input values visibly applied in native macOS with wallpaper",
+      "Reloading the isolated encrypted configuration preserved all three values",
+      "Typed text into a translucent field and selected another dropdown option; popup remained opaque",
+      "Light/dark theme switching retained the three opacity values",
+      "Translucent tool card click handler ran successfully",
+      "Restore defaults returned all three values to 100% with opaque previews"
+    ],
+    "automated_checks": "41 unit tests passed; 76/76 offline view constructors passed; git diff --check passed.",
+    "limits": "Native interaction checks used isolated settings/preview controls. This does not certify every page or dynamic state; existing per-view coverage remains as recorded above.",
+    "preview_followup": {
+      "problem": "Input and dropdown previews were nested inside the work-panel preview; an almost opaque panel masked the field alpha changes.",
+      "fix": "Each category now has an independent preview beside its own slider. Input and dropdown previews share an unfilled row directly against the page background.",
+      "native_checks": [
+        "Confirmed the old dropdown fill alpha did render at 0% once the covering panel alpha was removed",
+        "New layout: 0% backgrounds transparent in dark mode; panel 90% with input/dropdown 35% shows wallpaper independently in light mode",
+        "Changed field alpha to 100% and back to 35%; both controls updated visibly",
+        "Opened the dropdown at 35% and selected another option successfully"
+      ],
+      "automated_checks": "42 unit tests passed, including a regression check that independent field previews are not nested in a panel surface; git diff --check passed."
+    }
+  }
+}

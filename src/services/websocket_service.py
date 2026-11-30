@@ -9,7 +9,7 @@ import json
 from typing import Callable, Optional
 
 import websockets
-from websockets.client import WebSocketClientProtocol
+from websockets.legacy.client import WebSocketClientProtocol, connect
 
 from utils import logger
 
@@ -66,7 +66,7 @@ class WebSocketService:
         try:
             # 连接到 WebSocket 服务器
             extra_headers = headers if headers else {}
-            self.websocket = await websockets.connect(
+            self.websocket = await connect(
                 url,
                 extra_headers=extra_headers,
                 ping_interval=20,

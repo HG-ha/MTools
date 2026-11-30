@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -81,26 +86,17 @@ class VideoRepairView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频修复", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频修复', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
         )
         
-        file_select_area = ft.Container(
+        file_select_area = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -143,7 +139,7 @@ class VideoRepairView(ft.Container):
                         ),
                         margin=ft.Margin.only(bottom=PADDING_SMALL),
                     ),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         height=220,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -202,7 +198,11 @@ class VideoRepairView(ft.Container):
             bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.AMBER),
             margin=ft.Margin.only(top=PADDING_MEDIUM),
         )
-        
+        mode_description = ft.ExpansionTile(
+            title=ft.Text('修复模式说明', size=12), controls=[mode_description],
+            tile_padding=0, controls_padding=0,
+        )
+
         repair_settings = ft.Container(
             content=ft.Column(
                 controls=[
@@ -241,14 +241,14 @@ class VideoRepairView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             value="_repaired",
             disabled=False,
             width=200,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -333,33 +333,11 @@ class VideoRepairView(ft.Container):
         )
         self.progress_container = progress_container
         
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                repair_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                output_options,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_container,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [repair_settings, output_options], self.process_button, status=progress_container,
         )
-        
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-        )
-        
+
         self._init_empty_state()
 
     def _init_empty_state(self) -> None:

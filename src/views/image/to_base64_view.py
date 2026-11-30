@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel
 
 from constants import (
     PADDING_LARGE,
@@ -67,17 +70,7 @@ class ImageToBase64View(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片转Base64", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('图片转Base64', "", self._on_back_click)
         
         # 文件选择区域
         self.file_text = ft.Text(
@@ -166,8 +159,8 @@ class ImageToBase64View(ft.Container):
         )
         
         # 结果显示区域
-        self.result_text = ft.TextField(
-            label="Base64结果",
+        self.result_text = workspace_text_field(
+            hint_text="Base64结果…",
             multiline=True,
             min_lines=10,
             max_lines=20,
@@ -201,30 +194,30 @@ class ImageToBase64View(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_section,
-                ft.Container(height=PADDING_MEDIUM),
-                format_section,
-                ft.Container(height=PADDING_MEDIUM),
-                convert_button,
-                ft.Container(height=PADDING_MEDIUM),
-                result_section,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        convert_button.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
         )
-        
-        # 组装视图 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
+        file_section.border = None
+        file_section.padding = 0
+        format_section.border = None
+        format_section.padding = 0
+        result_section.border = None
+        result_section.padding = 0
+        self.result_text.expand = True
+        self.result_text.fit_parent_size = True
+        self.result_text.text_vertical_align = ft.VerticalAlignment.START
+        self.result_text.min_lines = None
+        self.result_text.max_lines = None
+        result_section.content.expand = True
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([file_section, format_section, convert_button],
+                                          spacing=16), scroll=ft.ScrollMode.AUTO, width=360),
+                workspace_panel(result_section.content, expand=True),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
         
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,

@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 import flet as ft
+
+from components.workspace_ui import tool_header, workspace_panel
 from PIL import Image
 from PIL.ExifTags import TAGS
 
@@ -67,17 +69,7 @@ class ImageRemoveExifView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("去除EXIF元数据", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('去除EXIF元数据', "", self._on_back_click)
         
         # 说明文字
         info_text = ft.Container(
@@ -234,36 +226,26 @@ class ImageRemoveExifView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                info_text,
-                ft.Container(height=PADDING_MEDIUM),
-                file_section,
-                ft.Container(height=PADDING_MEDIUM),
-                exif_info_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_SMALL),
-                self.progress_text,
-                self.progress_bar,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        for section in (file_section, exif_info_section, output_section):
+            section.border = None
+            section.padding = 0
+        self.file_list_text.expand = True
+        self.process_button.alignment = ft.Alignment.CENTER_RIGHT
+        self.process_button.content.content.tight = True
+        self.process_button.content.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
         )
-        
-        # 组装视图 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-        
+        self.process_button.content.disabled = True
+        self.content = ft.Column([
+            header,
+            ft.Column([file_section, info_text, output_section, exif_info_section],
+                      expand=True, spacing=16, scroll=ft.ScrollMode.AUTO,
+                      horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_text, self.progress_bar, self.process_button,
+        ], expand=True, spacing=10)
+
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
@@ -285,6 +267,7 @@ class ImageRemoveExifView(ft.Container):
         )
         if result and len(result) > 0:
             self.selected_files = [Path(f.path) for f in result]
+            self.process_button.content.disabled = False
             count = len(self.selected_files)
             if count == 1:
                 self.file_list_text.value = self.selected_files[0].name
@@ -385,7 +368,7 @@ class ImageRemoveExifView(ft.Container):
                         output_path = file_path.parent / f"{file_path.stem}_no_exif{ext}"
                     
                     # 根据全局设置决定是否添加序号（覆盖模式除外）
-                    if output_mode != "overwrite":
+                    if not self.overwrite_checkbox.value:
                         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
                         output_path = get_unique_path(output_path, add_sequence=add_sequence)
                     
@@ -397,19 +380,15 @@ class ImageRemoveExifView(ft.Container):
                     continue
             
             # 完成进度显示
-            self.progress_text.value = "处理完成！"
+            self.progress_text.value = f"处理完成：成功 {success_count}/{total} 个文件"
             self.progress_bar.value = 1.0
-            self._page.update()
-            
-            # 延迟隐藏进度条，让用户看到完成状态
-            import time
-            time.sleep(0.5)
-            
-            self.progress_text.visible = False
             self.progress_bar.visible = False
             self._page.update()
             
-            self._show_message(f"处理完成！成功处理 {success_count}/{total} 个文件", ft.Colors.GREEN)
+            self._show_message(
+                f"处理完成！成功处理 {success_count}/{total} 个文件",
+                ft.Colors.GREEN if success_count == total else ft.Colors.ORANGE,
+            )
         
         except Exception as ex:
             self.progress_text.visible = False
@@ -455,6 +434,7 @@ class ImageRemoveExifView(ft.Container):
         
         if added_count > 0:
             # 更新文件列表显示
+            self.process_button.content.disabled = False
             count = len(self.selected_files)
             if count == 1:
                 self.file_list_text.value = self.selected_files[0].name

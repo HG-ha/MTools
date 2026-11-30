@@ -13,6 +13,12 @@ import cv2
 import numpy as np
 from PIL import Image
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BACKGROUND_REMOVAL_MODELS,
@@ -30,7 +36,6 @@ from utils.file_utils import pick_files, get_directory_path
 
 if TYPE_CHECKING:
     from services.config_service import ConfigService
-
 
 # 预设尺寸列表 (名称, 高度px, 宽度px)
 PRESET_SIZES: List[tuple] = [
@@ -61,14 +66,12 @@ PRESET_COLORS: List[tuple] = [
     ("红色", (255, 0, 0)),
 ]
 
-
 def hex_to_rgb(hex_color: str) -> Tuple[int, int, int]:
     """将 HEX 颜色转换为 RGB。"""
     hex_color = hex_color.lstrip('#')
     return tuple(int(hex_color[i:i+2], 16) for i in (0, 2, 4))
 
-
-class IDPhotoView(ft.Container):
+class IDPhotoView(ModelToolView):
     """AI证件照视图类。"""
     
     SUPPORTED_EXTENSIONS = {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif', '.heic', '.heif'}
@@ -116,6 +119,7 @@ class IDPhotoView(ft.Container):
         # 直接构建UI
         self._build_ui()
         self._ui_built = True
+        attach_model_management(self, "id_photo")
     
     def _get_model_path(self, model_type: str, model_key: str = None) -> Path:
         """获取模型文件路径。"""
@@ -138,16 +142,11 @@ class IDPhotoView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # ==================== 顶部标题 ====================
-        header = ft.Row(
-            controls=[
-                ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="返回", on_click=self._on_back_click),
-                ft.Text("AI证件照", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('AI证件照', "", self._on_back_click)
         
         # ==================== 文件选择区域 ====================
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,  # 确保 Column 填充父容器
@@ -178,7 +177,7 @@ class IDPhotoView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=280,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -198,7 +197,7 @@ class IDPhotoView(ft.Container):
             option_text = f"{model.display_name}  |  {size_text}"
             bg_model_options.append(ft.dropdown.Option(key=key, text=option_text))
         
-        self.bg_model_selector = ft.Dropdown(
+        self.bg_model_selector = workspace_dropdown(
             options=bg_model_options,
             value=self.current_bg_model_key,
             label="背景移除模型",
@@ -218,13 +217,9 @@ class IDPhotoView(ft.Container):
         # 背景模型状态
         self.bg_status_icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=20, color=ft.Colors.ON_SURFACE_VARIANT)
         self.bg_status_text = ft.Text("正在检查模型...", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
-        self.download_bg_btn = ft.Button("下载模型", icon=ft.Icons.DOWNLOAD, on_click=lambda _: self._start_download_model("background"), visible=False)
-        self.load_bg_btn = ft.Button("加载模型", icon=ft.Icons.PLAY_ARROW, on_click=lambda _: self._on_load_model("background"), visible=False)
-        self.unload_bg_btn = ft.IconButton(icon=ft.Icons.POWER_SETTINGS_NEW, icon_color=ft.Colors.ORANGE, tooltip="卸载模型", on_click=lambda _: self._on_unload_model("background"), visible=False)
-        self.delete_bg_btn = ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color=ft.Colors.RED, tooltip="删除模型", on_click=lambda _: self._on_delete_model("background"), visible=False)
         
         bg_status_row = ft.Row(
-            controls=[self.bg_status_icon, self.bg_status_text, self.download_bg_btn, self.load_bg_btn, self.unload_bg_btn, self.delete_bg_btn],
+            controls=[self.bg_status_icon, self.bg_status_text, ],
             spacing=PADDING_SMALL,
         )
         
@@ -233,24 +228,10 @@ class IDPhotoView(ft.Container):
         self.face_model_text = ft.Text(f"人脸检测模型: {face_info.display_name}", size=13)
         self.face_status_icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=20, color=ft.Colors.ON_SURFACE_VARIANT)
         self.face_status_text = ft.Text("正在检查模型...", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
-        self.download_face_btn = ft.Button(f"下载模型 ({face_info.size_mb}MB)", icon=ft.Icons.DOWNLOAD, on_click=lambda _: self._start_download_model("face"), visible=False)
-        self.load_face_btn = ft.Button("加载模型", icon=ft.Icons.PLAY_ARROW, on_click=lambda _: self._on_load_model("face"), visible=False)
-        self.unload_face_btn = ft.IconButton(icon=ft.Icons.POWER_SETTINGS_NEW, icon_color=ft.Colors.ORANGE, tooltip="卸载模型", on_click=lambda _: self._on_unload_model("face"), visible=False)
-        self.delete_face_btn = ft.IconButton(icon=ft.Icons.DELETE_OUTLINE, icon_color=ft.Colors.RED, tooltip="删除模型", on_click=lambda _: self._on_delete_model("face"), visible=False)
         
         face_status_row = ft.Row(
-            controls=[self.face_status_icon, self.face_status_text, self.download_face_btn, self.load_face_btn, self.unload_face_btn, self.delete_face_btn],
+            controls=[self.face_status_icon, self.face_status_text, ],
             spacing=PADDING_SMALL,
-        )
-        
-        # 自动加载选项
-        auto_load = True
-        if self.config_service:
-            auto_load = self.config_service.get_config_value("id_photo_auto_load_model", True)
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load,
-            on_change=self._on_auto_load_change,
         )
         
         # 模型下载进度条（放在模型区域）
@@ -260,14 +241,10 @@ class IDPhotoView(ft.Container):
         model_area = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("模型管理:", size=14, weight=ft.FontWeight.W_500),
                     self.bg_model_selector,
-                    self.bg_model_info,
-                    bg_status_row,
+
                     ft.Container(height=4),
-                    self.face_model_text,
-                    face_status_row,
-                    self.auto_load_checkbox,
+
                     self.model_download_progress,
                     self.model_download_text,
                 ],
@@ -293,7 +270,7 @@ class IDPhotoView(ft.Container):
             on_change=self._on_size_mode_change,
         )
         
-        self.preset_size_dropdown = ft.Dropdown(
+        self.preset_size_dropdown = workspace_dropdown(
             options=[ft.dropdown.Option(text=f"{name} ({w}×{h})", key=name) for name, h, w in PRESET_SIZES],
             value="一寸",
             dense=True,
@@ -301,8 +278,8 @@ class IDPhotoView(ft.Container):
             text_size=12,
         )
         
-        self.custom_width = ft.TextField(label="宽(px)", value="295", width=90, dense=True, text_size=12)
-        self.custom_height = ft.TextField(label="高(px)", value="413", width=90, dense=True, text_size=12)
+        self.custom_width = workspace_text_field(label="宽(px)", value="295", width=90, dense=True, text_size=12)
+        self.custom_height = workspace_text_field(label="高(px)", value="413", width=90, dense=True, text_size=12)
         self.custom_size_row = ft.Row([self.custom_width, self.custom_height], spacing=PADDING_SMALL, visible=False)
         
         size_section = ft.Column(
@@ -330,9 +307,9 @@ class IDPhotoView(ft.Container):
             on_change=self._on_bg_color_change,
         )
         
-        self.custom_color_input = ft.TextField(label="HEX颜色", value="438edb", prefix="#", width=120, dense=True, text_size=12, visible=False)
+        self.custom_color_input = workspace_text_field(label="HEX颜色", value="438edb", prefix="#", width=120, dense=True, text_size=12, visible=False)
         
-        self.render_mode_dropdown = ft.Dropdown(
+        self.render_mode_dropdown = workspace_dropdown(
             label="渲染模式",
             options=[
                 ft.dropdown.Option("solid", "纯色"),
@@ -379,7 +356,7 @@ class IDPhotoView(ft.Container):
         self.layout_checkbox = ft.Checkbox(label="生成排版照", value=True, on_change=self._on_layout_checkbox_change)
         
         # 排版尺寸选择
-        self.layout_size_dropdown = ft.Dropdown(
+        self.layout_size_dropdown = workspace_dropdown(
             options=[
                 ft.dropdown.Option(text="六寸相纸 (1205×1795)", key="6inch"),
                 ft.dropdown.Option(text="五寸相纸 (1051×1500)", key="5inch"),
@@ -393,7 +370,7 @@ class IDPhotoView(ft.Container):
         
         # KB限制选项
         self.kb_limit_checkbox = ft.Checkbox(label="限制文件大小", value=True, on_change=self._on_kb_limit_change)
-        self.kb_value_field = ft.TextField(
+        self.kb_value_field = workspace_text_field(
             label="",
             value="50",
             width=70,
@@ -455,7 +432,7 @@ class IDPhotoView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_data_dir() / "id_photos") if self.config_service else "",
             disabled=True,
@@ -529,32 +506,14 @@ class IDPhotoView(ft.Container):
         
         # ==================== 组装界面 ====================
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                main_content,
-                ft.Container(height=PADDING_MEDIUM),
-                settings_area,
-                ft.Container(height=PADDING_MEDIUM),
-                output_area,
-                ft.Container(height=PADDING_LARGE),
-                progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                self.generate_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
+        bg_status_row.wrap = True
+        face_status_row.wrap = True
+        self.bg_color_radio.content.wrap = True
+        settings_area.content = ft.Column([size_section, bg_section, beauty_section], spacing=16)
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [model_area, settings_area, output_area], self.generate_button,
+            status=progress_container, options_width=500,
         )
         
         # 初始化文件列表
@@ -829,28 +788,16 @@ class IDPhotoView(ft.Container):
             self.bg_status_icon.color = ft.Colors.GREEN
             self.bg_status_text.value = "模型已加载"
             self.bg_status_text.color = ft.Colors.GREEN
-            self.download_bg_btn.visible = False
-            self.load_bg_btn.visible = False
-            self.unload_bg_btn.visible = True
-            self.delete_bg_btn.visible = False  # 加载时不显示删除按钮
         elif bg_exists:
             self.bg_status_icon.name = ft.Icons.DOWNLOAD_DONE
             self.bg_status_icon.color = ft.Colors.BLUE
             self.bg_status_text.value = "模型已下载，需加载"
             self.bg_status_text.color = ft.Colors.BLUE
-            self.download_bg_btn.visible = False
-            self.load_bg_btn.visible = True
-            self.unload_bg_btn.visible = False
-            self.delete_bg_btn.visible = True  # 已下载但未加载时可删除
         else:
             self.bg_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.bg_status_icon.color = ft.Colors.ORANGE
             self.bg_status_text.value = "需要下载模型"
             self.bg_status_text.color = ft.Colors.ORANGE
-            self.download_bg_btn.visible = True
-            self.load_bg_btn.visible = False
-            self.unload_bg_btn.visible = False
-            self.delete_bg_btn.visible = False  # 未下载时不显示删除按钮
         
         # 人脸模型状态
         face_loaded = self.id_photo_service.is_face_model_loaded()
@@ -859,44 +806,17 @@ class IDPhotoView(ft.Container):
             self.face_status_icon.color = ft.Colors.GREEN
             self.face_status_text.value = "模型已加载"
             self.face_status_text.color = ft.Colors.GREEN
-            self.download_face_btn.visible = False
-            self.load_face_btn.visible = False
-            self.unload_face_btn.visible = True
-            self.delete_face_btn.visible = False  # 加载时不显示删除按钮
         elif face_exists:
             self.face_status_icon.name = ft.Icons.DOWNLOAD_DONE
             self.face_status_icon.color = ft.Colors.BLUE
             self.face_status_text.value = "模型已下载，需加载"
             self.face_status_text.color = ft.Colors.BLUE
-            self.download_face_btn.visible = False
-            self.load_face_btn.visible = True
-            self.unload_face_btn.visible = False
-            self.delete_face_btn.visible = True  # 已下载但未加载时可删除
         else:
             self.face_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.face_status_icon.color = ft.Colors.ORANGE
             self.face_status_text.value = "需要下载模型"
             self.face_status_text.color = ft.Colors.ORANGE
-            self.download_face_btn.visible = True
-            self.load_face_btn.visible = False
-            self.unload_face_btn.visible = False
-            self.delete_face_btn.visible = False  # 未下载时不显示删除按钮
         
-        # 自动加载（分别检查每个模型，但要确保不在加载中）
-        if self.auto_load_checkbox.value and not self.is_model_loading:
-            need_load_bg = bg_exists and not bg_loaded
-            need_load_face = face_exists and not face_loaded
-            
-            if need_load_bg and need_load_face:
-                self._on_load_model("both")
-            elif need_load_bg:
-                self._on_load_model("background")
-            elif need_load_face:
-                self._on_load_model("face")
-        
-        self._update_generate_button()
-        self._safe_update()
-    
     def _on_bg_model_change(self, e: ft.ControlEvent) -> None:
         """背景模型选择变化。"""
         new_key = e.control.value
@@ -915,90 +835,7 @@ class IDPhotoView(ft.Container):
         self.bg_model_info.value = f"质量: {model.quality} | 性能: {model.performance}"
         
         self._check_model_status()
-    
-    def _start_download_model(self, model_type: str) -> None:
-        """开始下载模型。"""
-        if self.is_model_loading:
-            return
-        
-        self.is_model_loading = True
-        
-        if model_type == "background":
-            model_info = BACKGROUND_REMOVAL_MODELS[self.current_bg_model_key]
-            model_path = self._get_model_path("background")
-        else:
-            model_info = FACE_DETECTION_MODELS[DEFAULT_FACE_DETECTION_MODEL_KEY]
-            model_path = self._get_model_path("face")
-        
-        self.model_download_text.value = f"正在下载 {model_info.display_name}..."
-        self.model_download_text.visible = True
-        self.model_download_progress.visible = True
-        self.model_download_progress.value = 0
-        self._page.update()
-        
-        self._page.run_task(self._download_model_async, model_type, model_info, model_path)
-    
-    async def _download_model_async(self, model_type: str, model_info, model_path: Path) -> None:
-        """异步下载模型，使用轮询更新进度。"""
-        import asyncio
-        
-        self._download_finished = False
-        self._pending_progress = None
-        
-        async def _poll_progress():
-            while not self._download_finished:
-                if self._pending_progress is not None:
-                    progress_val, progress_text = self._pending_progress
-                    self.model_download_progress.value = progress_val
-                    self.model_download_text.value = progress_text
-                    self._page.update()
-                    self._pending_progress = None
-                await asyncio.sleep(0.3)
-        
-        def _do_download():
-            import httpx
-            model_path.parent.mkdir(parents=True, exist_ok=True)
-            
-            with httpx.stream("GET", model_info.url, follow_redirects=True, timeout=120.0) as response:
-                response.raise_for_status()
-                total_size = int(response.headers.get('content-length', 0))
-                downloaded = 0
-                
-                with open(model_path, 'wb') as f:
-                    for chunk in response.iter_bytes(chunk_size=8192):
-                        if chunk:
-                            f.write(chunk)
-                            downloaded += len(chunk)
-                            if total_size > 0:
-                                self._pending_progress = (
-                                    downloaded / total_size,
-                                    f"下载中: {downloaded / 1024 / 1024:.1f} / {total_size / 1024 / 1024:.1f} MB",
-                                )
-        
-        try:
-            poll = asyncio.create_task(_poll_progress())
-            await asyncio.to_thread(_do_download)
-            self._download_finished = True
-            await poll
-            
-            self.model_download_progress.visible = False
-            self.model_download_text.visible = False
-            self.is_model_loading = False
-            self._show_snackbar(f"{model_info.display_name} 下载完成", ft.Colors.GREEN)
-            
-            # 如果启用自动加载，直接加载模型
-            if self.auto_load_checkbox.value:
-                await self._load_model_after_download_async(model_type)
-            else:
-                self._check_model_status()
-        except Exception as e:
-            self._download_finished = True
-            self.model_download_progress.visible = False
-            self.model_download_text.visible = False
-            self.is_model_loading = False
-            self._show_snackbar(f"下载失败: {e}", ft.Colors.RED)
-            self._check_model_status()
-    
+
     async def _load_model_after_download_async(self, model_type: str) -> None:
         """下载完成后直接加载模型（在事件循环中调用）。"""
         import asyncio
@@ -1026,116 +863,7 @@ class IDPhotoView(ft.Container):
             self.model_download_text.visible = False
             self._show_snackbar(f"模型加载失败: {e}", ft.Colors.RED)
             self._check_model_status()
-    
-    def _on_load_model(self, model_type: str, e: ft.ControlEvent = None) -> None:
-        """加载模型。"""
-        if self.is_model_loading:
-            return
-        
-        self.is_model_loading = True
-        self.model_download_text.value = "正在加载模型..."
-        self.model_download_text.visible = True
-        self._page.update()
-        
-        self._page.run_task(self._load_model_async, model_type)
-    
-    async def _load_model_async(self, model_type: str) -> None:
-        """异步加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        
-        def _do_load():
-            if model_type in ["background", "both"]:
-                bg_path = self._get_model_path("background")
-                if bg_path.exists() and not self.id_photo_service.is_background_model_loaded():
-                    self.id_photo_service.load_background_model(self.current_bg_model_key)
-            
-            if model_type in ["face", "both"]:
-                face_path = self._get_model_path("face")
-                if face_path.exists() and not self.id_photo_service.is_face_model_loaded():
-                    self.id_photo_service.load_face_model()
-        
-        try:
-            await asyncio.to_thread(_do_load)
-            self.is_model_loading = False
-            self.model_download_text.visible = False
-            self._show_snackbar("模型加载成功", ft.Colors.GREEN)
-            self._check_model_status()
-        except Exception as e:
-            self.is_model_loading = False
-            self.model_download_text.visible = False
-            self._show_snackbar(f"模型加载失败: {e}", ft.Colors.RED)
-            self._check_model_status()
-    
-    def _on_unload_model(self, model_type: str, e: ft.ControlEvent = None) -> None:
-        """卸载模型。"""
-        if model_type == "background":
-            self.id_photo_service.unload_background_model()
-        elif model_type == "face":
-            self.id_photo_service.unload_face_model()
-        
-        self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-        self._check_model_status()
-    
-    def _on_delete_model(self, model_type: str) -> None:
-        """删除模型（带确认弹窗）。"""
-        if model_type == "background":
-            model_info = BACKGROUND_REMOVAL_MODELS[self.current_bg_model_key]
-            model_name = model_info.display_name
-        else:
-            model_info = FACE_DETECTION_MODELS[DEFAULT_FACE_DETECTION_MODEL_KEY]
-            model_name = model_info.display_name
-        
-        def close_dialog(e):
-            self._page.pop_dialog()
-        
-        def confirm_delete(e):
-            self._page.pop_dialog()
-            self._do_delete_model(model_type)
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除"),
-            content=ft.Text(f"确定要删除模型 {model_name} 吗？\n删除后需要重新下载才能使用。"),
-            actions=[
-                ft.TextButton("取消", on_click=close_dialog),
-                ft.TextButton("删除", on_click=confirm_delete, style=ft.ButtonStyle(color=ft.Colors.RED)),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
-    def _do_delete_model(self, model_type: str) -> None:
-        """执行删除模型。"""
-        try:
-            # 先卸载模型
-            if model_type == "background":
-                if self.id_photo_service.is_background_model_loaded():
-                    self.id_photo_service.unload_background_model()
-                model_path = self._get_model_path("background")
-            else:
-                if self.id_photo_service.is_face_model_loaded():
-                    self.id_photo_service.unload_face_model()
-                model_path = self._get_model_path("face")
-            
-            # 删除文件
-            if model_path.exists():
-                model_path.unlink()
-                self._show_snackbar("模型已删除", ft.Colors.GREEN)
-            else:
-                self._show_snackbar("模型文件不存在", ft.Colors.ORANGE)
-            
-            self._check_model_status()
-        except Exception as ex:
-            logger.error(f"删除模型失败: {ex}")
-            self._show_snackbar(f"删除失败: {ex}", ft.Colors.RED)
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载选项变化。"""
-        if self.config_service:
-            self.config_service.set_config_value("id_photo_auto_load_model", e.control.value)
-    
+
     # ==================== 参数变更 ====================
     
     def _on_size_mode_change(self, e: ft.ControlEvent) -> None:
@@ -1180,12 +908,7 @@ class IDPhotoView(ft.Container):
     # ==================== 生成证件照 ====================
     
     def _update_generate_button(self) -> None:
-        """更新生成按钮状态。"""
-        models_ready = (
-            self.id_photo_service.is_background_model_loaded() and 
-            self.id_photo_service.is_face_model_loaded()
-        )
-        self.generate_button.content.disabled = not (self.selected_files and models_ready)
+        self.generate_button.content.disabled = self.is_processing or not self.selected_files
         self._safe_update()
     
     def _get_params(self) -> Tuple[IDPhotoParams, Tuple[int, int, int], str]:
@@ -1246,7 +969,8 @@ class IDPhotoView(ft.Container):
         add_sequence = self.config_service.get_config_value("output_add_sequence", False) if self.config_service else False
         return get_unique_path(output_path, add_sequence=add_sequence)
     
-    def _on_generate_click(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_generate_click(self, e: ft.ControlEvent) -> None:
         """批量生成证件照。"""
         if not self.selected_files or self.is_processing:
             return
@@ -1279,10 +1003,8 @@ class IDPhotoView(ft.Container):
         except ValueError:
             target_kb = 48
         
-        self._page.run_task(
-            self._process_all_async, params, bg_color, render_mode,
-            generate_layout, layout_size, kb_limit_enabled, target_kb,
-        )
+        await self._process_all_async(params, bg_color, render_mode,
+            generate_layout, layout_size, kb_limit_enabled, target_kb)
     
     async def _process_all_async(
         self, params, bg_color, render_mode,
@@ -1472,7 +1194,17 @@ class IDPhotoView(ft.Container):
         except Exception:
             pass
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.id_photo_service.unload_all_models()
+
+    async def prepare_models(self):
+        import asyncio
+        if not self.id_photo_service.is_background_model_loaded():
+            await asyncio.to_thread(self.id_photo_service.load_background_model, self.current_bg_model_key)
+        if not self.id_photo_service.is_face_model_loaded():
+            await asyncio.to_thread(self.id_photo_service.load_face_model)
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。
         
         在视图被销毁时调用，确保所有资源被正确释放。

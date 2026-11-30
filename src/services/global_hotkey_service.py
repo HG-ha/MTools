@@ -76,13 +76,8 @@ class GlobalHotkeyService:
         # 回调函数
         self._callbacks: Dict[int, Callable] = {}
         
-        # OCR 服务（延迟初始化）
-        self._ocr_service = None
-        self._ocr_unload_timer: Optional[threading.Timer] = None
-        self._ocr_unload_delay = 300  # 5 分钟后自动卸载模型
-        
         # OCR 区域选择锁，防止同时运行多个
-        self._ocr_selecting = False
+        self._ocr_lock = threading.Lock()
     
     def set_page(self, page) -> None:
         """设置页面对象。"""
@@ -92,36 +87,6 @@ class GlobalHotkeyService:
         """设置热键回调函数。"""
         self._callbacks[hotkey_id] = callback
     
-    def _preload_ocr(self) -> None:
-        """预加载 OCR 模型。"""
-        def load():
-            try:
-                from services import OCRService
-                from constants import DEFAULT_OCR_MODEL_KEY
-                
-                if self._ocr_service is not None:
-                    return  # 已加载
-                
-                ocr_service = OCRService(self.config_service)
-                model_key = self.config_service.get_config_value("ocr_model_key", DEFAULT_OCR_MODEL_KEY)
-                use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-                
-                success, message = ocr_service.load_model(
-                    model_key,
-                    use_gpu=use_gpu,
-                    progress_callback=lambda p, m: None
-                )
-                
-                if success:
-                    self._ocr_service = ocr_service
-                    logger.info("OCR 模型已预加载")
-                else:
-                    logger.warning(f"OCR 模型预加载失败: {message}")
-            except Exception as ex:
-                logger.error(f"预加载 OCR 模型失败: {ex}")
-        
-        thread = threading.Thread(target=load, daemon=True)
-        thread.start()
     
     def _get_hotkey_display(self, config: dict) -> str:
         """获取快捷键显示文本（macOS 使用符号）。"""
@@ -208,12 +173,6 @@ class GlobalHotkeyService:
         
         if self._hotkey_thread and self._hotkey_thread.is_alive():
             return True
-        
-        # 预加载 OCR 模型（如果配置了且 OCR 功能启用）
-        if ocr_enabled:
-            preload_ocr = self.config_service.get_config_value("preload_ocr_model", False)
-            if preload_ocr:
-                self._preload_ocr()
         
         # 加载快捷键配置
         ocr_config = self.config_service.get_config_value("ocr_hotkey", {
@@ -427,22 +386,6 @@ class GlobalHotkeyService:
     
     def stop(self) -> None:
         """停止全局热键监听。"""
-        # 取消 OCR 卸载定时器
-        if self._ocr_unload_timer is not None:
-            try:
-                self._ocr_unload_timer.cancel()
-            except Exception:
-                pass
-            self._ocr_unload_timer = None
-        
-        # 卸载 OCR 模型
-        if self._ocr_service is not None:
-            try:
-                self._ocr_service.unload_model()
-            except Exception:
-                pass
-            self._ocr_service = None
-        
         if not self._hotkey_thread:
             return
         
@@ -505,8 +448,8 @@ class GlobalHotkeyService:
         logger.info("OCR 快捷键触发")
         
         # 检查是否正在进行区域选择，防止重复触发
-        if self._ocr_selecting:
-            logger.warning("OCR 区域选择正在进行中，忽略此次触发")
+        if not self._ocr_lock.acquire(blocking=False):
+            logger.warning("截图识别正在进行中，忽略此次触发")
             return
         
         def do_ocr():
@@ -514,21 +457,15 @@ class GlobalHotkeyService:
             selected = None
             img_array = None
             img_bgr = None
-            should_unload = False
+            ocr_service = None
             
             try:
                 logger.info("开始区域选择...")
-                # 设置区域选择锁
-                self._ocr_selecting = True
-                try:
-                    from utils.screen_selector import select_screen_region
-                    region = select_screen_region(
-                        hint_main="🔤 点击选择窗口  |  拖拽框选区域",
-                        hint_sub="按 F 识别当前屏幕  |  ESC 取消",
-                    )
-                finally:
-                    # 释放区域选择锁
-                    self._ocr_selecting = False
+                from utils.screen_selector import select_screen_region
+                region = select_screen_region(
+                    hint_main="🔤 点击选择窗口  |  拖拽框选区域",
+                    hint_sub="按 F 识别当前屏幕  |  ESC 取消",
+                )
                 logger.info(f"区域选择结果: {region}")
                 
                 if region is None:
@@ -560,33 +497,17 @@ class GlobalHotkeyService:
                 del img_array
                 img_array = None
                 
-                # 检查是否预加载模式（预加载模式下不卸载模型）
-                preload_ocr = self.config_service.get_config_value("preload_ocr_model", False)
-                # 非预加载模式，使用后应该卸载模型释放内存
-                should_unload = not preload_ocr
-                
-                # 初始化 OCR 服务
-                if self._ocr_service is None:
-                    from services import OCRService
-                    self._ocr_service = OCRService(self.config_service)
-                
-                # 加载模型（如果需要）
-                if not self._ocr_service.det_session or not self._ocr_service.rec_session:
-                    from constants import DEFAULT_OCR_MODEL_KEY
-                    model_key = self.config_service.get_config_value("ocr_model_key", DEFAULT_OCR_MODEL_KEY)
-                    use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-                    
-                    success, message = self._ocr_service.load_model(
-                        model_key,
-                        use_gpu=use_gpu,
-                        progress_callback=lambda p, m: None
-                    )
-                    if not success:
-                        self._show_notification(f"OCR 模型加载失败: {message}")
-                        return
-                
+                from services import OCRService
+                from constants import DEFAULT_OCR_MODEL_KEY
+                ocr_service = OCRService(self.config_service)
+                model_key = self.config_service.get_config_value("ocr_model_key", DEFAULT_OCR_MODEL_KEY)
+                success, message = ocr_service.load_model(model_key)
+                if not success:
+                    self._show_notification(f"OCR 模型加载失败: {message}")
+                    return
+
                 # 执行识别
-                success, results = self._ocr_service.ocr_image(img_bgr)
+                success, results = ocr_service.ocr_image(img_bgr)
                 
                 # 释放图像数据
                 del img_bgr
@@ -661,18 +582,12 @@ class GlobalHotkeyService:
                 except Exception:
                     pass
                 
-                if self._ocr_service is not None:
-                    if should_unload:
-                        # 非预加载模式：用完即卸载，尽快回收 ORT/DML 资源
-                        try:
-                            self._ocr_service.unload_model()
-                        except Exception:
-                            pass
-                        self._ocr_service = None
-                    else:
-                        # 预加载模式：仍然安排空闲卸载，避免模型一直常驻占用高水位
-                        self._schedule_ocr_unload()
-                
+                try:
+                    if ocr_service is not None:
+                        ocr_service.unload_model()
+                finally:
+                    self._ocr_lock.release()
+
                 # 激进垃圾回收（回收所有代）
                 try:
                     gc.collect(0)
@@ -682,51 +597,13 @@ class GlobalHotkeyService:
                 except Exception:
                     pass
         
-        thread = threading.Thread(target=do_ocr, daemon=True)
-        thread.start()
-    
-    def _schedule_ocr_unload(self) -> None:
-        """安排 OCR 模型延迟卸载。
-        
-        如果已有定时器在运行，会先取消再重新安排。
-        这样连续使用时会不断重置定时器，只有空闲一段时间后才会卸载。
-        """
-        # 取消已有的定时器
-        if self._ocr_unload_timer is not None:
-            try:
-                self._ocr_unload_timer.cancel()
-            except Exception:
-                pass
-            self._ocr_unload_timer = None
-        
-        # 启动新的延迟卸载定时器
-        self._ocr_unload_timer = threading.Timer(
-            self._ocr_unload_delay,
-            self._do_ocr_unload
-        )
-        self._ocr_unload_timer.daemon = True
-        self._ocr_unload_timer.start()
-        logger.debug(f"OCR 模型将在 {self._ocr_unload_delay} 秒后自动卸载")
-    
-    def _do_ocr_unload(self) -> None:
-        """执行 OCR 模型卸载。"""
         try:
-            if self._ocr_service is not None:
-                self._ocr_service.unload_model()
-                del self._ocr_service
-                self._ocr_service = None
-                logger.info("OCR 模型已自动卸载，内存已释放")
-            
-            # 激进垃圾回收（确保循环引用被清理）
-            gc.collect(0)
-            gc.collect(1)
-            gc.collect(2)
-            gc.collect()
-            gc.collect()  # 再来一次确保彻底
-        except Exception as e:
-            logger.warning(f"自动卸载 OCR 模型失败: {e}")
-        finally:
-            self._ocr_unload_timer = None
+            threading.Thread(target=do_ocr, daemon=True).start()
+        except RuntimeError:
+            self._ocr_lock.release()
+            raise
+    
+    
     
     def _trigger_screen_record(self) -> None:
         """触发屏幕录制 - 直接框选区域并开始录制。"""

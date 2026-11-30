@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -82,26 +87,17 @@ class VideoSpeedView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频倍速调整", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频倍速调整', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
         )
         
-        file_select_area = ft.Container(
+        file_select_area = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -144,7 +140,7 @@ class VideoSpeedView(ft.Container):
                         ),
                         margin=ft.Margin.only(bottom=PADDING_SMALL),
                     ),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         height=220,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -198,22 +194,11 @@ class VideoSpeedView(ft.Container):
             )
         
         # 预设速度按钮
-        preset_speeds = [
-            ("0.1x", 0.1),
-            ("0.25x", 0.25),
-            ("0.5x", 0.5),
-            ("0.75x", 0.75),
-            ("1.0x", 1.0),
-            ("1.25x", 1.25),
-            ("1.5x", 1.5),
-            ("2.0x", 2.0),
-            ("3.0x", 3.0),
-            ("4.0x", 4.0),
-            ("5.0x", 5.0),
-            ("8.0x", 8.0),
-            ("10.0x", 10.0),
-        ]
-        
+        # 常用倍率保持首屏可见，其余数值仍可通过滑块选择。
+        preset_speeds = [("0.5x", 0.5), ("0.75x", 0.75), ("1.0x", 1.0),
+                         ("1.25x", 1.25), ("1.5x", 1.5), ("2.0x", 2.0),
+                         ("3.0x", 3.0)]
+
         preset_buttons = []
         for label, speed in preset_speeds:
             btn = ft.OutlinedButton(
@@ -324,14 +309,14 @@ class VideoSpeedView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             value="_speed",
             disabled=False,
             width=200,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -416,35 +401,11 @@ class VideoSpeedView(ft.Container):
         )
         self.progress_container = progress_container
         
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                speed_settings,
-                ft.Container(height=PADDING_MEDIUM),
-                audio_options,
-                ft.Container(height=PADDING_MEDIUM),
-                output_options,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_container,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [speed_settings, audio_options, output_options], self.process_button, status=progress_container,
         )
-        
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-        )
-        
+
         self._init_empty_state()
 
     def _init_empty_state(self) -> None:

@@ -12,6 +12,9 @@ import urllib.parse
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -65,28 +68,16 @@ class EncoderDecoderView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("编码/解码工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('编码/解码工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 操作栏
         operation_bar = ft.Row(
             controls=[
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.encode_type,
                     label="编码类型",
                     width=200,
@@ -99,7 +90,7 @@ class EncoderDecoderView(ft.Container):
                     value="Base64",
                     on_select=self._on_type_change,
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.operation,
                     label="操作",
                     width=150,
@@ -109,7 +100,7 @@ class EncoderDecoderView(ft.Container):
                     ],
                     value="编码",
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.url_mode,
                     label="URL 模式",
                     width=180,
@@ -151,7 +142,7 @@ class EncoderDecoderView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.input_text,
                         key="encoder_input",
                         multiline=True,
@@ -193,7 +184,7 @@ class EncoderDecoderView(ft.Container):
                 ),
                 ft.Container(
                     ref=self.output_container,
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=15,
@@ -271,7 +262,7 @@ class EncoderDecoderView(ft.Container):
         """重置输出显示为文本模式。"""
         self.decoded_binary_data = None
         # 重新创建文本输出框
-        self.output_container.current.content = ft.TextField(
+        self.output_container.current.content = workspace_text_field(
             ref=self.output_text,
             multiline=True,
             min_lines=15,

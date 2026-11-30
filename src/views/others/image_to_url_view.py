@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -63,17 +67,7 @@ class ImageToUrlView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片转URL", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('图片转URL', "", self._on_back_click)
         
         # 说明文本
         info_card = ft.Container(
@@ -113,7 +107,8 @@ class ImageToUrlView(ft.Container):
         )
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -133,16 +128,10 @@ class ImageToUrlView(ft.Container):
                             icon=ft.Icons.CLEAR_ALL,
                             on_click=self._on_clear_files,
                         ),
-                        ft.TextButton(
-                            "复制所有链接",
-                            icon=ft.Icons.COPY_ALL,
-                            on_click=self._on_copy_all_urls,
-                            visible=True,
-                        ),
                     ],
                     spacing=PADDING_MEDIUM,
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     border=ft.Border.all(1, ft.Colors.with_opacity(0.2, ft.Colors.ON_SURFACE)),
                     border_radius=BORDER_RADIUS_MEDIUM,
@@ -203,32 +192,20 @@ class ImageToUrlView(ft.Container):
             alignment=ft.Alignment.CENTER,
         )
         
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                info_card,
-                file_select_area,
-                expires_card,
-                self.progress_bar,
-                self.progress_text,
-                self.upload_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        # 说明和存储设置放在侧栏，文件与上传操作保持可见。
+        for row in info_card.content.controls:
+            if isinstance(row, ft.Row):
+                for item in row.controls:
+                    if isinstance(item, ft.Text):
+                        item.expand = True
+        self.copy_links = ft.TextButton("复制所有链接", icon=ft.Icons.COPY_ALL,
+                                        on_click=self._on_copy_all_urls, visible=False)
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [info_card, expires_card], self.upload_button,
+            status=ft.Column([self.progress_bar, ft.Row([self.progress_text, self.copy_links], wrap=True)], spacing=4),
         )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-        )
-        
+
         # 初始化空状态
         self._init_empty_state()
     
@@ -496,6 +473,8 @@ class ImageToUrlView(ft.Container):
         
         # 清空之前的结果
         self.upload_results.clear()
+        self.copy_links.visible = False
+        self.copy_links.update()
         
         # 获取过期时间
         expires_in = self.expires_radio.value
@@ -546,6 +525,8 @@ class ImageToUrlView(ft.Container):
         self.progress_bar.update()
         
         # 显示总结
+        self.copy_links.visible = success_count > 0
+        self.copy_links.update()
         self.progress_text.value = f"上传完成！成功: {success_count}/{total}"
         self.progress_text.update()
         

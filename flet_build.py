@@ -455,7 +455,7 @@ def run_flet_test(args: list[str]) -> int:
         _restore_pyproject(original_pyproject)
 
 
-# 与 flet-cli 1.0.3 模板里的 serious_python 版本一致。
+# 与 flet-cli 1.0.5 模板里的 serious_python 版本一致。
 _SERIOUS_PYTHON_VERSION = "5.0.0"
 _SERIOUS_PYTHON_SHA256 = (
     "64af9e492f71189aff40459fc2c375c827e79647b1299f3bd304d1067f728c85"

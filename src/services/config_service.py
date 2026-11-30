@@ -8,12 +8,15 @@
 import getpass
 import hashlib
 import json
+import math
 import platform
 import re
 from pathlib import Path
 from typing import Any, Dict, Optional
 
 from flet.security import encrypt, decrypt
+
+from constants import PRIMARY_COLOR
 
 
 class ConfigService:
@@ -183,6 +186,9 @@ class ConfigService:
             "window_opacity": 1.0,
             "background_image": None,
             "background_image_fit": "cover",
+            "card_background_opacity": 1.0,
+            "panel_background_opacity": 1.0,
+            "input_background_opacity": 1.0,
             "gpu_acceleration": platform.system() != "Darwin",
             "gpu_memory_limit": 8192,
             "gpu_device_id": 0,
@@ -202,7 +208,7 @@ class ConfigService:
         # theme_color: 必须是 #RRGGBB 格式
         tc = config.get("theme_color")
         if tc is not None and not (isinstance(tc, str) and re.match(r'^#[0-9A-Fa-f]{6}$', tc)):
-            config["theme_color"] = defaults.get("theme_color", "#667EEA")
+            config["theme_color"] = defaults.get("theme_color", PRIMARY_COLOR)
 
         # theme_mode: 必须是已知值
         if config.get("theme_mode") not in ("system", "light", "dark"):
@@ -216,6 +222,13 @@ class ConfigService:
             config["window_opacity"] = op
         except (TypeError, ValueError):
             config["window_opacity"] = 1.0
+
+        for key in ("card_background_opacity", "panel_background_opacity", "input_background_opacity"):
+            try:
+                value = float(config.get(key, 1.0))
+                config[key] = min(1.0, max(0.0, value)) if math.isfinite(value) else 1.0
+            except (TypeError, ValueError):
+                config[key] = 1.0
 
         # font_family: 必须是字符串
         if not isinstance(config.get("font_family"), str) or not config["font_family"]:
@@ -292,6 +305,10 @@ class ConfigService:
         data_dir.mkdir(parents=True, exist_ok=True)
         return data_dir
     
+    def get_models_dir(self) -> Path:
+        """模型文件始终跟随设置中的数据存储目录。"""
+        return self.get_data_dir() / "models"
+
     def set_data_dir(self, path: str, is_custom: bool = True) -> bool:
         """设置数据目录。
         

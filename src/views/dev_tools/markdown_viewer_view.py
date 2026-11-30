@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Callable, Optional, Dict, List
 
 import flet as ft
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header
 from flet_gpt_markdown import FletGptMarkdown
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -202,23 +205,11 @@ class MarkdownViewerView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("Markdown 编辑器", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('Markdown 编辑器', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # ========== 侧边栏（工作区文件浏览器）==========
         sidebar_header = ft.Container(
@@ -580,7 +571,7 @@ class MarkdownViewerView(ft.Container):
         
         # 编辑器主体（移除行号列，因为无法同步滚动）
         editor_body = ft.Container(
-            content=ft.TextField(
+            content=workspace_text_field(
                 ref=self.markdown_input,
                 multiline=True,
                 min_lines=20,
@@ -1536,7 +1527,7 @@ class MarkdownViewerView(ft.Container):
         default_name = self._open_tabs[untitled_key].get("name", "未命名.md")
         
         # 显示保存对话框
-        filename_input = ft.TextField(
+        filename_input = workspace_text_field(
             label="文件名",
             value=default_name,
             autofocus=True,
@@ -1715,7 +1706,7 @@ class MarkdownViewerView(ft.Container):
             self._show_snack("请先打开工作区", error=True)
             return
         
-        filename_input = ft.TextField(
+        filename_input = workspace_text_field(
             label="文件名",
             hint_text="例如: readme.md",
             suffix=".md",

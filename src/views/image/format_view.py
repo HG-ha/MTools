@@ -8,6 +8,11 @@ from pathlib import Path
 from typing import Callable, List, Optional, Dict
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -88,20 +93,11 @@ class ImageFormatView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片格式转换", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('图片格式转换', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -144,9 +140,9 @@ class ImageFormatView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
-                    height=300,
+                    expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=BORDER_RADIUS_MEDIUM,
                     padding=PADDING_MEDIUM,
@@ -154,6 +150,7 @@ class ImageFormatView(ft.Container):
             ],
             spacing=PADDING_MEDIUM,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            expand=True,
         )
         
         # 格式选项 - 使用卡片式布局
@@ -231,7 +228,7 @@ class ImageFormatView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -326,58 +323,16 @@ class ImageFormatView(ft.Container):
         self.progress_bar: ft.ProgressBar = ft.ProgressBar(visible=False)
         self.progress_text: ft.Text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         
-        # 底部按钮
-        self.convert_button: ft.Container = ft.Container(
-            content=ft.Button(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.TRANSFORM, size=24),
-                        ft.Text("开始转换", size=18, weight=ft.FontWeight.W_600),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=PADDING_MEDIUM,
-                ),
-                on_click=self._on_convert,
-                style=ft.ButtonStyle(
-                    padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
-                    shape=ft.RoundedRectangleBorder(radius=BORDER_RADIUS_MEDIUM),
-                ),
-            ),
-            alignment=ft.Alignment.CENTER,
+        self.convert_button = ft.Container(
+            content=ft.FilledButton("开始转换", icon=ft.Icons.TRANSFORM,
+                                    on_click=self._on_convert),
         )
-        
-        # 可滚动内容区域
-        scrollable_content: ft.Column = ft.Column(
-            controls=[
-                file_select_area,
-                self.gif_options,
-                ft.Row(
-                    controls=[
-                        format_options,
-                        output_options,
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                self.progress_bar,
-                self.progress_text,
-                self.convert_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        self.content = file_workspace(
+            header, file_select_area, [format_options, output_options],
+            self.convert_button, self.progress_bar, self.progress_text,
+            notices=[self.gif_options],
         )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-        )
-        
+
         # 初始化空状态
         self._init_empty_state()
     
@@ -401,20 +356,20 @@ class ImageFormatView(ft.Container):
                         name,
                         size=13,
                         weight=ft.FontWeight.W_600,
-                        color=ft.Colors.WHITE if is_selected else ft.Colors.ON_SURFACE,
+                        color=ft.Colors.ON_PRIMARY if is_selected else ft.Colors.ON_SURFACE,
                     ),
                     ft.Text(
                         ext,
                         size=11,
-                        color=ft.Colors.WHITE if is_selected else ft.Colors.ON_SURFACE_VARIANT,
+                        color=ft.Colors.ON_PRIMARY if is_selected else ft.Colors.ON_SURFACE_VARIANT,
                     ),
                 ],
                 horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=4,
+                spacing=0,
             ),
             width=85,
-            height=65,
-            border_radius=BORDER_RADIUS_MEDIUM,
+            height=52,
+            border_radius=8,
             bgcolor=ft.Colors.PRIMARY if is_selected else None,
             border=ft.Border.all(
                 2 if is_selected else 1,
@@ -459,9 +414,9 @@ class ImageFormatView(ft.Container):
                 for control in card.content.controls:
                     if isinstance(control, ft.Text):
                         if control.size == 13:  # 名称
-                            control.color = ft.Colors.WHITE if is_selected else ft.Colors.ON_SURFACE
+                            control.color = ft.Colors.ON_PRIMARY if is_selected else ft.Colors.ON_SURFACE
                         else:  # 扩展名
-                            control.color = ft.Colors.WHITE if is_selected else ft.Colors.ON_SURFACE_VARIANT
+                            control.color = ft.Colors.ON_PRIMARY if is_selected else ft.Colors.ON_SURFACE_VARIANT
             
             card.update()
         
@@ -649,7 +604,7 @@ class ImageFormatView(ft.Container):
                     self.gif_frame_selection[str(gif_file)] = 0
                 
                 # 创建帧选择控件
-                frame_input = ft.TextField(
+                frame_input = workspace_text_field(
                     value=str(self.gif_frame_selection[str(gif_file)] + 1),
                     width=60,
                     text_align=ft.TextAlign.CENTER,

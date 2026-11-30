@@ -8,6 +8,8 @@ from pathlib import Path
 from typing import List, Optional, Dict
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -19,7 +21,7 @@ from constants import (
 from services import ConfigService, ImageService
 from utils import format_file_size, GifUtils, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
-from views.image.image_tools_install_view import ImageToolsInstallView
+from components.workspace_ui import input_borders, tool_header, workspace_dropdown, workspace_panel, workspace_text_field
 
 
 class ImageCompressView(ft.Container):
@@ -77,257 +79,99 @@ class ImageCompressView(ft.Container):
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
-        # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片压缩", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
-        # 文件选择区域
-        self.file_list_view = ft.Column(
-            spacing=PADDING_MEDIUM // 2,
-            scroll=ft.ScrollMode.ADAPTIVE,
-        )
-        
-        file_select_area = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("选择图片:", size=14, weight=ft.FontWeight.W_500),
-                        ft.Button(
-                            content="选择文件",
-                            icon=ft.Icons.FILE_UPLOAD,
-                            on_click=self._on_select_files,
-                        ),
-                        ft.Button(
-                            content="选择文件夹",
-                            icon=ft.Icons.FOLDER_OPEN,
-                            on_click=self._on_select_folder,
-                        ),
-                        ft.TextButton(
-                            "清空列表",
-                            icon=ft.Icons.CLEAR_ALL,
-                            on_click=self._on_clear_files,
-                        ),
-                    ],
-                    spacing=PADDING_MEDIUM,
-                ),
-                # 支持格式说明
-                ft.Container(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text(
-                                "支持格式: JPG, PNG, WebP, GIF, TIFF, BMP, ICO, AVIF, HEIC 等",
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                    ),
-                    margin=ft.Margin.only(left=4, bottom=4),
-                ),
-                ft.Container(
-                    content=self.file_list_view,
-                    height=380,  # 文件列表高度
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=BORDER_RADIUS_MEDIUM,
-                    padding=PADDING_MEDIUM,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,  # 让子元素水平拉伸填充
-        )
-        
-        # 压缩选项
-        self.mode_radio = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="fast", label="快速模式 (Pillow)"),
-                    ft.Radio(value="balanced", label="标准模式 (mozjpeg/pngquant) - 推荐"),
-                    ft.Radio(value="max", label="极限模式 (最高压缩率)"),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            value="balanced",
-        )
-        
-        self.quality_slider = ft.Slider(
-            min=50,
-            max=100,
-            value=85,
-            divisions=50,
-            label="{value}",
-            on_change=self._on_quality_change,
-        )
-        
-        self.quality_text = ft.Text("质量: 85", size=14)
-        
-        self.compress_options = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("压缩模式:", size=14, weight=ft.FontWeight.W_500),
-                    self.mode_radio,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.quality_text,
-                    self.quality_slider,
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            expand=1,  # 平分宽度
-            height=280,  # 固定高度
-        )
-        
-        # 输出选项
-        self.output_mode_radio = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="overwrite", label="覆盖原文件"),
-                    ft.Radio(value="new", label="保存为新文件（自定义后缀）"),
-                    ft.Radio(value="custom", label="自定义输出目录"),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            value="new",
-            on_change=self._on_output_mode_change,
-        )
-        
-        # 文件后缀输入框
-        self.file_suffix = ft.TextField(
-            label="文件后缀",
-            value="_compressed",
-            hint_text="例如: _compressed, _optimized, _small",
-            disabled=False,
-            width=300,
-        )
-        
-        self.custom_output_dir = ft.TextField(
-            label="输出目录",
-            value=str(self.config_service.get_output_dir()),
-            disabled=True,
-            expand=True,
-        )
-        
-        self.browse_output_button = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="浏览",
-            on_click=self._on_browse_output,
-            disabled=True,
-        )
-        
-        self.output_options = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("输出选项:", size=14, weight=ft.FontWeight.W_500),
-                    self.output_mode_radio,
-                    self.file_suffix,
-                    ft.Row(
-                        controls=[
-                            self.custom_output_dir,
-                            self.browse_output_button,
-                        ],
-                        spacing=PADDING_MEDIUM // 2,
-                    ),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            expand=1,  # 平分宽度
-            height=280,  # 固定高度
-        )
-        
-        # 进度显示
-        self.progress_bar = ft.ProgressBar(visible=False)
-        self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
-        
-        # 底部按钮 - 大号主按钮
-        self.compress_button = ft.Container(
-            content=ft.Button(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.COMPRESS, size=24),
-                        ft.Text("开始压缩", size=18, weight=ft.FontWeight.W_600),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=PADDING_MEDIUM,
-                ),
-                on_click=self._on_compress,
-                style=ft.ButtonStyle(
-                    padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
-                    shape=ft.RoundedRectangleBorder(radius=BORDER_RADIUS_MEDIUM),
-                ),
-            ),
-            alignment=ft.Alignment.CENTER,
-        )
-        
-        # 主内容 - 隐藏滚动条
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Row(
-                    controls=[
-                        self.compress_options,
-                        self.output_options,
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                self.progress_bar,
-                self.progress_text,
-                self.compress_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条，但仍可滚动
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
-        )
-        
-        # 初始化文件列表（显示空状态）- 直接添加控件，不调用update
+        header = tool_header("图片压缩", "选择图片，调整质量并保存压缩结果", self._on_back_click)
+
+        self.file_list_view = FileWorkspaceColumn(on_empty_click=self._on_select_files, spacing=8, scroll=ft.ScrollMode.AUTO, expand=True, visible=False)
         self._init_empty_state()
-    
-    def _init_empty_state(self) -> None:
-        """初始化空状态显示（不调用update）。"""
-        self.file_list_view.controls.append(
-            ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.IMAGE_OUTLINED, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
-                        ft.Text("未选择文件", color=ft.Colors.ON_SURFACE_VARIANT, size=14),
-                        ft.Text("点击此处选择图片", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,  # 垂直居中
-                    spacing=PADDING_MEDIUM // 2,
-                ),
-                height=332,  # 380 - 2*24(padding) = 332
-                alignment=ft.Alignment.CENTER,
-                on_click=self._on_empty_area_click,
-                ink=True,  # 添加水波纹效果
-            )
+        file_panel = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(controls=[
+                        ft.Column(controls=[
+                            ft.Text("图片", size=16, weight=ft.FontWeight.BOLD),
+                            ft.Text("支持批量选择；动态 GIF 将跳过", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ], spacing=3, expand=True),
+                        ft.TextButton("清空", icon=ft.Icons.CLEAR_ALL, on_click=self._on_clear_files),
+                    ]),
+                    ft.Row(controls=[
+                        ft.OutlinedButton("选择图片", icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED, on_click=self._on_select_files),
+                        ft.OutlinedButton("添加文件夹", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_folder),
+                    ], wrap=True, spacing=8),
+                    SurfaceContainer(content=ft.Stack(controls=[self.file_list_view, self.empty_state],
+                                                       fit=ft.StackFit.EXPAND, expand=True),
+                                 expand=True, padding=8,
+                                 bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST, border_radius=8),
+                    ft.Text("支持 JPG、PNG、WebP、GIF、TIFF、HEIC 等", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                ], spacing=12, expand=True,
+            ), expand=True,
         )
-    
+
+        self.mode_radio = workspace_dropdown(
+            value="balanced", dense=True, width=316, filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+            options=[ft.DropdownOption(key="fast", text="快速（Pillow）"),
+                     ft.DropdownOption(key="balanced", text="标准（推荐）"),
+                     ft.DropdownOption(key="max", text="极限压缩")],
+        )
+        self.quality_slider = ft.Slider(min=50, max=100, value=85, divisions=50,
+                                        label="{value}", on_change=self._on_quality_change)
+        self.quality_text = ft.Text("质量: 85", size=13, weight=ft.FontWeight.W_500)
+        self.output_mode_radio = workspace_dropdown(
+            value="new", dense=True, width=316, filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+            on_select=self._on_output_mode_change,
+            options=[ft.DropdownOption(key="new", text="保存为新文件"),
+                     ft.DropdownOption(key="custom", text="保存到其他文件夹"),
+                     ft.DropdownOption(key="overwrite", text="覆盖原文件")],
+        )
+        self.file_suffix = workspace_text_field(value="_compressed", dense=True,
+                                        filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                        border=input_borders())
+        self.custom_output_dir = workspace_text_field(value=str(self.config_service.get_output_dir()),
+                                              disabled=True, visible=False, expand=True, dense=True,
+                                              filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+                                              border=input_borders())
+        self.suffix_label = ft.Text("文件后缀", size=12, weight=ft.FontWeight.W_500)
+        self.output_dir_label = ft.Text("输出目录", size=12, weight=ft.FontWeight.W_500, visible=False)
+        self.browse_output_button = ft.IconButton(icon=ft.Icons.FOLDER_OPEN, tooltip="选择输出目录",
+                                                  on_click=self._on_browse_output, disabled=True, visible=False)
+        self.compress_options = workspace_panel(ft.Column(controls=[
+            ft.Text("压缩设置", size=16, weight=ft.FontWeight.BOLD),
+            ft.Text("压缩模式", size=12, weight=ft.FontWeight.W_500), self.mode_radio,
+            ft.Text("标准模式需要额外工具；快速模式无需安装", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            self.quality_text, self.quality_slider,
+            ft.Divider(height=1),
+            ft.Text("保存方式", size=12, weight=ft.FontWeight.W_500), self.output_mode_radio,
+            self.suffix_label, self.file_suffix,
+            self.output_dir_label,
+            ft.Row(controls=[self.custom_output_dir, self.browse_output_button], spacing=4),
+        ], spacing=8,
+           horizontal_alignment=ft.CrossAxisAlignment.STRETCH), scroll=ft.ScrollMode.AUTO, width=340)
+        self.progress_bar = ft.ProgressBar(visible=False)
+        self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                                     expand=True, max_lines=2, overflow=ft.TextOverflow.ELLIPSIS)
+        self.compress_button = ft.FilledButton("开始压缩", icon=ft.Icons.COMPRESS, on_click=self._on_compress)
+        self.content = ft.Column(controls=[
+            header,
+            ft.Container(height=8),
+            ft.Row(controls=[file_panel, self.compress_options], spacing=12, expand=True,
+                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_bar,
+            ft.Row(controls=[self.progress_text, self.compress_button], alignment=ft.MainAxisAlignment.END),
+        ], spacing=8, expand=True)
+
+    def _init_empty_state(self) -> None:
+        """创建随列表区域伸展的空状态。"""
+        self.empty_state = ft.Container(
+            content=ft.Column(controls=[
+                ft.Icon(ft.Icons.IMAGE_OUTLINED, size=36, color=ft.Colors.ON_SURFACE_VARIANT),
+                ft.Text("选择要压缩的图片", size=14, weight=ft.FontWeight.W_500),
+                ft.Text("支持批量选择", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
+            ], horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+               alignment=ft.MainAxisAlignment.CENTER, spacing=8),
+            alignment=ft.Alignment.CENTER,
+            on_click=self._on_empty_area_click,
+            tooltip="选择图片",
+        )
+
     async def _on_empty_area_click(self, e: ft.ControlEvent) -> None:
         """点击空白区域，触发选择文件。"""
         await self._on_select_files(e)
@@ -353,10 +197,12 @@ class ImageCompressView(ft.Container):
         if folder_path:
             folder = Path(folder_path)
             extensions = [".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".avif", ".heic", ".heif"]
-            self.selected_files = []
+            existing = set(self.selected_files)
             for ext in extensions:
-                self.selected_files.extend(folder.glob(f"*{ext}"))
-                self.selected_files.extend(folder.glob(f"*{ext.upper()}"))
+                for path in (*folder.glob(f"*{ext}"), *folder.glob(f"*{ext.upper()}")):
+                    if path not in existing:
+                        self.selected_files.append(path)
+                        existing.add(path)
             self._update_file_list()
     
     def _update_file_list(self) -> None:
@@ -364,27 +210,9 @@ class ImageCompressView(ft.Container):
         self.file_list_view.controls.clear()
         self.gif_files.clear()  # 清除 GIF 文件记录
         
-        if not self.selected_files:
-            # 空状态 - 使用和文件列表相同的Container结构，确保宽度一致
-            self.file_list_view.controls.append(
-                ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Icon(ft.Icons.IMAGE_OUTLINED, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text("未选择文件", color=ft.Colors.ON_SURFACE_VARIANT, size=14),
-                            ft.Text("点击此处选择图片", color=ft.Colors.ON_SURFACE_VARIANT, size=12),
-                        ],
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                        alignment=ft.MainAxisAlignment.CENTER,  # 垂直居中
-                        spacing=PADDING_MEDIUM // 2,
-                    ),
-                    height=332,  # 380 - 2*24(padding) = 332
-                    alignment=ft.Alignment.CENTER,
-                    on_click=self._on_empty_area_click,
-                    ink=True,  # 添加水波纹效果
-                )
-            )
-        else:
+        self.empty_state.visible = not bool(self.selected_files)
+        self.file_list_view.visible = bool(self.selected_files)
+        if self.selected_files:
             for idx, file_path in enumerate(self.selected_files):
                 # 获取文件信息
                 file_size = file_path.stat().st_size
@@ -459,11 +287,12 @@ class ImageCompressView(ft.Container):
                         padding=PADDING_MEDIUM,
                         border_radius=BORDER_RADIUS_MEDIUM,
                         bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE) if idx % 2 == 0 else None,
-                        border=ft.Border.all(1, ft.Colors.with_opacity(0.1, ft.Colors.OUTLINE)),
+                        border=None,
                     )
                 )
         
         self.file_list_view.update()
+        self.empty_state.update()
     
     def _on_remove_file(self, index: int) -> None:
         """移除单个文件。
@@ -532,10 +361,17 @@ class ImageCompressView(ft.Container):
         is_custom = mode == "custom"
         is_new = mode == "new"
         
+        self.suffix_label.visible = is_new
+        self.output_dir_label.visible = is_custom
         self.file_suffix.disabled = not is_new
+        self.file_suffix.visible = is_new
         self.custom_output_dir.disabled = not is_custom
+        self.custom_output_dir.visible = is_custom
         self.browse_output_button.disabled = not is_custom
+        self.browse_output_button.visible = is_custom
         
+        self.suffix_label.update()
+        self.output_dir_label.update()
         self.file_suffix.update()
         self.custom_output_dir.update()
         self.browse_output_button.update()
@@ -562,7 +398,7 @@ class ImageCompressView(ft.Container):
             tools_status = self.image_service.check_tools_installed()
             if not tools_status["all_installed"]:
                 # 显示提示消息
-                self._show_message("需要安装图片压缩工具，请点击右上角的安装按钮", ft.Colors.ORANGE)
+                self._show_message("标准模式需要图片压缩工具，请先安装工具或选择快速模式", ft.Colors.ORANGE)
                 return
         
         # 显示进度
@@ -630,23 +466,22 @@ class ImageCompressView(ft.Container):
         if total_original > 0:
             total_ratio = (1 - total_compressed / total_original) * 100
             result_message = (
-                f"压缩完成！\n"
-                f"成功: {success_count}/{total}\n"
-                f"原始大小: {format_file_size(total_original)}\n"
-                f"压缩后: {format_file_size(total_compressed)}\n"
-                f"减小: {total_ratio:.1f}%"
+                f"完成 {success_count}/{total} · "
+                f"{format_file_size(total_original)} → {format_file_size(total_compressed)} · "
+                f"减小 {total_ratio:.1f}%"
             )
-            if skipped_gifs > 0:
-                result_message += f"\n跳过 GIF: {skipped_gifs}个"
         else:
-            result_message = f"压缩完成！成功: {success_count}/{total}"
-            if skipped_gifs > 0:
-                result_message += f" (跳过 GIF: {skipped_gifs}个)"
-        
+            result_message = f"完成 {success_count}/{total}"
+        if skipped_gifs:
+            result_message += f" · 跳过动态 GIF {skipped_gifs} 个"
+
         self.progress_text.value = result_message
         self.progress_text.update()
         
-        self._show_message("压缩完成！", ft.Colors.GREEN)
+        if success_count:
+            self._show_message("压缩完成！", ft.Colors.GREEN)
+        else:
+            self._show_message("没有图片被成功压缩，请检查文件和压缩设置", ft.Colors.ORANGE)
     
     
     def _on_back_click(self, e: ft.ControlEvent) -> None:

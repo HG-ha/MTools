@@ -10,6 +10,12 @@ from typing import Callable, List, Optional
 
 import cv2
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 import numpy as np
 
 from constants import (
@@ -26,8 +32,7 @@ from views.media.ffmpeg_install_view import FFmpegInstallView
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 
-
-class SubtitleRemoveView(ft.Container):
+class SubtitleRemoveView(ModelToolView):
     
     SUPPORTED_EXTENSIONS = {'.mp4', '.avi', '.mkv', '.mov', '.wmv', '.flv', '.webm', '.m4v'}
     """视频字幕/水印移除视图类。
@@ -82,11 +87,12 @@ class SubtitleRemoveView(ft.Container):
         
         # 初始化服务
         model_dir = self.config_service.get_data_dir() / "models" / "subtitle_remove"
-        self.subtitle_service: SubtitleRemoveService = SubtitleRemoveService()
+        self.subtitle_service: SubtitleRemoveService = SubtitleRemoveService(self.config_service)
         self.model_dir = model_dir
         
         # 构建界面
         self._build_ui()
+        attach_model_management(self, "inpaint")
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
@@ -104,20 +110,11 @@ class SubtitleRemoveView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频去字幕/水印", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频去字幕/水印', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -162,7 +159,7 @@ class SubtitleRemoveView(ft.Container):
                     ),
                     padding=ft.Padding.only(top=PADDING_SMALL),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=BORDER_RADIUS_MEDIUM,
@@ -171,88 +168,6 @@ class SubtitleRemoveView(ft.Container):
                 ),
             ],
             spacing=PADDING_MEDIUM,
-        )
-        
-        # 模型管理区域
-        self.model_status_icon = ft.Icon(
-            ft.Icons.HOURGLASS_EMPTY,
-            size=20,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        self.model_status_text = ft.Text(
-            "正在初始化...",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        self.model_download_btn = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            visible=False,
-            on_click=lambda _: self._download_model(),
-        )
-        
-        self.model_load_btn = ft.Button(
-            "加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            visible=False,
-            on_click=lambda _: self._load_model(),
-        )
-        
-        self.model_unload_btn = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            visible=False,
-            on_click=lambda _: self._unload_model(),
-        )
-        
-        self.model_delete_btn = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            visible=False,
-            on_click=lambda _: self._delete_model(),
-        )
-        
-        model_status_row = ft.Row(
-            controls=[
-                self.model_status_icon,
-                self.model_status_text,
-                self.model_download_btn,
-                self.model_load_btn,
-                self.model_unload_btn,
-                self.model_delete_btn,
-            ],
-            spacing=PADDING_SMALL,
-        )
-        
-        # 模型信息
-        model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-        self.model_info_text = ft.Text(
-            f"{model_info.quality} | {model_info.performance}",
-            size=11,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 自动加载模型选项
-        auto_load_model = self.config_service.get_config_value("subtitle_remove_auto_load_model", False)
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
-        self.model_management_area = ft.Column(
-            controls=[
-                ft.Text("模型管理", size=14, weight=ft.FontWeight.W_500),
-                model_status_row,
-                self.model_info_text,
-                self.auto_load_checkbox,
-            ],
-            spacing=PADDING_SMALL,
-            visible=self.process_mode == "ai",
         )
         
         # 处理模式选择
@@ -351,7 +266,7 @@ class SubtitleRemoveView(ft.Container):
         # 使用配置服务的默认输出目录
         default_output_dir = str(self.config_service.get_output_dir())
         
-        self.output_dir_field = ft.TextField(
+        self.output_dir_field = workspace_text_field(
             label="输出目录",
             value=default_output_dir,
             disabled=True,
@@ -410,7 +325,7 @@ class SubtitleRemoveView(ft.Container):
                     alignment=ft.MainAxisAlignment.CENTER,
                     spacing=PADDING_MEDIUM,
                 ),
-                on_click=lambda _: self._start_processing(),
+                on_click=self._start_processing,
                 disabled=True,
                 style=ft.ButtonStyle(
                     padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
@@ -421,34 +336,13 @@ class SubtitleRemoveView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                process_mode_area,
-                self.model_management_area,
-                mask_settings_area,
-                output_settings_area,
-                self.progress_text,
-                self.progress_bar,
-                ft.Container(
-                    content=self.process_btn,
-                    padding=ft.Padding.only(top=PADDING_MEDIUM),
-                ),
-            ],
-            spacing=PADDING_LARGE,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
-        )
-        
-        # 主布局
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-            expand=True,
+        self.mask_options_row.wrap = True
+        mask_settings_area.content.controls[1].expand = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [process_mode_area, mask_settings_area, output_settings_area],
+            self.process_btn, status=ft.Column([self.progress_text, self.progress_bar], spacing=4),
+            options_width=500,
         )
         
         # 检查模型状态
@@ -500,7 +394,8 @@ class SubtitleRemoveView(ft.Container):
         
         # 切换模式时更新UI
         is_ai_mode = self.process_mode == "ai"
-        self.model_management_area.visible = is_ai_mode
+        if not is_ai_mode:
+            self.release_models()
         self.mask_options_row.visible = not is_ai_mode
         
         # 更新处理按钮状态
@@ -659,8 +554,7 @@ class SubtitleRemoveView(ft.Container):
                 self.file_list_view.controls.append(file_item)
             
             # 更新按钮状态
-            model_loaded = self.subtitle_service.is_model_loaded()
-            self.process_btn.content.disabled = not model_loaded
+            self._update_process_button_state()
         
         self._page.update()
     
@@ -885,7 +779,7 @@ class SubtitleRemoveView(ft.Container):
                                 ft.Row(
                                     controls=[
                                         ft.Text("时间:", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             value=format_time(start_t),
                                             width=60, height=28,
                                             text_size=10,
@@ -894,7 +788,7 @@ class SubtitleRemoveView(ft.Container):
                                             tooltip="开始时间 (MM:SS)",
                                         ),
                                         ft.Text("-", size=10),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             value=format_time(end_t),
                                             width=60, height=28,
                                             text_size=10,
@@ -1195,362 +1089,12 @@ class SubtitleRemoveView(ft.Container):
         self._update_file_list()
     
     def _check_model_status(self) -> None:
-        """检查模型状态。"""
-        model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-        
-        # 检查模型文件是否存在
-        encoder_path = self.model_dir / model_info.encoder_filename
-        infer_path = self.model_dir / model_info.infer_filename
-        decoder_path = self.model_dir / model_info.decoder_filename
-        
-        all_exist = all([
-            encoder_path.exists(),
-            infer_path.exists(),
-            decoder_path.exists()
-        ])
-        
-        if not all_exist:
-            # 模型未下载
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
-            self.model_status_icon.color = ft.Colors.ERROR
-            self.model_status_text.value = f"模型未下载 ({model_info.size_mb}MB)"
-            self.model_status_text.color = ft.Colors.ERROR
-            self.model_download_btn.visible = True
-            self.model_load_btn.visible = False
-            self.model_unload_btn.visible = False
-            self.model_delete_btn.visible = False
-        elif self.subtitle_service.is_model_loaded():
-            # 模型已加载
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.model_status_text.value = "模型已加载"
-            self.model_status_text.color = ft.Colors.GREEN
-            self.model_download_btn.visible = False
-            self.model_load_btn.visible = False
-            self.model_unload_btn.visible = True
-            self.model_delete_btn.visible = True
-        else:
-            # 模型已下载，未加载
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
-            self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
-            self.model_status_text.value = "模型已下载，未加载"
-            self.model_status_text.color = ft.Colors.ON_SURFACE_VARIANT
-            self.model_download_btn.visible = False
-            self.model_load_btn.visible = True
-            self.model_unload_btn.visible = False
-            self.model_delete_btn.visible = True
-            
-            # 检查是否启用自动加载
-            if self.auto_load_checkbox.value:
-                self._page.update()
-                self._try_auto_load_model()
-                return
-        
-        # 更新处理按钮状态
         self._update_process_button_state()
-        
         self._page.update()
     
     def _update_process_button_state(self) -> None:
-        """更新处理按钮状态。"""
-        has_files = len(self.selected_files) > 0
-        
-        if self.process_mode == "mask":
-            # 遮挡模式不需要模型
-            self.process_btn.content.disabled = not has_files
-        else:
-            # AI模式需要模型已加载
-            model_loaded = self.subtitle_service.is_model_loaded()
-            self.process_btn.content.disabled = not (model_loaded and has_files)
-    
-    def _download_model(self) -> None:
-        """下载模型。"""
-        model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-        
-        # 创建模型目录
-        self.model_dir.mkdir(parents=True, exist_ok=True)
-        
-        # 确定需要下载的文件
-        files_to_download = []
-        encoder_path = self.model_dir / model_info.encoder_filename
-        infer_path = self.model_dir / model_info.infer_filename
-        decoder_path = self.model_dir / model_info.decoder_filename
-        
-        if not encoder_path.exists():
-            files_to_download.append(("Encoder", model_info.encoder_url, encoder_path))
-        if not infer_path.exists():
-            files_to_download.append(("Infer", model_info.infer_url, infer_path))
-        if not decoder_path.exists():
-            files_to_download.append(("Decoder", model_info.decoder_url, decoder_path))
-        
-        if not files_to_download:
-            logger.warning("模型文件已存在")
-            self._check_model_status()
-            return
-        
-        total_files = len(files_to_download)
-        
-        # 显示进度
-        self.model_status_icon.name = ft.Icons.DOWNLOADING
-        self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
-        self.model_status_text.value = f"正在下载 {total_files} 个文件..."
-        self.model_status_text.color = ft.Colors.ON_SURFACE_VARIANT
-        self.model_download_btn.disabled = True
-        self.progress_bar.visible = True
-        self.progress_bar.value = 0
-        self.progress_text.visible = True
-        self.progress_text.value = "准备下载..."
-        self._page.update()
-        
-        self._download_files_to_download = files_to_download
-        self._download_total_files = total_files
-        self._page.run_task(self._async_download_model)
-    
-    async def _async_download_model(self) -> None:
-        """异步下载模型。"""
-        import asyncio
-        
-        files_to_download = self._download_files_to_download
-        total_files = self._download_total_files
-        
-        self._task_finished = False
-        self._pending_progress = None
-        
-        async def _poll():
-            while not self._task_finished:
-                if self._pending_progress is not None:
-                    bar_val, text_val, status_val = self._pending_progress
-                    if bar_val is not None:
-                        self.progress_bar.value = bar_val
-                    if text_val is not None:
-                        self.progress_text.value = text_val
-                    if status_val is not None:
-                        self.model_status_text.value = status_val
-                    self._page.update()
-                    self._pending_progress = None
-                await asyncio.sleep(0.3)
-        
-        def _do_download():
-            import httpx
-            
-            for file_idx, (file_name, url, save_path) in enumerate(files_to_download):
-                self._pending_progress = (
-                    None,
-                    f"正在下载 {file_name} ({file_idx + 1}/{total_files})...",
-                    None,
-                )
-                
-                logger.info(f"开始下载: {file_name} from {url}")
-                
-                with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-                    response.raise_for_status()
-                    
-                    total_size = int(response.headers.get('content-length', 0))
-                    downloaded = 0
-                    
-                    with open(save_path, 'wb') as f:
-                        for chunk in response.iter_bytes(chunk_size=8192):
-                            if chunk:
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                
-                                if total_size > 0:
-                                    file_progress = downloaded / total_size
-                                    overall_progress = (file_idx + file_progress) / total_files
-                                    percent = overall_progress * 100
-                                    
-                                    downloaded_mb = downloaded / (1024 * 1024)
-                                    total_mb = total_size / (1024 * 1024)
-                                    
-                                    self._pending_progress = (
-                                        overall_progress,
-                                        f"下载 {file_name}: {downloaded_mb:.1f}MB / {total_mb:.1f}MB "
-                                        f"({file_idx + 1}/{total_files}) - 总进度: {percent:.1f}%",
-                                        f"正在下载... {percent:.1f}%",
-                                    )
-                
-                logger.info(f"下载完成: {file_name}")
-        
-        poll = asyncio.create_task(_poll())
-        try:
-            await asyncio.to_thread(_do_download)
-        except Exception as e:
-            logger.error(f"下载模型失败: {e}", exc_info=True)
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.ERROR
-            self.model_status_text.value = f"下载失败: {str(e)}"
-            self.model_status_text.color = ft.Colors.ERROR
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            self.model_download_btn.disabled = False
-            self._page.update()
-            return
-        finally:
-            self._task_finished = True
-            await poll
-        
-        # 下载完成
-        self.progress_bar.visible = False
-        self.progress_text.visible = False
-        self.progress_bar.value = 0
-        self.progress_text.value = ""
-        logger.info("所有模型文件下载完成")
-        
-        # 更新状态
-        self._check_model_status()
-        
-        # 自动加载模型
-        logger.info("开始自动加载模型...")
-        await self._async_load_model()
-    
-    def _load_model(self) -> None:
-        """加载模型。"""
-        self._page.run_task(self._async_load_model)
-    
-    async def _async_load_model(self) -> None:
-        """异步加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        try:
-            model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-            
-            # 更新状态
-            self.model_status_text.value = "正在加载模型..."
-            self.model_load_btn.disabled = True
-            self._page.update()
-            
-            # 在后台线程加载模型
-            encoder_path = self.model_dir / model_info.encoder_filename
-            infer_path = self.model_dir / model_info.infer_filename
-            decoder_path = self.model_dir / model_info.decoder_filename
-            
-            neighbor_stride = model_info.neighbor_stride
-            ref_length = model_info.ref_length
-            
-            def _do_load():
-                self.subtitle_service.load_model(
-                    str(encoder_path),
-                    str(infer_path),
-                    str(decoder_path),
-                    neighbor_stride=neighbor_stride,
-                    ref_length=ref_length
-                )
+        self.process_btn.content.disabled = self.is_processing or not self.selected_files
 
-            await asyncio.to_thread(_do_load)
-            
-            # 更新状态
-            self._check_model_status()
-            
-        except Exception as e:
-            logger.error(f"加载模型失败: {e}")
-            self.model_status_text.value = f"加载失败: {str(e)}"
-            self.model_status_text.color = ft.Colors.ERROR
-            self.model_load_btn.disabled = False
-            self._page.update()
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型复选框变化事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        auto_load = self.auto_load_checkbox.value
-        self.config_service.set_config_value("subtitle_remove_auto_load_model", auto_load)
-        
-        # 如果启用自动加载，尝试加载模型
-        if auto_load:
-            self._try_auto_load_model()
-    
-    def _try_auto_load_model(self) -> None:
-        """尝试自动加载已下载的模型。"""
-        if self.subtitle_service.is_model_loaded():
-            return
-        
-        model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-        
-        # 检查模型文件是否都存在
-        encoder_path = self.model_dir / model_info.encoder_filename
-        infer_path = self.model_dir / model_info.infer_filename
-        decoder_path = self.model_dir / model_info.decoder_filename
-        
-        all_exist = all([
-            encoder_path.exists(),
-            infer_path.exists(),
-            decoder_path.exists()
-        ])
-        
-        if not all_exist:
-            return
-        
-        # 自动加载模型
-        self._load_model()
-    
-    def _unload_model(self) -> None:
-        """卸载模型。"""
-        self.subtitle_service.unload_model()
-        self._check_model_status()
-    
-    def _delete_model(self) -> None:
-        """删除模型文件。"""
-        # 确认对话框
-        def confirm_delete(e):
-            self._page.pop_dialog()
-            self._page.run_task(self._async_delete_model)
-        
-        def cancel_delete(e):
-            self._page.pop_dialog()
-        
-        dlg = ft.AlertDialog(
-            title=ft.Text("确认删除"),
-            content=ft.Text("确定要删除模型文件吗？此操作无法撤销。"),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.TextButton("删除", on_click=confirm_delete),
-            ],
-        )
-        self._page.show_dialog(dlg)
-    
-    async def _async_delete_model(self) -> None:
-        """异步删除模型文件。"""
-        import asyncio
-        try:
-            def _do_delete():
-                model_info = SUBTITLE_REMOVE_MODELS[self.current_model_key]
-                
-                encoder_path = self.model_dir / model_info.encoder_filename
-                infer_path = self.model_dir / model_info.infer_filename
-                decoder_path = self.model_dir / model_info.decoder_filename
-                
-                # 先卸载模型
-                if self.subtitle_service.is_model_loaded():
-                    self.subtitle_service.unload_model()
-                
-                # 删除文件
-                deleted = []
-                if encoder_path.exists():
-                    encoder_path.unlink()
-                    deleted.append("encoder")
-                if infer_path.exists():
-                    infer_path.unlink()
-                    deleted.append("infer")
-                if decoder_path.exists():
-                    decoder_path.unlink()
-                    deleted.append("decoder")
-                
-                if deleted:
-                    logger.info(f"已删除模型文件: {', '.join(deleted)}")
-                else:
-                    logger.warning("没有找到要删除的模型文件")
-            
-            await asyncio.to_thread(_do_delete)
-            self._check_model_status()
-            
-        except Exception as e:
-            logger.error(f"删除模型失败: {e}")
-            self.model_status_text.value = f"删除失败: {str(e)}"
-            self.model_status_text.color = ft.Colors.ERROR
-            self._page.update()
-    
     def _on_output_mode_change(self) -> None:
         """输出模式变更。"""
         is_custom = self.output_mode.value == "custom"
@@ -1743,7 +1287,8 @@ class SubtitleRemoveView(ft.Container):
             logger.error(f"遮挡模式处理失败: {e}", exc_info=True)
             return False
     
-    def _start_processing(self) -> None:
+    @model_action
+    async def _start_processing(self, e=None) -> None:
         """开始处理。"""
         if self.is_processing or not self.selected_files:
             return
@@ -1765,7 +1310,7 @@ class SubtitleRemoveView(ft.Container):
         self._page.update()
         
         self._process_output_dir = output_dir
-        self._page.run_task(self._async_process)
+        await self._async_process()
     
     async def _async_process(self) -> None:
         """异步处理视频。"""
@@ -1779,7 +1324,8 @@ class SubtitleRemoveView(ft.Container):
         files = list(self.selected_files)
         
         async def _poll():
-            while not self._task_finished:
+            # Flush the final update even if the worker beats the polling loop.
+            while not self._task_finished or self._pending_progress is not None:
                 if self._pending_progress is not None:
                     bar_val, text_val = self._pending_progress
                     if bar_val is not None:
@@ -1979,7 +1525,7 @@ class SubtitleRemoveView(ft.Container):
             self.progress_text.color = ft.Colors.ERROR
         
         self.is_processing = False
-        self.process_btn.content.disabled = False
+        self._update_process_button_state()
         self._page.update()
     
     def add_files(self, files: list) -> None:
@@ -2011,7 +1557,20 @@ class SubtitleRemoveView(ft.Container):
             snackbar = ft.SnackBar(content=ft.Text("字幕去除不支持该格式"), bgcolor=ft.Colors.ORANGE)
             self._page.show_dialog(snackbar)
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.subtitle_service.unload_model()
+
+    async def prepare_models(self):
+        import asyncio
+        if not self.subtitle_service.is_model_loaded():
+            model = SUBTITLE_REMOVE_MODELS[self.current_model_key]
+            await asyncio.to_thread(
+                self.subtitle_service.load_model, str(self.model_dir / model.encoder_filename),
+                str(self.model_dir / model.infer_filename), str(self.model_dir / model.decoder_filename),
+                neighbor_stride=model.neighbor_stride, ref_length=model.ref_length,
+            )
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。
         
         在视图被销毁时调用，确保所有资源被正确释放。

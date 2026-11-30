@@ -17,6 +17,9 @@ except Exception as ex:  # pragma: no cover - 平台/打包差异导致
     DNS_IMPORT_ERROR = str(ex)
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -98,23 +101,11 @@ class DnsLookupView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("DNS 查询工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('DNS 查询工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 构建DNS服务器选择菜单项
         dns_menu_items = []
@@ -142,7 +133,7 @@ class DnsLookupView(ft.Container):
                         content=ft.Row(
                             controls=[
                                 ft.Icon(ft.Icons.CATEGORY, color=ft.Colors.PRIMARY, size=20),
-                                ft.Dropdown(
+                                workspace_dropdown(
                                     ref=self.record_type,
                                     label="查询类型",
                                     width=220,
@@ -151,7 +142,6 @@ class DnsLookupView(ft.Container):
                                         for k, v in self.TYPE_LABELS.items()
                                     ],
                                     value="A",
-                                    border=ft.InputBorder.OUTLINE,
                                     dense=True,
                                     on_select=self._on_type_change,
                                 ),
@@ -167,12 +157,11 @@ class DnsLookupView(ft.Container):
                                 ft.Container(
                                     content=ft.Row(
                                         controls=[
-                                            ft.TextField(
+                                            workspace_text_field(
                                                 ref=self.dns_server_input,
                                                 label="DNS服务器",
                                                 hint_text="留空使用系统默认",
                                                 width=200,
-                                                border=ft.InputBorder.OUTLINE,
                                                 dense=True,
                                             ),
                                             ft.PopupMenuButton(
@@ -234,7 +223,7 @@ class DnsLookupView(ft.Container):
                             ),
                         ],
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.input_text,
                         multiline=True,
                         min_lines=20,
@@ -276,7 +265,7 @@ class DnsLookupView(ft.Container):
                         visible=False,
                         bar_height=2,
                     ),
-                    ft.TextField(
+                    workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=20,

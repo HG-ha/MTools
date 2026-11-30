@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -88,26 +93,17 @@ class VideoCompressView(ft.Container):
             return
 
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频压缩", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频压缩', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
             expand=True,
         )
         
-        file_select_area = ft.Container(
+        file_select_area = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -150,7 +146,7 @@ class VideoCompressView(ft.Container):
                         ),
                         margin=ft.Margin.only(bottom=PADDING_SMALL),
                     ),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         height=280,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -193,7 +189,7 @@ class VideoCompressView(ft.Container):
         self.crf_text = ft.Text("质量 (CRF): 23 (数值越小，质量越好)", size=14)
         
         # --- 常规模式选项 ---
-        self.resolution_dropdown = ft.Dropdown(
+        self.resolution_dropdown = workspace_dropdown(
             label="分辨率缩放",
             options=[
                 ft.dropdown.Option("original", "保持原始分辨率"),
@@ -214,14 +210,14 @@ class VideoCompressView(ft.Container):
         self.custom_resolution_container = ft.Container(
             content=ft.Row(
                 controls=[
-                    ft.TextField(
+                    workspace_text_field(
                         label="宽度",
                         value="1920",
                         width=100,
                         hint_text="px",
                     ),
                     ft.Text("x", size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.TextField(
+                    workspace_text_field(
                         label="高度",
                         value="1080",
                         width=100,
@@ -237,7 +233,7 @@ class VideoCompressView(ft.Container):
         self.custom_height_input = self.custom_resolution_container.content.controls[2]
         
         # 常规模式的输出格式选择
-        self.normal_output_format_dropdown = ft.Dropdown(
+        self.normal_output_format_dropdown = workspace_dropdown(
             label="输出格式",
             options=[
                 ft.dropdown.Option("same", "保持原格式"),
@@ -253,13 +249,13 @@ class VideoCompressView(ft.Container):
             content=ft.Column(
                 controls=[
                     ft.Text("常规模式设置", size=14, weight=ft.FontWeight.W_600, ),
-                    ft.Row(
+                    ft.Column(
                         controls=[
                             self.resolution_dropdown,
                             self.normal_output_format_dropdown,
                         ],
                         spacing=PADDING_MEDIUM,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     ),
                     self.custom_resolution_container,
                 ],
@@ -309,13 +305,13 @@ class VideoCompressView(ft.Container):
                 encoder_options.append(ft.dropdown.Option("hevc_qsv", "H.265 (QSV) - Intel显卡加速 ⚡"))
         
         # --- 高级模式选项 ---
-        self.vcodec_dropdown = ft.Dropdown(
+        self.vcodec_dropdown = workspace_dropdown(
             label="视频编码器",
             options=encoder_options,
             value=default_vcodec,
             on_select=self._on_vcodec_change,
         )
-        self.preset_dropdown = ft.Dropdown(
+        self.preset_dropdown = workspace_dropdown(
             label="编码预设 (速度)",
             options=[
                 ft.dropdown.Option("ultrafast", "最快 (质量最低)"),
@@ -330,7 +326,7 @@ class VideoCompressView(ft.Container):
             ],
             value="medium",
         )
-        self.acodec_dropdown = ft.Dropdown(
+        self.acodec_dropdown = workspace_dropdown(
             label="音频编码器",
             options=[
                 ft.dropdown.Option("copy", "直接复制 (推荐)"),
@@ -341,13 +337,13 @@ class VideoCompressView(ft.Container):
             value="copy",
             on_select=self._on_acodec_change,
         )
-        self.audio_bitrate_input = ft.TextField(
+        self.audio_bitrate_input = workspace_text_field(
             label="音频比特率 (kbps)",
             value="192",
             width=150,
             visible=False, # 默认隐藏
         )
-        self.pix_fmt_dropdown = ft.Dropdown(
+        self.pix_fmt_dropdown = workspace_dropdown(
             label="像素格式",
             options=[
                 ft.dropdown.Option("yuv420p", "yuv420p (兼容性最广)"),
@@ -373,7 +369,7 @@ class VideoCompressView(ft.Container):
             on_change=self._on_bitrate_mode_change,
         )
         
-        self.video_bitrate_input = ft.TextField(
+        self.video_bitrate_input = workspace_text_field(
             label="视频比特率 (kbps)",
             value="5000",
             width=150,
@@ -381,7 +377,7 @@ class VideoCompressView(ft.Container):
             hint_text="如: 5000",
         )
         
-        self.max_bitrate_input = ft.TextField(
+        self.max_bitrate_input = workspace_text_field(
             label="最大比特率 (kbps)",
             value="8000",
             width=150,
@@ -402,7 +398,7 @@ class VideoCompressView(ft.Container):
             on_change=self._on_fps_mode_change,
         )
         
-        self.fps_input = ft.TextField(
+        self.fps_input = workspace_text_field(
             label="帧率 (fps)",
             value="30",
             width=150,
@@ -411,7 +407,7 @@ class VideoCompressView(ft.Container):
         )
         
         # 关键帧间隔
-        self.gop_input = ft.TextField(
+        self.gop_input = workspace_text_field(
             label="关键帧间隔 (GOP)",
             value="",
             width=150,
@@ -419,7 +415,7 @@ class VideoCompressView(ft.Container):
         )
         
         # 输出格式选择
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             options=[
                 ft.dropdown.Option("same", "保持原格式"),
@@ -437,10 +433,10 @@ class VideoCompressView(ft.Container):
             content=ft.Column(
                 controls=[
                     ft.Text("视频编码设置", size=14, weight=ft.FontWeight.W_600, ),
-                    ft.Row(
+                    ft.Column(
                         controls=[self.vcodec_dropdown, self.preset_dropdown],
                         spacing=PADDING_MEDIUM,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     ),
                     self.pix_fmt_dropdown,
                 ],
@@ -489,10 +485,10 @@ class VideoCompressView(ft.Container):
             content=ft.Column(
                 controls=[
                     ft.Text("高级参数", size=14, weight=ft.FontWeight.W_600, ),
-                    ft.Row(
+                    ft.Column(
                         controls=[self.gop_input, self.output_format_dropdown],
                         spacing=PADDING_MEDIUM,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     ),
                 ],
                 spacing=PADDING_MEDIUM,
@@ -507,10 +503,10 @@ class VideoCompressView(ft.Container):
             content=ft.Column(
                 controls=[
                     ft.Text("音频设置", size=14, weight=ft.FontWeight.W_600, ),
-                    ft.Row(
+                    ft.Column(
                         controls=[self.acodec_dropdown, self.audio_bitrate_input],
                         spacing=PADDING_MEDIUM,
-                        vertical_alignment=ft.CrossAxisAlignment.START,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     ),
                 ],
                 spacing=PADDING_MEDIUM,
@@ -628,14 +624,14 @@ class VideoCompressView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             value="_compressed",
             disabled=False,
             width=200,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -720,33 +716,11 @@ class VideoCompressView(ft.Container):
         )
         self.progress_container = progress_container
         
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                compress_options,
-                ft.Container(height=PADDING_MEDIUM),
-                output_options,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_container,
-                ft.Container(height=PADDING_SMALL),
-                self.compress_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [compress_options, output_options], self.compress_button, status=progress_container,
         )
-        
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-        )
-        
+
         self._init_empty_state()
 
     def _init_empty_state(self) -> None:

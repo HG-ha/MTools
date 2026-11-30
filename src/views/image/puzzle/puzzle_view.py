@@ -7,6 +7,9 @@
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import tool_grid, tool_grid_index
+
+from components.workspace_ui import tool_header
 
 from components import FeatureCard
 from constants import (
@@ -76,20 +79,10 @@ class ImagePuzzleView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片拼接", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('图片拼接', "", self._on_back_click)
         
         # 功能卡片
-        feature_cards: ft.Row = ft.Row(
+        feature_cards = tool_grid(
             controls=[
                 FeatureCard(
                     icon=ft.Icons.GRID_ON,

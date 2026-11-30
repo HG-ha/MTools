@@ -11,6 +11,12 @@ from typing import Callable, Dict, List, Optional, Tuple
 
 import cv2
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 import numpy as np
 
 from constants import (
@@ -26,8 +32,7 @@ from services import ConfigService, OCRService
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 
-
-class OCRView(ft.Container):
+class OCRView(ModelToolView):
     """OCR视图类。
     
     提供图片文字识别功能，包括：
@@ -85,24 +90,16 @@ class OCRView(ft.Container):
         
         # 构建界面
         self._build_ui()
+        attach_model_management(self, "ocr")
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮（与其他视图保持一致，直接用 Row）
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("OCR 文字识别", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('OCR 文字识别', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -145,7 +142,7 @@ class OCRView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     height=280,  # 文件列表高度
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -165,7 +162,7 @@ class OCRView(ft.Container):
                 ft.dropdown.Option(key=key, text=option_text)
             )
         
-        self.model_dropdown = ft.Dropdown(
+        self.model_dropdown = workspace_dropdown(
             label="选择模型",
             hint_text="选择OCR识别模型",
             options=model_options,
@@ -197,66 +194,22 @@ class OCRView(ft.Container):
         )
         
         # 下载模型按钮
-        self.download_model_button = ft.Button(
-            "下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_model,
-            visible=False,
-        )
         
         # 加载模型按钮
-        self.load_model_button = ft.Button(
-            "加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model,
-            visible=False,
-        )
         
         # 卸载模型按钮
-        self.unload_model_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            on_click=self._on_unload_model,
-            visible=False,
-        )
         
         # 删除模型按钮
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件（如果模型损坏，可删除后重新下载）",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
         
         model_status_row = ft.Row(
             controls=[
                 self.model_status_icon,
                 self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.delete_model_button,
             ],
             spacing=PADDING_SMALL,
         )
         
-        # 自动加载模型选项
-        auto_load_model = self.config_service.get_config_value("ocr_auto_load_model", True)
-        self.auto_load_checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
         # GPU加速设置
-        gpu_enabled = self.config_service.get_config_value("gpu_acceleration", True)
-        self.gpu_checkbox = ft.Checkbox(
-            label="启用 GPU 加速",
-            value=gpu_enabled,
-            on_change=self._on_gpu_change,
-        )
         
         # 模型下载/加载进度显示（在模型区域内）
         self.model_progress_bar = ft.ProgressBar(visible=False)
@@ -269,14 +222,7 @@ class OCRView(ft.Container):
                     self.model_dropdown,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    ft.Row(
-                        controls=[
-                            self.auto_load_checkbox,
-                            self.gpu_checkbox,
-                        ],
-                        spacing=PADDING_MEDIUM,
-                    ),
+
                     # 模型操作进度条
                     self.model_progress_bar,
                     self.model_progress_text,
@@ -336,7 +282,7 @@ class OCRView(ft.Container):
         )
         
         # 文件后缀
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             value="_ocr",
             hint_text="例如: _ocr, _text, _result",
@@ -345,7 +291,7 @@ class OCRView(ft.Container):
         )
         
         # 输出目录
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -410,54 +356,19 @@ class OCRView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            file_select_area,
-                            ft.Container(height=PADDING_MEDIUM),
-                            model_section,
-                            ft.Container(height=PADDING_MEDIUM),
-                            output_section,
-                            ft.Container(height=PADDING_MEDIUM),
-                            # 操作按钮区域
-                            self.recognize_button,
-                            ft.Container(height=PADDING_SMALL),
-                            self.progress_bar,
-                            self.progress_text,
-                            ft.Container(height=PADDING_LARGE),  # 底部间距
-                        ],
-                        spacing=PADDING_SMALL,
-                    ),
-                    padding=ft.Padding.only(
-                        left=PADDING_MEDIUM,
-                        right=PADDING_MEDIUM,
-                        top=PADDING_SMALL,
-                        bottom=PADDING_MEDIUM,
-                    ),
-                ),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条，但仍可滚动
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,  # 取消间距，让布局更紧凑
+        self.model_dropdown.width = 450
+        model_status_row.wrap = True
+        model_section.content.controls[5].wrap = True
+        output_format_row.wrap = True
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [model_section, output_section], self.recognize_button,
+            status=ft.Column([self.progress_bar, self.progress_text], spacing=4),
+            options_width=500,
         )
         
         # 初始化模型状态
         self._init_model_status()
-        
-        # 如果设置了自动加载，尝试自动加载模型
-        if auto_load_model:
-            self._try_auto_load_model()
         
         # 初始化空文件列表状态
         self._init_empty_state()
@@ -541,8 +452,7 @@ class OCRView(ft.Container):
                         self.selected_files.append(file_path)
             
             self._update_file_list()
-    
-    
+
     def _on_clear_files(self, e: ft.ControlEvent) -> None:
         """清空文件列表。"""
         self.selected_files.clear()
@@ -650,7 +560,7 @@ class OCRView(ft.Container):
         self.config_service.save_config()
         
         # 重新检查模型状态
-        self._check_model_status()
+        self._init_model_status()
         
         self._page.update()
     
@@ -661,7 +571,9 @@ class OCRView(ft.Container):
         rec_path = model_dir / self.current_model.rec_filename
         dict_path = model_dir / self.current_model.dict_filename
         
-        return det_path.exists() and rec_path.exists() and dict_path.exists()
+        cls_ready = not self.current_model.use_angle_cls or (
+            model_dir / self.current_model.cls_filename).exists()
+        return det_path.exists() and rec_path.exists() and dict_path.exists() and cls_ready
     
     def _init_model_status(self) -> None:
         """初始化模型状态显示。"""
@@ -672,73 +584,16 @@ class OCRView(ft.Container):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.delete_model_button.visible = True
-            self.unload_model_button.visible = False  # 只有加载后才显示
         else:
             # 模型未下载
             self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.delete_model_button.visible = False
-            self.unload_model_button.visible = False
         
         try:
             self._page.update()
         except Exception:
             pass
-    
-    def _try_auto_load_model(self) -> None:
-        """尝试自动加载模型。"""
-        if not self._check_all_model_files_exist():
-            return
-        
-        async def _auto_load_async():
-            import asyncio
-            await asyncio.sleep(0.3)
-            
-            def _do_load():
-                def progress_callback(progress: float, message: str):
-                    pass  # 自动加载时不显示进度
-                
-                use_gpu = self.gpu_checkbox.value
-                return self.ocr_service.load_model(
-                    self.current_model_key,
-                    use_gpu=use_gpu,
-                    progress_callback=progress_callback
-                )
-            
-            success, message = await asyncio.to_thread(_do_load)
-            
-            if success:
-                # 获取设备信息
-                device_info = self.ocr_service.get_device_info()
-                
-                self.model_status_icon.name = ft.Icons.CHECK_CIRCLE_OUTLINE
-                self.model_status_icon.color = ft.Colors.BLUE
-                self.model_status_text.value = f"已加载 ({device_info})"
-                self.load_model_button.visible = False
-                self.unload_model_button.visible = True
-                
-                try:
-                    self._page.update()
-                except Exception:
-                    pass
-        
-        self._page.run_task(_auto_load_async)
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载选项改变。"""
-        self.config_service.set_config_value("ocr_auto_load_model", e.control.value)
-        self.config_service.save_config()
-    
-    def _on_gpu_change(self, e: ft.ControlEvent) -> None:
-        """GPU加速选项改变。"""
-        self.config_service.set_config_value("gpu_acceleration", e.control.value)
-        self.config_service.save_config()
     
     def _on_output_format_change(self, e: ft.ControlEvent) -> None:
         """输出格式选项改变。"""
@@ -763,7 +618,7 @@ class OCRView(ft.Container):
         # 保存配置
         self.config_service.set_config_value("ocr_output_formats", selected_formats)
         self.config_service.save_config()
-    
+
     def _on_output_image_change(self, e: ft.ControlEvent) -> None:
         """输出识别结果图选项改变。"""
         self.config_service.set_config_value("ocr_output_image", e.control.value)
@@ -792,186 +647,9 @@ class OCRView(ft.Container):
                 self._page.update()
             except Exception:
                 pass
-    
-    def _on_download_model(self, e: ft.ControlEvent) -> None:
-        """下载模型。"""
-        # 禁用按钮
-        self.download_model_button.disabled = True
-        self.load_model_button.disabled = True
-        self.model_progress_bar.visible = True
-        self.model_progress_text.visible = True
-        self._page.update()
-        
-        async def _download_async():
-            import asyncio
-            self._download_finished = False
-            self._pending_progress = None
-            
-            async def _poll():
-                while not self._download_finished:
-                    if self._pending_progress is not None:
-                        progress, msg = self._pending_progress
-                        self.model_progress_bar.value = progress
-                        self.model_progress_text.value = msg
-                        self._page.update()
-                        self._pending_progress = None
-                    await asyncio.sleep(0.3)
-            
-            def _do_download():
-                def progress_callback(progress: float, message: str):
-                    self._pending_progress = (progress, message)
-                
-                return self.ocr_service.download_model(
-                    self.current_model_key,
-                    progress_callback=progress_callback
-                )
-            
-            poll_task = asyncio.create_task(_poll())
-            try:
-                success, message = await asyncio.to_thread(_do_download)
-            finally:
-                self._download_finished = True
-                await poll_task
-            
-            # 更新UI
-            self.download_model_button.disabled = False
-            self.load_model_button.disabled = False
-            self.model_progress_bar.visible = False
-            self.model_progress_text.visible = False
-            
-            if success:
-                self._init_model_status()
-                self._show_snackbar("模型下载成功！", ft.Colors.GREEN)
-            else:
-                self._show_snackbar(f"模型下载失败: {message}", ft.Colors.RED)
-            
-            self._page.update()
-        
-        self._page.run_task(_download_async)
-    
-    def _on_load_model(self, e: ft.ControlEvent) -> None:
-        """加载模型。"""
-        # 禁用按钮
-        self.load_model_button.disabled = True
-        self.model_progress_bar.visible = True
-        self.model_progress_text.visible = True
-        self._page.update()
-        
-        async def _load_async():
-            import asyncio
-            self._load_finished = False
-            self._pending_progress = None
-            
-            async def _poll():
-                while not self._load_finished:
-                    if self._pending_progress is not None:
-                        progress, msg = self._pending_progress
-                        self.model_progress_bar.value = progress
-                        self.model_progress_text.value = msg
-                        self._page.update()
-                        self._pending_progress = None
-                    await asyncio.sleep(0.3)
-            
-            def _do_load():
-                def progress_callback(progress: float, message: str):
-                    self._pending_progress = (progress, message)
-                
-                use_gpu = self.gpu_checkbox.value
-                return self.ocr_service.load_model(
-                    self.current_model_key,
-                    use_gpu=use_gpu,
-                    progress_callback=progress_callback
-                )
-            
-            poll_task = asyncio.create_task(_poll())
-            try:
-                success, message = await asyncio.to_thread(_do_load)
-            finally:
-                self._load_finished = True
-                await poll_task
-            
-            # 更新UI
-            self.load_model_button.disabled = False
-            self.model_progress_bar.visible = False
-            self.model_progress_text.visible = False
-            
-            if success:
-                # 获取设备信息
-                device_info = self.ocr_service.get_device_info()
-                
-                self.model_status_icon.name = ft.Icons.CHECK_CIRCLE_OUTLINE
-                self.model_status_icon.color = ft.Colors.BLUE
-                self.model_status_text.value = f"已加载 ({device_info})"
-                self.load_model_button.visible = False
-                self.unload_model_button.visible = True
-                self._show_snackbar(f"模型加载成功，使用设备: {device_info}", ft.Colors.GREEN)
-            else:
-                self._show_snackbar(f"模型加载失败: {message}", ft.Colors.RED)
-            
-            self._page.update()
-        
-        self._page.run_task(_load_async)
-    
-    def _on_unload_model(self, e: ft.ControlEvent) -> None:
-        """卸载模型。"""
-        try:
-            self.ocr_service.unload_model()
-            
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
-            self.load_model_button.visible = True
-            self.unload_model_button.visible = False
-            
-            self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-            self._page.update()
-        except Exception as ex:
-            logger.error(f"卸载模型失败: {ex}")
-            self._show_snackbar(f"卸载失败: {str(ex)}", ft.Colors.RED)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型文件。"""
-        def confirm_delete(confirmed: bool):
-            if not confirmed:
-                return
-            
-            try:
-                # 先卸载模型
-                if self.ocr_service.det_session or self.ocr_service.rec_session:
-                    self.ocr_service.unload_model()
-                
-                # 删除模型文件
-                model_dir = self.ocr_service.get_model_dir(self.current_model_key)
-                det_path = model_dir / self.current_model.det_filename
-                rec_path = model_dir / self.current_model.rec_filename
-                dict_path = model_dir / self.current_model.dict_filename
-                
-                if det_path.exists():
-                    det_path.unlink()
-                if rec_path.exists():
-                    rec_path.unlink()
-                if dict_path.exists():
-                    dict_path.unlink()
-                
-                # 更新状态
-                self._init_model_status()
-                self._show_snackbar("模型文件已删除", ft.Colors.GREEN)
-            except Exception as ex:
-                logger.error(f"删除模型失败: {ex}")
-                self._show_snackbar(f"删除失败: {str(ex)}", ft.Colors.RED)
-        
-        # 显示确认对话框
-        dialog = ft.AlertDialog(
-            title=ft.Text("确认删除"),
-            content=ft.Text(f"确定要删除模型 {self.current_model.display_name} 吗？\n删除后需要重新下载才能使用。"),
-            actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.TextButton("删除", on_click=lambda _: (self._page.pop_dialog(), confirm_delete(True), self._page.update())),
-            ],
-        )
-        self._page.show_dialog(dialog)
-    
-    def _on_recognize(self, e: ft.ControlEvent) -> None:
+
+    @model_action
+    async def _on_recognize(self, e: ft.ControlEvent) -> None:
         """开始识别。"""
         if not self.selected_files:
             self._show_snackbar("请先选择图片", ft.Colors.ORANGE)
@@ -1010,8 +688,6 @@ class OCRView(ft.Container):
                         self.model_status_icon.name = ft.Icons.CHECK_CIRCLE_OUTLINE
                         self.model_status_icon.color = ft.Colors.BLUE
                         self.model_status_text.value = f"已加载 ({device_info})"
-                        self.load_model_button.visible = False
-                        self.unload_model_button.visible = True
                         self._pending_model_loaded = None
                         needs_update = True
                     if self._pending_file_list_update:
@@ -1030,11 +706,10 @@ class OCRView(ft.Container):
                 if not self.ocr_service.det_session or not self.ocr_service.rec_session:
                     def load_progress_callback(progress: float, message: str):
                         self._pending_progress = (progress * 0.1, f"正在加载模型: {message}")
-                    
-                    use_gpu = self.gpu_checkbox.value
+
                     success, message = self.ocr_service.load_model(
                         self.current_model_key,
-                        use_gpu=use_gpu,
+
                         progress_callback=load_progress_callback
                     )
                     
@@ -1132,9 +807,8 @@ class OCRView(ft.Container):
             self.progress_text.visible = False
             self._page.update()
         
-        self._page.run_task(_recognize_async)
-    
-    
+        await _recognize_async()
+
     def _get_output_path(self, input_file: Path, output_format: str) -> Path:
         """获取输出文件路径。
         
@@ -1500,7 +1174,10 @@ class OCRView(ft.Container):
         
         self._page.update()
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.ocr_service.unload_model()
+
+    def _dispose_tool(self) -> None:
         """清理视图资源，释放内存。
         
         在视图被销毁时调用，确保所有资源被正确释放。

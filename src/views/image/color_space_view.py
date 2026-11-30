@@ -9,6 +9,11 @@ from typing import Callable, List, Optional
 from concurrent.futures import ThreadPoolExecutor
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 import numpy as np
 from PIL import Image
 
@@ -93,20 +98,11 @@ class ColorSpaceView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("颜色空间转换", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('颜色空间转换', "", self._on_back_click)
         
         # 文件选择区域 - 文件列表
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.AUTO,
         )
@@ -135,7 +131,7 @@ class ColorSpaceView(ft.Container):
         )
         
         # 文件列表容器（带边框）
-        self.file_list_container = ft.Container(
+        self.file_list_container = SurfaceContainer(
             content=self.file_list_view,
             height=300,
             border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -173,7 +169,7 @@ class ColorSpaceView(ft.Container):
         )
         
         # 颜色空间选择区域
-        self.color_space_dropdown = ft.Dropdown(
+        self.color_space_dropdown = workspace_dropdown(
             label="目标颜色空间",
             value="grayscale",
             options=[
@@ -185,7 +181,7 @@ class ColorSpaceView(ft.Container):
         )
         
         # 输出格式选择
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             value="png",
             options=[
@@ -255,7 +251,7 @@ class ColorSpaceView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -331,36 +327,19 @@ class ColorSpaceView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                ft.Container(height=PADDING_SMALL),
-                file_select_area,
-                ft.Container(height=PADDING_MEDIUM),
-                color_space_area,
-                ft.Container(height=PADDING_MEDIUM),
-                output_options,
-                ft.Container(height=PADDING_LARGE),
-                progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                ft.Container(
-                    content=self.convert_btn,
-                    alignment=ft.Alignment.CENTER,
-                ),
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
+        self.color_space_dropdown.expand = None
+        self.color_space_dropdown.width = 350
+        self.output_format_dropdown.width = 350
+        color_space_area.content.controls[1] = ft.Column(
+            [self.color_space_dropdown, self.output_format_dropdown], spacing=8,
         )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
+        self.output_mode_radio.content = ft.Column(
+            self.output_mode_radio.content.controls, spacing=4,
+        )
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [color_space_area, output_options], ft.Container(content=self.convert_btn),
+            status=progress_container,
         )
         
         # 初始化文件列表显示（显示空状态）

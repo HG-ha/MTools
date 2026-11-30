@@ -8,6 +8,9 @@ import json
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
@@ -134,26 +137,14 @@ class HttpClientView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self.on_back() if self.on_back else None,
-                ),
-                ft.Text("HTTP 客户端", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),  # 占位符
-                ft.IconButton(
+        header = tool_header('HTTP 客户端', "", lambda _: self.on_back() if self.on_back else None, actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 顶部请求栏
-        method_selector = ft.Dropdown(
+        method_selector = workspace_dropdown(
             ref=self.method_dropdown,
             value="GET",
             options=[
@@ -166,17 +157,20 @@ class HttpClientView(ft.Container):
                 ft.dropdown.Option("OPTIONS"),
             ],
             width=120,
-            border_radius=ft.BorderRadius.only(top_left=8, bottom_left=8),
+            filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.OutlineInputBorder(side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
+                                       border_radius=ft.BorderRadius.only(top_left=8, bottom_left=8)),
             content_padding=10,
         )
         
         # URL 输入框 (移除左侧圆角，与下拉框连接)
-        url_field = ft.TextField(
+        url_field = workspace_text_field(
             ref=self.url_input,
             hint_text="https://api.example.com/endpoint",
             expand=True,
             on_submit=self._on_send_request,
-            border_radius=0,
+            filled=True, fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.OutlineInputBorder(side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT), border_radius=0),
             content_padding=10,
         )
         
@@ -189,11 +183,11 @@ class HttpClientView(ft.Container):
             style=ft.ButtonStyle(
                 shape=ft.RoundedRectangleBorder(radius=ft.BorderRadius.only(top_right=8, bottom_right=8)),
                 color={
-                    ft.ControlState.DEFAULT: ft.Colors.WHITE,
+                    ft.ControlState.DEFAULT: ft.Colors.ON_PRIMARY,
                 },
                 bgcolor={
-                    ft.ControlState.DEFAULT: ft.Colors.BLUE,
-                    ft.ControlState.HOVERED: ft.Colors.BLUE_700,
+                    ft.ControlState.DEFAULT: ft.Colors.PRIMARY,
+                    ft.ControlState.HOVERED: ft.Colors.PRIMARY,
                 },
                 padding=20,
             ),
@@ -207,7 +201,7 @@ class HttpClientView(ft.Container):
         )
         
         # 代理输入框
-        proxy_field = ft.TextField(
+        proxy_field = workspace_text_field(
             ref=self.proxy_input,
             label="代理 (可选)",
             hint_text="http://127.0.0.1:8080 或 socks5://127.0.0.1:1080",
@@ -261,7 +255,7 @@ class HttpClientView(ft.Container):
                         expand=True,
                         controls=[
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.params_input,
                                     multiline=True,
                                     min_lines=15,
@@ -276,7 +270,7 @@ class HttpClientView(ft.Container):
                                 expand=True,
                             ),
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.headers_input,
                                     multiline=True,
                                     min_lines=15,
@@ -387,7 +381,7 @@ class HttpClientView(ft.Container):
             
         dialog = ft.AlertDialog(
             title=ft.Text("添加文件"),
-            content=ft.TextField(
+            content=workspace_text_field(
                 ref=field_name_ref,
                 label="字段名 (Key)",
                 autofocus=True,
@@ -475,7 +469,7 @@ class HttpClientView(ft.Container):
                         expand=True,
                         controls=[
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.body_raw_input,
                                     multiline=True,
                                     min_lines=12,
@@ -507,7 +501,7 @@ class HttpClientView(ft.Container):
                                             ],
                                             spacing=0,
                                         ),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             ref=self.body_json_input,
                                             multiline=True,
                                             min_lines=12,
@@ -523,7 +517,7 @@ class HttpClientView(ft.Container):
                                 expand=True,
                             ),
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.body_form_input,
                                     multiline=True,
                                     min_lines=12,
@@ -641,7 +635,7 @@ class HttpClientView(ft.Container):
                                             spacing=0,
                                             alignment=ft.MainAxisAlignment.END,
                                         ),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             ref=self.response_body,
                                             multiline=True,
                                             read_only=True,
@@ -659,7 +653,7 @@ class HttpClientView(ft.Container):
                                 expand=True,
                             ),
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.response_headers,
                                     multiline=True,
                                     read_only=True,
@@ -688,7 +682,7 @@ class HttpClientView(ft.Container):
                                             spacing=0,
                                             alignment=ft.MainAxisAlignment.END,
                                         ),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             ref=self.curl_command,
                                             multiline=True,
                                             read_only=True,

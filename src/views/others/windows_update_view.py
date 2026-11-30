@@ -13,6 +13,10 @@ from pathlib import Path
 from typing import Optional
 
 import flet as ft
+from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -76,17 +80,7 @@ class WindowsUpdateView(ft.Container):
         is_windows = platform.system() == "Windows"
         
         # 顶部：标题和返回按钮
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("Windows更新管理", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('Windows更新管理', "", self._on_back_click)
         
         # 如果不是 Windows 系统，显示提示信息
         if not is_windows:
@@ -135,7 +129,7 @@ class WindowsUpdateView(ft.Container):
             return
         
         # 年份设置区域
-        self.year_input = ft.TextField(
+        self.year_input = workspace_text_field(
             label="暂停更新至年份",
             value="2099",
             hint_text="例如: 2099, 2050, 2030",
@@ -307,6 +301,7 @@ class WindowsUpdateView(ft.Container):
         )
         
         # 组装主界面
+        compact_scroll_sections(scrollable_content)
         self.content = ft.Column(
             controls=[
                 header,
@@ -323,15 +318,15 @@ class WindowsUpdateView(ft.Container):
             current_year = datetime.now().year
             
             if year < current_year:
-                e.control.error_text = f"年份不能小于当前年份（{current_year}）"
+                e.control.error = f"年份不能小于当前年份（{current_year}）"
             elif year > 9999:
-                e.control.error_text = "年份不能超过9999"
+                e.control.error = "年份不能超过9999"
             else:
-                e.control.error_text = None
+                e.control.error = None
             
             e.control.update()
         except ValueError:
-            e.control.error_text = "请输入有效的年份数字"
+            e.control.error = "请输入有效的年份数字"
             e.control.update()
     
     def _generate_disable_reg_content(self) -> str:

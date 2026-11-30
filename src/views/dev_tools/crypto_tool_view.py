@@ -9,6 +9,9 @@ import hashlib
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 from Crypto.Cipher import AES, DES, DES3, ARC4
 from Crypto.Util.Padding import pad, unpad
 
@@ -54,28 +57,16 @@ class CryptoToolView(ft.Container):
     
     def _build_ui(self):
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("加解密工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('加解密工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 操作栏 - 整合所有控制项
         operation_bar = ft.Row(
             controls=[
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.category,
                     label="算法类别",
                     width=150,
@@ -83,7 +74,7 @@ class CryptoToolView(ft.Container):
                     value="Hash (哈希)",
                     on_select=self._on_category_change,
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.algorithm,
                     label="算法",
                     width=120,
@@ -91,7 +82,7 @@ class CryptoToolView(ft.Container):
                     value="MD5",
                     on_select=self._on_algo_change,
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.mode,
                     label="模式",
                     width=100,
@@ -100,7 +91,7 @@ class CryptoToolView(ft.Container):
                     on_select=self._on_mode_change,
                     visible=False,
                 ),
-                ft.TextField(
+                workspace_text_field(
                     ref=self.key_input,
                     label="密钥",
                     width=200,
@@ -109,7 +100,7 @@ class CryptoToolView(ft.Container):
                     visible=False,
                     dense=True,
                 ),
-                ft.TextField(
+                workspace_text_field(
                     ref=self.iv_input,
                     label="IV偏移量",
                     width=150,
@@ -151,7 +142,7 @@ class CryptoToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.input_text,
                         key="crypto_input",
                         multiline=True,
@@ -185,7 +176,7 @@ class CryptoToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=20,

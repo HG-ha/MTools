@@ -11,6 +11,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -98,25 +103,16 @@ class TSMergeView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("TS 视频合成", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('TS 视频合成', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
         
-        self.file_list_container: ft.Container = ft.Container(
+        self.file_list_container: ft.Container = SurfaceContainer(
             content=self.file_list_view,
             height=200,
             border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -173,7 +169,7 @@ class TSMergeView(ft.Container):
         for value, text in self.OUTPUT_FORMATS:
             format_options.append(ft.dropdown.Option(key=value, text=text))
         
-        self.output_format_dropdown: ft.Dropdown = ft.Dropdown(
+        self.output_format_dropdown: ft.Dropdown = workspace_dropdown(
             options=format_options,
             value=self.output_format,
             label="输出格式",
@@ -183,11 +179,10 @@ class TSMergeView(ft.Container):
         )
         
         # 输出文件名
-        self.output_name_field: ft.TextField = ft.TextField(
+        self.output_name_field: ft.TextField = workspace_text_field(
             label="输出文件名（不含扩展名）",
             value="merged_video",
             dense=True,
-            expand=True,
         )
         
         format_settings_section: ft.Container = ft.Container(
@@ -236,7 +231,7 @@ class TSMergeView(ft.Container):
         )
         
         default_output = self.config_service.get_output_dir() / "ts_merged"
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             disabled=True,
@@ -330,47 +325,11 @@ class TSMergeView(ft.Container):
         )
         
         # 主内容区域
-        main_content: ft.Column = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_LARGE),
-                ft.Row(
-                    controls=[
-                        ft.Container(
-                            content=format_settings_section,
-                            expand=True,
-                            height=320,
-                        ),
-                        ft.Container(
-                            content=output_section,
-                            expand=True,
-                            height=320,
-                        ),
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                ft.Container(height=PADDING_MEDIUM),
-                self.progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            spacing=0,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [format_settings_section, output_section], self.process_button, status=self.progress_container,
         )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                main_content,
-            ],
-            spacing=0,
-            expand=True,
-        )
-        
+
         self._update_file_list()
     
     def _natural_sort_key(self, path: Path) -> list:

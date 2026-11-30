@@ -10,6 +10,11 @@ from typing import Callable, List, Optional
 import threading
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     PADDING_LARGE,
@@ -64,26 +69,17 @@ class VideoWatermarkView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频添加水印", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('视频添加水印', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
         
-        file_section = ft.Container(
+        file_section = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -122,7 +118,7 @@ class VideoWatermarkView(ft.Container):
                         margin=ft.Margin.only(left=4, top=4),
                     ),
                     ft.Container(height=PADDING_SMALL),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         height=200,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -155,7 +151,7 @@ class VideoWatermarkView(ft.Container):
         )
         
         # 文字水印设置
-        self.watermark_text_field = ft.TextField(
+        self.watermark_text_field = workspace_text_field(
             label="水印文字",
             hint_text="输入水印文本",
             value="",
@@ -170,7 +166,7 @@ class VideoWatermarkView(ft.Container):
         )
         
         # 字体选择
-        self.font_dropdown = ft.Dropdown(
+        self.font_dropdown = workspace_dropdown(
             label="字体",
             width=200,
             options=[
@@ -238,7 +234,7 @@ class VideoWatermarkView(ft.Container):
         
         # 颜色选择
         self.current_color = "white"
-        self.color_dropdown = ft.Dropdown(
+        self.color_dropdown = workspace_dropdown(
             label="文字颜色",
             width=200,
             options=[
@@ -301,7 +297,7 @@ class VideoWatermarkView(ft.Container):
             disabled=True,
         )
         
-        self.image_width_field = ft.TextField(
+        self.image_width_field = workspace_text_field(
             label="宽度 (像素)",
             hint_text="如: 200",
             value="200",
@@ -353,7 +349,7 @@ class VideoWatermarkView(ft.Container):
         )
         
         # 位置选择
-        self.position_dropdown = ft.Dropdown(
+        self.position_dropdown = workspace_dropdown(
             label="水印位置",
             width=200,
             options=[
@@ -422,14 +418,14 @@ class VideoWatermarkView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.file_suffix = ft.TextField(
+        self.file_suffix = workspace_text_field(
             label="文件后缀",
             value="_watermark",
             disabled=False,
             width=200,
         )
         
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             width=200,
             options=[
@@ -441,7 +437,7 @@ class VideoWatermarkView(ft.Container):
             value="same",
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_output_dir()),
             disabled=True,
@@ -510,31 +506,12 @@ class VideoWatermarkView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_section,
-                ft.Container(height=PADDING_MEDIUM),
-                watermark_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_MEDIUM),
-                self.progress_bar,
-                self.progress_text,
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
-        )
-        
-        # 组装视图
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
+        self.image_size_mode_radio.content.wrap = True
+        self.content = batch_file_workspace(
+            header, file_section, self.file_list_view,
+            [watermark_section, output_section], self.process_button,
+            status=ft.Column([self.progress_bar, self.progress_text], spacing=4),
+            options_width=500,
         )
         
         self.padding = ft.Padding.only(
@@ -1028,6 +1005,8 @@ class VideoWatermarkView(ft.Container):
                 if result.returncode != 0:
                     error_msg = result.stderr.decode('utf-8', errors='ignore')
                     logger.error(f"FFmpeg错误: {error_msg}")
+                    if "No such filter: 'drawtext'" in error_msg:
+                        return False, "当前 FFmpeg 缺少 drawtext 滤镜，无法添加文字水印"
                     return False, f"FFmpeg错误: {error_msg}"
                 
                 return True, "处理成功"
@@ -1189,6 +1168,7 @@ class VideoWatermarkView(ft.Container):
         
         try:
             success_count = 0
+            errors = []
             total = len(self.selected_files)
             output_mode = self.output_mode_radio.value
             
@@ -1235,24 +1215,26 @@ class VideoWatermarkView(ft.Container):
                         success_count += 1
                     else:
                         logger.error(f"处理文件 {file_path.name} 失败: {message}")
+                        errors.append(f"{file_path.name}: {message}")
                 
                 except Exception as ex:
                     logger.error(f"处理文件 {file_path.name} 失败: {str(ex)}")
+                    errors.append(f"{file_path.name}: {ex}")
                     continue
             
             # 完成
-            self.progress_text.value = "处理完成！"
+            self.progress_text.value = f"处理完成：成功 {success_count}/{total} 个文件"
+            if errors:
+                self.progress_text.value += f"；{errors[0][:160]}"
             self.progress_bar.value = 1.0
-            self._page.update()
-            
-            await asyncio.sleep(0.5)
-            
-            self.progress_text.visible = False
             self.progress_bar.visible = False
             self.process_button.disabled = False
             self._page.update()
             
-            self._show_message(f"处理完成！成功处理 {success_count}/{total} 个文件", ft.Colors.GREEN)
+            self._show_message(
+                f"处理完成！成功处理 {success_count}/{total} 个文件" + (f"；{errors[0][:160]}" if errors else ""),
+                ft.Colors.GREEN if success_count == total else ft.Colors.ORANGE,
+            )
         
         except Exception as ex:
             self.progress_text.visible = False

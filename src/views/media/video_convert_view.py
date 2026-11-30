@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_LARGE,
@@ -80,26 +85,17 @@ class VideoConvertView(ft.Container):
             return
         
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda e: self.on_back(),
-                ),
-                ft.Text("视频格式转换", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('视频格式转换', "", lambda e: self.on_back())
         
         # 文件列表视图
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
         
-        file_section = ft.Container(
+        file_section = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -137,7 +133,7 @@ class VideoConvertView(ft.Container):
                         ),
                         margin=ft.Margin.only(left=4, bottom=4),
                     ),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
                         border_radius=BORDER_RADIUS_MEDIUM,
@@ -154,7 +150,7 @@ class VideoConvertView(ft.Container):
         )
         
         # 格式选择
-        self.format_dropdown = ft.Dropdown(
+        self.format_dropdown = workspace_dropdown(
             label="输出格式",
             options=[
                 ft.dropdown.Option("mp4", "MP4 - 最常用的视频格式 (推荐)"),
@@ -182,7 +178,7 @@ class VideoConvertView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_data_dir() / "video_converted"),
             disabled=True,
@@ -201,7 +197,6 @@ class VideoConvertView(ft.Container):
         format_section = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("输出格式:", size=14, weight=ft.FontWeight.W_500),
                     self.format_dropdown,
                 ],
                 spacing=PADDING_SMALL,
@@ -275,7 +270,7 @@ class VideoConvertView(ft.Container):
             if "hevc_qsv" in encoders:
                 video_encoder_options.append(ft.dropdown.Option("hevc_qsv", "H.265 (QSV) - Intel加速 ⚡"))
         
-        self.video_codec_dropdown = ft.Dropdown(
+        self.video_codec_dropdown = workspace_dropdown(
             label="视频编码器",
             options=video_encoder_options,
             value=default_vcodec,
@@ -283,7 +278,7 @@ class VideoConvertView(ft.Container):
             disabled=True,
         )
         
-        self.audio_codec_dropdown = ft.Dropdown(
+        self.audio_codec_dropdown = workspace_dropdown(
             label="音频编码器",
             options=[
                 ft.dropdown.Option("copy", "保留原始音频"),
@@ -394,40 +389,10 @@ class VideoConvertView(ft.Container):
             alignment=ft.Alignment.CENTER,
         )
         
-        # 可滚动内容
-        scrollable_content = ft.Column(
-            controls=[
-                file_section,
-                ft.Container(height=PADDING_LARGE),
-                ft.Row(
-                    controls=[
-                        format_section,
-                        output_section,
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                ft.Container(height=PADDING_LARGE),
-                advanced_section,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_section,
-                ft.Container(height=PADDING_MEDIUM),
-                self.convert_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            spacing=0,
-            expand=True,
-        )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_section, self.file_list_view,
+            [format_section, output_section, advanced_section],
+            self.convert_button, status=progress_section,
         )
         
         self.padding = ft.Padding.only(

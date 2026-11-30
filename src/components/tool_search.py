@@ -11,6 +11,8 @@ from typing import Callable, List, Optional, TYPE_CHECKING
 
 import flet as ft
 
+from components.workspace_ui import input_borders, workspace_text_field
+
 from constants import (
     BORDER_RADIUS_MEDIUM,
     PADDING_MEDIUM,
@@ -57,13 +59,15 @@ class ToolSearchDialog(ft.AlertDialog):
         self._load_search_data()
         
         # 搜索框
-        self.search_field = ft.TextField(
+        self.search_field = workspace_text_field(
             key="tool_search_field",
             hint_text="搜索工具... (输入工具名称或关键词)",
             prefix_icon=ft.Icons.SEARCH,
             autofocus=True,
             on_change=self._on_search_change,
-            border_radius=BORDER_RADIUS_MEDIUM,
+            border=input_borders(),
+            filled=True,
+            fill_color=ft.Colors.SURFACE_CONTAINER_HIGH,
         )
         
         # 结果列表

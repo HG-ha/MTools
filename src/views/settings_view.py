@@ -8,7 +8,6 @@
 from pathlib import Path
 from typing import Optional, List, Dict
 import threading
-import time
 import os
 import sys
 import platform
@@ -17,6 +16,8 @@ from utils import logger
 from utils.file_utils import get_system_fonts, pick_files, get_directory_path, save_file
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field, workspace_panel
+from components.surface import COMPONENT_SURFACES, SurfaceContainer, normalized_opacity
 import httpx
 
 from constants import (
@@ -26,6 +27,7 @@ from constants import (
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
+    PRIMARY_COLOR,
 )
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
 from services.auto_updater import AutoUpdater
@@ -71,6 +73,7 @@ class SettingsView(ft.Container):
         self._page: ft.Page = page
         self._saved_page: ft.Page = page  # 保存页面引用,防止在布局重建后丢失
         self.config_service: ConfigService = config_service
+        page._surface_config = config_service
         self.expand: bool = True
         # 左右边距使用 PADDING_LARGE
         self.padding: ft.padding = ft.Padding.only(
@@ -91,14 +94,8 @@ class SettingsView(ft.Container):
         # 创建UI组件
         self._build_ui()
         
-        # 延迟构建重区块（GPU/字体），避免进入设置页时主线程长时间阻塞
-        self._schedule_deferred_sections_build()
-        
-        # 对可选重区块做低优先级自动加载（避免首屏卡顿）
-        self._optional_sections_loaded = set()
-        self._optional_sections_building = set()
-        self._schedule_optional_sections_auto_load()
-        
+        self._building_sections = False
+
         # 恢复自动切换状态（如果之前已启用）
         self._restore_auto_switch_state()
         
@@ -199,139 +196,97 @@ class SettingsView(ft.Container):
     
     def _build_ui(self) -> None:
         """构建用户界面。"""
-        # 页面标题
-        title: ft.Text = ft.Text(
-            "设置",
-            size=32,
-            weight=ft.FontWeight.BOLD,
-        )
-        
-        # 所有设置区块统一使用占位，分批异步构建，减少进入设置页卡顿
-        self.hotkey_section_container: ft.Container = self._build_deferred_section_placeholder("快捷功能设置加载中...")
-        self.data_dir_section_container: ft.Container = self._build_deferred_section_placeholder("数据目录设置加载中...")
-        self.output_settings_section_container: ft.Container = self._build_deferred_section_placeholder("输出设置加载中...")
-        self.theme_mode_section_container: ft.Container = self._build_deferred_section_placeholder("主题模式设置加载中...")
-        self.theme_color_section_container: ft.Container = self._build_deferred_section_placeholder("主题色设置加载中...")
-        self.appearance_section_container: ft.Container = self._build_deferred_section_placeholder("外观设置加载中...")
-        self.interface_section_container: ft.Container = self._build_deferred_section_placeholder("界面设置加载中...")
-        self.mcp_section_container: ft.Container = self._build_deferred_section_placeholder("MCP 服务设置加载中...")
-        self.gpu_acceleration_section_container: ft.Container = self._build_deferred_section_placeholder("GPU 加速设置加载中...")
-        self.performance_section_container: ft.Container = self._build_deferred_section_placeholder("性能优化设置加载中...")
-        self.font_section_container: ft.Container = self._build_deferred_section_placeholder("字体设置加载中...")
-        self.about_section_container: ft.Container = self._build_deferred_section_placeholder("关于信息加载中...")
-        
-        # 区块构建顺序（越靠前越先可用）
-        self._deferred_section_plan = [
-            (self.hotkey_section_container, self._build_hotkey_section),
-            (self.data_dir_section_container, self._build_data_dir_section),
-            (self.output_settings_section_container, self._build_output_settings_section),
-            (self.theme_mode_section_container, self._build_theme_mode_section),
-            (self.theme_color_section_container, self._build_theme_color_section),
-            (self.appearance_section_container, self._build_appearance_section),
-            (self.interface_section_container, self._build_interface_section),
-            (self.mcp_section_container, self._build_mcp_section),
-            (self.gpu_acceleration_section_container, self._build_gpu_acceleration_section),
-            (self.performance_section_container, self._build_performance_optimization_section),
-            (self.font_section_container, self._build_font_section),
-            (self.about_section_container, self._build_about_section),
-        ]
-        self._optional_section_plan = []
-        
-        # 组装视图
-        self.content = ft.Column(
-            controls=[
-                title,
-                ft.Container(height=PADDING_LARGE),
-                self.hotkey_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.data_dir_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.output_settings_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.theme_mode_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.theme_color_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.appearance_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.interface_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.mcp_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.gpu_acceleration_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.performance_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.font_section_container,
-                ft.Container(height=PADDING_LARGE),
-                self.about_section_container,
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.HIDDEN,  # 隐藏滚动条
-            horizontal_alignment=ft.CrossAxisAlignment.START,
-            alignment=ft.MainAxisAlignment.START,
-            expand=True,
-            width=float('inf'),  # 占满可用宽度
-        )
-    
-    def _build_deferred_section_placeholder(self, text: str, with_load_button: bool = False, on_load_click=None) -> ft.Container:
-        """构建延迟区块占位。"""
-        controls = [
-            ft.ProgressRing(width=18, height=18, stroke_width=2),
-            ft.Text(text, size=13, color=ft.Colors.ON_SURFACE_VARIANT),
-        ]
-        if with_load_button and on_load_click is not None:
-            controls.append(
-                ft.TextButton(
-                    "立即加载",
-                    icon=ft.Icons.PLAY_ARROW,
-                    on_click=on_load_click,
-                )
-            )
+        self._deferred_section_plan = []
 
-        return ft.Container(
-            content=ft.Row(
-                controls=controls,
-                spacing=10,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            padding=PADDING_MEDIUM,
+        def section(builder):
+            placeholder = self._build_deferred_section_placeholder("加载中…")
+            self._deferred_section_plan.append((placeholder, builder))
+            return placeholder
+
+        def storage_and_performance():
+            return ft.ResponsiveRow([
+                ft.Column([section(self._build_data_dir_section), section(self._build_output_settings_section)],
+                          spacing=8, col={"xs": 12, "lg": 6}),
+                ft.Column([section(self._build_gpu_acceleration_section), section(self._build_performance_optimization_section)],
+                          spacing=8, col={"xs": 12, "lg": 6}),
+            ], breakpoints={"xs": 0, "lg": 880}, spacing=24, run_spacing=12,
+               vertical_alignment=ft.CrossAxisAlignment.START)
+
+        groups = {
+            "通用": [section(self._build_interface_section), section(self._build_hotkey_section),
+                   section(self._build_about_section)],
+            "外观": [section(self._build_theme_mode_section), section(self._build_theme_color_section),
+                   section(self._build_appearance_section), section(self._build_font_section)],
+            "壁纸": [section(self._build_wallpaper_section)],
+            "存储与性能": [storage_and_performance()],
+            "MCP 服务": [section(self._build_mcp_section)],
+        }
+        pages = [
+            ft.Column(controls, key=f"settings-{name}", scroll=ft.ScrollMode.AUTO, spacing=8,
+                      horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+            for name, controls in groups.items()
+        ]
+
+        self.content = ft.Tabs(
+            length=len(groups), expand=True,
+            content=ft.Column([
+                ft.Row([
+                    ft.Text("设置", size=20, weight=ft.FontWeight.W_600),
+                    ft.TabBar(
+                        tabs=[ft.Tab(label=name, height=38) for name in groups],
+                        expand=True, tab_alignment=ft.TabAlignment.START,
+                        divider_color=ft.Colors.TRANSPARENT,
+                    ),
+                    ft.TextButton("模型管理", icon=ft.Icons.INVENTORY_2_OUTLINED,
+                                  on_click=self._open_model_manager),
+                ], spacing=12),
+                ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+                ft.TabBarView(controls=pages, expand=True),
+            ], spacing=8, expand=True),
         )
-    
+
+    def _open_model_manager(self, _):
+        from components.model_manager import show_model_manager
+        show_model_manager(self._page, self.config_service)
+
+    def _build_deferred_section_placeholder(self, text: str) -> ft.Container:
+        return ft.Container(ft.Row([
+            ft.ProgressRing(width=16, height=16, stroke_width=2),
+            ft.Text(text, size=13),
+        ], spacing=8))
+
+    def did_mount(self) -> None:
+        self._schedule_deferred_sections_build()
+
     def _schedule_deferred_sections_build(self) -> None:
-        """异步构建重区块，先让页面可交互。"""
-        async def _build_later():
+        if self._building_sections or not self._deferred_section_plan:
+            return
+        self._building_sections = True
+
+        async def build_sections():
             import asyncio
-            await asyncio.sleep(0.05)  # 先渲染首帧
-            
-            if not self._page:
-                return
-            if self._page.route != "/settings":
-                return
-            
-            # 分阶段构建，避免一次性长阻塞；切走设置页即停止
-            for placeholder, builder in self._deferred_section_plan:
-                if not self._page or self._page.route != "/settings":
-                    return
-                try:
-                    self._apply_section_to_placeholder(placeholder, builder())
-                except Exception as ex:
-                    logger.error(f"构建设置分区失败: {getattr(builder, '__name__', 'unknown')}, error={ex}")
-                    self._set_section_load_failed(placeholder, "该分区加载失败")
-                self._safe_page_update()
-                await asyncio.sleep(0.008)
-        
-        self._page.run_task(_build_later)
-    
+            try:
+                while self._deferred_section_plan and self._saved_page.route == "/settings":
+                    placeholder, builder = self._deferred_section_plan.pop(0)
+                    try:
+                        self._apply_section_to_placeholder(placeholder, builder())
+                    except Exception as ex:
+                        logger.error(f"构建设置分区失败: {builder.__name__}, error={ex}")
+                        self._set_section_load_failed(placeholder, "该分区加载失败")
+                    self._safe_page_update()
+                    await asyncio.sleep(0.008)
+            finally:
+                self._building_sections = False
+
+        self._saved_page.run_task(build_sections)
+
     def _apply_section_to_placeholder(self, target: ft.Container, section: ft.Container) -> None:
         """把实际分区样式与内容应用到占位容器。"""
         target.content = section.content
-        target.bgcolor = section.bgcolor
-        target.border = section.border
-        target.border_radius = section.border_radius
-        target.padding = section.padding
+        target.bgcolor = None
+        target.border = None
+        target.border_radius = None
+        target.padding = ft.Padding.symmetric(vertical=4)
         target.margin = section.margin
         target.alignment = section.alignment
     
@@ -348,162 +303,23 @@ class SettingsView(ft.Container):
         target.border = ft.Border.all(1, ft.Colors.ERROR_CONTAINER)
         target.padding = PADDING_MEDIUM
     
-    def _load_single_deferred_section(self, placeholder: ft.Container, builder, section_key: str = "") -> None:
-        """按需加载单个延迟分区。"""
-        if section_key:
-            if section_key in self._optional_sections_loaded or section_key in self._optional_sections_building:
-                return
-            self._optional_sections_building.add(section_key)
-        try:
-            self._apply_section_to_placeholder(placeholder, builder())
-            if section_key:
-                self._optional_sections_loaded.add(section_key)
-            self._safe_page_update()
-        except Exception as ex:
-            logger.error(f"按需构建设置分区失败: {getattr(builder, '__name__', 'unknown')}, error={ex}")
-            self._set_section_load_failed(placeholder, "加载失败，请稍后重试")
-            self._safe_page_update()
-        finally:
-            if section_key:
-                self._optional_sections_building.discard(section_key)
-    
-    def _schedule_optional_sections_auto_load(self) -> None:
-        """低优先级自动加载可选重区块。"""
-        base_delay = 0.9
-        step_delay = 0.45
-        
-        for idx, (section_key, placeholder, builder) in enumerate(self._optional_section_plan):
-            delay = base_delay + idx * step_delay
-            
-            async def _load_one(_key=section_key, _placeholder=placeholder, _builder=builder, _delay=delay):
-                import asyncio
-                await asyncio.sleep(_delay)
-                if not self._page or self._page.route != "/settings":
-                    return
-                self._load_single_deferred_section(_placeholder, _builder, section_key=_key)
-            
-            self._page.run_task(_load_one)
-    
     def _build_theme_mode_section(self) -> ft.Container:
-        """构建主题模式设置部分。
-        
-        Returns:
-            主题模式设置容器
-        """
-        # 分区标题
-        section_title: ft.Text = ft.Text(
-            "主题模式",
-            size=20,
-            weight=ft.FontWeight.W_600,
+        modes = [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")]
+        group = ft.RadioGroup(
+            value=self.config_service.get_config_value("theme_mode", "system"),
+            content=ft.Row([ft.Radio(value=value, label=name) for value, name in modes], spacing=12),
+            on_change=lambda e: self._on_theme_mode_container_click(e.control.value),
         )
-        
-        # 获取当前保存的主题模式
-        saved_theme_mode = self.config_service.get_config_value("theme_mode", "system")
-        
-        # 主题模式单选按钮
-        self.theme_mode_radio: ft.RadioGroup = ft.RadioGroup(
-            content=ft.Row(
-                controls=[
-                    ft.Container(
-                        content=ft.Column(
-                            controls=[
-                                ft.Icon(ft.Icons.BRIGHTNESS_AUTO, size=32, ),
-                                ft.Text("跟随系统", size=14, weight=ft.FontWeight.W_500),
-                            ],
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=PADDING_MEDIUM // 2,
-                        ),
-                        data="system",
-                        width=120,
-                        height=100,
-                        border_radius=BORDER_RADIUS_MEDIUM,
-                        border=ft.Border.all(2 if saved_theme_mode == "system" else 1, ft.Colors.PRIMARY if saved_theme_mode == "system" else ft.Colors.OUTLINE),
-                        padding=PADDING_MEDIUM,
-                        ink=True,
-                        on_click=lambda e: self._on_theme_mode_container_click("system"),
-                    ),
-                    ft.Container(
-                        content=ft.Column(
-                            controls=[
-                                ft.Icon(ft.Icons.LIGHT_MODE, size=32, ),
-                                ft.Text("浅色模式", size=14, weight=ft.FontWeight.W_500),
-                            ],
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=PADDING_MEDIUM // 2,
-                        ),
-                        data="light",
-                        width=120,
-                        height=100,
-                        border_radius=BORDER_RADIUS_MEDIUM,
-                        border=ft.Border.all(2 if saved_theme_mode == "light" else 1, ft.Colors.PRIMARY if saved_theme_mode == "light" else ft.Colors.OUTLINE),
-                        padding=PADDING_MEDIUM,
-                        ink=True,
-                        on_click=lambda e: self._on_theme_mode_container_click("light"),
-                    ),
-                    ft.Container(
-                        content=ft.Column(
-                            controls=[
-                                ft.Icon(ft.Icons.DARK_MODE, size=32, ),
-                                ft.Text("深色模式", size=14, weight=ft.FontWeight.W_500),
-                            ],
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=PADDING_MEDIUM // 2,
-                        ),
-                        data="dark",
-                        width=120,
-                        height=100,
-                        border_radius=BORDER_RADIUS_MEDIUM,
-                        border=ft.Border.all(2 if saved_theme_mode == "dark" else 1, ft.Colors.PRIMARY if saved_theme_mode == "dark" else ft.Colors.OUTLINE),
-                        padding=PADDING_MEDIUM,
-                        ink=True,
-                        on_click=lambda e: self._on_theme_mode_container_click("dark"),
-                    ),
-                ],
-                spacing=PADDING_LARGE,
-            ),
-            value=saved_theme_mode,
-        )
-        
-        # 保存主题模式容器的引用，用于更新样式
-        self.theme_mode_containers: list = [
-            self.theme_mode_radio.content.controls[0],
-            self.theme_mode_radio.content.controls[1],
-            self.theme_mode_radio.content.controls[2],
-        ]
-        
-        # 说明文字
-        info_text: ft.Text = ft.Text(
-            "主题模式会立即生效",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 组装主题模式设置部分
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.theme_mode_radio,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    info_text,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        return ft.Container(ft.Row([
+            ft.Text("主题模式", size=13, width=90), group,
+        ], spacing=8))
+
     def _on_theme_mode_container_click(self, mode: str) -> None:
         """主题模式容器点击事件处理。
         
         Args:
             mode: 主题模式 ("system", "light", "dark")
         """
-        # 更新RadioGroup的值
-        self.theme_mode_radio.value = mode
-        
         # 保存到配置
         if self.config_service.set_config_value("theme_mode", mode):
             # 通过 _saved_page 获取页面引用(因为 self._page 可能在布局重建后失效)
@@ -516,14 +332,6 @@ class SettingsView(ft.Container):
                     page.theme_mode = ft.ThemeMode.LIGHT
                 else:  # dark
                     page.theme_mode = ft.ThemeMode.DARK
-            
-            # 更新所有容器的边框样式
-            for container in self.theme_mode_containers:
-                is_selected = container.data == mode
-                container.border = ft.Border.all(
-                    2 if is_selected else 1,
-                    ft.Colors.PRIMARY if is_selected else ft.Colors.OUTLINE
-                )
             
             if page:
                 page.update()
@@ -585,32 +393,12 @@ class SettingsView(ft.Container):
     
     def _build_hotkey_section(self) -> ft.Container:
         """构建快捷功能设置部分。"""
-        # 分区标题
-        section_title = ft.Text(
-            "快捷功能",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        
-        # 检查平台支持（Windows + macOS）
-        is_hotkey_supported = sys.platform in ('win32', 'darwin')
-        is_mac = sys.platform == 'darwin'
-        # 兼容旧变量名：整个方法中大量使用 is_windows
-        is_windows = is_hotkey_supported
-        # macOS 修饰键标签
+        is_hotkey_supported = sys.platform in ("win32", "darwin")
+        is_mac = sys.platform == "darwin"
         _ctrl_label = "⌃ Control" if is_mac else "Ctrl"
         _alt_label = "⌥ Option" if is_mac else "Alt"
         _shift_label = "⇧ Shift" if is_mac else "Shift"
-        platform_hint = ""
-        if not is_hotkey_supported:
-            platform_hint = "（当前系统不支持全局快捷键）"
-        
-        section_desc = ft.Text(
-            f"通过快捷键快速调用功能，无需打开工具界面{platform_hint}",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
+
         # 加载已保存的快捷键配置
         ocr_hotkey = self.config_service.get_config_value("ocr_hotkey", {
             "ctrl": True, "shift": True, "alt": False, "key": "Q"
@@ -622,203 +410,88 @@ class SettingsView(ft.Container):
         })
         screen_record_hotkey_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
         
-        # 预加载 OCR 模型开关
-        preload_ocr = self.config_service.get_config_value("preload_ocr_model", False)
-        
         # OCR 快捷键开关
         self.ocr_hotkey_switch = ft.Switch(
-            value=ocr_hotkey_enabled and is_windows,
+            value=ocr_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("ocr", e),
-            disabled=not is_windows,
+            disabled=not is_hotkey_supported,
         )
         
         # OCR 快捷键配置
         self.ocr_ctrl_cb = ft.Checkbox(label=_ctrl_label, value=ocr_hotkey.get("ctrl", True), 
                                         on_change=lambda e: self._on_hotkey_change("ocr"), 
-                                        disabled=not is_windows or not ocr_hotkey_enabled)
+                                        disabled=not is_hotkey_supported or not ocr_hotkey_enabled)
         self.ocr_alt_cb = ft.Checkbox(label=_alt_label, value=ocr_hotkey.get("alt", False),
                                        on_change=lambda e: self._on_hotkey_change("ocr"), 
-                                       disabled=not is_windows or not ocr_hotkey_enabled)
+                                       disabled=not is_hotkey_supported or not ocr_hotkey_enabled)
         self.ocr_shift_cb = ft.Checkbox(label=_shift_label, value=ocr_hotkey.get("shift", True),
                                          on_change=lambda e: self._on_hotkey_change("ocr"), 
-                                         disabled=not is_windows or not ocr_hotkey_enabled)
-        self.ocr_key_dropdown = ft.Dropdown(
+                                         disabled=not is_hotkey_supported or not ocr_hotkey_enabled)
+        self.ocr_key_dropdown = workspace_dropdown(
             value=ocr_hotkey.get("key", "Q"),
             options=[ft.dropdown.Option(k) for k in self.AVAILABLE_KEYS],
             on_select=lambda e: self._on_hotkey_change("ocr"),
             width=80,
             dense=True,
-            disabled=not is_windows or not ocr_hotkey_enabled,
+            disabled=not is_hotkey_supported or not ocr_hotkey_enabled,
         )
         
-        # 预加载开关
-        self.preload_ocr_switch = ft.Checkbox(
-            label="预加载模型",
-            value=preload_ocr,
-            on_change=self._on_preload_ocr_change,
-            disabled=not is_windows or not ocr_hotkey_enabled,
-        )
-        
-        # OCR 功能卡片
-        ocr_hotkey_row = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Row(
-                        controls=[
-                            # 固定宽度的开关容器，确保对齐
-                            ft.Container(
-                                content=self.ocr_hotkey_switch,
-                                width=60,
-                                alignment=ft.Alignment.CENTER_LEFT,
-                            ),
-                            ft.Icon(ft.Icons.TEXT_FIELDS, size=20, color=ft.Colors.PRIMARY),
-                            ft.Text("OCR 截图识别", size=14, weight=ft.FontWeight.W_500),
-                            ft.Container(expand=True),
-                            ft.Text(
-                                f"{self._get_hotkey_display(ocr_hotkey)}",
-                                size=12,
-                                weight=ft.FontWeight.W_500,
-                                color=ft.Colors.PRIMARY if ocr_hotkey_enabled else ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    ft.Row(
-                        controls=[
-                            ft.Container(width=60),  # 与开关对齐
-                            self.ocr_ctrl_cb,
-                            self.ocr_alt_cb,
-                            self.ocr_shift_cb,
-                            ft.Text("+", size=12),
-                            self.ocr_key_dropdown,
-                            ft.Container(width=30),
-                            self.preload_ocr_switch,
-                        ],
-                        spacing=6,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        visible=ocr_hotkey_enabled,
-                    ),
-                ],
-                spacing=8,
-            ),
-            padding=ft.Padding.all(12),
-            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
-            border_radius=8,
-        )
-        self.ocr_hotkey_label = ocr_hotkey_row.content.controls[0].controls[-1]
-        self.ocr_config_row = ocr_hotkey_row.content.controls[1]
         
         # 录屏快捷键开关
         self.record_hotkey_switch = ft.Switch(
-            value=screen_record_hotkey_enabled and is_windows,
+            value=screen_record_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("screen_record", e),
-            disabled=not is_windows,
+            disabled=not is_hotkey_supported,
         )
         
         # 录屏快捷键配置
         self.record_ctrl_cb = ft.Checkbox(label=_ctrl_label, value=screen_record_hotkey.get("ctrl", True),
                                            on_change=lambda e: self._on_hotkey_change("screen_record"), 
-                                           disabled=not is_windows or not screen_record_hotkey_enabled)
+                                           disabled=not is_hotkey_supported or not screen_record_hotkey_enabled)
         self.record_alt_cb = ft.Checkbox(label=_alt_label, value=screen_record_hotkey.get("alt", False),
                                           on_change=lambda e: self._on_hotkey_change("screen_record"), 
-                                          disabled=not is_windows or not screen_record_hotkey_enabled)
+                                          disabled=not is_hotkey_supported or not screen_record_hotkey_enabled)
         self.record_shift_cb = ft.Checkbox(label=_shift_label, value=screen_record_hotkey.get("shift", True),
                                             on_change=lambda e: self._on_hotkey_change("screen_record"), 
-                                            disabled=not is_windows or not screen_record_hotkey_enabled)
-        self.record_key_dropdown = ft.Dropdown(
+                                            disabled=not is_hotkey_supported or not screen_record_hotkey_enabled)
+        self.record_key_dropdown = workspace_dropdown(
             value=screen_record_hotkey.get("key", "C"),
             options=[ft.dropdown.Option(k) for k in self.AVAILABLE_KEYS],
             on_select=lambda e: self._on_hotkey_change("screen_record"),
             width=80,
             dense=True,
-            disabled=not is_windows or not screen_record_hotkey_enabled,
+            disabled=not is_hotkey_supported or not screen_record_hotkey_enabled,
         )
-        
-        # 录屏功能卡片
-        record_hotkey_row = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Row(
-                        controls=[
-                            # 固定宽度的开关容器，确保对齐
-                            ft.Container(
-                                content=self.record_hotkey_switch,
-                                width=60,
-                                alignment=ft.Alignment.CENTER_LEFT,
-                            ),
-                            ft.Icon(ft.Icons.VIDEOCAM, size=20, color=ft.Colors.PRIMARY),
-                            ft.Text("屏幕录制", size=14, weight=ft.FontWeight.W_500),
-                            ft.Container(expand=True),
-                            ft.Text(
-                                f"{self._get_hotkey_display(screen_record_hotkey)}",
-                                size=12,
-                                weight=ft.FontWeight.W_500,
-                                color=ft.Colors.PRIMARY if screen_record_hotkey_enabled else ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    ft.Row(
-                        controls=[
-                            ft.Container(width=60),  # 与开关对齐
-                            self.record_ctrl_cb,
-                            self.record_alt_cb,
-                            self.record_shift_cb,
-                            ft.Text("+", size=12),
-                            self.record_key_dropdown,
-                        ],
-                        spacing=6,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        visible=screen_record_hotkey_enabled,
-                    ),
-                ],
-                spacing=8,
-            ),
-            padding=ft.Padding.all(12),
-            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
-            border_radius=8,
+
+        def shortcut_row(switch, name, shortcut, fields):
+            switch.label = name
+            summary = ft.Text(self._get_hotkey_display(shortcut), size=12,
+                              color=ft.Colors.PRIMARY if switch.value else ft.Colors.ON_SURFACE_VARIANT)
+            options = ft.Row([ft.Row([field], tight=True) for field in fields],
+                             spacing=6, run_spacing=2, wrap=True, visible=switch.value,
+                             col={"xs": 12, "md": 8})
+            row = ft.ResponsiveRow([
+                ft.Row([switch, summary], spacing=8, wrap=True, col={"xs": 12, "md": 4}),
+                options,
+            ], spacing=8, run_spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            return row, summary, options
+
+        ocr, self.ocr_hotkey_label, self.ocr_config_row = shortcut_row(
+            self.ocr_hotkey_switch, "OCR 截图识别", ocr_hotkey,
+            [self.ocr_ctrl_cb, self.ocr_alt_cb, self.ocr_shift_cb,
+             self.ocr_key_dropdown],
         )
-        self.record_hotkey_label = record_hotkey_row.content.controls[0].controls[-1]
-        self.record_config_row = record_hotkey_row.content.controls[1]
-        
-        # 提示信息
-        hint_row = ft.Row(
-            controls=[
-                ft.Icon(
-                    ft.Icons.INFO_OUTLINE if is_hotkey_supported else ft.Icons.WARNING_AMBER,
-                    size=14,
-                    color=ft.Colors.ON_SURFACE_VARIANT if is_hotkey_supported else ft.Colors.ORANGE,
-                ),
-                ft.Text(
-                    "快捷键在全局生效，可在任意应用中使用。" if is_hotkey_supported else "全局快捷键功能仅支持 Windows / macOS 系统。",
-                    size=11,
-                    color=ft.Colors.ON_SURFACE_VARIANT if is_hotkey_supported else ft.Colors.ORANGE,
-                ),
-            ],
-            spacing=6,
+        record, self.record_hotkey_label, self.record_config_row = shortcut_row(
+            self.record_hotkey_switch, "屏幕录制", screen_record_hotkey,
+            [self.record_ctrl_cb, self.record_alt_cb, self.record_shift_cb, self.record_key_dropdown],
         )
-        
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    section_desc,
-                    ft.Container(height=8),
-                    ocr_hotkey_row,
-                    ft.Container(height=8),  # 间距
-                    record_hotkey_row,
-                    ft.Container(height=12),
-                    hint_row,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        return ft.Container(ft.Column([
+            ft.Text("全局快捷键", size=16, weight=ft.FontWeight.W_600),
+            ft.Text("全局快捷键仅支持 Windows 和 macOS。", size=12,
+                    color=ft.Colors.ON_SURFACE_VARIANT, visible=not is_hotkey_supported),
+            ocr, record,
+        ], spacing=4))
+
     def _on_hotkey_change(self, hotkey_type: str) -> None:
         """处理快捷键变化。"""
         if hotkey_type == "ocr":
@@ -893,8 +566,6 @@ class SettingsView(ft.Container):
                 self.ocr_alt_cb.disabled = not enabled
                 self.ocr_shift_cb.disabled = not enabled
                 self.ocr_key_dropdown.disabled = not enabled
-            if hasattr(self, 'preload_ocr_switch'):
-                self.preload_ocr_switch.disabled = not enabled
             if hasattr(self, 'ocr_config_row'):
                 self.ocr_config_row.visible = enabled
             if hasattr(self, 'ocr_hotkey_label'):
@@ -919,49 +590,7 @@ class SettingsView(ft.Container):
         except Exception:
             pass
     
-    def _on_preload_ocr_change(self, e) -> None:
-        """处理预加载 OCR 模型开关变化。"""
-        preload = e.control.value
-        self.config_service.set_config_value("preload_ocr_model", preload)
-        self.config_service.save_config()
-        
-        if preload:
-            # 立即预加载 OCR 模型
-            self._preload_ocr_model()
     
-    def _preload_ocr_model(self) -> None:
-        """预加载 OCR 模型。"""
-        import threading
-        
-        def load():
-            try:
-                from services import OCRService
-                from constants import DEFAULT_OCR_MODEL_KEY
-                
-                ocr_service = OCRService(self.config_service)
-                model_key = self.config_service.get_config_value("ocr_model_key", DEFAULT_OCR_MODEL_KEY)
-                use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-                
-                success, message = ocr_service.load_model(
-                    model_key,
-                    use_gpu=use_gpu,
-                    progress_callback=lambda p, m: None
-                )
-                
-                if success:
-                    # 保存到全局热键服务
-                    if self._page and self._page.controls:
-                        main_view = self._page.controls[0]
-                        if hasattr(main_view, 'global_hotkey_service'):
-                            main_view.global_hotkey_service._ocr_service = ocr_service
-                    logger.info("OCR 模型已预加载")
-                else:
-                    logger.warning(f"OCR 模型预加载失败: {message}")
-            except Exception as ex:
-                logger.error(f"预加载 OCR 模型失败: {ex}")
-        
-        thread = threading.Thread(target=load, daemon=True)
-        thread.start()
     
     def _build_data_dir_section(self) -> ft.Container:
         """构建数据目录设置部分。
@@ -972,7 +601,7 @@ class SettingsView(ft.Container):
         # 分区标题
         section_title: ft.Text = ft.Text(
             "数据存储",
-            size=20,
+            size=16,
             weight=ft.FontWeight.W_600,
         )
         
@@ -994,10 +623,14 @@ class SettingsView(ft.Container):
             color=ft.Colors.ON_SURFACE_VARIANT,
             selectable=True,
         )
+        self.models_dir_text = ft.Text(
+            f"模型目录：{self.config_service.get_models_dir()}", size=12,
+            color=ft.Colors.ON_SURFACE_VARIANT, selectable=True,
+        )
         
         # 目录类型单选按钮
         self.dir_type_radio: ft.RadioGroup = ft.RadioGroup(
-            content=ft.Column(
+            content=ft.Row(
                 controls=[
                     ft.Radio(
                         value="default",
@@ -1008,7 +641,7 @@ class SettingsView(ft.Container):
                         label="自定义路径",
                     ),
                 ],
-                spacing=PADDING_MEDIUM,
+                tight=True, spacing=PADDING_MEDIUM,
             ),
             value="custom" if is_custom else "default",
             on_change=self._on_dir_type_change,
@@ -1031,82 +664,22 @@ class SettingsView(ft.Container):
             on_click=self._on_open_dir_click,
         )
         
-        # 按钮行
-        button_row: ft.Row = ft.Row(
-            controls=[browse_button, open_dir_button],
-            spacing=PADDING_MEDIUM,
-        )
-        
-        # 目录路径容器
-        dir_path_container: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("当前数据目录:", size=14, weight=ft.FontWeight.W_500),
-                    self.data_dir_text,
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 说明文字
-        info_text: ft.Text = ft.Text(
-            "数据目录用于存储应用的模型文件、处理结果和临时文件，建议选择存储空间较大的目录。请确保放到一个单独的目录中，避免与其他应用的数据混淆。",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        config_backup_row = ft.Row(
-            controls=[
-                ft.OutlinedButton(
-                    content="导出配置",
-                    icon=ft.Icons.UPLOAD_FILE,
-                    on_click=self._on_export_config,
-                ),
-                ft.OutlinedButton(
-                    content="导入配置",
-                    icon=ft.Icons.DOWNLOAD,
-                    on_click=self._on_import_config,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        return ft.Container(ft.Column([
+            section_title,
+            ft.Row([self.dir_type_radio, browse_button, open_dir_button], spacing=10, wrap=True),
+            self.data_dir_text,
+            self.models_dir_text,
+            ft.Text("模型、处理结果和临时文件共用数据目录。请选择空间充足的独立目录。",
+                    size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Divider(height=12, color=ft.Colors.OUTLINE_VARIANT),
+            ft.Row([
+                ft.Text("配置备份", size=16, weight=ft.FontWeight.W_600),
+                ft.OutlinedButton("导出配置", icon=ft.Icons.UPLOAD_FILE, on_click=self._on_export_config),
+                ft.OutlinedButton("导入配置", icon=ft.Icons.DOWNLOAD, on_click=self._on_import_config),
+            ], spacing=12, wrap=True),
+            ft.Text("配置导出为明文 JSON，可用于备份或迁移。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=6))
 
-        config_backup_info = ft.Text(
-            "导出为明文 JSON 文件，可用于备份或迁移到其他设备。",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-
-        # 组装数据目录部分
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.dir_type_radio,
-                    ft.Container(height=PADDING_MEDIUM),
-                    dir_path_container,
-                    ft.Container(height=PADDING_MEDIUM),
-                    button_row,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    info_text,
-                    ft.Divider(height=PADDING_LARGE, color=ft.Colors.OUTLINE_VARIANT),
-                    ft.Text("配置备份", size=16, weight=ft.FontWeight.W_600),
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    config_backup_row,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    config_backup_info,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
     def _build_output_settings_section(self) -> ft.Container:
         """构建输出文件设置部分。
         
@@ -1116,7 +689,7 @@ class SettingsView(ft.Container):
         # 分区标题
         section_title: ft.Text = ft.Text(
             "输出文件",
-            size=20,
+            size=16,
             weight=ft.FontWeight.W_600,
         )
         
@@ -1130,37 +703,11 @@ class SettingsView(ft.Container):
             on_change=self._on_add_sequence_change,
         )
         
-        # 说明文字
-        info_row = ft.Row(
-            controls=[
-                ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                ft.Text(
-                    "启用后，当输出文件已存在时会自动添加序号（如 file_1.mp4），否则直接覆盖原文件。此设置对所有工具生效。",
-                    size=12,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                    expand=True,
-                ),
-            ],
-            spacing=PADDING_SMALL,
-        )
-        
-        # 组装输出文件设置部分
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.add_sequence_checkbox,
-                    ft.Container(height=PADDING_SMALL),
-                    info_row,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        return ft.Container(ft.Column([
+            section_title, self.add_sequence_checkbox,
+            ft.Text("关闭时，所有工具会覆盖同名输出文件。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=4))
+
     def _on_add_sequence_change(self, e: ft.ControlEvent) -> None:
         """文件已存在时添加序号选项变更。"""
         self.config_service.set_config_value("output_add_sequence", e.control.value)
@@ -1232,60 +779,22 @@ class SettingsView(ft.Container):
         ]
     
     def _build_appearance_section(self) -> ft.Container:
-        """构建外观设置部分（透明度和背景图片）。
-        
-        Returns:
-            外观设置容器
-        """
-        section_title = ft.Text(
-            "外观",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        
-        # 获取当前配置
-        current_opacity = self.config_service.get_config_value("window_opacity", 1.0)
-        current_bg_image = self.config_service.get_config_value("background_image", None)
-        current_bg_fit = self.config_service.get_config_value("background_image_fit", "cover")
-        
-        # 不透明度滑块
-        self.opacity_value_text = ft.Text(
-            f"{int(current_opacity * 100)}%",
-            size=13,
-            text_align=ft.TextAlign.END,
-            width=60,
-        )
-        
+        current = self.config_service.get_config_value("window_opacity", 1.0)
+        self.opacity_value_text = ft.Text(f"{current:.0%}", size=12, width=42, text_align=ft.TextAlign.END)
         self.opacity_slider = ft.Slider(
-            min=0.3,
-            max=1.0,
-            value=current_opacity,
-            divisions=14,
-            # label 不使用,因为格式化不够灵活,使用右侧文本显示
+            min=0.3, max=1, divisions=14, value=current, expand=True,
             on_change=self._on_opacity_change,
         )
-        
-        opacity_row = ft.Row(
-            controls=[
-                ft.Text("窗口不透明度", size=13),  # 改为"不透明度"更准确
-                self.opacity_value_text,
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        )
-        
-        opacity_container = ft.Column(
-            controls=[
-                opacity_row,
-                self.opacity_slider,
-                ft.Text(
-                    "调整窗口的不透明度（30%-100%，数值越低越透明）",
-                    size=11,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                ),
-            ],
-            spacing=PADDING_SMALL,
-        )
-        
+        return ft.Container(ft.Column([
+            ft.Row([
+                ft.Text("窗口不透明度", size=13, width=90), self.opacity_slider, self.opacity_value_text,
+            ], spacing=8),
+            self._build_component_opacity_section(),
+        ], spacing=4))
+
+    def _build_wallpaper_section(self) -> ft.Container:
+        current_bg_image = self.config_service.get_config_value("background_image", None)
+        current_bg_fit = self.config_service.get_config_value("background_image_fit", "cover")
         # 背景图片设置
         # 如果当前背景是必应壁纸，显示友好的提示文本
         bg_text_display = current_bg_image if current_bg_image else "未设置"
@@ -1303,7 +812,7 @@ class SettingsView(ft.Container):
         
         bg_image_row = ft.Row(
             controls=[
-                ft.Text("背景图片:", size=13),
+                ft.Text("当前壁纸", size=13),
                 self.bg_image_text,
                 ft.IconButton(
                     icon=ft.Icons.FOLDER_OPEN,
@@ -1320,7 +829,7 @@ class SettingsView(ft.Container):
         )
         
         # 背景图片适应模式
-        self.bg_fit_dropdown = ft.Dropdown(
+        self.bg_fit_dropdown = workspace_dropdown(
             width=280,
             value=current_bg_fit,
             options=[
@@ -1335,7 +844,7 @@ class SettingsView(ft.Container):
         
         bg_fit_row = ft.Row(
             controls=[
-                ft.Text("适应模式:", size=13),
+                ft.Text("适应模式", size=13),
                 self.bg_fit_dropdown,
             ],
             spacing=PADDING_SMALL,
@@ -1361,86 +870,32 @@ class SettingsView(ft.Container):
             size=12,
         )
         
-        bg_image_container = ft.Column(
-            controls=[
-                bg_image_row,
-                bg_fit_row,
-                ft.Divider(height=PADDING_MEDIUM),
-                # 必应壁纸部分
-                ft.Text("必应壁纸", size=14, weight=ft.FontWeight.W_500),
-                ft.Row(
-                    controls=[
-                        ft.Button(
-                            content="获取壁纸",
-                            icon=ft.Icons.CLOUD_DOWNLOAD,
-                            on_click=self._on_random_wallpaper,
-                            tooltip="从必应获取8张壁纸",
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.ARROW_BACK,
-                            tooltip="上一张",
-                            on_click=self._previous_wallpaper,
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.ARROW_FORWARD,
-                            tooltip="下一张",
-                            on_click=self._next_wallpaper,
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.DOWNLOAD,
-                            tooltip="下载当前壁纸",
-                            on_click=self._on_download_wallpaper,
-                        ),
-                    ],
-                    spacing=PADDING_SMALL,
-                ),
-                # 壁纸信息显示
-                ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Row(
-                                controls=[
-                                    ft.Text("当前:", size=12),
-                                    self.wallpaper_count_text,
-                                ],
-                                spacing=PADDING_SMALL,
-                            ),
-                            self.wallpaper_info_text,
-                        ],
-                        spacing=PADDING_SMALL // 2,
-                    ),
-                    padding=PADDING_SMALL,
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=BORDER_RADIUS_MEDIUM,
-                ),
-                # 自动切换设置
-                ft.Row(
-                    controls=[
-                        ft.Switch(
-                            label="自动切换",
-                            value=self.config_service.get_config_value("wallpaper_auto_switch", False),
-                            on_change=self._on_auto_switch_change,
-                        ),
-                        self.switch_interval_text,
-                    ],
-                    spacing=PADDING_SMALL,
-                ),
-                ft.Slider(
-                    min=5,
-                    max=120,
-                    divisions=23,
-                    value=self.config_service.get_config_value("wallpaper_switch_interval", 30),
-                    label="{value}分钟",
-                    on_change=self._on_switch_interval_change,
-                ),
-                ft.Text(
-                    "启用自动切换后，壁纸会按设定的时间间隔自动轮换（5-120分钟）",
-                    size=11,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                ),
-            ],
-            spacing=PADDING_SMALL,
-        )
+        bg_image_row.col = {"xs": 12, "md": 7}
+        bg_fit_row.col = {"xs": 12, "md": 5}
+        self.bg_fit_dropdown.width = None
+        self.bg_fit_dropdown.expand = True
+        bg_image_container = ft.Column([
+            ft.Text("背景图片", size=16, weight=ft.FontWeight.W_600),
+            ft.ResponsiveRow([bg_image_row, bg_fit_row], spacing=16, run_spacing=4,
+                             vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            ft.Row([
+                ft.Text("必应壁纸", size=16, weight=ft.FontWeight.W_600),
+                ft.TextButton("获取壁纸", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=self._on_random_wallpaper),
+                ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="上一张", on_click=self._previous_wallpaper),
+                self.wallpaper_count_text,
+                ft.IconButton(icon=ft.Icons.ARROW_FORWARD, tooltip="下一张", on_click=self._next_wallpaper),
+                ft.IconButton(icon=ft.Icons.DOWNLOAD, tooltip="下载当前壁纸", on_click=self._on_download_wallpaper),
+            ], spacing=4, wrap=True),
+            self.wallpaper_info_text,
+            ft.Row([
+                ft.Switch(label="自动切换", value=self.config_service.get_config_value("wallpaper_auto_switch", False),
+                          on_change=self._on_auto_switch_change),
+                ft.Slider(min=5, max=120, divisions=23, expand=True,
+                          value=self.config_service.get_config_value("wallpaper_switch_interval", 30),
+                          label="{value}分钟", on_change=self._on_switch_interval_change),
+                self.switch_interval_text,
+            ], spacing=8),
+        ], spacing=6)
 
         # ── 背景透明度控制区域 ──
         has_bg = bool(current_bg_image)
@@ -1496,16 +951,8 @@ class SettingsView(ft.Container):
         self._bg_content_slider.disabled = not self._bg_content_switch.value
 
         def _build_opacity_row(switch, label, slider):
-            return ft.Column(
-                controls=[
-                    ft.Row(
-                        controls=[switch, label],
-                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                    ),
-                    slider,
-                ],
-                spacing=0,
-            )
+            slider.expand = True
+            return ft.Row([ft.Container(switch, width=155), slider, label], spacing=8)
 
         self._bg_opacity_section = ft.Container(
             content=ft.Column(
@@ -1524,23 +971,74 @@ class SettingsView(ft.Container):
             visible=has_bg,
         )
 
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    opacity_container,
-                    ft.Container(height=PADDING_MEDIUM),
-                    bg_image_container,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self._bg_opacity_section,
-                ],
-                spacing=0,
+        return ft.Container(ft.Column([bg_image_container, self._bg_opacity_section], spacing=12))
+
+    def _build_component_opacity_section(self) -> ft.Control:
+        self._component_opacity_sliders = {}
+        self._component_opacity_labels = {}
+        panel = workspace_panel(ft.Text("工作面板", size=13), height=38, alignment=ft.Alignment.CENTER_LEFT)
+        panel.padding = ft.Padding.symmetric(horizontal=12)
+        previews = {
+            "card": SurfaceContainer(
+                ft.Row([ft.Icon(ft.Icons.WIDGETS_OUTLINED, size=18, color=ft.Colors.PRIMARY),
+                        ft.Text("工具卡片", size=13)], spacing=8),
+                surface_role="card", bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT), border_radius=8,
+                height=38, padding=ft.Padding.symmetric(horizontal=12),
             ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
+            "panel": panel,
+            # Preview the fields directly against the page background: a filled
+            # panel behind them otherwise masks their independent alpha value.
+            "input": ft.Row([
+                workspace_text_field(hint_text="输入框预览", height=38, expand=True,
+                                     content_padding=ft.Padding.symmetric(horizontal=10, vertical=6)),
+                workspace_dropdown(
+                    value="preview", height=38, expand=True,
+                    options=[ft.DropdownOption("preview", "下拉框预览"),
+                             ft.DropdownOption("option", "另一个选项")],
+                ),
+            ], spacing=8),
+        }
+        rows = []
+        for role, (key, label) in COMPONENT_SURFACES.items():
+            value = normalized_opacity(self.config_service.get_config_value(key, 1.0))
+            percentage = ft.Text(f"{value:.0%}", size=12, width=40, text_align=ft.TextAlign.END)
+            slider = ft.Slider(
+                min=0, max=1, divisions=20, value=value, expand=True,
+                on_change=lambda e, role=role: self._on_component_opacity_change(role, e),
+            )
+            self._component_opacity_sliders[role] = slider
+            self._component_opacity_labels[role] = percentage
+            rows.extend([
+                ft.Row([ft.Text(label, width=106, size=13), slider, percentage],
+                       spacing=4, col={"xs": 12, "md": 7}),
+                ft.Container(previews[role], col={"xs": 12, "md": 5}),
+            ])
+        return ft.Column([
+            ft.Row([
+                ft.Text("组件背景不透明度", size=14, weight=ft.FontWeight.W_500, expand=True),
+                ft.TextButton("恢复默认", icon=ft.Icons.RESTART_ALT,
+                              on_click=self._reset_component_opacity),
+            ]),
+            ft.Text("只调节组件背景，0% 为全透明。",
+                    size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.ResponsiveRow(rows, breakpoints={"xs": 0, "md": 700},
+                             spacing=16, run_spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        ], spacing=8)
+
+    def _on_component_opacity_change(self, role, e) -> None:
+        value = normalized_opacity(e.control.value)
+        key = COMPONENT_SURFACES[role][0]
+        self.config_service.set_config_value(key, value)
+        self._component_opacity_labels[role].value = f"{value:.0%}"
+        self._saved_page.update()
+
+    def _reset_component_opacity(self, _=None) -> None:
+        for role, (key, _label) in COMPONENT_SURFACES.items():
+            self.config_service.set_config_value(key, 1.0)
+            self._component_opacity_sliders[role].value = 1.0
+            self._component_opacity_labels[role].value = "100%"
+        self._saved_page.update()
     
     def _on_opacity_change(self, e: ft.ControlEvent) -> None:
         """透明度改变事件。"""
@@ -1568,15 +1066,7 @@ class SettingsView(ft.Container):
                 if hasattr(mv, 'navigation_container'):
                     mv.navigation_container.bgcolor = ft.Colors.with_opacity(1.0, ft.Colors.SURFACE)
                 if hasattr(mv, 'title_bar'):
-                    mv.title_bar.bgcolor = ft.Colors.with_opacity(0.95 * value, mv.title_bar.theme_color)
-        
-        # 同时更新 FAB 的透明度
-        if hasattr(page, '_main_view_instance') and hasattr(page._main_view_instance, 'fab_search') and page._main_view_instance.fab_search:
-            fab_opacity = 0.9 * value
-            page._main_view_instance.fab_search.bgcolor = ft.Colors.with_opacity(
-                fab_opacity,
-                ft.Colors.PRIMARY
-            )
+                    mv.title_bar.bgcolor = ft.Colors.with_opacity(0.95 * value, ft.Colors.SURFACE_CONTAINER_LOW)
         
         page.update()
     
@@ -1691,13 +1181,6 @@ class SettingsView(ft.Container):
             self._bg_opacity_section.visible = bool(image_path)
 
         page.window.opacity = self.config_service.get_config_value("window_opacity", 1.0)
-
-        # 重新应用 FAB 透明度
-        current_opacity = self.config_service.get_config_value("window_opacity", 1.0)
-        if hasattr(page, '_main_view_instance') and hasattr(page._main_view_instance, 'fab_search') and page._main_view_instance.fab_search:
-            page._main_view_instance.fab_search.bgcolor = ft.Colors.with_opacity(
-                0.9 * current_opacity, ft.Colors.PRIMARY
-            )
 
         page.update()
 
@@ -1938,132 +1421,30 @@ class SettingsView(ft.Container):
             self.auto_switch_timer = None
     
     def _build_interface_section(self) -> ft.Container:
-        """构建界面设置部分。
-        
-        Returns:
-            界面设置容器
-        """
-        section_title = ft.Text(
-            "界面设置",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        
-        # 获取当前配置
-        show_recommendations = self.config_service.get_config_value("show_recommendations_page", True)
-        save_logs = self.config_service.get_config_value("save_logs", False)
-        show_weather = self.config_service.get_config_value("show_weather", True)
-        minimize_to_tray = self.config_service.get_config_value("minimize_to_tray", False)
-        
-        # 推荐工具页面开关
-        self.recommendations_switch = ft.Switch(
-            label="显示推荐工具页面",
-            value=show_recommendations,
-            on_change=self._on_recommendations_switch_change,
-        )
-        
-        # 说明文字
-        recommendations_info_text = ft.Text(
-            "开启或关闭推荐工具页面在导航栏中的显示",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 日志保存开关
-        self.save_logs_switch = ft.Switch(
-            label="保存日志到文件",
-            value=save_logs,
-            on_change=self._on_save_logs_switch_change,
-        )
-        
-        # 日志说明文字
-        logs_info_text = ft.Text(
-            "开启后，应用运行日志将保存到 logs 目录，方便调试和问题排查",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 天气显示开关
-        self.show_weather_switch = ft.Switch(
-            label="显示天气信息",
-            value=show_weather,
-            on_change=self._on_show_weather_switch_change,
-        )
-        
-        # 天气说明文字
-        weather_info_text = ft.Text(
-            "开启后，在标题栏右上角显示当前天气信息",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 最小化到托盘开关
-        self.minimize_to_tray_switch = ft.Switch(
-            label="最小化到系统托盘",
-            value=minimize_to_tray,
-            on_change=self._on_minimize_to_tray_switch_change,
-        )
-        
-        # 托盘说明文字
-        tray_info_text = ft.Text(
-            "开启后，点击关闭按钮将隐藏到系统托盘，而不是退出应用",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 开机自启动（功能暂时禁用）
-        self.auto_start_switch = ft.Switch(
-            label="开机自启动",
-            value=False,
-            on_change=self._on_auto_start_switch_change,
-            disabled=True,
-        )
-        
-        auto_start_info = ft.Text(
-            "此功能暂时不可用，将在后续版本中修复",
-            size=12,
-            color=ft.Colors.ORANGE,
-        )
-        
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.recommendations_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    recommendations_info_text,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Divider(),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.save_logs_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    logs_info_text,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Divider(),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.show_weather_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    weather_info_text,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Divider(),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.minimize_to_tray_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    tray_info_text,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Divider(),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.auto_start_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    auto_start_info,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
+        get = self.config_service.get_config_value
+        self.recommendations_switch = ft.Switch(label="显示推荐工具页面",
+            value=get("show_recommendations_page", True), on_change=self._on_recommendations_switch_change)
+        self.save_logs_switch = ft.Switch(label="保存日志到文件",
+            value=get("save_logs", False), on_change=self._on_save_logs_switch_change)
+        self.show_weather_switch = ft.Switch(label="标题栏显示天气",
+            value=get("show_weather", True), on_change=self._on_show_weather_switch_change)
+        self.minimize_to_tray_switch = ft.Switch(label="关闭窗口时收起到菜单栏" if sys.platform == "darwin" else "关闭窗口时最小化到托盘",
+            value=get("minimize_to_tray", False), on_change=self._on_minimize_to_tray_switch_change)
+        self.auto_start_switch = ft.Switch(label="开机自启动（暂不可用）", value=False, disabled=True)
+        switches = [self.recommendations_switch, self.show_weather_switch, self.minimize_to_tray_switch,
+                    self.save_logs_switch, self.auto_start_switch]
+        return ft.Container(ft.Column([
+            ft.Text("界面与启动", size=16, weight=ft.FontWeight.W_600),
+            ft.ResponsiveRow([ft.Container(switch, col={"xs": 12, "sm": 6, "lg": 4}) for switch in switches],
+                             run_spacing=0, spacing=8),
+            ft.Row([
+                ft.TextButton("重置窗口位置和大小", icon=ft.Icons.RESTORE,
+                              on_click=self._on_reset_window_position),
+                ft.TextButton("创建桌面快捷方式", icon=ft.Icons.SHORTCUT,
+                              visible=platform.system() == "Windows" and sys.argv[0].endswith(".exe"),
+                              on_click=self._on_create_desktop_shortcut),
+            ], wrap=True),
+        ], spacing=4))
 
     def _get_mcp_server_service(self):
         """从主视图获取 MCP 服务实例。"""
@@ -2100,7 +1481,7 @@ class SettingsView(ft.Container):
         service = self._get_mcp_server_service()
         enabled = self.config_service.get_config_value("mcp_enabled", False)
         if enabled and service and service.is_running:
-            status = f"运行中 — {service.get_endpoint_url()}"
+            status = "运行中"
             note = service.get_port_fallback_note()
             if note:
                 status = f"{status}（{note}）"
@@ -2116,6 +1497,8 @@ class SettingsView(ft.Container):
             self.mcp_status_text.value = "未启用"
             self.mcp_status_text.color = ft.Colors.ON_SURFACE_VARIANT
             self.mcp_endpoint_text.value = ""
+        if hasattr(self, "mcp_connection_settings"):
+            self.mcp_connection_settings.visible = enabled
         if hasattr(self, "mcp_port_field"):
             self.mcp_port_field.disabled = not enabled
         if hasattr(self, "mcp_config_field"):
@@ -2154,7 +1537,7 @@ class SettingsView(ft.Container):
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
 
-        self.mcp_port_field = ft.TextField(
+        self.mcp_port_field = workspace_text_field(
             label="监听端口",
             value=str(mcp_port),
             width=160,
@@ -2171,7 +1554,7 @@ class SettingsView(ft.Container):
             color=ft.Colors.PRIMARY,
         )
 
-        self.mcp_config_field = ft.TextField(
+        self.mcp_config_field = workspace_text_field(
             label="Cursor / MCP 客户端配置",
             multiline=True,
             min_lines=6,
@@ -2180,65 +1563,27 @@ class SettingsView(ft.Container):
             text_size=12,
         )
 
-        cursor_steps = ft.Text(
-            "连接步骤：① 开启 MCP 服务  ② 复制下方配置到 Cursor / OpenClaw / Hermes  "
-            "③ 建议同时安装仓库 skills/mtools（教 Agent 怎么用）  "
-            "④ 调用 mtools_status 验证",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-
+        self.mcp_connection_settings = ft.Column([
+            ft.Row([
+                self.mcp_port_field,
+                self.mcp_endpoint_text,
+                ft.IconButton(icon=ft.Icons.CONTENT_COPY, tooltip="复制连接地址", on_click=self._on_mcp_copy_url),
+            ], spacing=10, wrap=True),
+            ft.Row([
+                ft.Text("客户端配置", size=16, weight=ft.FontWeight.W_600),
+                ft.TextButton("复制配置", icon=ft.Icons.CONTENT_COPY, on_click=self._on_mcp_copy_config),
+            ], spacing=10),
+            self.mcp_config_field,
+            ft.Text("将配置粘贴到客户端后，调用 mtools_status 验证连接。仓库中的 skills/mtools 提供工具用法。",
+                    size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=6)
         self._update_mcp_status_ui()
-
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("MCP 服务", size=20, weight=ft.FontWeight.W_600),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.mcp_switch,
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Text(
-                        "开启后，MTools 在本地暴露桌面版工具能力（图片/音视频/开发/其他，不含 Markdown 查看器），"
-                        "供 OpenClaw、Hermes、Cursor 等 Agent 通过 MCP 调用。",
-                        size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.mcp_status_text,
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Row(
-                        controls=[
-                            self.mcp_port_field,
-                            ft.IconButton(
-                                icon=ft.Icons.CONTENT_COPY,
-                                tooltip="复制连接地址",
-                                on_click=self._on_mcp_copy_url,
-                            ),
-                        ],
-                        spacing=PADDING_SMALL,
-                    ),
-                    self.mcp_endpoint_text,
-                    ft.Container(height=PADDING_MEDIUM),
-                    cursor_steps,
-                    ft.Container(height=PADDING_SMALL),
-                    self.mcp_config_field,
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Row(
-                        controls=[
-                            ft.OutlinedButton(
-                                "复制 Cursor 配置",
-                                icon=ft.Icons.CODE,
-                                on_click=self._on_mcp_copy_config,
-                            ),
-                        ],
-                    ),
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
+        return ft.Container(ft.Column([
+            ft.Row([self.mcp_switch, self.mcp_status_text], wrap=True, spacing=12),
+            ft.Text("允许 Cursor、OpenClaw 等客户端通过本地服务调用 MTools 工具。",
+                    size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            self.mcp_connection_settings,
+        ], spacing=8))
 
     def _on_mcp_switch_change(self, e: ft.ControlEvent) -> None:
         """MCP 服务开关变化。"""
@@ -2281,19 +1626,19 @@ class SettingsView(ft.Container):
         except Exception:
             pass
 
-    def _on_mcp_copy_url(self, _e: ft.ControlEvent) -> None:
+    async def _on_mcp_copy_url(self, _e: ft.ControlEvent) -> None:
         """复制 MCP 连接地址到剪贴板。"""
         url = self.mcp_endpoint_text.value if hasattr(self, "mcp_endpoint_text") else self._get_mcp_endpoint_url()
         if not url:
             self._show_snackbar("暂无可用连接地址", ft.Colors.ORANGE)
             return
         try:
-            self._page.set_clipboard(url)
+            await ft.Clipboard().set(url)
             self._show_snackbar("连接地址已复制", ft.Colors.GREEN)
         except Exception:
             self._show_snackbar(url, ft.Colors.BLUE)
 
-    def _on_mcp_copy_config(self, _e: ft.ControlEvent) -> None:
+    async def _on_mcp_copy_config(self, _e: ft.ControlEvent) -> None:
         """复制 Cursor MCP 配置 JSON 到剪贴板。"""
         config = ""
         if hasattr(self, "mcp_config_field") and self.mcp_config_field.value:
@@ -2306,7 +1651,7 @@ class SettingsView(ft.Container):
             self._show_snackbar("请先启用 MCP 服务", ft.Colors.ORANGE)
             return
         try:
-            self._page.set_clipboard(config)
+            await ft.Clipboard().set(config)
             self._show_snackbar("Cursor 配置已复制", ft.Colors.GREEN)
         except Exception:
             self._show_snackbar("复制失败，请手动选中配置文本", ft.Colors.ORANGE)
@@ -2367,7 +1712,7 @@ class SettingsView(ft.Container):
                 self._page._main_view.title_bar.set_minimize_to_tray(enabled)
             
             status = "已启用" if enabled else "已禁用"
-            self._show_snackbar(f"最小化到系统托盘{status}", ft.Colors.GREEN)
+            self._show_snackbar(f"{self.minimize_to_tray_switch.label}{status}", ft.Colors.GREEN)
         else:
             self._show_snackbar("设置更新失败", ft.Colors.RED)
     
@@ -2493,7 +1838,7 @@ class SettingsView(ft.Container):
         # 标题与当前配置
         section_title = ft.Text(
             "GPU加速",
-            size=20,
+            size=16,
             weight=ft.FontWeight.W_600,
         )
 
@@ -2513,8 +1858,7 @@ class SettingsView(ft.Container):
                 disabled=True,
             )
             status_text = ft.Text(
-                "macOS 暂不支持 GPU 加速，当前使用 CPU 模式。\n"
-                "CoreML 编译模型时会阻塞主线程导致界面卡死，待后续版本优化后开放。",
+                "macOS 当前使用 CPU 推理。",
                 size=12,
                 color=ft.Colors.ON_SURFACE_VARIANT,
             )
@@ -2560,21 +1904,7 @@ class SettingsView(ft.Container):
 
         # macOS 不显示高级参数，直接返回简化版
         if _is_macos:
-            return ft.Container(
-                content=ft.Column(
-                    controls=[
-                        section_title,
-                        ft.Container(height=PADDING_MEDIUM),
-                        self.gpu_acceleration_switch,
-                        ft.Container(height=PADDING_SMALL),
-                        status_text,
-                    ],
-                    spacing=0,
-                ),
-                padding=PADDING_LARGE,
-                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                border_radius=BORDER_RADIUS_MEDIUM,
-            )
+            return ft.Container(ft.Row([self.gpu_acceleration_switch, status_text], wrap=True, spacing=12))
 
         # 高级设置控件
         self.gpu_memory_value_text = ft.Text(
@@ -2582,14 +1912,6 @@ class SettingsView(ft.Container):
             size=13,
             text_align=ft.TextAlign.END,
             width=80,
-        )
-
-        memory_label_row = ft.Row(
-            controls=[
-                ft.Text("GPU内存限制", size=13),
-                self.gpu_memory_value_text,
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
 
         self.gpu_memory_slider = ft.Slider(
@@ -2623,7 +1945,7 @@ class SettingsView(ft.Container):
         # 确定是否禁用 GPU 设备选择
         disable_gpu_select = is_directml or (is_cuda and not cuda_available)
         
-        self.gpu_device_dropdown = ft.Dropdown(
+        self.gpu_device_dropdown = workspace_dropdown(
             label="GPU设备",
             hint_text="在多GPU系统中选择一个设备" if not disable_gpu_select else (
                 "DirectML 模式不支持设备选择" if is_directml else "未检测到 NVIDIA GPU"
@@ -2631,7 +1953,6 @@ class SettingsView(ft.Container):
             value=str(gpu_device_id) if cuda_available or not is_cuda else "0",
             options=gpu_device_options,
             on_select=self._on_gpu_device_change,
-            width=500,
             disabled=disable_gpu_select,
         )
         
@@ -2664,10 +1985,10 @@ class SettingsView(ft.Container):
             on_change=self._on_memory_arena_change,
         )
 
+        self.gpu_memory_slider.expand = True
         advanced_content = ft.Column(
             controls=[
-                memory_label_row,
-                self.gpu_memory_slider,
+                ft.Row([ft.Text("GPU 内存限制", width=100), self.gpu_memory_slider, self.gpu_memory_value_text]),
                 self.gpu_memory_hint,
                 self.gpu_device_dropdown,
                 self.gpu_device_hint,
@@ -2682,13 +2003,8 @@ class SettingsView(ft.Container):
             weight=ft.FontWeight.W_500,
         )
 
-        self.gpu_advanced_container = ft.Container(
-            content=advanced_content,
-            padding=ft.Padding.all(PADDING_MEDIUM),
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
-        )
+        self.gpu_advanced_container = ft.Container(advanced_content, visible=gpu_enabled)
+        self.gpu_advanced_title.visible = gpu_enabled
 
         info_text = ft.Text(
             "启用GPU加速可显著提升图像与视频处理速度。建议根据实际GPU显存设置限制，推荐为总显存的60-80%。",
@@ -2696,29 +2012,19 @@ class SettingsView(ft.Container):
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
 
-        # 初始状态同步
-        if not gpu_enabled:
-            for ctrl in (self.gpu_memory_slider, self.gpu_device_dropdown, self.memory_arena_switch):
-                ctrl.disabled = True
-            self.gpu_memory_value_text.opacity = 0.6
-            self.gpu_advanced_container.opacity = 0.6
-        else:
-            self.gpu_memory_value_text.opacity = 1.0
-            self.gpu_advanced_container.opacity = 1.0
-
         return ft.Container(
             content=ft.Column(
                 controls=[
                     section_title,
-                    ft.Container(height=PADDING_MEDIUM),
+                    ft.Container(height=6),
                     self.gpu_acceleration_switch,
-                    ft.Container(height=PADDING_SMALL),
+                    ft.Container(height=4),
                     status_text,
-                    ft.Container(height=PADDING_MEDIUM),
+                    ft.Container(height=6),
                     self.gpu_advanced_title,
-                    ft.Container(height=PADDING_SMALL),
+                    ft.Container(height=4),
                     self.gpu_advanced_container,
-                    ft.Container(height=PADDING_MEDIUM // 2),
+                    ft.Container(height=4),
                     info_text,
                 ],
                 spacing=0,
@@ -2730,13 +2036,6 @@ class SettingsView(ft.Container):
     
     def _build_performance_optimization_section(self) -> ft.Container:
         """构建性能优化设置部分。"""
-        
-        # 标题
-        section_title = ft.Text(
-            "性能优化",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
         
         # 获取当前配置
         cpu_threads = self.config_service.get_config_value("onnx_cpu_threads", 0)
@@ -2751,85 +2050,33 @@ class SettingsView(ft.Container):
             width=80,
         )
         
-        threads_label_row = ft.Row(
-            controls=[
-                ft.Text("CPU推理线程数", size=13),
-                self.cpu_threads_value_text,
-            ],
-            alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-        )
-        
         self.cpu_threads_slider = ft.Slider(
             min=0,
             max=16,
             divisions=16,
             value=cpu_threads,
-            label=None,
+            expand=True,
             on_change=self._on_cpu_threads_change,
         )
         
-        threads_hint = ft.Text(
-            "0=自动检测 | CPU推理时使用的并行线程数，多核CPU可提升性能",
-            size=11,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 执行模式设置
         self.execution_mode_radio = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(
-                        value="sequential",
-                        label="顺序执行 (节省内存，默认推荐)"
-                    ),
-                    ft.Radio(
-                        value="parallel",
-                        label="并行执行 (多核CPU性能更好，但占用更多内存)"
-                    ),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            value=execution_mode,
-            on_change=self._on_execution_mode_change,
+            content=ft.Row([
+                ft.Radio(value="sequential", label="顺序执行（省内存）"),
+                ft.Radio(value="parallel", label="并行执行（多核）"),
+            ], tight=True, spacing=10),
+            value=execution_mode, on_change=self._on_execution_mode_change,
         )
-        
-        # 模型缓存设置
         self.model_cache_switch = ft.Switch(
-            label="启用模型缓存优化 (首次加载较慢，后续启动更快)",
-            value=enable_model_cache,
-            on_change=self._on_model_cache_change,
+            label="将优化后的模型缓存到磁盘", value=enable_model_cache, on_change=self._on_model_cache_change,
         )
-        
-        info_text = ft.Text(
-            "这些设置影响AI模型的推理性能。建议GPU用户保持默认，CPU用户可调整线程数和执行模式。",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Text("执行模式", size=14, weight=ft.FontWeight.W_500),
-                    ft.Container(height=PADDING_SMALL),
-                    self.execution_mode_radio,
-                    ft.Container(height=PADDING_MEDIUM),
-                    threads_label_row,
-                    self.cpu_threads_slider,
-                    threads_hint,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.model_cache_switch,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    info_text,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        return ft.Container(ft.Column([
+            ft.Text("CPU 推理", size=16, weight=ft.FontWeight.W_600),
+            ft.Row([ft.Text("执行模式", size=13, width=100), self.execution_mode_radio], wrap=True),
+            ft.Row([ft.Text("推理线程数", size=13, width=100), self.cpu_threads_slider, self.cpu_threads_value_text]),
+            ft.Text("线程数为 0 时自动检测。并行执行会增加内存占用。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            self.model_cache_switch,
+        ], spacing=4))
+
     def _on_gpu_acceleration_change(self, e: ft.ControlEvent) -> None:
         """GPU加速开关改变事件处理。
         
@@ -2839,7 +2086,7 @@ class SettingsView(ft.Container):
         enabled = e.control.value
         if self.config_service.set_config_value("gpu_acceleration", enabled):
             status = "已启用" if enabled else "已禁用"
-            self._show_snackbar(f"GPU加速{status}，需重新加载模型生效", ft.Colors.GREEN)
+            self._show_snackbar(f"GPU加速{status}，下次处理时生效", ft.Colors.GREEN)
             self._update_gpu_controls_state(enabled)
         else:
             self._show_snackbar("GPU加速设置更新失败", ft.Colors.RED)
@@ -2866,7 +2113,7 @@ class SettingsView(ft.Container):
         memory_limit = int(e.control.value)
         self.gpu_memory_value_text.value = f"{memory_limit} MB"
         if self.config_service.set_config_value("gpu_memory_limit", memory_limit):
-            self._show_snackbar(f"GPU内存限制已设置为 {memory_limit} MB，需重新加载模型生效", ft.Colors.GREEN)
+            self._show_snackbar(f"GPU内存限制已设置为 {memory_limit} MB，下次处理时生效", ft.Colors.GREEN)
         else:
             self._show_snackbar("GPU内存限制设置更新失败", ft.Colors.RED)
     
@@ -2878,7 +2125,7 @@ class SettingsView(ft.Container):
         """
         device_id = int(e.control.value)
         if self.config_service.set_config_value("gpu_device_id", device_id):
-            self._show_snackbar(f"GPU设备已设置为 GPU {device_id}，需重新加载模型生效", ft.Colors.GREEN)
+            self._show_snackbar(f"GPU设备已设置为 GPU {device_id}，下次处理时生效", ft.Colors.GREEN)
         else:
             self._show_snackbar("GPU设备设置更新失败", ft.Colors.RED)
     
@@ -2891,7 +2138,7 @@ class SettingsView(ft.Container):
         enabled = e.control.value
         if self.config_service.set_config_value("gpu_enable_memory_arena", enabled):
             status = "已启用" if enabled else "已禁用"
-            self._show_snackbar(f"内存池优化{status}，需重新加载模型生效", ft.Colors.GREEN)
+            self._show_snackbar(f"内存池优化{status}，下次处理时生效", ft.Colors.GREEN)
         else:
             self._show_snackbar("内存池优化设置更新失败", ft.Colors.RED)
     
@@ -2936,7 +2183,7 @@ class SettingsView(ft.Container):
         enabled = e.control.value
         if self.config_service.set_config_value("onnx_enable_model_cache", enabled):
             status = "已启用" if enabled else "已禁用"
-            hint = "（首次加载会较慢，后续启动更快）" if enabled else ""
+            hint = "（首次处理时写入磁盘）" if enabled else ""
             self._show_snackbar(f"模型缓存优化{status}{hint}", ft.Colors.GREEN)
         else:
             self._show_snackbar("模型缓存设置更新失败", ft.Colors.RED)
@@ -2944,13 +2191,8 @@ class SettingsView(ft.Container):
     def _update_gpu_controls_state(self, enabled: bool) -> None:
         """根据GPU加速开关更新高级参数控件的可用状态。"""
 
-        for ctrl in (self.gpu_memory_slider, self.gpu_device_dropdown, self.memory_arena_switch):
-            ctrl.disabled = not enabled
-            ctrl.opacity = 1.0 if enabled else 0.6
-
-        self.gpu_advanced_container.opacity = 1.0 if enabled else 0.5
-        self.gpu_memory_value_text.opacity = 1.0 if enabled else 0.6
-        self.gpu_advanced_title.opacity = 1.0 if enabled else 0.6
+        self.gpu_advanced_title.visible = enabled
+        self.gpu_advanced_container.visible = enabled
 
         try:
             self._page.update()
@@ -2963,16 +2205,11 @@ class SettingsView(ft.Container):
         Returns:
             主题色设置容器
         """
-        # 分区标题
-        section_title: ft.Text = ft.Text(
-            "主题颜色",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        
         # 预定义的主题色
         theme_colors = [
-            ("#667EEA", "蓝紫色", "默认"),
+            (PRIMARY_COLOR, "蓝色", "默认"),
+            ("#637C70", "灰绿色", "沉稳"),
+            ("#667EEA", "蓝紫色", "柔和"),
             ("#6366F1", "靛蓝色", "科技感"),
             ("#8B5CF6", "紫色", "优雅"),
             ("#EC4899", "粉红色", "活力"),
@@ -2990,170 +2227,41 @@ class SettingsView(ft.Container):
         ]
         
         # 获取当前主题色
-        current_theme_color = self.config_service.get_config_value("theme_color", "#667EEA")
+        current_theme_color = self.config_service.get_config_value("theme_color", PRIMARY_COLOR)
         
-        # 创建主题色卡片
-        self.theme_color_cards: list = []
-        
-        theme_cards_row: ft.Row = ft.Row(
-            controls=[],
-            wrap=True,
-            spacing=PADDING_MEDIUM,
-            run_spacing=PADDING_MEDIUM,
-        )
-        
+        self.theme_color_cards = []
         for color, name, desc in theme_colors:
-            card = self._create_theme_color_card(color, name, desc, color == current_theme_color)
-            self.theme_color_cards.append(card)
-            theme_cards_row.controls.append(card)
-        
-        # 添加自定义颜色选项
-        custom_color_card = self._create_custom_color_card(current_theme_color)
-        self.theme_color_cards.append(custom_color_card)
-        theme_cards_row.controls.append(custom_color_card)
-        
-        # 说明文字
-        info_text: ft.Text = ft.Text(
-            "主题色会立即生效，包括标题栏和所有界面元素。点击「自定义」可以使用调色盘选择任意颜色",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 组装主题色设置部分
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    theme_cards_row,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    info_text,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
-    def _create_theme_color_card(self, color: str, name: str, desc: str, is_selected: bool) -> ft.Container:
-        """创建主题色选择卡片。
-        
-        Args:
-            color: 颜色值
-            name: 颜色名称
-            desc: 颜色描述
-            is_selected: 是否选中
-        
-        Returns:
-            主题色卡片容器
-        """
-        # 颜色圆圈
-        color_circle = ft.Container(
-            width=40,
-            height=40,
-            border_radius=20,
-            bgcolor=color,
-            border=ft.Border.all(3, ft.Colors.WHITE) if is_selected else ft.Border.all(1, ft.Colors.OUTLINE),
-            shadow=ft.BoxShadow(
-                spread_radius=0,
-                blur_radius=8,
-                color=ft.Colors.with_opacity(0.3, color),
-                offset=ft.Offset(0, 2),
-            ) if is_selected else None,
-        )
-        
-        # 选中标记
-        check_icon = ft.Icon(
-            ft.Icons.CHECK_CIRCLE,
-            size=16,
-            color=color,
-        ) if is_selected else None
-        
-        card = ft.Container(
-            content=ft.Column(
-                controls=[
-                    color_circle,
-                    ft.Container(height=4),
-                    ft.Text(
-                        name,
-                        size=12,
-                        weight=ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    ft.Text(
-                        desc,
-                        size=10,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    check_icon if check_icon else ft.Container(height=16),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=2,
-            ),
-            width=90,
-            height=110,
-            padding=PADDING_MEDIUM // 2,
-            border_radius=BORDER_RADIUS_MEDIUM,
-            bgcolor=ft.Colors.with_opacity(0.05, color) if is_selected else None,
-            border=ft.Border.all(
-                2 if is_selected else 1,
-                color if is_selected else ft.Colors.OUTLINE
-            ),
-            data=color,  # 存储颜色值
-            on_click=self._on_theme_color_click,
-            ink=True,
-            animate=ft.Animation(200, ft.AnimationCurve.EASE_OUT),
-        )
-        
-        return card
-    
-    def _create_custom_color_card(self, current_theme_color: str) -> ft.Container:
-        """创建自定义颜色卡片。
-        
-        Args:
-            current_theme_color: 当前主题色
-        
-        Returns:
-            自定义颜色卡片容器
-        """
-        card: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Icon(
-                        ft.Icons.COLOR_LENS,
-                        size=32,
-                    ),
-                    ft.Container(height=4),
-                    ft.Text(
-                        "自定义",
-                        size=12,
-                        weight=ft.FontWeight.W_600,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                    ft.Text(
-                        "点击选择",
-                        size=10,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                        text_align=ft.TextAlign.CENTER,
-                    ),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                spacing=4,
-            ),
-            width=90,
-            height=110,
-            padding=PADDING_MEDIUM // 2,
-            border_radius=BORDER_RADIUS_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            data="custom",
-            on_click=self._open_color_picker,
-            ink=True,
-        )
-        
-        return card
-    
+            r, g, b = self._hex_to_rgb(color)
+            dark_check = 0.299 * r + 0.587 * g + 0.114 * b > 145
+            swatch = ft.Container(
+                ft.Icon(ft.Icons.CHECK, color=ft.Colors.BLACK if dark_check else ft.Colors.WHITE, size=16),
+                width=30, height=30, bgcolor=color, alignment=ft.Alignment.CENTER, border_radius=15,
+                data=color, tooltip=f"{name} · {desc} · {color}", ink=True, on_click=self._on_theme_color_click,
+            )
+            self.theme_color_cards.append(ft.Semantics(content=swatch, label=name, button=True))
+
+        self.custom_color_button = ft.TextButton("自定义", icon=ft.Icons.PALETTE_OUTLINED,
+                                                 on_click=self._open_color_picker)
+        self._refresh_theme_color_cards(current_theme_color)
+        return ft.Container(ft.Row([
+            ft.Text("主题颜色", size=13, width=90),
+            ft.Row([*self.theme_color_cards, self.custom_color_button], expand=True,
+                   wrap=True, spacing=4, run_spacing=4),
+        ], spacing=8))
+
+    def _refresh_theme_color_cards(self, color: str) -> None:
+        selected_preset = False
+        for item in self.theme_color_cards:
+            card = item.content
+            selected = card.data.upper() == color.upper()
+            item.selected = selected
+            selected_preset |= selected
+            card.border = ft.Border.all(2 if selected else 1,
+                                        ft.Colors.ON_SURFACE if selected else ft.Colors.OUTLINE_VARIANT)
+            card.content.visible = selected
+        self.custom_color_button.icon = ft.Icons.PALETTE_OUTLINED if selected_preset else ft.Icons.CHECK
+        self.custom_color_button.tooltip = "选择自定义主题色" if selected_preset else f"当前自定义颜色 {color}"
+
     def _hex_to_rgb(self, hex_color: str) -> tuple:
         """将十六进制颜色转换为RGB值。
         
@@ -3186,7 +2294,7 @@ class SettingsView(ft.Container):
             e: 控件事件对象
         """
         # 当前主题色
-        current_color_hex = self.config_service.get_config_value("theme_color", "#667EEA")
+        current_color_hex = self.config_service.get_config_value("theme_color", PRIMARY_COLOR)
         current_color_rgb = self._hex_to_rgb(current_color_hex)
         
         # 颜色预览框
@@ -3206,7 +2314,7 @@ class SettingsView(ft.Container):
         )
         
         # 颜色代码输入框
-        color_input = ft.TextField(
+        color_input = workspace_text_field(
             label="颜色代码",
             hint_text="#667EEA",
             value=current_color_hex,
@@ -3264,7 +2372,9 @@ class SettingsView(ft.Container):
         
         # 常用颜色预设
         preset_colors = [
-            ("#667EEA", "蓝紫色", "默认"),
+            (PRIMARY_COLOR, "蓝色", "默认"),
+            ("#637C70", "灰绿色", "沉稳"),
+            ("#667EEA", "蓝紫色", "柔和"),
             ("#6366F1", "靛蓝色", "科技感"),
             ("#8B5CF6", "紫色", "优雅"),
             ("#EC4899", "粉红色", "活力"),
@@ -3505,28 +2615,8 @@ class SettingsView(ft.Container):
             if page and page.dark_theme:
                 page.dark_theme.color_scheme_seed = color_value
             
-            # 更新标题栏颜色
-            self._update_title_bar_color(color_value)
-            
-            # 更新所有预定义颜色卡片为未选中状态
-            for card in self.theme_color_cards:
-                if card.data != "custom":
-                    card.border = ft.Border.all(1, ft.Colors.OUTLINE)
-                    card.bgcolor = None
-                    
-                    if card.content and isinstance(card.content, ft.Column):
-                        color_circle = card.content.controls[0]
-                        if isinstance(color_circle, ft.Container):
-                            color_circle.border = ft.Border.all(1, ft.Colors.OUTLINE)
-                            color_circle.shadow = None
-                        
-                        name_text = card.content.controls[2]
-                        if isinstance(name_text, ft.Text):
-                            name_text.weight = ft.FontWeight.NORMAL
-                        
-                        if len(card.content.controls) > 4:
-                            card.content.controls[4] = ft.Container(height=16)
-                    
+            self._refresh_theme_color_cards(color_value)
+
             # 更新整个页面（无需逐个卡片 update，page.update 会统一刷新）
             page = getattr(self, '_saved_page', self._page)
             if page:
@@ -3542,7 +2632,7 @@ class SettingsView(ft.Container):
             e: 控件事件对象
         """
         clicked_color: str = e.control.data
-        current_color = self.config_service.get_config_value("theme_color", "#667EEA")
+        current_color = self.config_service.get_config_value("theme_color", PRIMARY_COLOR)
         
         if clicked_color == current_color:
             return  # 已选中，无需更新
@@ -3557,54 +2647,8 @@ class SettingsView(ft.Container):
             if page and page.dark_theme:
                 page.dark_theme.color_scheme_seed = clicked_color
             
-            # 更新标题栏颜色（如果标题栏存在）
-            self._update_title_bar_color(clicked_color)
-            
-            # 更新所有卡片的样式
-            for card in self.theme_color_cards:
-                # 跳过自定义颜色卡片（它的结构不同）
-                if card.data == "custom":
-                    continue
-                
-                is_selected = card.data == clicked_color
-                color = card.data
-                
-                # 更新边框和背景
-                card.border = ft.Border.all(
-                    2 if is_selected else 1,
-                    color if is_selected else ft.Colors.OUTLINE
-                )
-                card.bgcolor = ft.Colors.with_opacity(0.05, color) if is_selected else None
-                
-                # 更新内容
-                if card.content and isinstance(card.content, ft.Column):
-                    # 更新颜色圆圈
-                    color_circle = card.content.controls[0]
-                    if isinstance(color_circle, ft.Container):
-                        color_circle.border = ft.Border.all(3, ft.Colors.WHITE) if is_selected else ft.Border.all(1, ft.Colors.OUTLINE)
-                        color_circle.shadow = ft.BoxShadow(
-                            spread_radius=0,
-                            blur_radius=8,
-                            color=ft.Colors.with_opacity(0.3, color),
-                            offset=ft.Offset(0, 2),
-                        ) if is_selected else None
-                    
-                    # 更新名称文字粗细
-                    name_text = card.content.controls[2]
-                    if isinstance(name_text, ft.Text):
-                        name_text.weight = ft.FontWeight.W_600 if is_selected else ft.FontWeight.NORMAL
-                    
-                    # 更新选中标记（只有预定义颜色卡片有这个元素）
-                    if len(card.content.controls) > 4:
-                        if is_selected:
-                            card.content.controls[4] = ft.Icon(
-                                ft.Icons.CHECK_CIRCLE,
-                                size=16,
-                                color=color,
-                            )
-                        else:
-                            card.content.controls[4] = ft.Container(height=16)
-                
+            self._refresh_theme_color_cards(clicked_color)
+
             # 更新整个页面（无需逐个卡片 update，page.update 会统一刷新）
             page = getattr(self, '_saved_page', self._page)
             if page:
@@ -3613,36 +2657,12 @@ class SettingsView(ft.Container):
         else:
             self._show_snackbar("主题色更新失败", ft.Colors.RED)
     
-    def _update_title_bar_color(self, color: str) -> None:
-        """更新标题栏颜色。
-        
-        Args:
-            color: 新的主题色
-        """
-        # 通过 _saved_page 获取页面引用
-        page = getattr(self, '_saved_page', self._page)
-        
-        # 尝试找到标题栏组件并更新颜色
-        try:
-            # 通过 MainView 访问标题栏
-            if page and hasattr(page, '_main_view') and hasattr(page._main_view, 'title_bar'):
-                page._main_view.title_bar.update_theme_color(color)
-        except Exception:
-            pass  # 如果更新失败也不影响其他功能
-    
     def _build_font_section(self) -> ft.Container:
         """构建字体设置部分。
         
         Returns:
             字体设置容器
         """
-        # 分区标题
-        section_title: ft.Text = ft.Text(
-            "字体设置",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        
         # 获取系统已安装的字体列表（保存为实例变量）
         self.system_fonts = get_system_fonts()
         
@@ -3718,26 +2738,6 @@ class SettingsView(ft.Container):
             on_change=self._on_font_scale_change,
         )
         
-        # 字体大小容器
-        font_size_container = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("字体大小", size=14, weight=ft.FontWeight.W_500),
-                        self.font_scale_text,
-                    ],
-                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
-                ),
-                self.font_scale_slider,
-                ft.Text(
-                    "80% (较小) - 100% (标准) - 150% (特大)",
-                    size=11,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                ),
-            ],
-            spacing=PADDING_SMALL,
-        )
-        
         # 预览文本
         base_preview_size = 16
         preview_size = int(base_preview_size * current_scale)
@@ -3747,62 +2747,25 @@ class SettingsView(ft.Container):
             font_family=current_font,
         )
         
-        # 预览容器
-        preview_container: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("预览:", size=14, weight=ft.FontWeight.W_500),
-                    self.font_preview_text,
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            bgcolor=ft.Colors.with_opacity(0.02, ft.Colors.ON_SURFACE),
-        )
-        
-        # 说明文字
-        info_text: ft.Text = ft.Text(
-            "更改字体和字体大小后需要重启应用才能完全生效",
-            size=12,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        # 组装字体设置部分
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.font_selector_tile,
-                    ft.Container(height=PADDING_LARGE),
-                    font_size_container,
-                    ft.Container(height=PADDING_LARGE),
-                    preview_container,
-                    ft.Container(height=PADDING_MEDIUM // 2),
-                    info_text,
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        self.font_scale_slider.expand = True
+        self.font_selector_tile.padding = ft.Padding.symmetric(horizontal=10, vertical=4)
+        return ft.Container(ft.Column([
+            ft.Text("字体", size=16, weight=ft.FontWeight.W_600),
+            ft.ResponsiveRow([
+                ft.Container(self.font_selector_tile, col={"xs": 12, "md": 5}),
+                ft.Row([ft.Text("字号", size=13), self.font_scale_slider, self.font_scale_text],
+                       col={"xs": 12, "md": 7}),
+            ], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            self.font_preview_text,
+            ft.Text("更改字体后需重启应用才能完全生效", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+        ], spacing=4))
+
     def _build_about_section(self) -> ft.Container:
         """构建关于部分。
         
         Returns:
             关于部分容器
         """
-        section_title: ft.Text = ft.Text(
-            "关于",
-            size=20,
-            weight=ft.FontWeight.W_600,
-        )
-        import webbrowser
-        
         # 更新状态显示组件
         self.update_status_text: ft.Text = ft.Text(
             "",
@@ -3862,85 +2825,27 @@ class SettingsView(ft.Container):
             on_change=self._on_auto_check_update_change,
         )
         
-        app_info: ft.Column = ft.Column(
-            controls=[
-                ft.Text("MTools - 多功能工具箱", size=16, weight=ft.FontWeight.W_500),
-                ft.Row(
-                    controls=[
-                        ft.Text(f"版本: {get_full_version_string()}", size=14, color=ft.Colors.ON_SURFACE_VARIANT),
-                        self.update_progress,
-                    ],
-                    spacing=PADDING_SMALL,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
-                self.update_status_row,
-                ft.Text("By：一铭"),
-                ft.Text(f"QQ交流群：{OFFICIAL_QQ_GROUP}"),
-                ft.Container(height=PADDING_MEDIUM // 2),
-                ft.Text(
-                    APP_DESCRIPTION,
-                    size=14,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                ),
-                # 点击访问软件发布页，用浏览器打开
-                ft.TextButton(
-                    "国内访问下载页",
-                    on_click=lambda e: webbrowser.open("https://openlist.wer.plus/MTools"),
-                    icon=ft.Icons.LINK,
-                    tooltip="国内访问下载页",
-                ),
-                ft.TextButton(
-                    "Github",
-                    on_click=lambda e: webbrowser.open("https://github.com/HG-ha/MTools"),
-                    icon=ft.Icons.LINK,
-                    tooltip="Github",
-                ),
-            ],
-            spacing=PADDING_MEDIUM // 2,
-        )
-        
-        # 重置窗口按钮
-        reset_window_button: ft.OutlinedButton = ft.OutlinedButton(
-            content="重置窗口位置和大小",
-            icon=ft.Icons.RESTORE,
-            on_click=self._on_reset_window_position,
-            tooltip="将窗口位置和大小重置为默认值",
-        )
-        
-        # 创建桌面快捷方式按钮（仅 Windows 打包环境可用）
-        create_shortcut_button: ft.OutlinedButton = ft.OutlinedButton(
-            content="创建桌面快捷方式",
-            icon=ft.Icons.SHORTCUT,
-            on_click=self._on_create_desktop_shortcut,
-            tooltip="在桌面创建应用快捷方式",
-            visible=platform.system() == "Windows" and sys.argv[0].endswith('.exe'),
-        )
-        
-        return ft.Container(
-            content=ft.Column(
-                controls=[
-                    section_title,
-                    ft.Container(height=PADDING_MEDIUM),
-                    app_info,
-                    ft.Container(height=PADDING_MEDIUM),
-                    self.auto_check_update_switch,
-                    ft.Container(height=PADDING_MEDIUM),
-                    ft.Row(
-                        controls=[
-                            self.check_update_button,
-                            reset_window_button,
-                            create_shortcut_button,
-                        ],
-                        spacing=PADDING_MEDIUM,
-                    ),
-                ],
-                spacing=0,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-    
+        return ft.Container(ft.Column([
+            ft.Row([
+                ft.Text("MTools", size=20, weight=ft.FontWeight.W_600),
+                ft.Text(get_full_version_string(), size=14, color=ft.Colors.ON_SURFACE_VARIANT),
+                self.check_update_button, self.update_progress,
+            ], spacing=10, wrap=True),
+            self.update_status_row,
+            self.auto_check_update_switch,
+            ft.Text(APP_DESCRIPTION, size=14),
+            ft.Row([
+                ft.Text("作者  一铭", size=13),
+                ft.Text(f"QQ 交流群  {OFFICIAL_QQ_GROUP}", size=13, selectable=True),
+            ], spacing=16, wrap=True),
+            ft.Row([
+                ft.TextButton("国内下载页", icon=ft.Icons.LINK,
+                              on_click=lambda e: webbrowser.open("https://openlist.wer.plus/MTools")),
+                ft.TextButton("GitHub", icon=ft.Icons.LINK,
+                              on_click=lambda e: webbrowser.open("https://github.com/HG-ha/MTools")),
+            ], spacing=8, wrap=True),
+        ], spacing=6))
+
     def _on_check_update(self, e: ft.ControlEvent) -> None:
         """检查更新按钮点击事件。
         
@@ -4280,6 +3185,25 @@ class SettingsView(ft.Container):
             ft.Colors.GREEN
         )
     
+    def _refresh_storage_location(self, update=True):
+        self.data_dir_text.value = str(self.config_service.get_data_dir())
+        self.models_dir_text.value = f"模型目录：{self.config_service.get_models_dir()}"
+        if update:
+            self.data_dir_text.update()
+            self.models_dir_text.update()
+
+    def _storage_change_available(self):
+        from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
+        store = get_model_store(self.config_service)
+        if any(job.state in ACTIVE_DOWNLOAD_STATES for job in store.jobs.copy().values()):
+            is_custom = self.config_service.get_data_dir() != self.config_service._get_default_data_dir()
+            self.dir_type_radio.value = "custom" if is_custom else "default"
+            self.browse_button.disabled = not is_custom
+            self._page.update()
+            self._show_snackbar("请先等待模型下载完成或在模型管理中取消下载，再更改数据目录。", ft.Colors.ORANGE)
+            return False
+        return True
+
     def _on_dir_type_change(self, e: ft.ControlEvent) -> None:
         """目录类型切换事件处理。
         
@@ -4289,6 +3213,8 @@ class SettingsView(ft.Container):
         is_custom: bool = e.control.value == "custom"
         
         if not is_custom:
+            if not self._storage_change_available():
+                return
             # 切换到默认目录
             old_dir = self.config_service.get_data_dir()
             default_dir = self.config_service._get_default_data_dir()
@@ -4316,8 +3242,7 @@ class SettingsView(ft.Container):
             else:
                 # 没有数据，直接切换
                 if self.config_service.reset_to_default_dir():
-                    self.data_dir_text.value = str(self.config_service.get_data_dir())
-                    self.data_dir_text.update()
+                    self._refresh_storage_location()
                     # 单选按钮已经在用户点击时更新了，这里不需要再更新
                     self._show_snackbar("已切换到默认数据目录", ft.Colors.GREEN)
                 else:
@@ -4338,6 +3263,8 @@ class SettingsView(ft.Container):
         Args:
             e: 控件事件对象
         """
+        if not self._storage_change_available():
+            return
         folder_path = await get_directory_path(self._page, dialog_title="选择数据存储目录")
         if folder_path:
             # 检查是否需要迁移数据
@@ -4358,8 +3285,7 @@ class SettingsView(ft.Container):
             else:
                 # 没有数据，直接更改目录
                 if self.config_service.set_data_dir(folder_path, is_custom=True):
-                    self.data_dir_text.value = folder_path
-                    self.data_dir_text.update()
+                    self._refresh_storage_location()
                     
                     # 更新单选按钮状态
                     default_dir = self.config_service._get_default_data_dir()
@@ -4395,8 +3321,7 @@ class SettingsView(ft.Container):
                 page.pop_dialog()
             # 直接更改目录
             if self.config_service.set_data_dir(str(new_dir), is_custom=True):
-                self.data_dir_text.value = str(new_dir)
-                self.data_dir_text.update()
+                self._refresh_storage_location()
                 
                 # 更新单选按钮状态
                 default_dir = self.config_service._get_default_data_dir()
@@ -4555,7 +3480,7 @@ class SettingsView(ft.Container):
             if success:
                 # 更新配置
                 if self.config_service.set_data_dir(str(new_dir), is_custom=True):
-                    self.data_dir_text.value = str(new_dir)
+                    self._refresh_storage_location(update=False)
                     
                     # 更新单选按钮状态
                     default_dir = self.config_service._get_default_data_dir()
@@ -4831,7 +3756,7 @@ class SettingsView(ft.Container):
             self._page.update()
         
         # 搜索框
-        search_field = ft.TextField(
+        search_field = workspace_text_field(
             hint_text="搜索字体...",
             prefix_icon=ft.Icons.SEARCH,
             on_change=lambda e: self._filter_font_list(e.control.value),

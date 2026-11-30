@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.workspace_ui import compact_choices
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL, PADDING_LARGE
 from utils.file_utils import pick_files, save_file
@@ -59,22 +63,11 @@ class TextDiffView(ft.Container):
         """构建用户界面。"""
         
         # 顶部工具栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("文本对比", size=24, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('文本对比', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.INFO_OUTLINE,
                     tooltip="关于",
                     on_click=self._show_about,
-                ),
-            ],
-        )
+                )])
 
         # 操作按钮栏
         action_bar = ft.Row(
@@ -120,6 +113,11 @@ class TextDiffView(ft.Container):
             ],
             spacing=PADDING_SMALL,
         )
+
+        action_bar = ft.Column([
+            ft.Row([c for c in action_bar.controls[:5] if not isinstance(c, ft.VerticalDivider)], wrap=True, spacing=8),
+            compact_choices(action_bar.controls[6:]),
+        ], spacing=4)
 
         # 输入区域
         input_area = ft.Column(
@@ -282,7 +280,7 @@ class TextDiffView(ft.Container):
         ref = self.left_input if side == "left" else self.right_input
         
         return ft.Container(
-            content=ft.TextField(
+            content=workspace_text_field(
                 ref=ref,
                 key="diff_left" if side == "left" else "diff_right",
                 multiline=True,

@@ -7,6 +7,9 @@
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 import sqlparse
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -48,28 +51,16 @@ class SqlFormatterView(ft.Container):
     
     def _build_ui(self):
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("SQL 格式化工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('SQL 格式化工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 操作栏
         operation_bar = ft.Row(
             controls=[
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.keyword_case,
                     label="关键字大小写",
                     width=150,
@@ -80,7 +71,7 @@ class SqlFormatterView(ft.Container):
                     ],
                     value="upper",
                 ),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.indent_width,
                     label="缩进宽度",
                     width=120,
@@ -126,7 +117,7 @@ class SqlFormatterView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.input_text,
                         key="sql_input",
                         multiline=True,
@@ -162,7 +153,7 @@ class SqlFormatterView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=20,

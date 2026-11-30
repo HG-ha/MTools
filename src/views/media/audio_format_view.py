@@ -9,6 +9,11 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -75,20 +80,11 @@ class AudioFormatView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("音频格式转换", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('音频格式转换', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -130,7 +126,7 @@ class AudioFormatView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -153,7 +149,7 @@ class AudioFormatView(ft.Container):
                 )
             )
         
-        self.output_format_dropdown: ft.Dropdown = ft.Dropdown(
+        self.output_format_dropdown: ft.Dropdown = workspace_dropdown(
             options=format_options,
             value="mp3",
             label="目标格式",
@@ -185,7 +181,7 @@ class AudioFormatView(ft.Container):
                 )
             )
         
-        self.bitrate_dropdown: ft.Dropdown = ft.Dropdown(
+        self.bitrate_dropdown: ft.Dropdown = workspace_dropdown(
             options=bitrate_options,
             value="192k",
             label="比特率",
@@ -204,7 +200,7 @@ class AudioFormatView(ft.Container):
                 )
             )
         
-        self.sample_rate_dropdown: ft.Dropdown = ft.Dropdown(
+        self.sample_rate_dropdown: ft.Dropdown = workspace_dropdown(
             options=sample_rate_options,
             value="44100",
             label="采样率",
@@ -262,7 +258,7 @@ class AudioFormatView(ft.Container):
         )
         
         default_output = self.config_service.get_output_dir() / "audio_converted"
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             disabled=True,
@@ -344,48 +340,11 @@ class AudioFormatView(ft.Container):
         )
         
         # 主内容区域 - 垂直布局
-        main_content: ft.Column = ft.Column(
-            controls=[
-                file_select_area,
-                ft.Container(height=PADDING_LARGE),
-                ft.Row(
-                    controls=[
-                        ft.Container(
-                            content=audio_settings_section,
-                            expand=True,
-                            height=360,  # 固定高度让两边对齐
-                        ),
-                        ft.Container(
-                            content=output_section,
-                            expand=True,
-                            height=360,  # 固定高度让两边对齐
-                        ),
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                ft.Container(height=PADDING_MEDIUM),
-                progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            spacing=0,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view,
+            [audio_settings_section, output_section], self.process_button, status=progress_container,
         )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                main_content,
-            ],
-            spacing=0,
-            expand=True,
-        )
-        
-        # 初始化文件列表空状态
+
         self._update_file_list()
     
     def _on_back_click(self, e: ft.ControlEvent) -> None:

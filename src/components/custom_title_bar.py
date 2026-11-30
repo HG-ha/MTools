@@ -12,6 +12,7 @@ from typing import Callable, Optional
 
 import flet as ft
 import flet.canvas as cv
+from components.workspace_ui import workspace_text_field
 from PIL import Image, ImageDraw
 from pystray import Icon, Menu, MenuItem
 
@@ -85,13 +86,11 @@ class CustomTitleBar(ft.Container):
         self.tray_icon: Optional[Icon] = None
         self.minimize_to_tray: bool = False  # 是否启用最小化到托盘
         
-        # 获取用户设置的主题色、天气显示和托盘配置
+        # 获取天气显示和托盘配置
         if self.config_service:
-            self.theme_color: str = self.config_service.get_config_value("theme_color", "#667EEA")
             self.show_weather: bool = self.config_service.get_config_value("show_weather", True)
             self.minimize_to_tray = self.config_service.get_config_value("minimize_to_tray", False)
         else:
-            self.theme_color = "#667EEA"
             self.show_weather = True
         
         # 构建标题栏
@@ -376,12 +375,13 @@ class CustomTitleBar(ft.Container):
                 fit=ft.BoxFit.CONTAIN,
             ))
             title_controls.append(ft.Container(width=PADDING_SMALL))
-        title_controls.append(ft.Text(
+        self.title_text = ft.Text(
             APP_TITLE,
             size=14,
             weight=ft.FontWeight.W_500,
-            color=ft.Colors.WHITE,
-        ))
+            color=ft.Colors.ON_SURFACE,
+        )
+        title_controls.append(self.title_text)
 
         drag_area: ft.WindowDragArea = ft.WindowDragArea(
             content=ft.GestureDetector(
@@ -395,13 +395,13 @@ class CustomTitleBar(ft.Container):
         self.weather_icon: ft.Icon = ft.Icon(
             icon=ft.Icons.WB_CLOUDY,
             size=18,
-            color=ft.Colors.WHITE,
+            color=ft.Colors.ON_SURFACE,
         )
         
         self.weather_text: ft.Text = ft.Text(
             value="加载中...",
             size=12,
-            color=ft.Colors.WHITE,
+            color=ft.Colors.ON_SURFACE,
         )
         
         self.weather_container: ft.Container = ft.Container(
@@ -424,7 +424,7 @@ class CustomTitleBar(ft.Container):
         
         self.theme_icon: ft.IconButton = ft.IconButton(
             icon=ft.Icons.LIGHT_MODE_OUTLINED,
-            icon_color=ft.Colors.WHITE,
+            icon_color=ft.Colors.ON_SURFACE,
             icon_size=18,
             tooltip="切换主题",
             on_click=self._toggle_theme,
@@ -434,6 +434,7 @@ class CustomTitleBar(ft.Container):
         )
         
         # ── 窗口控制按钮（平台差异） ──
+        self.window_buttons: list[ft.IconButton] = []
         if is_mac:
             # macOS: 使用原生交通灯，左侧留空占位（约 70px）
             traffic_light_spacer = ft.Container(width=70)
@@ -455,7 +456,7 @@ class CustomTitleBar(ft.Container):
             # Windows：最小化 / 最大化 / 关闭 在右侧
             minimize_button = ft.IconButton(
                 icon=ft.Icons.HORIZONTAL_RULE,
-                icon_color=ft.Colors.WHITE,
+                icon_color=ft.Colors.ON_SURFACE,
                 icon_size=18,
                 tooltip="最小化",
                 on_click=self._minimize_window,
@@ -463,7 +464,7 @@ class CustomTitleBar(ft.Container):
             )
             self.maximize_button = ft.IconButton(
                 icon=ft.Icons.CROP_SQUARE,
-                icon_color=ft.Colors.WHITE,
+                icon_color=ft.Colors.ON_SURFACE,
                 icon_size=18,
                 tooltip="最大化",
                 on_click=self._toggle_maximize,
@@ -471,13 +472,14 @@ class CustomTitleBar(ft.Container):
             )
             close_button = ft.IconButton(
                 icon=ft.Icons.CLOSE,
-                icon_color=ft.Colors.WHITE,
+                icon_color=ft.Colors.ON_SURFACE,
                 icon_size=18,
                 tooltip="关闭",
                 on_click=self._close_window,
                 style=ft.ButtonStyle(padding=10),
                 hover_color=ft.Colors.with_opacity(0.2, ft.Colors.RED),
             )
+            self.window_buttons = [minimize_button, self.maximize_button, close_button]
 
             right_section = ft.Row(
                 controls=[
@@ -511,29 +513,10 @@ class CustomTitleBar(ft.Container):
             )
         else:
             self.padding = ft.Padding.symmetric(horizontal=PADDING_MEDIUM)
-        self.gradient = self._create_gradient()
-        self.bgcolor = ft.Colors.with_opacity(0.95, self.theme_color)
-        self.gradient = None
+        self.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
         
         # 初始化主题图标
         self._update_theme_icon()
-    
-    def _create_gradient(self) -> ft.LinearGradient:
-        """根据主题色创建渐变。
-        
-        Returns:
-            线性渐变对象
-        """
-        # 使用主题色作为渐变起始色
-        # 计算一个稍深的结束色（通过简单的色调偏移）
-        return ft.LinearGradient(
-            begin=ft.Alignment.CENTER_LEFT,
-            end=ft.Alignment.CENTER_RIGHT,
-            colors=[
-                self.theme_color,
-                self.theme_color,  # 使用相同颜色，Material Design 会自动处理渐变
-            ],
-        )
     
     def _toggle_theme(self, e: ft.ControlEvent) -> None:
         """切换主题模式。
@@ -566,20 +549,6 @@ class CustomTitleBar(ft.Container):
         else:
             self.theme_icon.icon = ft.Icons.DARK_MODE_OUTLINED
             self.theme_icon.tooltip = "切换到浅色模式"
-    
-    def update_theme_color(self, color: str) -> None:
-        """更新标题栏主题色。
-        
-        Args:
-            color: 新的主题色（十六进制颜色值）
-        """
-        self.theme_color = color
-        self.bgcolor = ft.Colors.with_opacity(0.95, color)
-        try:
-            if self._page:
-                self.update()
-        except Exception:
-            pass
     
     def _minimize_window(self, e: ft.ControlEvent) -> None:
         """最小化窗口。
@@ -672,6 +641,22 @@ class CustomTitleBar(ft.Container):
             return  # 已经初始化过了
         
         try:
+            if sys.platform == "darwin":
+                from components.macos_tray import MacMenuBarItem
+                from utils import logger
+
+                async def enable_close_event():
+                    page = self._page
+                    page.window.prevent_close = self._mac_tray_ready()
+                    page.update()
+
+                self.tray_icon = MacMenuBarItem(
+                    _get_icon_abs_path(), self._show_window_from_tray, self._exit_app_from_tray,
+                    lambda: self._page.run_task(enable_close_event),
+                    lambda exc: logger.error(f"菜单栏图标创建失败: {exc}"),
+                )
+                return
+
             # 创建托盘图标图像
             icon_image = self._create_tray_icon_image()
             
@@ -727,6 +712,13 @@ class CustomTitleBar(ft.Container):
         except Exception:
             pass
 
+    def _mac_tray_ready(self) -> bool:
+        return sys.platform == "darwin" and self.minimize_to_tray and bool(getattr(self.tray_icon, "ready", False))
+
+    def handle_mac_window_event(self, event_type):
+        if self._mac_tray_ready() and event_type == ft.WindowEventType.CLOSE:
+            self._hide_to_tray()
+
     def _show_window_from_tray(self, icon=None, item=None) -> None:
         """从托盘恢复窗口。"""
         self._win32_set_taskbar_visible(True)
@@ -734,13 +726,21 @@ class CustomTitleBar(ft.Container):
         async def _restore():
             try:
                 self._page.window.minimized = False
-                self._page.window.opacity = self._tray_saved_opacity
+                if sys.platform == "darwin":
+                    self._page.window.visible = True
+                else:
+                    self._page.window.opacity = self._tray_saved_opacity
                 self._page.window.focused = True
                 self._page.update()
+                if sys.platform == "darwin":
+                    await self._page.window.to_front()
             except Exception:
                 pass
         try:
-            self._page.run_task(_restore)
+            if self._mac_tray_ready():
+                self.tray_icon.show_window(lambda: self._page.run_task(_restore))
+            else:
+                self._page.run_task(_restore)
         except Exception:
             pass
 
@@ -748,6 +748,10 @@ class CustomTitleBar(ft.Container):
         """隐藏窗口到托盘（opacity=0 + minimized + 任务栏隐藏）。"""
         async def _hide():
             try:
+                if sys.platform == "darwin":
+                    self._page.window.visible = False
+                    self._page.update()
+                    return
                 self._tray_saved_opacity = self._page.window.opacity or 1.0
                 self._page.window.opacity = 0.0
                 self._page.window.minimized = True
@@ -755,7 +759,10 @@ class CustomTitleBar(ft.Container):
             except Exception:
                 pass
         try:
-            self._page.run_task(_hide)
+            if self._mac_tray_ready():
+                self.tray_icon.hide_window(lambda: self._page.run_task(_hide))
+            else:
+                self._page.run_task(_hide)
         except Exception:
             pass
         self._win32_set_taskbar_visible(False)
@@ -768,8 +775,6 @@ class CustomTitleBar(ft.Container):
                 self.tray_icon = None
         except Exception:
             pass
-
-        self._show_window_from_tray()
 
         async def _quit():
             try:
@@ -797,6 +802,9 @@ class CustomTitleBar(ft.Container):
             if self.tray_icon is None:
                 self._setup_tray_icon()
         else:
+            if sys.platform == "darwin":
+                self._page.window.prevent_close = False
+                self._page.update()
             # 禁用托盘功能
             if self.tray_icon:
                 self.tray_icon.stop()
@@ -810,7 +818,7 @@ class CustomTitleBar(ft.Container):
             force: 是否强制退出（True时忽略托盘设置，直接退出应用）
         """
         # 如果启用了托盘功能且不是强制退出，则隐藏到托盘而不是关闭
-        if not force and self.minimize_to_tray and self.tray_icon:
+        if not force and self.minimize_to_tray and self.tray_icon and (sys.platform != "darwin" or self._mac_tray_ready()):
             self._hide_to_tray()
             return
         
@@ -843,8 +851,7 @@ class CustomTitleBar(ft.Container):
         # 异步销毁 Flutter 窗口（窗口关闭后 Flet 会自行结束进程）
         async def _do_destroy():
             try:
-                # await page.window.destroy()
-                await page.window.close()
+                await page.window.destroy()
             except Exception:
                 os._exit(0)
         page.run_task(_do_destroy)
@@ -915,7 +922,7 @@ class CustomTitleBar(ft.Container):
             current_city = self.config_service.get_config_value("weather_city", "")
         
         # 创建输入框
-        city_input = ft.TextField(
+        city_input = workspace_text_field(
             label="城市名称",
             hint_text="例如: 北京、上海、广州",
             value=current_city,
@@ -933,7 +940,7 @@ class CustomTitleBar(ft.Container):
                 # 重新加载天气
                 self._page.run_task(self._load_weather_data)
             else:
-                city_input.error_text = "请输入城市名称"
+                city_input.error = "请输入城市名称"
                 self._page.update()
         
         def clear_city(e):

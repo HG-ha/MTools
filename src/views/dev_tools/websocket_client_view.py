@@ -10,6 +10,9 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
@@ -125,23 +128,11 @@ class WebSocketClientView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("WebSocket 客户端", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('WebSocket 客户端', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 连接栏
         connection_bar = self._build_connection_bar()
@@ -205,7 +196,7 @@ class WebSocketClientView(ft.Container):
     def _build_connection_bar(self):
         """构建连接栏。"""
         # 协议选择
-        protocol_dropdown = ft.Dropdown(
+        protocol_dropdown = workspace_dropdown(
             ref=self.protocol_dropdown,
             width=100,
             options=[
@@ -218,7 +209,7 @@ class WebSocketClientView(ft.Container):
         )
         
         # URL 输入
-        url_field = ft.TextField(
+        url_field = workspace_text_field(
             ref=self.url_input,
             hint_text="echo.websocket.org",
             expand=True,
@@ -228,7 +219,7 @@ class WebSocketClientView(ft.Container):
         )
         
         # 版本选择
-        version_dropdown = ft.Dropdown(
+        version_dropdown = workspace_dropdown(
             ref=self.version_dropdown,
             label="Version",
             width=80,
@@ -296,7 +287,7 @@ class WebSocketClientView(ft.Container):
                 controls=[
                     ft.Text("请求头 (可选)", weight=ft.FontWeight.BOLD, size=14),
                     ft.Container(
-                        content=ft.TextField(
+                        content=workspace_text_field(
                             ref=self.headers_input,
                             multiline=True,
                             min_lines=3,
@@ -333,7 +324,7 @@ class WebSocketClientView(ft.Container):
                         expand=True,
                         controls=[
                             ft.Container(
-                                content=ft.TextField(
+                                content=workspace_text_field(
                                     ref=self.message_text_input,
                                     multiline=True,
                                     min_lines=10,
@@ -367,7 +358,7 @@ class WebSocketClientView(ft.Container):
                                             ],
                                             spacing=0,
                                         ),
-                                        ft.TextField(
+                                        workspace_text_field(
                                             ref=self.message_json_input,
                                             multiline=True,
                                             min_lines=10,

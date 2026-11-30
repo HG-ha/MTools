@@ -13,6 +13,12 @@ from typing import Callable, List, Optional
 from utils import logger
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import batch_file_workspace, tool_header
 
 from constants import (
     IMAGE_ENHANCE_MODELS,
@@ -29,8 +35,7 @@ from utils import format_file_size, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
-
-class VideoEnhanceView(ft.Container):
+class VideoEnhanceView(ModelToolView):
     """视频增强视图类。
     
     提供视频超分辨率增强功能，包括："""
@@ -69,7 +74,6 @@ class VideoEnhanceView(ft.Container):
         
         self.selected_files: List[Path] = []
         self.enhancer: Optional[ImageEnhancer] = None
-        self.is_model_loading: bool = False
         self.is_processing: bool = False
         self.should_cancel: bool = False
         self.is_destroyed: bool = False  # 视图是否已被销毁
@@ -89,10 +93,6 @@ class VideoEnhanceView(ft.Container):
             bottom=PADDING_MEDIUM
         )
         
-        # 获取模型路径
-        self.model_path: Path = self._get_model_path()
-        self.data_path: Optional[Path] = self._get_data_path()
-        
         # 标记UI是否已构建
         self._ui_built: bool = False
         
@@ -102,6 +102,7 @@ class VideoEnhanceView(ft.Container):
         # 直接构建UI
         self._build_ui()
         self._ui_built = True
+        attach_model_management(self, "enhance")
     
     def _get_model_path(self) -> Path:
         """获取当前选择的模型文件路径。
@@ -113,23 +114,7 @@ class VideoEnhanceView(ft.Container):
         models_dir = data_dir / "models" / "image_enhance" / self.current_model.version
         return models_dir / self.current_model.filename
     
-    def _get_data_path(self) -> Optional[Path]:
-        """获取当前模型的数据文件路径（如果有）。
-        
-        Returns:
-            数据文件路径，如果不需要则返回None
-        """
-        if not self.current_model.data_filename:
-            return None
-        data_dir = self.config_service.get_data_dir()
-        models_dir = data_dir / "models" / "image_enhance" / self.current_model.version
-        return models_dir / self.current_model.data_filename
-    
-    def _ensure_model_dir(self) -> None:
-        """确保模型目录存在。"""
-        model_dir = self.model_path.parent
-        model_dir.mkdir(parents=True, exist_ok=True)
-    
+
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 检查 FFmpeg 是否可用
@@ -146,20 +131,11 @@ class VideoEnhanceView(ft.Container):
             return
         
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("视频增强", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('视频增强', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view: ft.Column = ft.Column(
+        self.file_list_view: ft.Column = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_MEDIUM // 2,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
@@ -204,17 +180,6 @@ class VideoEnhanceView(ft.Container):
                             ),
                             ft.Row(
                                 controls=[
-                                    ft.Icon(ft.Icons.SPEED, size=16, color=ft.Colors.GREEN),
-                                    ft.Text(
-                                        "性能优化：使用管道模式处理，完全在内存中操作，无临时文件产生，GPU解码+增强+编码全流程加速",
-                                        size=11,
-                                        color=ft.Colors.GREEN,
-                                    ),
-                                ],
-                                spacing=8,
-                            ),
-                            ft.Row(
-                                controls=[
                                     ft.Icon(ft.Icons.WARNING_AMBER, size=16, color=ft.Colors.ORANGE),
                                     ft.Text(
                                         "GPU编码器限制：输出分辨率超过4096x4096时将自动使用CPU编码（较慢）。建议调低放大倍率",
@@ -224,36 +189,12 @@ class VideoEnhanceView(ft.Container):
                                 ],
                                 spacing=8,
                             ),
-                            ft.Row(
-                                controls=[
-                                    ft.Icon(ft.Icons.INFO_OUTLINED, size=16, color=ft.Colors.BLUE),
-                                    ft.Text(
-                                        "提示：如需更快的处理速度，建议使用 ",
-                                        size=11,
-                                        color=ft.Colors.BLUE,
-                                    ),
-                                    ft.TextButton(
-                                        "Video2X",
-                                        url="https://github.com/k4yt3x/video2x/releases",
-                                        style=ft.ButtonStyle(
-                                            padding=0,
-                                            color=ft.Colors.BLUE,
-                                        ),
-                                    ),
-                                    ft.Text(
-                                        "（目前我们的代码还未优化）",
-                                        size=11,
-                                        color=ft.Colors.BLUE,
-                                    ),
-                                ],
-                                spacing=4,
-                            ),
                         ],
                         spacing=4,
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -280,7 +221,7 @@ class VideoEnhanceView(ft.Container):
                 ft.dropdown.Option(key=key, text=option_text)
             )
         
-        self.model_selector: ft.Dropdown = ft.Dropdown(
+        self.model_selector: ft.Dropdown = workspace_dropdown(
             options=model_options,
             value=self.current_model_key,
             label="选择模型",
@@ -299,72 +240,15 @@ class VideoEnhanceView(ft.Container):
         )
         
         # 模型状态显示
-        self.model_status_icon: ft.Icon = ft.Icon(
-            ft.Icons.HOURGLASS_EMPTY,
-            size=20,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        self.model_status_text: ft.Text = ft.Text(
-            "正在初始化...",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
+
         # 下载按钮
-        self.download_model_button: ft.Button = ft.Button(
-            content="下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._start_download_model,
-            visible=False,
-        )
         
         # 加载模型按钮
-        self.load_model_button: ft.Button = ft.Button(
-            content="加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model,
-            visible=False,
-        )
         
         # 卸载模型按钮
-        self.unload_model_button: ft.IconButton = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            on_click=self._on_unload_model,
-            visible=False,
-        )
         
         # 删除模型按钮
-        self.delete_model_button: ft.IconButton = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
-        
-        model_status_row: ft.Row = ft.Row(
-            controls=[
-                self.model_status_icon,
-                self.model_status_text,
-                self.download_model_button,
-                self.load_model_button,
-                self.unload_model_button,
-                self.delete_model_button,
-            ],
-            spacing=PADDING_MEDIUM // 2,
-        )
-        
-        # 自动加载模型设置
-        auto_load_model = self.config_service.get_config_value("video_enhance_auto_load_model", True)
-        self.auto_load_checkbox: ft.Checkbox = ft.Checkbox(
-            label="自动加载模型",
-            value=auto_load_model,
-            on_change=self._on_auto_load_change,
-        )
-        
+
         # 放大倍率设置
         saved_scale = self.config_service.get_config_value("video_enhance_scale", self.current_model.scale)
         self.scale_slider: ft.Slider = ft.Slider(
@@ -394,11 +278,7 @@ class VideoEnhanceView(ft.Container):
                         spacing=PADDING_SMALL,
                     ),
                     self.scale_slider,
-                    ft.Text(
-                        f"范围: {self.current_model.min_scale}x - {self.current_model.max_scale}x",
-                        size=11,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
+
                 ],
                 spacing=PADDING_SMALL // 2,
             ),
@@ -426,7 +306,7 @@ class VideoEnhanceView(ft.Container):
         )
         
         # 输出格式选择
-        self.output_format_dropdown: ft.Dropdown = ft.Dropdown(
+        self.output_format_dropdown: ft.Dropdown = workspace_dropdown(
             options=[
                 ft.dropdown.Option("same", "保持原格式"),
                 ft.dropdown.Option("mp4", "MP4 (H.264)"),
@@ -474,7 +354,7 @@ class VideoEnhanceView(ft.Container):
             on_change=self._on_output_mode_change,
         )
         
-        self.custom_output_dir: ft.TextField = ft.TextField(
+        self.custom_output_dir: ft.TextField = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_data_dir() / "video_enhanced"),
             disabled=True,
@@ -491,12 +371,7 @@ class VideoEnhanceView(ft.Container):
         process_options: ft.Container = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("处理选项:", size=14, weight=ft.FontWeight.W_500),
                     self.model_selector,
-                    self.model_info_text,
-                    ft.Container(height=PADDING_SMALL),
-                    model_status_row,
-                    self.auto_load_checkbox,
                     ft.Container(height=PADDING_SMALL),
                     scale_control,
                     ft.Container(height=PADDING_SMALL),
@@ -594,320 +469,15 @@ class VideoEnhanceView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                main_content,
-                ft.Container(height=PADDING_LARGE),
-                progress_container,
-                ft.Container(height=PADDING_MEDIUM),
-                self.process_button,
-                self.cancel_button,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            spacing=0,
-            scroll=ft.ScrollMode.ADAPTIVE,
-            expand=True,
-        )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                scrollable_content,
-            ],
-            spacing=0,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view, [process_options],
+            self.process_button, status=ft.Column([progress_container, self.cancel_button], spacing=4),
+            options_width=440,
         )
         
         # 初始化文件列表
         self._update_file_list()
         
-        # 延迟检查模型状态
-        self._page.run_task(self._check_model_status_async)
-    
-    async def _check_model_status_async(self) -> None:
-        """异步检查模型状态。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-        self._check_model_status()
-    
-    def _check_model_status(self) -> None:
-        """检查模型状态。"""
-        auto_load = self.config_service.get_config_value("video_enhance_auto_load_model", True)
-        
-        # 检查主模型文件和数据文件是否都存在
-        model_exists = self.model_path.exists()
-        data_exists = True if not self.data_path else self.data_path.exists()
-        
-        if model_exists and data_exists:
-            if auto_load:
-                self._update_model_status("loading", "正在加载模型...")
-                self._page.run_task(self._load_model_async)
-            else:
-                self._update_model_status("unloaded", "模型已下载，未加载")
-        else:
-            # 显示需要下载哪些文件
-            if not model_exists and not data_exists:
-                self._update_model_status("need_download", "需要下载模型文件和数据文件")
-            elif not model_exists:
-                self._update_model_status("need_download", "需要下载模型文件")
-            else:
-                self._update_model_status("need_download", "需要下载数据文件")
-    
-    async def _load_model_async(self) -> None:
-        """异步加载模型。"""
-        import asyncio
-        await asyncio.sleep(0.3)
-
-        def _do_load():
-            use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-            gpu_device_id = self.config_service.get_config_value("gpu_device_id", 0)
-            gpu_memory_limit = self.config_service.get_config_value("gpu_memory_limit", 8192)
-            enable_memory_arena = self.config_service.get_config_value("gpu_enable_memory_arena", False)
-
-            self.enhancer = ImageEnhancer(
-                self.model_path,
-                data_path=self.data_path,
-                use_gpu=use_gpu,
-                gpu_device_id=gpu_device_id,
-                gpu_memory_limit=gpu_memory_limit,
-                enable_memory_arena=enable_memory_arena,
-                scale=self.current_model.scale
-            )
-
-        try:
-            await asyncio.to_thread(_do_load)
-            self._on_model_loaded(True, None)
-        except Exception as e:
-            self._on_model_loaded(False, str(e))
-    
-    def _start_download_model(self, e: ft.ControlEvent = None) -> None:
-        """开始下载模型文件。"""
-        if self.is_model_loading:
-            return
-        
-        self.is_model_loading = True
-        
-        # 确定需要下载的文件
-        self._files_to_download = []
-        if not self.model_path.exists():
-            self._files_to_download.append(("模型文件", self.current_model.url, self.model_path))
-        if self.data_path and not self.data_path.exists():
-            self._files_to_download.append(("数据文件", self.current_model.data_url, self.data_path))
-        
-        if not self._files_to_download:
-            self._show_snackbar("模型文件已存在", ft.Colors.ORANGE)
-            self.is_model_loading = False
-            return
-        
-        total_files = len(self._files_to_download)
-        self._update_model_status("downloading", f"正在下载 {total_files} 个文件...")
-        
-        self.progress_bar.visible = True
-        self.progress_bar.value = 0
-        self.progress_text.visible = True
-        self.progress_text.value = "准备下载..."
-        try:
-            self._page.update()
-        except Exception:
-            pass
-        
-        self._page.run_task(self._download_model_task)
-    
-    async def _download_model_task(self) -> None:
-        """异步下载模型文件并加载。"""
-        import asyncio
-        
-        files_to_download = self._files_to_download
-        total_files = len(files_to_download)
-        self._pending_download_progress = None
-        
-        def _do_download():
-            self._ensure_model_dir()
-            import httpx
-            
-            for file_idx, (file_name, url, save_path) in enumerate(files_to_download):
-                self._pending_download_progress = (
-                    0,
-                    f"正在下载 {file_name} ({file_idx + 1}/{total_files})...",
-                    None,
-                )
-                
-                with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-                    response.raise_for_status()
-                    
-                    total_size = int(response.headers.get('content-length', 0))
-                    downloaded = 0
-                    
-                    with open(save_path, 'wb') as f:
-                        for chunk in response.iter_bytes(chunk_size=8192):
-                            if chunk:
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                
-                                if total_size > 0:
-                                    file_progress = downloaded / total_size
-                                    overall_progress = (file_idx + file_progress) / total_files
-                                    percent = overall_progress * 100
-                                    
-                                    downloaded_mb = downloaded / (1024 * 1024)
-                                    total_mb = total_size / (1024 * 1024)
-                                    
-                                    self._pending_download_progress = (
-                                        overall_progress,
-                                        (
-                                            f"下载 {file_name}: {downloaded_mb:.1f}MB / {total_mb:.1f}MB "
-                                            f"({file_idx + 1}/{total_files}) - 总进度: {percent:.1f}%"
-                                        ),
-                                        f"正在下载... {percent:.1f}%",
-                                    )
-        
-        try:
-            download_future = asyncio.ensure_future(asyncio.to_thread(_do_download))
-            
-            # 轮询下载进度并更新UI
-            while not download_future.done():
-                await asyncio.sleep(0.3)
-                if self._pending_download_progress and not self.is_destroyed:
-                    value, text, status_text = self._pending_download_progress
-                    self.progress_bar.value = value
-                    self.progress_text.value = text
-                    if status_text:
-                        self.model_status_text.value = status_text
-                    try:
-                        self._page.update()
-                    except Exception:
-                        pass
-            
-            await download_future  # 重新抛出下载异常
-        except Exception as e:
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            try:
-                self._page.update()
-            except Exception:
-                pass
-            self._on_download_failed(str(e))
-            return
-        
-        # 下载完成，隐藏进度条
-        self.progress_bar.visible = False
-        self.progress_text.visible = False
-        try:
-            self._page.update()
-        except Exception:
-            pass
-        
-        # 加载模型
-        def _do_load():
-            use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
-            gpu_device_id = self.config_service.get_config_value("gpu_device_id", 0)
-            gpu_memory_limit = self.config_service.get_config_value("gpu_memory_limit", 8192)
-            enable_memory_arena = self.config_service.get_config_value("gpu_enable_memory_arena", False)
-
-            self.enhancer = ImageEnhancer(
-                self.model_path,
-                data_path=self.data_path,
-                use_gpu=use_gpu,
-                gpu_device_id=gpu_device_id,
-                gpu_memory_limit=gpu_memory_limit,
-                enable_memory_arena=enable_memory_arena,
-                scale=self.current_model.scale
-            )
-
-        try:
-            await asyncio.to_thread(_do_load)
-            self._on_model_loaded(True, None)
-        except Exception as e:
-            self._on_model_loaded(False, str(e))
-    
-    def _on_model_loaded(self, success: bool, error: Optional[str]) -> None:
-        """模型加载完成回调。"""
-        if self.is_destroyed:
-            logger.info("视图已销毁，跳过模型加载回调")
-            return  # 视图已销毁，不更新UI
-        
-        self.is_model_loading = False
-        if success:
-            device_info = "未知设备"
-            if self.enhancer:
-                device_info = self.enhancer.get_device_info()
-                # 设置当前的放大倍率
-                current_scale = self.scale_slider.value
-                self.enhancer.set_scale(current_scale)
-            
-            self._update_model_status("ready", f"模型就绪 ({device_info})")
-            self._update_process_button()
-            self._show_snackbar(f"模型加载成功，使用设备: {device_info}", ft.Colors.GREEN)
-        else:
-            self._update_model_status("error", f"模型加载失败: {error}")
-            self._show_snackbar(f"模型加载失败: {error}", ft.Colors.RED)
-    
-    def _on_download_failed(self, error: str) -> None:
-        """模型下载失败回调。"""
-        if self.is_destroyed:
-            logger.info("视图已销毁，跳过下载失败回调")
-            return
-        
-        self.is_model_loading = False
-        self._update_model_status("need_download", "下载失败，请重试")
-        self._show_snackbar(f"模型下载失败: {error}", ft.Colors.RED)
-    
-    def _update_model_status(self, status: str, message: str) -> None:
-        """更新模型状态显示。"""
-        if self.is_destroyed:
-            return  # 视图已销毁，不更新UI
-        
-        if status == "loading":
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "downloading":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD
-            self.model_status_icon.color = ft.Colors.BLUE
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "ready":
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.model_status_icon.color = ft.Colors.GREEN
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = True
-            self.delete_model_button.visible = True
-        elif status == "unloaded":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
-            self.model_status_icon.color = ft.Colors.GREY
-            self.download_model_button.visible = False
-            self.load_model_button.visible = True
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = True
-        elif status == "error":
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.RED
-            self.download_model_button.visible = False
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        elif status == "need_download":
-            self.model_status_icon.name = ft.Icons.WARNING
-            self.model_status_icon.color = ft.Colors.ORANGE
-            self.download_model_button.visible = True
-            self.load_model_button.visible = False
-            self.unload_model_button.visible = False
-            self.delete_model_button.visible = False
-        
-        self.model_status_text.value = message
-        
-        try:
-            self._page.update()
-        except Exception:
-            pass
-    
     def _on_back_click(self, e: ft.ControlEvent = None) -> None:
         """返回按钮点击事件。"""
         # 检查是否有任务正在运行
@@ -951,36 +521,11 @@ class VideoEnhanceView(ft.Container):
                 self.on_back()
     
     def _on_model_select_change(self, e: ft.ControlEvent) -> None:
-        """模型选择变化事件。"""
-        new_model_key = e.control.value
-        if new_model_key == self.current_model_key:
-            return
-        
-        if self.enhancer:
-            def confirm_switch(confirm_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
-                self._switch_model(new_model_key)
-            
-            def cancel_switch(cancel_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
-                self.model_selector.value = self.current_model_key
-                self.model_selector.update()
-            
-            dialog = ft.AlertDialog(
-                modal=True,
-                title=ft.Text("确认切换模型"),
-                content=ft.Text("切换模型将卸载当前已加载的模型。是否继续？", size=14),
-                actions=[
-                    ft.TextButton("取消", on_click=cancel_switch),
-                    ft.Button("切换", on_click=confirm_switch),
-                ],
-                actions_alignment=ft.MainAxisAlignment.END,
-            )
-            
-            self._page.show_dialog(dialog)
-        else:
-            self._switch_model(new_model_key)
-    
+        key = e.control.value
+        if key != self.current_model_key:
+            self.release_models()
+            self._switch_model(key)
+
     def _switch_model(self, new_model_key: str) -> None:
         """切换到新模型。"""
         if self.enhancer:
@@ -991,11 +536,8 @@ class VideoEnhanceView(ft.Container):
         self.current_model = IMAGE_ENHANCE_MODELS[new_model_key]
         self.config_service.set_config_value("video_enhance_model_key", new_model_key)
         
-        self.model_path = self._get_model_path()
-        self.data_path = self._get_data_path()
         
         self.model_info_text.value = f"放大: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}"
-        self.model_info_text.update()
         
         # 更新倍率滑块范围
         self.scale_slider.min = self.current_model.min_scale
@@ -1008,21 +550,10 @@ class VideoEnhanceView(ft.Container):
         self.scale_slider.update()
         self.scale_value_text.update()
         
-        self._check_model_status()
         self._update_process_button()
         self._update_file_list()
         self._show_snackbar(f"已切换到: {self.current_model.display_name}", ft.Colors.GREEN)
-    
-    def _on_auto_load_change(self, e: ft.ControlEvent) -> None:
-        """自动加载模型复选框变化事件。"""
-        auto_load = self.auto_load_checkbox.value
-        self.config_service.set_config_value("video_enhance_auto_load_model", auto_load)
-        
-        if auto_load and self.model_path.exists() and not self.enhancer:
-            if not self.data_path or self.data_path.exists():
-                self._update_model_status("loading", "正在加载模型...")
-                self._page.run_task(self._load_model_async)
-    
+
     def _on_scale_change(self, e: ft.ControlEvent) -> None:
         """放大倍率滑块变化事件。"""
         scale = self.scale_slider.value
@@ -1045,107 +576,7 @@ class VideoEnhanceView(ft.Container):
         self.quality_value_text.value = f"CRF: {quality} (数值越小质量越好)"
         self.quality_value_text.update()
         self.config_service.set_config_value("video_enhance_output_quality", quality)
-    
-    def _on_load_model(self, e: ft.ControlEvent) -> None:
-        """加载模型按钮点击事件。"""
-        model_exists = self.model_path.exists()
-        data_exists = True if not self.data_path else self.data_path.exists()
-        
-        if model_exists and data_exists and not self.enhancer:
-            self._update_model_status("loading", "正在加载模型...")
-            self._page.run_task(self._load_model_async)
-        elif self.enhancer:
-            self._show_snackbar("模型已加载", ft.Colors.ORANGE)
-        else:
-            self._show_snackbar("模型文件不完整", ft.Colors.RED)
-    
-    def _on_unload_model(self, e: ft.ControlEvent) -> None:
-        """卸载模型按钮点击事件。"""
-        def confirm_unload(confirm_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-            
-            if self.enhancer:
-                self.enhancer = None
-                gc.collect()
-                self._show_snackbar("模型已卸载", ft.Colors.GREEN)
-                self._update_model_status("unloaded", "模型已下载，未加载")
-                self._update_process_button()
-            else:
-                self._show_snackbar("模型未加载", ft.Colors.ORANGE)
-        
-        def cancel_unload(cancel_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-        
-        estimated_memory = int(self.current_model.size_mb * 1.2)
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认卸载模型"),
-            content=ft.Text(
-                f"此操作将释放约{estimated_memory}MB内存，不会删除模型文件。需要时可以重新加载。",
-                size=14
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_unload),
-                ft.Button("卸载", icon=ft.Icons.POWER_SETTINGS_NEW, on_click=confirm_unload),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
-    def _on_delete_model(self, e: ft.ControlEvent) -> None:
-        """删除模型按钮点击事件。"""
-        def confirm_delete(confirm_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-            
-            if self.enhancer:
-                self.enhancer = None
-                gc.collect()
-            
-            try:
-                deleted_files = []
-                if self.model_path.exists():
-                    self.model_path.unlink()
-                    deleted_files.append(self.current_model.filename)
-                if self.data_path and self.data_path.exists():
-                    self.data_path.unlink()
-                    deleted_files.append(self.current_model.data_filename)
-                
-                if deleted_files:
-                    self._show_snackbar(f"已删除: {', '.join(deleted_files)}", ft.Colors.GREEN)
-                    self._update_model_status("need_download", "需要下载模型才能使用")
-                    self._update_process_button()
-                else:
-                    self._show_snackbar("模型文件不存在", ft.Colors.ORANGE)
-            except Exception as ex:
-                self._show_snackbar(f"删除模型失败: {ex}", ft.Colors.RED)
-        
-        def cancel_delete(cancel_e: ft.ControlEvent) -> None:
-            self._page.pop_dialog()
-        
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("确认删除模型文件"),
-            content=ft.Text(
-                f"确定要删除视频增强模型文件吗？（约{self.current_model.size_mb}MB）删除后需要重新下载才能使用。",
-                size=14
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=cancel_delete),
-                ft.Button(
-                    "删除",
-                    icon=ft.Icons.DELETE,
-                    bgcolor=ft.Colors.ERROR,
-                    color=ft.Colors.ON_ERROR,
-                    on_click=confirm_delete,
-                ),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        self._page.show_dialog(dialog)
-    
+
     async def _on_select_files(self, e: ft.ControlEvent) -> None:
         """选择文件按钮点击事件。"""
         result = await pick_files(
@@ -1310,7 +741,7 @@ class VideoEnhanceView(ft.Container):
         
         try:
             button = self.process_button.content
-            button.disabled = not (self.selected_files and self.enhancer)
+            button.disabled = not (self.selected_files)
             self.process_button.update()
         except Exception:
             pass
@@ -1330,7 +761,8 @@ class VideoEnhanceView(ft.Container):
         
         self._show_snackbar("正在取消处理，立即停止并清理资源...", ft.Colors.ORANGE)
     
-    def _on_process(self, e: ft.ControlEvent) -> None:
+    @model_action
+    async def _on_process(self, e: ft.ControlEvent) -> None:
         """开始处理按钮点击事件。"""
         if not self.selected_files:
             self._show_snackbar("请先选择视频文件", ft.Colors.ORANGE)
@@ -1365,7 +797,7 @@ class VideoEnhanceView(ft.Container):
             pass
         
         self._current_output_dir = output_dir
-        self._page.run_task(self._process_task_async)
+        await self._process_task_async()
     
     async def _process_task_async(self) -> None:
         """异步处理视频任务。"""
@@ -1958,8 +1390,7 @@ class VideoEnhanceView(ft.Container):
                 decoder_thread.join(timeout=2)
                 inference_thread.join(timeout=2)
                 logger.info("工作线程已结束")
-            
-            
+
             # 步骤5：关闭管道并等待进程完成
             if self.should_cancel:
                 # 用户取消：立即终止所有进程
@@ -2326,7 +1757,19 @@ class VideoEnhanceView(ft.Container):
         except Exception:
             pass
     
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        if self.enhancer is not None:
+            self.enhancer.unload_model()
+            self.enhancer = None
+
+    async def prepare_models(self):
+        import asyncio
+        if self.enhancer is None:
+            from services.image_service import make_image_enhancer
+            self.enhancer = await asyncio.to_thread(make_image_enhancer, self.config_service, self._get_model_path(), self.current_model)
+            self.enhancer.set_scale(self.scale_slider.value)
+
+    def _dispose_tool(self) -> None:
         """清理资源，停止所有后台任务。"""
         logger.info("开始清理视频增强视图...")
         

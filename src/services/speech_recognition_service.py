@@ -1914,6 +1914,7 @@ class SpeechRecognitionService:
     def unload_model(self) -> None:
         """卸载当前模型并释放推理会话。"""
         self.cleanup()
+        self.punctuator = None
         self.current_model = None
         self.current_provider = "未加载"
     

@@ -68,6 +68,7 @@ class MainView(ft.Column):
         
         # 创建服务
         self.config_service: ConfigService = ConfigService()
+        page._surface_config = self.config_service
         self.image_service: ImageService = ImageService(self.config_service)
         self.encoding_service: EncodingService = EncodingService()
         self.ffmpeg_service: FFmpegService = FFmpegService(self.config_service)
@@ -212,6 +213,29 @@ class MainView(ft.Column):
         # 保存是否显示推荐页面的状态
         self.show_recommendations = show_recommendations
         
+        # 保留右下角的搜索入口，用紧凑的中性样式减少对内容的遮挡。
+        self.search_entry = ft.Container(
+            key="search_fab",
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.SEARCH, size=19),
+                    ft.Text("搜索", size=13, weight=ft.FontWeight.W_500),
+                ],
+                spacing=6,
+                alignment=ft.MainAxisAlignment.CENTER,
+            ),
+            width=76,
+            height=38,
+            border_radius=9,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            right=16,
+            bottom=16,
+            tooltip="搜索工具 (⌘K / Ctrl+K)",
+            on_click=self._open_search,
+            ink=True,
+        )
+
         # 设置按钮（放在导航栏底部）
         self.settings_button_container: ft.Container = ft.Container(
             content=ft.IconButton(
@@ -327,27 +351,13 @@ class MainView(ft.Column):
             expand=True,
         )
         
-        # 创建悬浮搜索按钮（半透明背景）
-        self.fab_search = ft.FloatingActionButton(
-            key="search_fab",
-            icon=ft.Icons.SEARCH,
-            tooltip="搜索工具 (Ctrl+K)",
-            on_click=self._open_search,
-            bgcolor=ft.Colors.with_opacity(0.9, ft.Colors.PRIMARY),  # 90% 不透明度
-            foreground_color=ft.Colors.ON_PRIMARY,
-        )
-        
         # 组装主视图（标题栏 + 主内容）
         self.controls = [
             self.title_bar,
             main_content,
         ]
-        
-        # 通过 overlay 挂载 FAB，避免 Flet 0.84 page.floating_action_button diff bug
-        # (FloatingActionButton 实例无 floating_action_button 属性导致 AttributeError)
-        self.fab_search.bottom = 16
-        self.fab_search.right = 16
-        self._page.overlay.append(self.fab_search)
+
+        self._page.overlay.append(self.search_entry)
         
         # 共享 FilePicker：Flet 0.84 中 FilePicker 是 Service，需注册到 page.services
         shared_fp = ft.FilePicker()
@@ -465,6 +475,10 @@ class MainView(ft.Column):
         if self.settings_view is None:
             return
         # 延迟挂载：仅在进入设置页时把大组件树挂回页面
+        if self.content_container.content is not None:
+            from components.model_controls import ModelToolView
+            if isinstance(self.content_container.content, ModelToolView):
+                self.content_container.content = None
         self.settings_layer.content = self.settings_view
         self.settings_layer.visible = True
         self.dropzone_wrapper.visible = False
@@ -792,21 +806,21 @@ class MainView(ft.Column):
     
     def _on_keyboard(self, e: ft.KeyboardEvent) -> None:
         """键盘事件处理。"""
-        # Ctrl+K 打开搜索
-        if e.key == "K" and e.ctrl and not e.shift and not e.alt:
+        # Windows/Linux 使用 Ctrl+K，macOS 使用 ⌘K。
+        if e.key.upper() == "K" and (e.ctrl or e.meta) and not e.shift and not e.alt:
             self._open_search()
     
     def show_search_button(self, update: bool = True) -> None:
         """显示搜索按钮。"""
-        if self.fab_search:
-            self.fab_search.visible = True
+        if self.search_entry:
+            self.search_entry.visible = True
             if update and self._page:
                 self._page.update()
     
     def hide_search_button(self, update: bool = True) -> None:
         """隐藏搜索按钮。"""
-        if self.fab_search:
-            self.fab_search.visible = False
+        if self.search_entry:
+            self.search_entry.visible = False
             if update and self._page:
                 self._page.update()
     
@@ -1240,7 +1254,7 @@ class MainView(ft.Column):
             else:
                 t_op = 0.95
             self.title_bar.bgcolor = ft.Colors.with_opacity(
-                t_op, self.title_bar.theme_color
+                t_op, ft.Colors.SURFACE_CONTAINER_LOW
             )
 
             if cs.get_config_value("bg_navbar_transparent", True):
@@ -1260,7 +1274,7 @@ class MainView(ft.Column):
             )
         else:
             self.title_bar.bgcolor = ft.Colors.with_opacity(
-                0.95, self.title_bar.theme_color
+                0.95, ft.Colors.SURFACE_CONTAINER_LOW
             )
             self.navigation_container.bgcolor = ft.Colors.with_opacity(
                 1.0, ft.Colors.SURFACE

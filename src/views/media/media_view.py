@@ -7,6 +7,7 @@
 from typing import Optional
 
 import flet as ft
+from components.workspace_ui import tool_grid, tool_grid_index
 import flet_dropzone as ftd  # type: ignore[import-untyped]
 
 from components import FeatureCard
@@ -381,7 +382,7 @@ class MediaView(ft.Container):
         # 统一展示所有功能卡片
         self.content = ft.Column(
             controls=[
-                ft.Row(
+                tool_grid(
                     controls=feature_cards,
                     wrap=True,
                     spacing=PADDING_LARGE,
@@ -913,13 +914,6 @@ cd /d "{work_dir}"
         ]
         
         # 卡片布局参数（与 FeatureCard 一致）
-        self._card_margin_left = 5
-        self._card_margin_top = 5
-        self._card_margin_bottom = 10
-        self._card_width = 280
-        self._card_height = 220
-        self._card_step_x = self._card_margin_left + self._card_width + 0 + PADDING_LARGE
-        self._card_step_y = self._card_margin_top + self._card_height + self._card_margin_bottom + PADDING_LARGE
         self._content_padding = PADDING_MEDIUM
         self._scroll_offset_y = 0.0
     
@@ -951,14 +945,9 @@ cd /d "{work_dir}"
             self._show_snackbar("请将文件拖放到工具卡片上")
             return
         
-        col = int(local_x // self._card_step_x)
-        row = int(local_y // self._card_step_y)
-        
         window_width = self._page.window.width or 1000
         content_width = window_width - nav_width - self._content_padding * 2
-        cols_per_row = max(1, int(content_width // self._card_step_x))
-        
-        index = row * cols_per_row + col
+        index = tool_grid_index(window_width, content_width, local_x, local_y)
         
         if index < 0 or index >= len(self._drop_tool_map):
             self._show_snackbar("请将文件拖放到工具卡片上")

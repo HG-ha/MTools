@@ -9,6 +9,9 @@ import json
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -49,35 +52,23 @@ class JwtToolView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("JWT 工具", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('JWT 工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # JWT 输入区
         jwt_input_section = ft.Column(
             controls=[
                 ft.Text("JWT Token", weight=ft.FontWeight.BOLD, size=16),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.jwt_input,
                         key="jwt_input",
                         multiline=True,
                         min_lines=4,
-                        hint_text='粘贴 JWT Token 到这里...\n例如: eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIiwibmFtZSI6IkpvaG4gRG9lIiwiaWF0IjoxNTE2MjM5MDIyfQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c',
+                        hint_text="粘贴完整的 JWT Token…",
                         text_size=13,
                         border=ft.InputBorder.NONE,
                     ),
@@ -119,7 +110,7 @@ class JwtToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.header_output,
                         multiline=True,
                         min_lines=6,
@@ -151,7 +142,7 @@ class JwtToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.payload_output,
                         multiline=True,
                         min_lines=8,
@@ -183,7 +174,7 @@ class JwtToolView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.signature_output,
                         multiline=True,
                         min_lines=3,
@@ -200,35 +191,31 @@ class JwtToolView(ft.Container):
             spacing=5,
         )
         
-        # 布局
-        content_area = ft.Column(
-            controls=[
+        jwt_input_section.expand = True
+        jwt_input_section.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        jwt_input_section.controls[1].expand = True
+        token_field = self.jwt_input.current
+        token_field.expand = True
+        token_field.fit_parent_size = True
+        for section in (header_section, payload_section, signature_section):
+            section.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        for section, weight in [(header_section, 1), (payload_section, 2), (signature_section, 1)]:
+            section.expand = weight
+            editor = section.controls[1]
+            editor.expand = True
+            editor.content.expand = True
+            editor.content.fit_parent_size = True
+            editor.content.min_lines = editor.content.max_lines = None
+        self.content = ft.Column([
+            header,
+            ft.Row([
                 jwt_input_section,
-                ft.Container(height=PADDING_SMALL),
-                header_section,
-                ft.Container(height=PADDING_SMALL),
-                payload_section,
-                ft.Container(height=PADDING_SMALL),
-                signature_section,
-            ],
-            spacing=0,
-            expand=True,
-            scroll=ft.ScrollMode.AUTO,
-        )
-        
-        # 主列
-        main_column = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                content_area,
-            ],
-            spacing=0,
-            expand=True,
-        )
-        
-        self.content = main_column
-    
+                ft.Column([header_section, payload_section, signature_section],
+                          expand=True, spacing=8,
+                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], expand=True, spacing=10)
+
     def _parse_jwt(self, e):
         """解析 JWT Token。"""
         jwt_token = self.jwt_input.current.value

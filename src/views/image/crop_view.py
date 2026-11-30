@@ -14,6 +14,8 @@ from typing import Callable, List, Optional
 from utils import logger
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import FileWorkspaceColumn, image_picker_prompt
 from PIL import Image
 
 from constants import (
@@ -22,7 +24,6 @@ from constants import (
     PADDING_MEDIUM,
     PADDING_SMALL,
     PADDING_XLARGE,
-    PRIMARY_COLOR,
     WINDOW_WIDTH,
     WINDOW_HEIGHT,
     BORDER_RADIUS_SMALL,
@@ -30,6 +31,7 @@ from constants import (
 from services import ConfigService, ImageService
 from utils import GifUtils, format_file_size, get_unique_path
 from utils.file_utils import pick_files, get_directory_path, save_file
+from components.workspace_ui import tool_header, workspace_text_field
 
 # 屏蔽 libpng 的 iCCP 警告
 warnings.filterwarnings("ignore", message=".*iCCP.*")
@@ -103,8 +105,8 @@ class ImageCropView(ft.Container):
         self.max_canvas_width: int = 602  # 650 - 48
         self.max_canvas_height: int = 552  # 600 - 48
         # 初始尺寸（空状态时的默认大小，加载图片后会动态调整）
-        self.canvas_width: int = 500
-        self.canvas_height: int = 400
+        self.canvas_width: int = 440
+        self.canvas_height: int = 280
 
         # 拖动状态
         self.is_dragging: bool = False
@@ -146,25 +148,10 @@ class ImageCropView(ft.Container):
 
     def _build_ui(self) -> None:
         """构建用户界面。"""
-        # 标题栏（与其他工具保持一致）
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    on_click=self._on_back_click,
-                    tooltip="返回",
-                ),
-                ft.Text(
-                    "图片裁剪",
-                    size=28,
-                    weight=ft.FontWeight.BOLD,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header("图片裁剪", "选择图片，拖动裁剪框并导出", self._on_back_click)
 
         # 精调步长输入框
-        self.fine_tune_input: ft.TextField = ft.TextField(
+        self.fine_tune_input: ft.TextField = workspace_text_field(
             value=str(self.fine_tune_step),
             width=40,
             height=24,
@@ -202,40 +189,11 @@ class ImageCropView(ft.Container):
         )
 
         # 空状态（占满画布）- 更现代的设计
-        primary_color: str = self._get_theme_primary_color()
-        self.empty_state_widget: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Container(
-                        content=ft.Icon(
-                            ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
-                            size=48,
-                            color=primary_color,
-                        ),
-                        width=80,
-                        height=80,
-                        border_radius=40,
-                        bgcolor=ft.Colors.with_opacity(0.08, primary_color),
-                        alignment=ft.Alignment.CENTER,
-                    ),
-                    ft.Text(
-                        "点击或拖拽图片到这里",
-                        size=15,
-                        weight=ft.FontWeight.W_500,
-                    ),
-                    ft.Text(
-                        "支持 JPG · PNG · GIF · BMP · WebP · Ctrl+V 粘贴",
-                        size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=PADDING_SMALL,
-            ),
+        self.empty_state_widget = SurfaceContainer(
+            content=image_picker_prompt("选择图片", "也可以将图片拖到这里裁剪", self._on_select_file),
             alignment=ft.Alignment.CENTER,
             expand=True,
-            border=ft.Border.all(2, ft.Colors.with_opacity(0.2, primary_color)),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
             border_radius=BORDER_RADIUS_MEDIUM,
         )
 
@@ -409,7 +367,6 @@ class ImageCropView(ft.Container):
 
         self.canvas_container: ft.Container = ft.Container(
             content=self.canvas_with_rulers,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=BORDER_RADIUS_MEDIUM,
             alignment=ft.Alignment.CENTER,
             padding=PADDING_LARGE,  # 添加内边距让图片居中显示
@@ -429,7 +386,7 @@ class ImageCropView(ft.Container):
                     ft.Container(height=PADDING_SMALL),
                     self.canvas_container,
                 ],
-                horizontal_alignment=ft.CrossAxisAlignment.START,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 spacing=0,
             ),
             expand=True,
@@ -458,7 +415,7 @@ class ImageCropView(ft.Container):
         )
 
         # GIF 帧选择器（初始隐藏）- 更紧凑
-        self.gif_frame_input: ft.TextField = ft.TextField(
+        self.gif_frame_input: ft.TextField = workspace_text_field(
             value="1",
             width=50,
             height=28,
@@ -531,31 +488,23 @@ class ImageCropView(ft.Container):
         )
 
         # 工具栏按钮
-        toolbar_buttons = ft.Row(
+        self.crop_actions = ft.Row(
+            visible=False,
             controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
-                    icon_size=20,
-                    tooltip="选择图片",
-                    on_click=self._on_select_file,
-                ),
-                ft.IconButton(
-                    icon=ft.Icons.RESTART_ALT,
-                    icon_size=20,
-                    tooltip="重置裁剪框",
-                    on_click=self._on_reset,
-                ),
+                ft.TextButton("更换图片", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_file),
+                ft.IconButton(icon=ft.Icons.RESTART_ALT, tooltip="重置裁剪框", on_click=self._on_reset),
             ],
             spacing=0,
         )
 
         # ==================== 批量处理卡片 ====================
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=4,
             scroll=ft.ScrollMode.ADAPTIVE,
         )
 
-        file_list_container = ft.Container(
+        file_list_container = SurfaceContainer(
             content=self.file_list_view,
             height=100,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -612,8 +561,7 @@ class ImageCropView(ft.Container):
             on_change=self._on_output_mode_change,
         )
 
-        self.file_suffix = ft.TextField(
-            label="文件后缀",
+        self.file_suffix = workspace_text_field(
             value="_cropped",
             hint_text="_cropped",
             dense=True,
@@ -622,8 +570,7 @@ class ImageCropView(ft.Container):
             expand=True,
         )
 
-        self.custom_output_dir = ft.TextField(
-            label="输出目录",
+        self.custom_output_dir = workspace_text_field(
             value=str(self.config_service.get_output_dir()),
             dense=True,
             height=36,
@@ -640,13 +587,13 @@ class ImageCropView(ft.Container):
 
         # 后缀输入行（新文件模式显示）
         self.suffix_row = ft.Row(
-            controls=[self.file_suffix],
+            controls=[ft.Text("后缀", size=12), self.file_suffix],
             visible=True,
         )
 
         # 目录输入行（自定义模式显示）
         self.output_dir_row = ft.Row(
-            controls=[self.custom_output_dir, self.browse_output_button],
+            controls=[ft.Text("目录", size=12), self.custom_output_dir, self.browse_output_button],
             spacing=4,
             visible=False,
         )
@@ -656,7 +603,7 @@ class ImageCropView(ft.Container):
                 controls=[
                     ft.Row(
                         controls=[
-                            ft.Text("输出", size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("批量输出", size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.Container(expand=True),
                             self.output_mode_radio,
                         ],
@@ -675,7 +622,7 @@ class ImageCropView(ft.Container):
         self.progress_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
 
         # 右侧控制面板 - 紧凑排列
-        right_panel = ft.Container(
+        right_panel = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     # 预览区域 + 工具栏
@@ -684,7 +631,7 @@ class ImageCropView(ft.Container):
                             ft.Text("预览", size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.Container(expand=True),
                             self.crop_size_text,
-                            toolbar_buttons,
+                            self.crop_actions,
                         ],
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=0,
@@ -721,8 +668,10 @@ class ImageCropView(ft.Container):
                 spacing=PADDING_SMALL,
                 scroll=ft.ScrollMode.AUTO,
             ),
-            width=300,
-            padding=ft.Padding.only(left=PADDING_MEDIUM),
+            width=320,
+            padding=PADDING_MEDIUM,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border_radius=8,
         )
 
         # 主内容区域 - 左右布局
@@ -731,7 +680,7 @@ class ImageCropView(ft.Container):
                 crop_area,
                 right_panel,
             ],
-            spacing=0,
+            spacing=12,
             expand=True,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
@@ -752,7 +701,7 @@ class ImageCropView(ft.Container):
         self.content = ft.Column(
             controls=[
                 header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
+                ft.Container(height=12),
                 scrollable_content,  # 可滚动内容
             ],
             spacing=0,
@@ -766,38 +715,6 @@ class ImageCropView(ft.Container):
         # 初始化文件列表（显示空状态）
         self._init_empty_state()
 
-    def _get_theme_primary_color(self) -> str:
-        """根据当前主题返回主颜色。"""
-        try:
-            theme = None
-            if self._page.theme_mode == ft.ThemeMode.DARK and self._page.dark_theme:
-                theme = self._page.dark_theme
-            elif self._page.theme:
-                theme = self._page.theme
-
-            if theme and getattr(theme, "color_scheme_seed", None):
-                return theme.color_scheme_seed
-        except Exception:
-            pass
-        return PRIMARY_COLOR
-
-    def _update_theme_colors(self) -> None:
-        """更新主题相关的颜色。"""
-        primary_color: str = self._get_theme_primary_color()
-        # 更新空状态的边框色
-        if hasattr(self, "empty_state_widget"):
-            self.empty_state_widget.border = ft.Border.all(
-                2, ft.Colors.with_opacity(0.2, primary_color)
-            )
-
-    def did_mount(self) -> None:
-        """组件挂载时调用 - 确保主题色正确。"""
-        self._update_theme_colors()
-        try:
-            self._page.update()
-        except Exception:
-            pass
-
     def _update_max_canvas_constraints(self) -> None:
         """根据窗口大小更新画布的最大宽高限制。"""
         # 保护检查：确保 page 不为 None
@@ -809,14 +726,13 @@ class ImageCropView(ft.Container):
             window_width: int = int(self._page.width or WINDOW_WIDTH)
             window_height: int = int(self._page.height or WINDOW_HEIGHT)
 
-        # 左侧区域大约占比 62%，减去外边距和安全余量
-        available_width: int = int(window_width * 0.62)
-        available_width -= PADDING_MEDIUM * 2 + PADDING_LARGE * 2 + 60
-        available_width = max(360, min(available_width, 900))
+        # 预留导航栏、右侧面板和画布边距
+        available_width: int = window_width - 576
+        available_width = max(300, min(available_width, 900))
 
         # 垂直方向扣除上下边距、标题和按钮区域
-        available_height: int = window_height - (PADDING_MEDIUM * 2 + 220)
-        available_height = max(320, min(available_height, 720))
+        available_height: int = window_height - 310
+        available_height = max(260, min(available_height, 720))
 
         self.max_canvas_width = available_width
         self.max_canvas_height = available_height
@@ -838,8 +754,8 @@ class ImageCropView(ft.Container):
         self.canvas_with_rulers.width = self.canvas_width + 30
         self.canvas_with_rulers.height = self.canvas_height + 20
 
-        # 包裹容器需要考虑 padding
-        self.canvas_container.width = self.canvas_width + PADDING_LARGE * 2 + 30
+        # 外框横向填满工作区，高度保留画布边距
+        self.canvas_container.width = None
         self.canvas_container.height = self.canvas_height + PADDING_LARGE * 2 + 20
 
     def _calculate_canvas_size(
@@ -1065,6 +981,7 @@ class ImageCropView(ft.Container):
                 self.original_image_widget.src = str(file_path)
 
             self.original_image_widget.visible = True
+            self.crop_actions.visible = True
             self.empty_state_widget.visible = False
             self.canvas_clickable.tooltip = "拖动蓝框移动位置，拖动四个角调整大小"
 
@@ -1223,6 +1140,7 @@ class ImageCropView(ft.Container):
                 self.original_image_widget.src = str(file_path)
 
             self.original_image_widget.visible = True
+            self.crop_actions.visible = True
             self.empty_state_widget.visible = False
 
             # 更新画布容器提示（已选择图片后）
@@ -1658,7 +1576,7 @@ class ImageCropView(ft.Container):
             import time
 
             timestamp = int(time.time() * 1000)
-            preview_path = Path("storage/temp") / f"crop_preview_{timestamp}.png"
+            preview_path = Path(self.config_service.get_temp_dir()).resolve() / f"crop_preview_{timestamp}.png"
             preview_path.parent.mkdir(parents=True, exist_ok=True)
 
             # 保存新预览
@@ -2228,6 +2146,7 @@ class ImageCropView(ft.Container):
             # 显示图片
             self.original_image_widget.src = str(temp_path)
             self.original_image_widget.visible = True
+            self.crop_actions.visible = True
             self.empty_state_widget.visible = False
             self.canvas_clickable.tooltip = "拖动蓝框移动位置，拖动四个角调整大小"
 

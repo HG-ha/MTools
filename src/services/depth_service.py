@@ -166,16 +166,11 @@ class DepthEstimator:
         sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         sess_options.log_severity_level = 3
 
-        providers = []
-        if use_gpu:
-            available = ort.get_available_providers()
-            if "CUDAExecutionProvider" in available:
-                providers.append(("CUDAExecutionProvider", {"device_id": gpu_device_id}))
-            elif "DmlExecutionProvider" in available:
-                providers.append("DmlExecutionProvider")
-            elif "CoreMLExecutionProvider" in available:
-                providers.append("CoreMLExecutionProvider")
-        providers.append("CPUExecutionProvider")
+        from utils.onnx_helper import create_provider_options
+        providers = create_provider_options(
+            use_gpu, gpu_device_id,
+            allowed_providers=("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider"),
+        )
 
         self.sess = ort.InferenceSession(str(model_path), sess_options=sess_options, providers=providers)
         self.input = self.sess.get_inputs()[0]

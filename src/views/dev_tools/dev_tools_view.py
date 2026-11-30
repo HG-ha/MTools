@@ -7,6 +7,7 @@
 from typing import Optional
 
 import flet as ft
+from components.workspace_ui import tool_grid, tool_grid_index
 import flet_dropzone as ftd  # type: ignore[import-untyped]
 
 from components import FeatureCard
@@ -158,7 +159,7 @@ class DevToolsView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 功能卡片区域
-        feature_cards: ft.Row = ft.Row(
+        feature_cards = tool_grid(
             controls=[
                 # 编码转换
                 self._create_card(
@@ -387,13 +388,6 @@ class DevToolsView(ft.Container):
         ]
         
         # 卡片布局参数
-        self._card_margin_left = 5
-        self._card_margin_top = 5
-        self._card_margin_bottom = 10
-        self._card_width = 280
-        self._card_height = 220
-        self._card_step_x = self._card_margin_left + self._card_width + 0 + PADDING_LARGE
-        self._card_step_y = self._card_margin_top + self._card_height + self._card_margin_bottom + PADDING_LARGE
         self._content_padding = PADDING_MEDIUM
         self._scroll_offset_y = 0
     
@@ -895,7 +889,7 @@ class DevToolsView(ft.Container):
         # 计算点击的是哪个工具卡片
         nav_width = 100  # 导航栏宽度
         title_height = 32  # 系统标题栏高度
-        category_header_height = 60  # 分类标题区域高度
+        category_header_height = 0  # 分类标题区域高度
         
         # 调整坐标
         local_x = x - nav_width - self._content_padding
@@ -906,15 +900,9 @@ class DevToolsView(ft.Container):
             return
         
         # 计算行列
-        col = int(local_x // self._card_step_x)
-        row = int(local_y // self._card_step_y)
-        
-        # 根据实际窗口宽度计算每行卡片数
         window_width = self._saved_page.window.width or 1000
         content_width = window_width - nav_width - self._content_padding * 2
-        cols_per_row = max(1, int(content_width // self._card_step_x))
-        
-        index = row * cols_per_row + col
+        index = tool_grid_index(window_width, content_width, local_x, local_y)
         
         if index < 0 or index >= len(self._drop_tool_map):
             self._show_snackbar("请将文件拖放到工具卡片上")

@@ -9,6 +9,9 @@ import tomllib  # Python 3.11+ 内置
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 import tomli_w
 import yaml
 import xmltodict
@@ -56,28 +59,16 @@ class FormatConvertView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("数据格式转换", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('数据格式转换', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 操作栏
         operation_bar = ft.Row(
             controls=[
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.source_format,
                     label="源格式",
                     width=120,
@@ -85,7 +76,7 @@ class FormatConvertView(ft.Container):
                     value="JSON",
                 ),
                 ft.Icon(ft.Icons.ARROW_FORWARD, size=20, color=ft.Colors.OUTLINE),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.target_format,
                     label="目标格式",
                     width=120,
@@ -134,7 +125,7 @@ class FormatConvertView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.input_text,
                         key="format_input",
                         multiline=True,
@@ -171,7 +162,7 @@ class FormatConvertView(ft.Container):
                     ],
                 ),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
                         min_lines=20,

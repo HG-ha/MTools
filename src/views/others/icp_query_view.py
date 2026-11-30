@@ -8,6 +8,10 @@
 from typing import Optional, List, Dict, Any, TYPE_CHECKING
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import field_group, workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 import httpx
 
 from constants import (
@@ -42,7 +46,6 @@ class ICPQueryView(ft.Container):
         self.last_query_type: Optional[str] = None
         self.last_search_text: str = ""
         self.last_page_size: int = 10
-        self._prev_window_event_handler = page.on_window_event
 
         self.columns_config = [
             {"id": "index", "label": "序号", "flex": 1, "align": ft.MainAxisAlignment.CENTER},
@@ -87,20 +90,9 @@ class ICPQueryView(ft.Container):
     # ------------------------------------------------------------------
 
     def _build_ui(self) -> None:
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("ICP备案查询", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('ICP备案查询', "", self._on_back_click)
 
-        self.query_type_dropdown = ft.Dropdown(
-            label="查询类型",
+        self.query_type_dropdown = workspace_dropdown(
             value="web",
             options=[
                 ft.dropdown.Option("web", "网站"),
@@ -109,66 +101,63 @@ class ICPQueryView(ft.Container):
                 ft.dropdown.Option("kapp", "快应用"),
             ],
             width=150,
+            height=40,
+            tooltip="查询类型",
             on_select=self._on_query_type_changed,
         )
 
-        self.search_input = ft.TextField(
-            label="查询关键词",
+        self.search_input = workspace_text_field(
             hint_text="输入域名、备案号或企业名称",
             multiline=False,
             on_submit=self._on_query_click,
             expand=True,
+            height=40,
+            tooltip="查询关键词",
         )
 
-        self._page_num_input = ft.TextField(
-            label="页码", hint_text="1", value="1",
-            width=100, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+        self._page_num_input = workspace_text_field(
+            hint_text="1", value="1", tooltip="页码",
+            width=88, height=40, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+            on_submit=self._on_query_click,
         )
-        self._page_size_input = ft.TextField(
-            label="每页数量", hint_text="10", value="10",
-            width=120, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+        self._page_size_input = workspace_text_field(
+            hint_text="10", value="10", tooltip="每页数量",
+            width=100, height=40, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+            on_submit=self._on_query_click,
         )
 
-        self.query_button = ft.Button(
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.SEARCH, size=20),
-                    ft.Text("查询", size=16),
-                ],
-                spacing=8,
-            ),
-            on_click=self._on_query_click,
-            style=ft.ButtonStyle(
-                padding=ft.Padding.symmetric(horizontal=PADDING_LARGE, vertical=PADDING_MEDIUM),
-            ),
+        self.query_button = ft.FilledButton(
+            "查询", icon=ft.Icons.SEARCH, height=40, on_click=self._on_query_click,
         )
+        self.clear_button = ft.TextButton("清空", icon=ft.Icons.CLEAR, on_click=self._on_clear_click)
 
         query_input_area = ft.Column(
             controls=[
                 ft.Row(
-                    controls=[self.query_type_dropdown, self.search_input, self.query_button],
-                    spacing=PADDING_MEDIUM,
+                    controls=[field_group("查询类型", self.query_type_dropdown),
+                              field_group("查询关键词", self.search_input), self.query_button],
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.END,
                 ),
                 ft.Row(
                     controls=[
-                        self._page_num_input,
-                        self._page_size_input,
-                        ft.OutlinedButton("清空", icon=ft.Icons.CLEAR, on_click=self._on_clear_click),
-                        ft.Container(expand=True),
-                        ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
+                        field_group("页码", self._page_num_input),
+                        field_group("每页数量", self._page_size_input),
+                        self.clear_button,
                         ft.Text(
-                            "支持域名、备案号、企业名称查询 | 数据来自工信部ICP备案管理系统，频繁查询会被风控",
+                            "支持域名、备案号、企业名称 · 数据来自工信部ICP备案管理系统\n请避免频繁查询",
                             size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+                            expand=True,
                         ),
                     ],
-                    spacing=PADDING_MEDIUM,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.END,
                 ),
             ],
-            spacing=PADDING_MEDIUM,
+            spacing=10,
         )
 
-        header_row = ft.Container(
+        header_row = SurfaceContainer(
             content=ft.Row(
                 controls=[
                     ft.Container(
@@ -191,10 +180,16 @@ class ICPQueryView(ft.Container):
         )
 
         self.result_list = ft.ListView(expand=True, spacing=0, padding=0)
+        self.result_hint = ft.Text("输入关键词后点击查询，结果将在这里显示", size=13,
+                                   color=ft.Colors.ON_SURFACE_VARIANT)
+        self.result_empty_state = ft.Container(
+            content=self.result_hint, alignment=ft.Alignment.CENTER, padding=24,
+        )
 
         self.result_container = ft.Container(
             content=ft.Column(
-                controls=[header_row, self.result_list],
+                controls=[header_row, ft.Stack(controls=[self.result_list, self.result_empty_state],
+                                               fit=ft.StackFit.EXPAND, expand=True)],
                 spacing=0, expand=True,
             ),
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -203,15 +198,15 @@ class ICPQueryView(ft.Container):
             expand=True,
         )
 
+        self.copy_result_button = ft.IconButton(
+            icon=ft.Icons.COPY, tooltip="复制结果到剪贴板", on_click=self._on_copy_result,
+            disabled=True, icon_size=18,
+        )
         top_controls = ft.Row(
             controls=[
-                ft.Text("查询结果:", size=14, weight=ft.FontWeight.W_500),
+                ft.Text("查询结果", size=14, weight=ft.FontWeight.W_500),
                 ft.Container(expand=True),
-                ft.IconButton(
-                    icon=ft.Icons.COPY,
-                    tooltip="复制结果到剪贴板",
-                    on_click=self._on_copy_result,
-                ),
+                self.copy_result_button,
             ],
             alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
         )
@@ -229,9 +224,7 @@ class ICPQueryView(ft.Container):
 
         query_settings_container = ft.Container(
             content=query_input_area,
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
+            padding=ft.Padding.symmetric(vertical=4),
         )
 
         result_area = ft.Column(
@@ -244,11 +237,10 @@ class ICPQueryView(ft.Container):
         self.content = ft.Column(
             controls=[
                 header,
-                ft.Divider(),
                 query_settings_container,
                 result_area,
             ],
-            spacing=0,
+            spacing=12,
             expand=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
@@ -269,7 +261,7 @@ class ICPQueryView(ft.Container):
             self._show_snack("正在查询中，请稍候...", error=True)
             return
 
-        search_text = self.search_input.value.strip()
+        search_text = (self.search_input.value or "").strip()
         if not search_text:
             self._show_snack("请输入查询关键词", error=True)
             return
@@ -280,6 +272,9 @@ class ICPQueryView(ft.Container):
             page_size = int(self._page_size_input.value or "10")
         except ValueError:
             self._show_snack("页码和每页数量必须是数字", error=True)
+            return
+        if page_num < 1 or page_size < 1:
+            self._show_snack("页码和每页数量必须大于 0", error=True)
             return
 
         reset_page = (
@@ -292,7 +287,14 @@ class ICPQueryView(ft.Container):
             self._page_num_input.value = "1"
 
         self.is_querying = True
+        for control in (self.query_button, self.clear_button, self.search_input,
+                        self.query_type_dropdown, self._page_num_input, self._page_size_input):
+            control.disabled = True
         self.result_list.controls.clear()
+        self._last_result_data = None
+        self.copy_result_button.disabled = True
+        self.result_empty_state.visible = True
+        self.result_hint.value = "正在查询，请稍候…"
         self._page_info_text.value = "正在查询..."
         self.prev_page_btn.disabled = True
         self.next_page_btn.disabled = True
@@ -341,6 +343,11 @@ class ICPQueryView(ft.Container):
             self._show_snack(f"查询出错: {short_msg}", error=True)
         finally:
             self.is_querying = False
+            for control in (self.query_button, self.clear_button, self.search_input,
+                            self.query_type_dropdown, self._page_num_input, self._page_size_input):
+                control.disabled = False
+            if self._last_result_data is None:
+                self.result_hint.value = self._page_info_text.value + "，请重试"
             self._page.update()
 
     async def _on_prev_page(self, e=None):
@@ -361,8 +368,14 @@ class ICPQueryView(ft.Container):
             pass
 
     def _on_clear_click(self, e=None):
+        if self.is_querying:
+            return
         self.search_input.value = ""
         self.result_list.controls.clear()
+        self._last_result_data = None
+        self.copy_result_button.disabled = True
+        self.result_empty_state.visible = True
+        self.result_hint.value = "输入关键词后点击查询，结果将在这里显示"
         self._page_num_input.value = "1"
         self._page_info_text.value = "暂无数据"
         self.prev_page_btn.disabled = True
@@ -370,8 +383,6 @@ class ICPQueryView(ft.Container):
         self._page.update()
 
     def _on_back_click(self, e):
-        if self._prev_window_event_handler:
-            self._page.on_window_event = self._prev_window_event_handler
         if self.on_back:
             self.on_back()
 
@@ -412,6 +423,15 @@ class ICPQueryView(ft.Container):
         self.result_list.controls.clear()
         data_list, total, current_page, total_pages, page_size, _ = self._extract_result_data(result)
         self._last_result_data = result
+        self.result_empty_state.visible = not data_list
+        self.copy_result_button.disabled = not data_list
+        if not data_list:
+            self.result_hint.value = "未找到匹配记录，试试其他关键词"
+            self._page_info_text.value = "未找到匹配记录"
+            self.prev_page_btn.disabled = True
+            self.next_page_btn.disabled = True
+            self._page.update()
+            return
 
         start_item = (current_page - 1) * page_size + 1
         end_item = min(current_page * page_size, total)
@@ -439,7 +459,7 @@ class ICPQueryView(ft.Container):
                 if col_id == "home" and value != "-":
                     content = ft.GestureDetector(
                         content=ft.Text(
-                            value, size=12, color=ft.Colors.BLUE,
+                            value, size=12, color=ft.Colors.PRIMARY,
                             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
                             tooltip=value, selectable=True,
                         ),
@@ -496,8 +516,10 @@ class ICPQueryView(ft.Container):
 
         if self._last_result_data:
             data_list, *_ = self._extract_result_data(self._last_result_data)
-            for item in data_list:
+            _, _, current_page, _, page_size, _ = self._extract_result_data(self._last_result_data)
+            for index, item in enumerate(data_list, (current_page - 1) * page_size + 1):
                 row_values = [
+                    str(index),
                     item.get("unitName", "-"),
                     item.get("natureName", "-"),
                     item.get("serviceLicence") or item.get("mainLicence", "-"),

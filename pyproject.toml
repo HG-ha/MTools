@@ -10,7 +10,7 @@ authors = [
 ]
 # Don't hard-code the version, to avoid flet compilation issues.
 dependencies = [
-  "flet==1.0.3",
+  "flet==1.0.5",
   "ffmpeg-python==0.2.0",
   "Pillow==12.0.0",
   "chardet==5.2.0",
@@ -20,7 +20,7 @@ dependencies = [
   # CUDA 构建时由 prepare_cuda_variant.py 替换为 onnxruntime-gpu
   "onnxruntime-directml>=1.23.0 ; sys_platform == 'win32'",
   "onnxruntime>=1.23.0 ; sys_platform != 'win32'",
-  "websockets==12.0", # 避免弃用警告，等待 flet 更新
+  "websockets==13.1", # Flet 1.0.5 的 Web 组件需要 >=13
   "qrcode[pil]==7.4.2",
   "sherpa-onnx==1.12.35",
   "pyclipper==1.4.0",
@@ -87,9 +87,9 @@ jni_flutter = "1.0.3"
 
 [dependency-groups]
 dev = [
-    "flet[all]==1.0.3",
-    "flet-desktop==1.0.3",
-    "flet-cli==1.0.3",
+    "flet[all]==1.0.5",
+    "flet-desktop==1.0.5",
+    "flet-cli==1.0.5",
     # 不用 flet[test]：它要求 numpy>=2.2，和运行时 numpy 1.26.4 冲突。
     # flet.testing 仍会 import skimage，所以单独钉 0.24（兼容 NumPy 1.26）。
     "pytest>=8.3.0",
@@ -105,7 +105,7 @@ testpaths = ["tests"]
 package-mode = false
 
 [tool.poetry.group.dev.dependencies]
-flet = {extras = ["all"], version = "1.0.3"}
+flet = {extras = ["all"], version = "1.0.5"}
 
 [tool.uv]
 find-links = ["https://k2-fsa.github.io/sherpa/onnx/cuda.html"]

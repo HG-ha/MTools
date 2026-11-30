@@ -11,6 +11,12 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.workspace_ui import image_canvas, compact_file_toolbar
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel
 from PIL import Image, ImageDraw, ImageFont
 
 from constants import (
@@ -21,7 +27,7 @@ from constants import (
     PADDING_XLARGE,
 )
 from services import ConfigService, ImageService
-from utils import get_unique_path
+from utils import get_unique_path, logger
 from utils.file_utils import pick_files, get_directory_path
 
 
@@ -72,20 +78,11 @@ class ImageWatermarkView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 标题栏
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("添加水印", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('添加水印', "", self._on_back_click)
         
         # 文件选择区域
-        self.file_list_view = ft.Column(
+        self.file_list_view = FileWorkspaceColumn(
+            on_empty_click=self._on_select_files,
             spacing=PADDING_SMALL,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
@@ -131,7 +128,7 @@ class ImageWatermarkView(ft.Container):
                         margin=ft.Margin.only(left=4, top=4),
                     ),
                     ft.Container(height=PADDING_SMALL),
-                    ft.Container(
+                    SurfaceContainer(
                         content=self.file_list_view,
                         height=250,
                         border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -164,10 +161,11 @@ class ImageWatermarkView(ft.Container):
         )
         
         # 水印设置
-        self.watermark_text_field = ft.TextField(
+        self.watermark_text_field = workspace_text_field(
             label="水印文字",
             hint_text="输入水印文本",
             value="",
+            on_change=lambda e: self._update_preview(),
         )
         
         # 水印模式选择
@@ -184,7 +182,7 @@ class ImageWatermarkView(ft.Container):
         )
         
         # 单个水印位置
-        self.position_dropdown = ft.Dropdown(
+        self.position_dropdown = workspace_dropdown(
             label="位置",
             width=200,
             options=[
@@ -199,6 +197,7 @@ class ImageWatermarkView(ft.Container):
                 ft.dropdown.Option("bottom_right", "右下角"),
             ],
             value="bottom_right",
+            on_select=lambda e: self._update_preview(),
         )
         
         self.single_position_container = ft.Container(
@@ -277,7 +276,7 @@ class ImageWatermarkView(ft.Container):
             disabled=True,
         )
         
-        self.image_width_field = ft.TextField(
+        self.image_width_field = workspace_text_field(
             label="宽度 (像素)",
             hint_text="如: 200",
             value="200",
@@ -329,7 +328,7 @@ class ImageWatermarkView(ft.Container):
         )
         
         # 字体选择
-        self.font_dropdown = ft.Dropdown(
+        self.font_dropdown = workspace_dropdown(
             label="字体",
             width=200,
             options=[
@@ -472,6 +471,7 @@ class ImageWatermarkView(ft.Container):
             divisions=20,
             value=50,
             label="{value}%",
+            on_change=lambda e: self._update_preview(),
         )
         
         # 颜色选择
@@ -484,7 +484,7 @@ class ImageWatermarkView(ft.Container):
             border=ft.Border.all(2, ft.Colors.OUTLINE),
         )
         
-        self.color_field = ft.TextField(
+        self.color_field = workspace_text_field(
             label="RGB值",
             hint_text="255,255,255",
             value="255,255,255",
@@ -504,6 +504,7 @@ class ImageWatermarkView(ft.Container):
             divisions=18,
             value=20,
             label="{value}px",
+            on_change=lambda e: self._update_preview(),
         )
         
         # 边距容器（仅单个水印模式显示）
@@ -581,7 +582,7 @@ class ImageWatermarkView(ft.Container):
         self.text_watermark_container = watermark_section.content.controls[5]
         
         # 输出设置
-        self.output_format_dropdown = ft.Dropdown(
+        self.output_format_dropdown = workspace_dropdown(
             label="输出格式",
             width=200,
             options=[
@@ -607,7 +608,7 @@ class ImageWatermarkView(ft.Container):
         )
         
         default_output = self.config_service.get_output_dir() / "watermarked_images"
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(default_output),
             disabled=True,
@@ -661,30 +662,8 @@ class ImageWatermarkView(ft.Container):
             on_click=self._on_preview,
         )
         
-        self.preview_section = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("预览", size=16, weight=ft.FontWeight.BOLD),
-                    ft.Container(height=PADDING_SMALL),
-                    self.preview_button,
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Container(
-                        content=self.preview_image,
-                        alignment=ft.Alignment.CENTER,
-                        border=ft.Border.all(1, ft.Colors.OUTLINE),
-                        border_radius=8,
-                        padding=PADDING_LARGE,
-                    ),
-                ],
-                spacing=PADDING_SMALL,
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            padding=PADDING_LARGE,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
-            visible=False,
-        )
-        
+        self.preview_section = ft.Container(visible=False)
+
         # 处理按钮
         self.process_button = ft.Container(
             content=ft.Button(
@@ -718,36 +697,37 @@ class ImageWatermarkView(ft.Container):
         )
         
         # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_section,
-                ft.Container(height=PADDING_MEDIUM),
-                watermark_section,
-                ft.Container(height=PADDING_MEDIUM),
-                output_section,
-                ft.Container(height=PADDING_MEDIUM),
-                self.preview_section,
-                ft.Container(height=PADDING_SMALL),
-                self.progress_text,
-                self.progress_bar,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-                ft.Container(height=PADDING_LARGE),  # 底部间距
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
+        for section in (file_section, watermark_section, output_section, self.preview_section):
+            section.border = None
+            section.padding = 0
+        self.image_size_mode_radio.content.wrap = True
+        self.image_watermark_container.content.controls[1].content.controls[1].expand = True
+        self.process_button.content.content.tight = True
+        self.process_button.content.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
         )
-        
-        # 组装视图 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-        )
-        
+        self.process_button.alignment = ft.Alignment.CENTER_RIGHT
+        compact_file_toolbar(file_section)
+        file_section.content.controls[-1].height = 110
+        file_section.content.controls[-1].border = None
+        file_section.content.controls[-1].padding = 4
+        self.preview_section.expand = True
+        self.preview_section.content = ft.Column([
+            ft.Row([ft.Text('效果预览', size=13, expand=True), self.preview_button]),
+            image_canvas(self.preview_image),
+        ], expand=True, spacing=8)
+        self.content = ft.Column([
+            header,
+            ft.Row([
+                workspace_panel(ft.Column([file_section, self.preview_section], spacing=10,
+                                          expand=True), expand=True),
+                workspace_panel(ft.Column([watermark_section, output_section], spacing=12), scroll=ft.ScrollMode.AUTO, width=380),
+            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_text, self.progress_bar, self.process_button,
+        ], expand=True, spacing=10)
+
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
@@ -1141,6 +1121,15 @@ class ImageWatermarkView(ft.Container):
     
     def _update_preview(self) -> None:
         """更新预览（当设置改变时自动调用）。"""
+        if (self.watermark_type_radio.value == "text" and not self.watermark_text_field.value.strip()) or (
+            self.watermark_type_radio.value == "image" and not self.watermark_image_path
+        ):
+            if self.selected_files:
+                self.preview_image.src = str(self.selected_files[0])
+                self.preview_image.visible = True
+                self.preview_section.visible = True
+                self.preview_section.update()
+            return
         # 如果已经选择了文件，自动生成预览
         if self.selected_files and self.preview_section.visible:
             async def _delayed():
@@ -1253,7 +1242,7 @@ class ImageWatermarkView(ft.Container):
             # 显示预览区域
             if self.selected_files:
                 self.preview_section.visible = True
-                self.preview_section.update()
+                self._update_preview()
     
     async def _on_select_folder(self, e: ft.ControlEvent) -> None:
         """选择文件夹按钮点击事件。"""
@@ -1275,7 +1264,7 @@ class ImageWatermarkView(ft.Container):
             # 显示预览区域
             if self.selected_files:
                 self.preview_section.visible = True
-                self.preview_section.update()
+                self._update_preview()
     
     def _on_clear_files(self, e: ft.ControlEvent) -> None:
         """清空文件列表。"""
@@ -1610,10 +1599,14 @@ class ImageWatermarkView(ft.Container):
             self.preview_image.visible = True
             self._page.update()
             
-            self._show_message("预览生成成功", ft.Colors.GREEN)
+            if e is not None:
+                self._show_message("预览生成成功", ft.Colors.GREEN)
         
         except Exception as ex:
-            self._show_message(f"预览失败: {str(ex)}", ft.Colors.ERROR)
+            if e is not None:
+                self._show_message(f"预览失败: {str(ex)}", ft.Colors.ERROR)
+            else:
+                logger.warning(f"水印预览失败: {ex}")
     
     def _on_process(self, e: ft.ControlEvent) -> None:
         """处理按钮点击事件。"""
@@ -1851,19 +1844,15 @@ class ImageWatermarkView(ft.Container):
                     continue
             
             # 完成进度显示
-            self.progress_text.value = "处理完成！"
+            self.progress_text.value = f"处理完成：成功 {success_count}/{total} 个文件"
             self.progress_bar.value = 1.0
-            self._page.update()
-            
-            # 延迟隐藏进度条，让用户看到完成状态
-            import time
-            time.sleep(0.5)
-            
-            self.progress_text.visible = False
             self.progress_bar.visible = False
             self._page.update()
             
-            self._show_message(f"处理完成！成功处理 {success_count}/{total} 个文件", ft.Colors.GREEN)
+            self._show_message(
+                f"处理完成！成功处理 {success_count}/{total} 个文件",
+                ft.Colors.GREEN if success_count == total else ft.Colors.ORANGE,
+            )
         
         except Exception as ex:
             self.progress_text.visible = False
@@ -1909,6 +1898,8 @@ class ImageWatermarkView(ft.Container):
         
         if added_count > 0:
             self._update_file_list()
+            self.preview_section.visible = True
+            self._update_preview()
             self._show_message(f"已添加 {added_count} 个文件", ft.Colors.GREEN)
         elif skipped_count > 0:
             self._show_message("添加水印工具不支持该格式", ft.Colors.ORANGE)

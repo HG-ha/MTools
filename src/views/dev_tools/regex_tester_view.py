@@ -8,6 +8,10 @@ import re
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import compact_choices
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -51,32 +55,21 @@ class RegexTesterView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=lambda _: self._on_back_click(),
-                ),
-                ft.Text("正则表达式测试器", size=28, weight=ft.FontWeight.BOLD),
-                ft.Container(expand=True),
-                ft.IconButton(
+        header = tool_header('正则表达式测试器', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+                )])
         
         # 正则表达式输入区
         regex_section = ft.Column(
             controls=[
                 ft.Text("正则表达式", weight=ft.FontWeight.BOLD, size=16),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.regex_input,
                         key="regex_pattern",
+                        width=float("inf"),
                         hint_text=r'例如: \d{3}-\d{4}',
                         text_size=14,
                         border=ft.InputBorder.NONE,
@@ -110,7 +103,7 @@ class RegexTesterView(ft.Container):
                     on_change=lambda _: self._on_test(),
                 ),
                 ft.Container(width=20),
-                ft.Dropdown(
+                workspace_dropdown(
                     ref=self.match_mode,
                     label="匹配模式",
                     width=150,
@@ -125,12 +118,14 @@ class RegexTesterView(ft.Container):
             spacing=PADDING_SMALL,
         )
         
+        options_section = compact_choices(options_section.controls)
+
         # 测试文本区
         test_text_section = ft.Column(
             controls=[
                 ft.Text("测试文本", weight=ft.FontWeight.BOLD, size=16),
                 ft.Container(
-                    content=ft.TextField(
+                    content=workspace_text_field(
                         ref=self.test_text,
                         key="regex_text",
                         multiline=True,

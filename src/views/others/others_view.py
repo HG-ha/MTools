@@ -7,6 +7,7 @@
 from typing import Optional
 
 import flet as ft
+from components.workspace_ui import tool_grid, tool_grid_index
 import flet_dropzone as ftd  # type: ignore[import-untyped]
 
 from components import FeatureCard
@@ -58,16 +59,9 @@ class OthersView(ft.Container):
         self._scroll_offset_y: float = 0
         
         # 卡片布局参数（与 FeatureCard 的尺寸匹配）
-        # FeatureCard: width=280, height=220, margin=only(left=5, right=0, top=5, bottom=10)
+        # FeatureCard: width=280, height=96, margin=only(left=5, right=0, top=5, bottom=10)
         # Row: spacing=PADDING_LARGE(24), run_spacing=PADDING_LARGE(24)
-        self._card_margin_left = 5
-        self._card_margin_top = 5
-        self._card_margin_bottom = 10
-        self._card_width = 280
-        self._card_height = 220
         # 卡片间的实际步进距离：margin_left + width + margin_right + spacing
-        self._card_step_x = self._card_margin_left + self._card_width + 0 + PADDING_LARGE  # 5+280+0+24=309
-        self._card_step_y = self._card_margin_top + self._card_height + self._card_margin_bottom + PADDING_LARGE  # 5+220+10+24=259
         self._content_padding = PADDING_MEDIUM
         
         # 工具拖放映射表：(工具名称, 支持的扩展名, 打开方法, 视图属性名)
@@ -157,7 +151,7 @@ class OthersView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 功能卡片区域
-        feature_cards: ft.Row = ft.Row(
+        feature_cards = tool_grid(
             controls=[
                 self._create_card(
                     icon=ft.Icons.UPDATE_DISABLED,
@@ -531,15 +525,9 @@ class OthersView(ft.Container):
             return
         
         # 计算行列
-        col = int(local_x // self._card_step_x)
-        row = int(local_y // self._card_step_y)
-        
-        # 根据实际窗口宽度计算每行卡片数
         window_width = self._saved_page.window.width or 1000
         content_width = window_width - nav_width - self._content_padding * 2
-        cols_per_row = max(1, int(content_width // self._card_step_x))
-        
-        index = row * cols_per_row + col
+        index = tool_grid_index(window_width, content_width, local_x, local_y)
         
         if index < 0 or index >= len(self._drop_tool_map):
             self._show_message("请将文件拖放到工具卡片上")

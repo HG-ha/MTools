@@ -223,7 +223,7 @@ def subtitle_remove_video(
     decoder = data_dir / info.decoder_filename
     if not all(p.exists() for p in (encoder, infer, decoder)):
         raise FileNotFoundError("字幕移除模型未下载")
-    svc = SubtitleRemoveService()
+    svc = SubtitleRemoveService(cfg)
     svc.load_model(str(encoder), str(infer), str(decoder), info.neighbor_stride, info.ref_length)
     cap = cv2.VideoCapture(str(input_path))
     fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
@@ -401,30 +401,8 @@ def video_enhance(
 
 
 def make_image_enhancer(cfg, model_path: Path, model):
-    """按桌面版的方式创建图像增强器。
-
-    第二个参数是可选的外部权重文件，不是 ConfigService。
-    """
-    from services.image_service import ImageEnhancer
-
-    if not model_path.exists():
-        raise FileNotFoundError(f"增强模型未下载: {model_path}")
-    data_name = getattr(model, "data_filename", None)
-    data_path = model_path.parent / data_name if data_name else None
-    if data_path is not None and not data_path.exists():
-        raise FileNotFoundError(f"增强模型数据未下载: {data_path}")
-    return ImageEnhancer(
-        model_path,
-        data_path=data_path,
-        use_gpu=bool(cfg.get_config_value("gpu_acceleration", True)),
-        gpu_device_id=int(cfg.get_config_value("gpu_device_id", 0) or 0),
-        gpu_memory_limit=int(cfg.get_config_value("gpu_memory_limit", 8192) or 8192),
-        enable_memory_arena=bool(cfg.get_config_value("gpu_enable_memory_arena", False)),
-        scale=int(getattr(model, "scale", 4) or 4),
-        cpu_threads=int(cfg.get_config_value("onnx_cpu_threads", 0) or 0),
-        execution_mode=str(cfg.get_config_value("onnx_execution_mode", "sequential") or "sequential"),
-        enable_model_cache=bool(cfg.get_config_value("onnx_enable_model_cache", False)),
-    )
+    from services.image_service import make_image_enhancer as create
+    return create(cfg, model_path, model)
 
 
 def image_search_similar(cfg, image_path: Path, page_size: int = 20) -> dict:
@@ -490,7 +468,7 @@ def watermark_remove_ai(
 
             info = SUBTITLE_REMOVE_MODELS.get(model_key) or list(SUBTITLE_REMOVE_MODELS.values())[0]
             data_dir = cfg.get_data_dir() / "models" / "subtitle_remove"
-            svc = SubtitleRemoveService()
+            svc = SubtitleRemoveService(cfg)
             svc.load_model(
                 str(data_dir / info.encoder_filename),
                 str(data_dir / info.infer_filename),

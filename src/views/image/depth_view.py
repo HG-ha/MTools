@@ -8,6 +8,12 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, batch_file_workspace
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -22,8 +28,7 @@ from services.depth_service import VIDEO_EXTENSIONS, DepthEstimator, is_animated
 from utils import get_unique_path, logger
 from utils.file_utils import format_file_size, get_directory_path, pick_files
 
-
-class ImageDepthView(ft.Container):
+class ImageDepthView(ModelToolView):
     """用 Depth Anything V2 估计图片、动态图和视频的深度。"""
 
     SUPPORTED_EXTENSIONS = {
@@ -60,6 +65,7 @@ class ImageDepthView(ft.Container):
         self.current_model_key = saved
         self._job_progress = (0, 1, "")
         self._build_ui()
+        attach_model_management(self, "depth")
 
     def _model(self):
         return DEPTH_MODELS[self.current_model_key]
@@ -75,15 +81,9 @@ class ImageDepthView(ft.Container):
         )
 
     def _build_ui(self) -> None:
-        header = ft.Row(
-            controls=[
-                ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="返回", on_click=self._on_back),
-                ft.Text("深度估计", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('深度估计', "", self._on_back)
 
-        self.file_list_view = ft.Column(spacing=PADDING_MEDIUM // 2, scroll=ft.ScrollMode.ADAPTIVE)
+        self.file_list_view = FileWorkspaceColumn(on_empty_click=self._on_select_files, spacing=PADDING_MEDIUM // 2, scroll=ft.ScrollMode.ADAPTIVE)
         file_select_area = ft.Column(
             controls=[
                 ft.Row(
@@ -110,7 +110,7 @@ class ImageDepthView(ft.Container):
                     ),
                     margin=ft.Margin.only(left=4, bottom=4),
                 ),
-                ft.Container(
+                SurfaceContainer(
                     content=self.file_list_view,
                     expand=True,
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
@@ -122,7 +122,7 @@ class ImageDepthView(ft.Container):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
-        self.model_selector = ft.Dropdown(
+        self.model_selector = workspace_dropdown(
             options=[
                 ft.dropdown.Option(key=key, text=f"{model.display_name}  |  {model.size_mb}MB")
                 for key, model in DEPTH_MODELS.items()
@@ -142,32 +142,6 @@ class ImageDepthView(ft.Container):
         )
         self.model_status_icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=20, color=ft.Colors.ON_SURFACE_VARIANT)
         self.model_status_text = ft.Text("正在检查模型...", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
-        self.download_model_button = ft.Button(
-            content="下载模型",
-            icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download,
-            visible=False,
-        )
-        self.load_model_button = ft.Button(
-            content="加载模型",
-            icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_model,
-            visible=False,
-        )
-        self.unload_model_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型（释放内存）",
-            on_click=self._on_unload_model,
-            visible=False,
-        )
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
         saved_color = bool(self.config_service.get_config_value("depth_colorize", False))
         self.color_switch = ft.Switch(
             label="彩色深度图（关闭为灰度）",
@@ -185,7 +159,7 @@ class ImageDepthView(ft.Container):
             value="new",
             on_change=self._on_output_mode_change,
         )
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self.config_service.get_data_dir() / "depth"),
             disabled=True,
@@ -201,7 +175,6 @@ class ImageDepthView(ft.Container):
         process_options = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("处理选项:", size=14, weight=ft.FontWeight.W_500),
                     self.model_selector,
                     self.model_info_text,
                     ft.Container(height=PADDING_SMALL),
@@ -209,10 +182,6 @@ class ImageDepthView(ft.Container):
                         controls=[
                             self.model_status_icon,
                             self.model_status_text,
-                            self.download_model_button,
-                            self.load_model_button,
-                            self.unload_model_button,
-                            self.delete_model_button,
                         ],
                         spacing=PADDING_MEDIUM // 2,
                         wrap=True,
@@ -239,14 +208,6 @@ class ImageDepthView(ft.Container):
             border_radius=BORDER_RADIUS_MEDIUM,
         )
 
-        main_content = ft.Row(
-            controls=[
-                ft.Container(content=file_select_area, expand=3, height=420),
-                ft.Container(content=process_options, expand=2, height=420),
-            ],
-            spacing=PADDING_LARGE,
-            vertical_alignment=ft.CrossAxisAlignment.START,
-        )
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
         self.process_button = ft.Container(
@@ -268,26 +229,10 @@ class ImageDepthView(ft.Container):
             ),
             alignment=ft.Alignment.CENTER,
         )
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                ft.Column(
-                    controls=[
-                        main_content,
-                        ft.Container(height=PADDING_LARGE),
-                        self.progress_bar,
-                        self.progress_text,
-                        ft.Container(height=PADDING_MEDIUM),
-                        self.process_button,
-                    ],
-                    spacing=0,
-                    scroll=ft.ScrollMode.ADAPTIVE,
-                    expand=True,
-                ),
-            ],
-            spacing=0,
-            expand=True,
+        self.content = batch_file_workspace(
+            header, file_select_area, self.file_list_view, [process_options],
+            self.process_button, status=ft.Column([self.progress_bar, self.progress_text], spacing=4),
+            options_width=400,
         )
         self._update_file_list()
         self._page.run_task(self._check_model_status_async)
@@ -338,11 +283,7 @@ class ImageDepthView(ft.Container):
         self.model_status_icon.icon = icon
         self.model_status_icon.color = color
         self.model_status_text.value = message
-        self.download_model_button.visible = state == "need_download"
-        self.load_model_button.visible = state == "unloaded"
         loaded = state == "loaded"
-        self.unload_model_button.visible = loaded
-        self.delete_model_button.visible = state in {"unloaded", "loaded"}
         self._update_process_button()
         try:
             self.update()
@@ -350,7 +291,7 @@ class ImageDepthView(ft.Container):
             pass
 
     def _update_process_button(self) -> None:
-        ready = bool(self.selected_files) and self.estimator is not None and not self.is_model_loading
+        ready = bool(self.selected_files) and not self.is_model_loading
         self.process_button.content.disabled = not ready
 
     async def _check_model_status_async(self) -> None:
@@ -484,86 +425,6 @@ class ImageDepthView(ft.Container):
         self.selected_files.clear()
         self._update_file_list()
 
-    def _on_download(self, e=None) -> None:
-        self._page.run_task(self._download_task)
-
-    async def _download_task(self) -> None:
-        import asyncio
-        import httpx
-
-        if self.is_model_loading:
-            return
-        model = self._model()
-        dest = self._model_path()
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        self.is_model_loading = True
-        self.progress_bar.visible = True
-        self.progress_bar.value = None
-        self.progress_text.visible = True
-        self.progress_text.value = f"正在下载 {model.filename}..."
-        self._update_model_status("loading", "正在下载模型...")
-
-        def _download() -> None:
-            last_error = None
-            for url in (model.url, model.fallback_url):
-                tmp = dest.with_suffix(dest.suffix + ".part")
-                try:
-                    with httpx.stream("GET", url, follow_redirects=True, timeout=300.0) as response:
-                        response.raise_for_status()
-                        total_size = int(response.headers.get("content-length", 0))
-                        downloaded = 0
-                        with open(tmp, "wb") as handle:
-                            for chunk in response.iter_bytes(chunk_size=1024 * 256):
-                                if chunk:
-                                    handle.write(chunk)
-                                    downloaded += len(chunk)
-                                    if total_size:
-                                        self._job_progress = (downloaded, total_size, f"下载 {downloaded / 1048576:.1f}/{total_size / 1048576:.1f} MB")
-                    if tmp.stat().st_size < 1024 * 1024:
-                        raise ValueError("下载内容过小")
-                    if dest.exists():
-                        dest.unlink()
-                    tmp.replace(dest)
-                    return
-                except Exception as exc:
-                    last_error = exc
-                    logger.warning("深度模型下载失败 %s: %s", url, exc)
-                    if tmp.exists():
-                        tmp.unlink(missing_ok=True)
-            raise RuntimeError(f"模型下载失败: {last_error}")
-
-        finished = False
-
-        async def _poll() -> None:
-            while not finished:
-                done, total, label = self._job_progress
-                if total:
-                    self.progress_bar.value = done / total
-                self.progress_text.value = label
-                try:
-                    self.update()
-                except Exception:
-                    pass
-                await asyncio.sleep(0.3)
-
-        poll_task = asyncio.create_task(_poll())
-        try:
-            await asyncio.to_thread(_download)
-            self._update_model_status("unloaded", "模型已下载，点击加载")
-            self.progress_text.value = "下载完成"
-        except Exception as exc:
-            self._update_model_status("error", str(exc))
-        finally:
-            finished = True
-            self.is_model_loading = False
-            await poll_task
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            self.update()
-
-    def _on_load_model(self, e=None) -> None:
-        self._page.run_task(self._load_model_task)
-
     async def _load_model_task(self) -> None:
         import asyncio
 
@@ -587,23 +448,9 @@ class ImageDepthView(ft.Container):
             self.estimator = None
             self._update_model_status("error", f"加载失败: {exc}")
 
-    def _on_unload_model(self, e) -> None:
-        if self.estimator:
-            self.estimator.unload_model()
-            self.estimator = None
-        self._update_model_status("unloaded", "模型已卸载")
-
-    def _on_delete_model(self, e) -> None:
-        if self.estimator:
-            self.estimator.unload_model()
-            self.estimator = None
-        path = self._model_path()
-        if path.exists():
-            path.unlink()
-        self._update_model_status("need_download", f"已删除，需要重新下载 {self._model().filename}")
-
-    def _on_process(self, e) -> None:
-        self._page.run_task(self._process_task)
+    @model_action
+    async def _on_process(self, e) -> None:
+        await self._process_task()
 
     async def _process_task(self) -> None:
         import asyncio
@@ -683,7 +530,12 @@ class ImageDepthView(ft.Container):
             self._update_process_button()
             self.update()
 
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        if self.estimator is not None:
+            self.estimator.unload_model()
+            self.estimator = None
+
+    def _dispose_tool(self) -> None:
         if self.estimator:
             self.estimator.unload_model()
             self.estimator = None

@@ -4,17 +4,21 @@
 提供图片详细信息查看功能的用户界面。
 """
 
+import base64
+import io
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 import flet as ft
+from components.surface import SurfaceContainer
+from PIL import Image, ImageOps
+
+from components.workspace_ui import image_picker_prompt, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
-    PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
-    PADDING_XLARGE,
     PRIMARY_COLOR,
 )
 from services import ConfigService, ImageService
@@ -77,17 +81,7 @@ class ImageInfoView(ft.Container):
     def _build_ui(self) -> None:
         """构建用户界面。"""
         # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("图片信息查看", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header: ft.Row = tool_header('图片信息查看', "", self._on_back_click)
         
         # 文件选择区域和操作按钮
         self.copy_all_button = ft.Button(
@@ -97,18 +91,8 @@ class ImageInfoView(ft.Container):
             visible=False,
         )
         
-        file_select_row: ft.Row = ft.Row(
-            controls=[
-                ft.Button(
-                    "选择图片",
-                    icon=ft.Icons.FILE_UPLOAD,
-                    on_click=self._on_select_file,
-                ),
-                self.copy_all_button,
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
+        self.change_image_button = ft.TextButton("更换图片", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_file)
+
         # 图片预览区域
         self.image_preview: ft.Image = ft.Image(
             src="",
@@ -120,16 +104,7 @@ class ImageInfoView(ft.Container):
         
         # 空状态预览提示
         self.preview_placeholder: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Icon(ft.Icons.IMAGE_OUTLINED, size=80, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("点击选择图片", size=16, weight=ft.FontWeight.W_500, ),
-                    ft.Container(height=PADDING_SMALL),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=PADDING_SMALL,
-            ),
+            content=image_picker_prompt("选择图片", "拖入图片可查看尺寸、拍摄参数和元数据", self._on_select_file),
             alignment=ft.Alignment.CENTER,
             visible=True,
         )
@@ -142,14 +117,16 @@ class ImageInfoView(ft.Container):
             ],
         )
         
-        preview_container: ft.Container = ft.Container(
+        self.image_preview.width = self.image_preview.height = None
+        preview_stack.fit = ft.StackFit.EXPAND
+        preview_container: ft.Container = SurfaceContainer(
             content=preview_stack,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=BORDER_RADIUS_MEDIUM,
             padding=PADDING_MEDIUM,
             alignment=ft.Alignment.CENTER,
-            height=420,
-            bgcolor=ft.Colors.with_opacity(0.05, PRIMARY_COLOR),
+            expand=True,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             ink=True,
             on_click=self._on_select_file,
             tooltip="点击选择或更换图片",
@@ -172,54 +149,22 @@ class ImageInfoView(ft.Container):
 
         info_container: ft.Container = ft.Container(
             content=info_scroll,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            padding=PADDING_MEDIUM,
+            padding=ft.Padding.only(left=4),
             expand=True,
         )
 
-        # 主内容区域 - 响应式布局
-        main_content: ft.ResponsiveRow = ft.ResponsiveRow(
-            controls=[
-                ft.Container(
-                    content=preview_container,
-                    col={"sm": 12, "md": 5, "lg": 4},
-                ),
-                ft.Container(
-                    content=info_container,
-                    col={"sm": 12, "md": 7, "lg": 8},
-                ),
-            ],
-            run_spacing=PADDING_LARGE,
-            spacing=PADDING_LARGE,
-            expand=True,
-        )
-        
-        # 初始化空状态
-        self._init_empty_state()
-        
-        # 可滚动内容区域
-        scrollable_content = ft.Column(
-            controls=[
-                file_select_row,
-                main_content,
-            ],
-            spacing=PADDING_MEDIUM,
-            scroll=ft.ScrollMode.HIDDEN,
-            expand=True,
-        )
-        
-        # 组装主界面 - 标题固定，分隔线固定，内容可滚动
-        self.content = ft.Column(
-            controls=[
-                header,  # 固定在顶部
-                ft.Divider(),  # 固定的分隔线
-                scrollable_content,  # 可滚动内容
-            ],
-            spacing=0,
-            expand=True,
-        )
- 
+        # 预览与信息各自占用可用空间，信息区独立滚动。
+        self.preview_pane = ft.Container(preview_container, expand=2)
+        self.metadata_pane = ft.Container(ft.Column([
+            ft.Row([ft.Text("图片信息", size=15, weight=ft.FontWeight.W_600, expand=True),
+                    self.change_image_button, self.copy_all_button]),
+            info_container,
+        ], expand=True, spacing=8), expand=3, visible=False)
+        self.content = ft.Column([
+            header, ft.Row([self.preview_pane, self.metadata_pane], expand=True, spacing=12,
+                           vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ], spacing=10, expand=True)
+
     def _get_theme_primary_color(self) -> str:
         """获取当前主题的主色。"""
         try:
@@ -245,27 +190,6 @@ class ImageInfoView(ft.Container):
             except Exception:
                 pass
 
-    def _init_empty_state(self) -> None:
-        """初始化空状态显示。"""
-        empty_hint = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Icon(ft.Icons.INFO_OUTLINE, size=64, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("图片信息将在此显示", color=ft.Colors.ON_SURFACE_VARIANT, size=16, weight=ft.FontWeight.W_500),
-                    ft.Text("请先在左侧选择一张图片", color=ft.Colors.ON_SURFACE_VARIANT, size=13),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=PADDING_MEDIUM,
-            ),
-            alignment=ft.Alignment.CENTER,
-            height=320,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            col={"sm": 12},
-        )
-        self.info_grid.controls = [empty_hint]
-    
     async def _on_select_file(self, e: ft.ControlEvent) -> None:
         """选择文件按钮点击事件。
         
@@ -298,17 +222,32 @@ class ImageInfoView(ft.Container):
         
         # 隐藏占位符，显示图片预览
         self.preview_placeholder.visible = False
-        self.preview_placeholder.update()
-        self.image_preview.src = str(self.selected_file)
+        self.metadata_pane.visible = True
+        self.image_preview.src = self._preview_source(self.selected_file)
         self.image_preview.visible = True
-        self.image_preview.update()
+
         
         # 显示复制全部按钮
         self.copy_all_button.visible = True
-        self.copy_all_button.update()
+        self._page.update()
         
         # 显示信息
         self._display_info()
+
+    def _preview_source(self, path: Path) -> str:
+        """Web 客户端无法直接读取服务端路径，使用缩略图传输预览。"""
+        if not getattr(self._page, "web", False):
+            return str(path)
+        with Image.open(path) as image:
+            if getattr(image, "is_animated", False):
+                return base64.b64encode(path.read_bytes()).decode("ascii")
+            image = ImageOps.exif_transpose(image)
+            image.thumbnail((800, 800))
+            if image.mode not in ("RGB", "RGBA"):
+                image = image.convert("RGBA")
+            buffer = io.BytesIO()
+            image.save(buffer, format="PNG")
+            return base64.b64encode(buffer.getvalue()).decode("ascii")
     
     def _display_info(self) -> None:
         """显示图片信息。"""
@@ -760,6 +699,12 @@ class ImageInfoView(ft.Container):
             exif_section.col = {"sm": 12}
             self.info_grid.controls.append(exif_section)
 
+        # Breakpoints use the window width, not this narrow details pane.
+        for section in self.info_grid.controls:
+            section.col = 12
+            if isinstance(section, ft.Container):
+                section.border = None
+                section.padding = 8
         self.info_grid.update()
     
     def _build_summary_section(self) -> Optional[ft.Container]:
@@ -767,7 +712,6 @@ class ImageInfoView(ft.Container):
         if not self.current_info:
             return None
 
-        primary_color: str = self._get_theme_primary_color()
         filename: str = self.current_info.get('filename', '-')
         filepath: str = self.current_info.get('filepath', '-')
         file_size: str = format_file_size(self.current_info.get('file_size', 0))
@@ -789,15 +733,14 @@ class ImageInfoView(ft.Container):
             tile = ft.Container(
                 content=ft.Column(
                     controls=[
-                        ft.Icon(icon, size=22, color=ft.Colors.WHITE),
-                        ft.Text(label, size=12, color=ft.Colors.with_opacity(0.6, ft.Colors.WHITE)),
-                        ft.Text(value, size=15, weight=ft.FontWeight.W_600, color=ft.Colors.WHITE),
+                        ft.Icon(icon, size=20, color=ft.Colors.PRIMARY),
+                        ft.Text(label, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text(value, size=15, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE),
                     ],
                     spacing=4,
                     horizontal_alignment=ft.CrossAxisAlignment.START,
                 ),
-                padding=ft.Padding.symmetric(horizontal=18, vertical=16),
-                border_radius=BORDER_RADIUS_MEDIUM,
+                padding=ft.Padding.symmetric(horizontal=4, vertical=4),
                 col={"sm": 6, "md": 3, "lg": 3},
             )
             self.stat_tiles.append(tile)
@@ -813,7 +756,7 @@ class ImageInfoView(ft.Container):
         self.copy_path_button = ft.IconButton(
             icon=ft.Icons.CONTENT_COPY,
             tooltip="复制路径",
-            icon_color=ft.Colors.WHITE,
+            icon_color=ft.Colors.ON_SURFACE_VARIANT,
             on_click=lambda e, value=filepath: self._copy_to_clipboard(value),
         )
 
@@ -823,12 +766,12 @@ class ImageInfoView(ft.Container):
                     controls=[
                         ft.Row(
                             controls=[
-                                ft.Icon(ft.Icons.DESCRIPTION_OUTLINED, color=ft.Colors.WHITE, size=22),
-                                ft.Text(filename, size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.WHITE, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                ft.Icon(ft.Icons.DESCRIPTION_OUTLINED, color=ft.Colors.PRIMARY, size=22),
+                                ft.Text(filename, size=18, weight=ft.FontWeight.BOLD, color=ft.Colors.ON_SURFACE, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                             ],
                             spacing=8,
                         ),
-                        ft.Text(filepath, size=12, color=ft.Colors.with_opacity(0.6, ft.Colors.WHITE), max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(filepath, size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                     ],
                     spacing=6,
                     expand=True,
@@ -838,17 +781,18 @@ class ImageInfoView(ft.Container):
             alignment=ft.MainAxisAlignment.START,
         )
 
-        summary_section = ft.Container(
+        summary_section = SurfaceContainer(
             content=ft.Column(
                 controls=[
                     header_row,
-                    ft.Divider(height=1, color=ft.Colors.with_opacity(0.2, ft.Colors.WHITE)),
+                    ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
                     stats_row,
                 ],
                 spacing=PADDING_MEDIUM,
             ),
-            padding=PADDING_LARGE,
+            padding=PADDING_MEDIUM,
             border_radius=BORDER_RADIUS_MEDIUM,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
         )
         
         # 更新概览卡片的主题色
@@ -868,38 +812,8 @@ class ImageInfoView(ft.Container):
         if not summary_section:
             return
         
-        primary_color: str = self._get_theme_primary_color()
-        
-        # 更新主容器的渐变和边框
-        summary_section.gradient = ft.LinearGradient(
-            begin=ft.Alignment.TOP_LEFT,
-            end=ft.Alignment.BOTTOM_RIGHT,
-            colors=[
-                ft.Colors.with_opacity(0.55, primary_color),
-                ft.Colors.with_opacity(0.35, primary_color),
-            ],
-        )
-        summary_section.border = ft.Border.all(1, ft.Colors.with_opacity(0.4, primary_color))
-        
-        # 更新统计瓦片的渐变
-        if hasattr(self, 'stat_tiles'):
-            for tile in self.stat_tiles:
-                tile.gradient = ft.LinearGradient(
-                    begin=ft.Alignment.TOP_LEFT,
-                    end=ft.Alignment.BOTTOM_RIGHT,
-                    colors=[
-                        ft.Colors.with_opacity(0.35, primary_color),
-                        ft.Colors.with_opacity(0.15, primary_color),
-                    ],
-                )
-        
-        # 更新复制按钮的样式
-        if hasattr(self, 'copy_path_button'):
-            self.copy_path_button.style = ft.ButtonStyle(
-                padding=10,
-                bgcolor=ft.Colors.with_opacity(0.2, primary_color),
-                shape=ft.RoundedRectangleBorder(radius=8),
-            )
+        # 颜色使用主题语义色，切换亮暗模式时由 Flet 自动更新。
+        summary_section.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
 
     def _create_section_title(self, title: str, icon: str) -> ft.Row:
         """创建分组标题。
@@ -935,7 +849,7 @@ class ImageInfoView(ft.Container):
         controls = [
             ft.Container(
                 content=ft.Text(label, size=13, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
-                width=120,
+                width=96,
             ),
             ft.Container(
                 content=ft.Text(

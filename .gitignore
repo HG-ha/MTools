@@ -22,7 +22,9 @@ wheels/
 *.egg
 .conda/
 storage/
-tests/
+tests/*
+!tests/test_ui_workflows.py
+!tests/test_model_store.py
 .pytest_cache/
 .DS_Store
 

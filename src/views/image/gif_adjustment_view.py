@@ -10,6 +10,11 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.workspace_ui import image_picker_prompt
+from components.surface import SurfaceContainer
+from components.workspace_ui import workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -65,6 +70,7 @@ class GifAdjustmentView(ft.Container):
         self.parent_container: Optional[ft.Container] = parent_container
         
         self.selected_file: Optional[Path] = None
+        self.is_processing = False
         self.frame_count: int = 0
         self.original_durations: list = []
         self.original_loop: int = 0
@@ -98,497 +104,128 @@ class GifAdjustmentView(ft.Container):
         self._build_ui()
     
     def _build_ui(self) -> None:
-        """构建用户界面。"""
-        # 检查 FFmpeg 是否可用
-        is_ffmpeg_available, ffmpeg_message = self.ffmpeg_service.is_ffmpeg_available()
-        
-        # 如果 FFmpeg 不可用，显示安装视图
-        if not is_ffmpeg_available:
-            # 只有当有父容器时才显示安装视图，否则显示常规界面但禁用实况图功能
-            if self.parent_container:
-                self.padding = ft.Padding.all(0)
-                self.content = FFmpegInstallView(
-                    self._page,
-                    self.ffmpeg_service,
-                    on_installed=self._on_ffmpeg_installed_rebuild,
-                    on_back=self._on_back_click,
-                    tool_name="GIF / 实况图调整"
-                )
-                return
-        
-        # 顶部：标题和返回按钮
-        header: ft.Row = ft.Row(
-            controls=[
-                ft.IconButton(
-                    icon=ft.Icons.ARROW_BACK,
-                    tooltip="返回",
-                    on_click=self._on_back_click,
-                ),
-                ft.Text("GIF / 实况图调整", size=28, weight=ft.FontWeight.BOLD, ),
-            ],
-            spacing=PADDING_MEDIUM,
+        """Keep the animation canvas primary and adjustment controls compact."""
+        available, _ = self.ffmpeg_service.is_ffmpeg_available()
+        if not available and self.parent_container:
+            self.padding = 0
+            self.content = FFmpegInstallView(
+                self._page, self.ffmpeg_service,
+                on_installed=self._on_ffmpeg_installed_rebuild,
+                on_back=self._on_back_click, tool_name="GIF / 实况图调整")
+            return
+
+        header = tool_header("GIF / 实况图调整", "", self._on_back_click)
+        self.file_info_text = ft.Text("未选择文件", size=12,
+            color=ft.Colors.ON_SURFACE_VARIANT, expand=True,
+            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS)
+        self.select_file_button = ft.TextButton("更换文件",
+            icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED, on_click=self._on_select_file)
+        self.source_bar = ft.Row([self.file_info_text, self.select_file_button], spacing=8, visible=False)
+
+        self.gif_preview = ft.Image(src="", fit=ft.BoxFit.CONTAIN, visible=False)
+        self.preview_placeholder = ft.Container(
+            image_picker_prompt("选择 GIF / 实况图", "也可以将文件拖到这里", self._on_select_file),
+            alignment=ft.Alignment.CENTER, on_click=self._on_select_file,
         )
-        
-        # 文件选择区域
-        self.file_info_text: ft.Text = ft.Text(
-            "未选择文件",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-        )
-        
-        file_select_row: ft.Row = ft.Row(
-            controls=[
-                ft.Button(
-                    "选择 GIF / 实况图",
-                    icon=ft.Icons.FILE_UPLOAD,
-                    on_click=self._on_select_file,
-                ),
-                self.file_info_text,
-            ],
-            spacing=PADDING_MEDIUM,
-        )
-        
-        # 左侧：预览区域
-        self.gif_preview: ft.Image = ft.Image(
-            src="",
-            width=400,
-            height=400,
-            fit=ft.BoxFit.CONTAIN,
-            visible=False,
-        )
-        
-        self.preview_placeholder: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Icon(ft.Icons.GIF_BOX_OUTLINED, size=80, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("点击选择 GIF 或实况图", size=16, weight=ft.FontWeight.W_500, ),
-                    ft.Text("支持调整首帧、速度、循环等", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text("实况图将自动提取视频部分", size=11, color=ft.Colors.ON_SURFACE_VARIANT, italic=True),
-                ],
-                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                alignment=ft.MainAxisAlignment.CENTER,
-                spacing=PADDING_SMALL,
-            ),
-            alignment=ft.Alignment.CENTER,
-            visible=True,
-        )
-        
-        preview_stack: ft.Stack = ft.Stack(
-            controls=[
-                self.preview_placeholder,
-                self.gif_preview,
-            ],
-        )
-        
-        preview_container: ft.Container = ft.Container(
-            content=preview_stack,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            padding=PADDING_MEDIUM,
-            alignment=ft.Alignment.CENTER,
-            height=420,
-            bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.PRIMARY),
-            ink=True,
-            on_click=self._on_select_file,
-            tooltip="点击选择或更换 GIF 文件",
-        )
-        
-        # 右侧：调整选项
-        # 1. 首帧设置
-        self.cover_frame_slider: ft.Slider = ft.Slider(
-            min=0,
-            max=1,
-            value=0,
-            divisions=1,
-            label="{value}",
-            disabled=True,
-            on_change=self._on_cover_frame_change,
-        )
-        
-        self.cover_frame_text: ft.Text = ft.Text("首帧: 第 1 帧", size=14)
-        
-        # 封面预览图
-        self.cover_preview_image: ft.Image = ft.Image(
-            src="",
-            width=200,
-            height=200,
-            fit=ft.BoxFit.CONTAIN,
-            visible=False,
-        )
-        
-        self.cover_preview_placeholder: ft.Container = ft.Container(
-            content=ft.Text(
-                "预览将在拖动时显示",
-                size=12,
-                color=ft.Colors.ON_SURFACE_VARIANT,
-                text_align=ft.TextAlign.CENTER,
-            ),
-            alignment=ft.Alignment.CENTER,
-            visible=True,
-        )
-        
-        cover_preview_stack: ft.Stack = ft.Stack(
-            controls=[
-                self.cover_preview_placeholder,
-                self.cover_preview_image,
-            ],
-        )
-        
-        cover_preview_container: ft.Container = ft.Container(
-            content=cover_preview_stack,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-            padding=PADDING_SMALL,
-            alignment=ft.Alignment.CENTER,
-            height=220,
-            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.PRIMARY),
-        )
-        
-        cover_frame_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("封面设置", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("设置未播放时显示的默认帧", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    cover_preview_container,
-                    self.cover_frame_text,
-                    self.cover_frame_slider,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 2. 速度调整
-        self.speed_slider: ft.Slider = ft.Slider(
-            min=0.25,
-            max=4.0,
-            value=1.0,
-            divisions=15,
-            label="{value}x",
-            disabled=True,
-            on_change=self._on_speed_change,
-        )
-        
-        self.speed_text: ft.Text = ft.Text("播放速度: 1.0x (原速)", size=14)
-        
-        speed_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("播放速度", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("调整 GIF 播放速度 (0.25x - 4.0x)", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Container(
-                        content=ft.Row(
-                            controls=[
-                                ft.Icon(ft.Icons.INFO_OUTLINE, size=14, color=ft.Colors.ORANGE),
-                                ft.Text(
-                                    "提示: 超过 3x 速度时建议配合跳帧使用以获得更好效果",
-                                    size=11,
-                                    color=ft.Colors.ORANGE,
-                                ),
-                            ],
-                            spacing=4,
-                        ),
-                        margin=ft.Margin.only(bottom=PADDING_SMALL),
-                    ),
-                    self.speed_text,
-                    self.speed_slider,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 3. 循环设置
-        self.loop_checkbox: ft.Checkbox = ft.Checkbox(
-            label="无限循环",
-            value=True,
-            disabled=True,
-            on_change=self._on_loop_checkbox_change,
-        )
-        
-        self.loop_count_field: ft.TextField = ft.TextField(
-            label="循环次数",
-            value="0",
-            width=120,
-            disabled=True,
-            dense=True,
-            on_change=self._on_loop_count_change,
-        )
-        
-        loop_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("循环设置", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("设置 GIF 循环播放次数", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Row(
-                        controls=[
-                            self.loop_checkbox,
-                            self.loop_count_field,
-                        ],
-                        spacing=PADDING_MEDIUM,
-                    ),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 4. 帧范围截取
-        self.trim_start_field: ft.TextField = ft.TextField(
-            label="起始帧",
-            value="1",
-            width=100,
-            disabled=True,
-            dense=True,
-            text_align=ft.TextAlign.CENTER,
-        )
-        
-        self.trim_end_field: ft.TextField = ft.TextField(
-            label="结束帧",
-            value="1",
-            width=100,
-            disabled=True,
-            dense=True,
-            text_align=ft.TextAlign.CENTER,
-        )
-        
-        trim_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("帧范围截取", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("截取指定范围的帧（包含起始和结束帧）", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Row(
-                        controls=[
-                            self.trim_start_field,
-                            ft.Text("-", size=16),
-                            self.trim_end_field,
-                        ],
-                        spacing=PADDING_SMALL,
-                        alignment=ft.MainAxisAlignment.START,
-                    ),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 5. 跳帧设置
-        self.drop_frame_slider: ft.Slider = ft.Slider(
-            min=1,
-            max=10,
-            value=1,
-            divisions=9,
-            label="{value}",
-            disabled=True,
-            on_change=self._on_drop_frame_change,
-        )
-        
-        self.drop_frame_text: ft.Text = ft.Text("保留所有帧 (每 1 帧保留)", size=14)
-        
-        drop_frame_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("跳帧设置", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("减少帧数以降低文件大小", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                    self.drop_frame_text,
-                    self.drop_frame_slider,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 6. 其他选项
-        self.reverse_checkbox: ft.Checkbox = ft.Checkbox(
-            label="反转播放顺序",
-            value=False,
-            disabled=True,
-        )
-        
-        other_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("其他选项", size=14, weight=ft.FontWeight.W_500),
-                    self.reverse_checkbox,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 输出选项
-        self.output_mode_radio: ft.RadioGroup = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="new", label="保存为新文件（添加后缀 _adjusted）"),
-                    ft.Radio(value="custom", label="自定义输出路径"),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            value="new",
-            on_change=self._on_output_mode_change,
-        )
-        
-        self.custom_output_field: ft.TextField = ft.TextField(
-            label="输出路径",
-            value="",
-            disabled=True,
-            expand=True,
-        )
-        
-        self.browse_output_button: ft.IconButton = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="浏览",
-            on_click=self._on_browse_output,
-            disabled=True,
-        )
-        
-        # 输出格式选择（动态显示，根据输入文件类型）
-        self.output_format_radio: ft.RadioGroup = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="gif", label="GIF 动图 - 兼容性最好，适合分享"),
-                    ft.Radio(value="video", label="视频（MP4）- 文件更小，画质更好"),
-                    ft.Radio(value="live_photo", label="实况图（Motion Photo）- 保持原格式", visible=False),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            value="gif",
-            on_change=self._on_output_format_change,
-        )
-        
-        self.output_format_container: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("输出格式", size=13, weight=ft.FontWeight.W_500),
-                    self.output_format_radio,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            visible=False,  # 初始隐藏，选择文件后显示
-        )
-        
-        output_section: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    ft.Text("输出选项", size=14, weight=ft.FontWeight.W_500),
-                    self.output_format_container,
-                    ft.Divider(height=1, visible=False),  # 分隔线，动态显示
-                    self.output_mode_radio,
-                    ft.Row(
-                        controls=[
-                            self.custom_output_field,
-                            self.browse_output_button,
-                        ],
-                        spacing=PADDING_SMALL,
-                    ),
-                ],
-                spacing=PADDING_SMALL,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-        
-        # 保存分隔线引用，便于动态控制
-        self.format_divider = output_section.content.controls[2]
-        
-        # 调整选项可滚动区域
-        options_scroll: ft.Column = ft.Column(
-            controls=[
-                cover_frame_section,
-                speed_section,
-                loop_section,
-                trim_section,
-                drop_frame_section,
-                other_section,
-                output_section,
-            ],
-            spacing=PADDING_MEDIUM,
-            scroll=ft.ScrollMode.AUTO,
-            expand=True,
-        )
-        
-        # 主内容区域 - 左右分栏
-        main_content: ft.Row = ft.Row(
-            controls=[
-                ft.Container(
-                    content=preview_container,
-                    expand=2,
-                ),
-                ft.Container(
-                    content=options_scroll,
-                    expand=3,
-                ),
-            ],
-            spacing=PADDING_LARGE,
-            expand=True,
-        )
-        
-        # 进度显示
-        self.progress_bar: ft.ProgressBar = ft.ProgressBar(value=0, visible=False)
-        self.progress_text: ft.Text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
-        
-        progress_container: ft.Container = ft.Container(
-            content=ft.Column(
-                controls=[
-                    self.progress_bar,
-                    self.progress_text,
-                ],
-                spacing=PADDING_SMALL,
-            ),
-        )
-        
-        # 底部处理按钮
-        self.process_button: ft.Container = ft.Container(
-            content=ft.Button(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.AUTO_AWESOME, size=24),
-                        ft.Text("开始调整并导出", size=18, weight=ft.FontWeight.W_600),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=PADDING_MEDIUM,
-                ),
-                on_click=self._on_process,
-                disabled=True,
-                style=ft.ButtonStyle(
-                    padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
-                    shape=ft.RoundedRectangleBorder(radius=BORDER_RADIUS_MEDIUM),
-                ),
-            ),
-            alignment=ft.Alignment.CENTER,
-        )
-        
-        # 组装主界面
-        self.content = ft.Column(
-            controls=[
-                header,
-                ft.Divider(),
-                file_select_row,
-                ft.Container(height=PADDING_SMALL),
-                main_content,
-                ft.Container(height=PADDING_MEDIUM),
-                progress_container,
-                ft.Container(height=PADDING_SMALL),
-                self.process_button,
-            ],
-            spacing=0,
-            expand=True,
-        )
-    
+        self.preview_canvas = workspace_panel(ft.Column([
+            self.source_bar,
+            ft.Stack([self.preview_placeholder, self.gif_preview], fit=ft.StackFit.EXPAND, expand=True),
+        ], expand=True, spacing=6), expand=True)
+        self.preview_canvas.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
+
+        self.cover_frame_slider = ft.Slider(min=0, max=1, value=0, divisions=1,
+            label="{value}", disabled=True, on_change=self._on_cover_frame_change)
+        self.cover_frame_text = ft.Text("第 1 帧", size=12)
+        self.cover_preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, visible=False)
+        self.cover_preview_placeholder = ft.Container(
+            ft.Icon(ft.Icons.PHOTO_OUTLINED, size=24, color=ft.Colors.ON_SURFACE_VARIANT),
+            alignment=ft.Alignment.CENTER)
+        self.cover_preview_box = SurfaceContainer(
+            ft.Stack([self.cover_preview_placeholder, self.cover_preview_image], fit=ft.StackFit.EXPAND),
+            width=88, height=66, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border_radius=6, clip_behavior=ft.ClipBehavior.ANTI_ALIAS)
+        cover_section = ft.Column([
+            ft.Text("封面", size=13, weight=ft.FontWeight.W_600),
+            ft.Row([self.cover_preview_box, ft.Column([
+                self.cover_frame_text, self.cover_frame_slider], spacing=0, expand=True)], spacing=8),
+        ], spacing=6)
+
+        self.speed_slider = ft.Slider(min=0.25, max=4, value=1, divisions=15,
+            label="{value}x", disabled=True, on_change=self._on_speed_change)
+        self.speed_text = ft.Text("1.0x · 原速", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        speed_section = ft.Column([
+            ft.Row([ft.Text("播放速度", size=13, weight=ft.FontWeight.W_600), self.speed_text],
+                   alignment=ft.MainAxisAlignment.SPACE_BETWEEN), self.speed_slider,
+        ], spacing=0)
+
+        self.loop_checkbox = ft.Checkbox(label="无限循环", value=True, disabled=True,
+                                         on_change=self._on_loop_checkbox_change)
+        self.loop_count_field = workspace_text_field(label="循环次数", value="0", expand=True,
+            disabled=True, on_change=self._on_loop_count_change)
+        loop_section = ft.Row([ft.Container(self.loop_checkbox, width=130), self.loop_count_field], spacing=8)
+        self.trim_start_field = workspace_text_field(label="起始帧", value="1", expand=True,
+                                                     disabled=True, text_align=ft.TextAlign.CENTER)
+        self.trim_end_field = workspace_text_field(label="结束帧", value="1", expand=True,
+                                                   disabled=True, text_align=ft.TextAlign.CENTER)
+        self.reverse_checkbox = ft.Checkbox(label="反转播放", value=False, disabled=True)
+        trim_section = ft.Column([
+            ft.Text("帧范围", size=13, weight=ft.FontWeight.W_600),
+            ft.Row([self.trim_start_field, ft.Text("—", size=12), self.trim_end_field], spacing=8),
+            self.reverse_checkbox,
+        ], spacing=6)
+        self.drop_frame_slider = ft.Slider(min=1, max=10, value=1, divisions=9,
+            label="{value}", disabled=True, on_change=self._on_drop_frame_change)
+        self.drop_frame_text = ft.Text("保留全部帧", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        drop_section = ft.Column([
+            ft.Text("抽帧", size=13, weight=ft.FontWeight.W_600),
+            self.drop_frame_text, self.drop_frame_slider,
+        ], spacing=0)
+
+        self.output_format_radio = ft.RadioGroup(content=ft.Row([
+            ft.Radio(value="gif", label="GIF 动图", width=130),
+            ft.Radio(value="video", label="MP4 视频", width=140),
+            ft.Radio(value="live_photo", label="实况图", width=130, visible=False),
+        ], wrap=True, spacing=4), value="gif", on_change=self._on_output_format_change)
+        self.output_format_container = ft.Container(ft.Column([
+            ft.Text("导出格式", size=13, weight=ft.FontWeight.W_600), self.output_format_radio,
+        ], spacing=4), visible=False)
+        self.format_divider = ft.Divider(height=8, visible=False)
+        self.output_mode_radio = ft.RadioGroup(content=ft.Row([
+            ft.Radio(value="new", label="原文件旁", width=130),
+            ft.Radio(value="custom", label="自定义路径", width=140),
+        ], wrap=True, spacing=4), value="new", on_change=self._on_output_mode_change)
+        self.custom_output_field = workspace_text_field(label="导出文件", value="", disabled=True, expand=True)
+        self.browse_output_button = ft.IconButton(icon=ft.Icons.FOLDER_OPEN, tooltip="选择导出位置",
+                                                 on_click=self._on_browse_output, disabled=True)
+        self.custom_output_row = ft.Row([self.custom_output_field, self.browse_output_button],
+                                        spacing=4, visible=False)
+        output_section = ft.Column([
+            self.output_format_container, self.format_divider,
+            ft.Text("保存位置", size=13, weight=ft.FontWeight.W_600), self.output_mode_radio,
+            self.custom_output_row,
+        ], spacing=4)
+        sections = [cover_section, speed_section, loop_section, trim_section, drop_section, output_section]
+        options = []
+        for index, section in enumerate(sections):
+            if index:
+                options.append(ft.Divider(height=12, color=ft.Colors.OUTLINE_VARIANT))
+            options.append(section)
+        self.options_panel = workspace_panel(ft.Column(options, spacing=8,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH), scroll=ft.ScrollMode.AUTO, width=340)
+
+        self.progress_bar = ft.ProgressBar(value=0, height=3, visible=False)
+        self.progress_text = ft.Text("", size=12, expand=True,
+                                     color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
+        self.process_button = ft.Container(ft.FilledButton("调整并导出", icon=ft.Icons.DOWNLOAD,
+                                                           on_click=self._on_process, disabled=True))
+        self.content = ft.Column([
+            header,
+            ft.Row([self.preview_canvas, self.options_panel], expand=True, spacing=12,
+                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_bar,
+            ft.Row([self.progress_text, self.process_button], alignment=ft.MainAxisAlignment.END, spacing=12),
+        ], spacing=10, expand=True)
+
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。
         
@@ -604,6 +241,8 @@ class GifAdjustmentView(ft.Container):
         Args:
             e: 控件事件对象
         """
+        if self.is_processing:
+            return
         result = await pick_files(
             self._page,
             dialog_title="选择 GIF 或实况图文件",
@@ -624,26 +263,22 @@ class GifAdjustmentView(ft.Container):
             else:
                 self._show_snackbar("请选择 GIF 或实况图文件", ft.Colors.ORANGE)
     
-    def _load_gif_file(self, file_path: Path) -> None:
+    def _load_gif_file(self, file_path: Path) -> bool:
         """加载 GIF 文件。
         
         Args:
             file_path: GIF 文件路径
         """
-        # 清除旧的预览任务
-        self._clear_preview_tasks()
-        
-        self.selected_file = file_path
-        
-        # 生成新的文件ID
-        import time
-        self.current_file_id = f"{file_path}_{time.time()}"
-        
-        # 检查是否为动态 GIF
+        if self.is_processing:
+            return False
         if not GifUtils.is_animated_gif(file_path):
             self._show_snackbar("所选文件不是动态 GIF", ft.Colors.ORANGE)
-            return
-        
+            return False
+        self._clear_preview_tasks()
+        self.selected_file = file_path
+        import time
+        self.current_file_id = f"{file_path}_{time.time()}"
+
         # 获取帧数和元数据
         self.frame_count = GifUtils.get_frame_count(file_path)
         self.original_durations = GifUtils.get_frame_durations(file_path)
@@ -663,6 +298,7 @@ class GifAdjustmentView(ft.Container):
         # 显示预览
         self.gif_preview.src = str(file_path.absolute())
         self.gif_preview.visible = True
+        self.source_bar.visible = True
         self.preview_placeholder.visible = False
         
         # 启用控件
@@ -706,6 +342,7 @@ class GifAdjustmentView(ft.Container):
                 self._update_cover_preview(0, saved_file_id)
         
         self._page.run_task(delayed_preview)
+        return True
     
     def _load_live_photo_file(self, file_path: Path) -> None:
         """加载实况图文件。
@@ -841,6 +478,7 @@ class GifAdjustmentView(ft.Container):
                 # 显示预览（显示原图）
                 self.gif_preview.src = str(file_path.absolute())
                 self.gif_preview.visible = True
+                self.source_bar.visible = True
                 self.preview_placeholder.visible = False
                 
                 # 启用控件
@@ -946,7 +584,7 @@ class GifAdjustmentView(ft.Container):
             e: 控件事件对象
         """
         frame_index = int(self.cover_frame_slider.value)
-        self.cover_frame_text.value = f"首帧: 第 {frame_index + 1} 帧"
+        self.cover_frame_text.value = f"第 {frame_index + 1} 帧"
         self._page.update()
         
         # 使用防抖机制更新封面预览（等待用户停止拖动）
@@ -960,7 +598,7 @@ class GifAdjustmentView(ft.Container):
         """
         speed = self.speed_slider.value
         speed_desc = "原速" if abs(speed - 1.0) < 0.01 else ("加速" if speed > 1.0 else "减速")
-        self.speed_text.value = f"播放速度: {speed:.2f}x ({speed_desc})"
+        self.speed_text.value = f"{speed:.2f}x · {speed_desc}"
         self._page.update()
     
     def _on_loop_checkbox_change(self, e: ft.ControlEvent) -> None:
@@ -998,7 +636,7 @@ class GifAdjustmentView(ft.Container):
         """
         step = int(self.drop_frame_slider.value)
         if step == 1:
-            self.drop_frame_text.value = "保留所有帧 (每 1 帧保留)"
+            self.drop_frame_text.value = "保留全部帧"
         else:
             estimated_frames = self.frame_count // step
             self.drop_frame_text.value = f"每 {step} 帧保留 1 帧 (约 {estimated_frames} 帧)"
@@ -1022,6 +660,7 @@ class GifAdjustmentView(ft.Container):
         is_custom = self.output_mode_radio.value == "custom"
         self.custom_output_field.disabled = not is_custom
         self.browse_output_button.disabled = not is_custom
+        self.custom_output_row.visible = is_custom
         self._page.update()
     
     async def _on_browse_output(self, e: ft.ControlEvent) -> None:
@@ -1065,6 +704,8 @@ class GifAdjustmentView(ft.Container):
         Args:
             e: 控件事件对象
         """
+        if self.is_processing:
+            return
         if not self.selected_file:
             self._show_snackbar("请先选择文件", ft.Colors.ORANGE)
             return
@@ -1119,6 +760,9 @@ class GifAdjustmentView(ft.Container):
         # 禁用按钮并显示进度
         button = self.process_button.content
         button.disabled = True
+        self.is_processing = True
+        self.select_file_button.disabled = True
+        self.options_panel.disabled = True
         self.progress_bar.visible = True
         self.progress_text.visible = True
         self.progress_bar.value = None  # 不确定进度
@@ -1592,7 +1236,11 @@ class GifAdjustmentView(ft.Container):
         """
         # 隐藏进度
         self.progress_bar.visible = False
-        self.progress_text.visible = False
+        self.progress_text.visible = True
+        self.progress_text.value = "导出完成" if success else f"导出失败：{message}"
+        self.is_processing = False
+        self.select_file_button.disabled = False
+        self.options_panel.disabled = False
         
         # 启用按钮
         button = self.process_button.content
@@ -1952,6 +1600,8 @@ class GifAdjustmentView(ft.Container):
     
     def add_files(self, files: list) -> None:
         """从拖放添加文件（只取第一个支持的文件）。"""
+        if self.is_processing:
+            return
         all_files = []
         for path in files:
             if path.is_dir():
@@ -1965,13 +1615,12 @@ class GifAdjustmentView(ft.Container):
             ext = path.suffix.lower()
             if ext == '.gif':
                 # GIF 文件
-                self._load_gif_file(path)
-                self._show_snackbar(f"已加载: {path.name}", ft.Colors.GREEN)
+                if self._load_gif_file(path):
+                    self._show_snackbar(f"已加载: {path.name}", ft.Colors.GREEN)
                 return
             elif ext in ['.mov', '.mp4', '.jpg', '.jpeg', '.jfif', '.heic', '.heif']:
                 # 可能是实况图
                 self._load_live_photo_file(path)
-                self._show_snackbar(f"已加载: {path.name}", ft.Colors.GREEN)
                 return
         
         self._show_snackbar("GIF编辑工具不支持该格式", ft.Colors.ORANGE)

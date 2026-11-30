@@ -30,6 +30,7 @@ from constants import (
 from services import ConfigService, GlobalHotkeyService, McpServerService
 from views.main_view import MainView
 from utils import logger
+from components.app_theme import build_app_theme
 
 
 def main(page: ft.Page) -> None:
@@ -95,18 +96,10 @@ def main(page: ft.Page) -> None:
         if saved_maximized:
             page.window.maximized = True
     
-    # 设置浅色主题 - 使用用户选择的主题色或默认色
-    page.theme = ft.Theme(
-        color_scheme_seed=saved_theme_color,  # 使用用户设置的主题色
-        font_family=saved_font,  # 使用保存的字体
-    )
-    
-    # 设置深色主题
-    page.dark_theme = ft.Theme(
-        color_scheme_seed=saved_theme_color,  # 使用用户设置的主题色
-        font_family=saved_font,  # 使用保存的字体
-    )
-    
+    # 强调色保留用户选择，深浅主题的表面层次保持中性。
+    page.theme = build_app_theme(saved_theme_color, saved_font)
+    page.dark_theme = build_app_theme(saved_theme_color, saved_font, dark=True)
+
     # 应用用户设置的主题模式
     if saved_theme_mode == "light":
         page.theme_mode = ft.ThemeMode.LIGHT
@@ -192,27 +185,29 @@ def main(page: ft.Page) -> None:
         _check_macos_applications(page, config_service)
 
     def on_window_event(e):
+        if _is_macos:
+            main_view.title_bar.handle_mac_window_event(e.type)
         if not _is_macos:
-            if e.data == "moved":
+            if e.type == ft.WindowEventType.MOVED:
                 if not page.window.maximized:
                     if page.window.left is not None and page.window.top is not None:
                         config_service.set_config_value("window_left", page.window.left)
                         config_service.set_config_value("window_top", page.window.top)
-            elif e.data == "resized":
+            elif e.type == ft.WindowEventType.RESIZED:
                 config_service.set_config_value("window_maximized", page.window.maximized)
                 if not page.window.maximized:
                     if page.window.width is not None and page.window.height is not None:
                         config_service.set_config_value("window_width", page.window.width)
                         config_service.set_config_value("window_height", page.window.height)
 
-        if e.data in ("focus", "blur"):
+        if e.type in (ft.WindowEventType.FOCUS, ft.WindowEventType.BLUR):
             try:
                 if hasattr(main_view, 'title_bar') and main_view.title_bar:
-                    main_view.title_bar.set_window_focused(e.data == "focus")
+                    main_view.title_bar.set_window_focused(e.type == ft.WindowEventType.FOCUS)
             except Exception:
                 pass
 
-    page.on_window_event = on_window_event
+    page.window.on_event = on_window_event
     
 def _check_update_on_startup(page: ft.Page, config_service: ConfigService) -> None:
     """启动时检查更新。
@@ -257,8 +252,7 @@ def _check_update_on_startup(page: ft.Page, config_service: ConfigService) -> No
                             ],
                             spacing=10,
                         ),
-                        action="查看",
-                        action_color=ft.Colors.ORANGE,
+                        action=ft.SnackBarAction(label="查看", text_color=ft.Colors.ORANGE),
                         on_action=lambda _: _show_startup_update_dialog(page, config_service, update_info),
                         duration=3000,  # 3秒
                     )

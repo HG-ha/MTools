@@ -10,6 +10,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from components.model_controls import ModelToolView, attach_model_management, model_action
+from components.workspace_ui import workspace_dropdown, workspace_text_field
+
+from components.workspace_ui import tool_header, workspace_panel, _simplify_option_groups
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -36,14 +40,12 @@ _VOICE_PREFIX_LABELS: dict[str, str] = {
     "zf": "中文·女", "zm": "中文·男",
 }
 
-
 def _format_speaker_name(name: str) -> str:
     prefix = name[:2] if len(name) >= 2 else ""
     label = _VOICE_PREFIX_LABELS.get(prefix, "")
     return f"{name}  ({label})" if label else name
 
-
-class TextToSpeechView(ft.Container):
+class TextToSpeechView(ModelToolView):
     """文字转语音视图类。"""
 
     def __init__(
@@ -77,6 +79,7 @@ class TextToSpeechView(ft.Container):
         self._last_generated_file: Optional[Path] = None
 
         self._build_ui()
+        attach_model_management(self, "tts")
 
     # ------------------------------------------------------------------
     # UI
@@ -87,20 +90,14 @@ class TextToSpeechView(ft.Container):
             self.on_back()
 
     def _build_ui(self) -> None:
-        header = ft.Row(
-            controls=[
-                ft.IconButton(icon=ft.Icons.ARROW_BACK, tooltip="返回", on_click=self._on_back_click),
-                ft.Text("文字转语音", size=28, weight=ft.FontWeight.BOLD),
-            ],
-            spacing=PADDING_MEDIUM,
-        )
+        header = tool_header('文字转语音', "", self._on_back_click)
 
         # ── Text input area ──
-        self.text_input = ft.TextField(
-            label="输入要转换的文字（支持中英文混合）",
+        self.text_input = workspace_text_field(
+            hint_text="输入要转换的文字，支持中英文混合…",
             multiline=True,
             min_lines=6,
-            max_lines=12,
+
             expand=True,
             on_change=self._on_text_change,
         )
@@ -141,7 +138,7 @@ class TextToSpeechView(ft.Container):
             for k, info in TTS_MODELS.items()
         ]
 
-        self.model_dropdown = ft.Dropdown(
+        self.model_dropdown = workspace_dropdown(
             options=model_options,
             value=saved_model if saved_model in TTS_MODELS else DEFAULT_TTS_MODEL_KEY,
             label="TTS 模型",
@@ -158,39 +155,10 @@ class TextToSpeechView(ft.Container):
             "未下载", size=13, color=ft.Colors.ON_SURFACE_VARIANT,
         )
 
-        self.download_button = ft.Button(
-            "下载模型", icon=ft.Icons.DOWNLOAD,
-            on_click=self._on_download_click,
-            visible=False,
-        )
-        self.load_button = ft.Button(
-            "加载模型", icon=ft.Icons.PLAY_ARROW,
-            on_click=self._on_load_click,
-            visible=False,
-        )
-        self.unload_button = ft.IconButton(
-            icon=ft.Icons.POWER_SETTINGS_NEW,
-            icon_color=ft.Colors.ORANGE,
-            tooltip="卸载模型",
-            on_click=self._on_unload_click,
-            visible=False,
-        )
-        self.delete_model_button = ft.IconButton(
-            icon=ft.Icons.DELETE_OUTLINE,
-            icon_color=ft.Colors.ERROR,
-            tooltip="删除模型文件",
-            on_click=self._on_delete_model,
-            visible=False,
-        )
-
         self.model_status_row = ft.Row(
             controls=[
                 self.model_status_icon,
                 self.model_status_text,
-                self.download_button,
-                self.load_button,
-                self.unload_button,
-                self.delete_model_button,
             ],
             spacing=PADDING_SMALL,
         )
@@ -199,14 +167,14 @@ class TextToSpeechView(ft.Container):
         self._update_model_status()
 
         # Speaker - named dropdown (for models with speaker_names)
-        self.speaker_dropdown = ft.Dropdown(
+        self.speaker_dropdown = workspace_dropdown(
             label="说话人",
             dense=True,
             on_select=self._on_speaker_dropdown_change,
             visible=False,
         )
         # Speaker - numeric controls (for models without speaker_names)
-        self.speaker_input = ft.TextField(
+        self.speaker_input = workspace_text_field(
             label="说话人 ID",
             value="0",
             width=100,
@@ -252,6 +220,8 @@ class TextToSpeechView(ft.Container):
             visible=False,
         )
 
+        self._set_voice_choices()
+
         # Speed
         self.speed_slider = ft.Slider(
             min=0.5, max=2.0, divisions=15, value=1.0,
@@ -268,7 +238,7 @@ class TextToSpeechView(ft.Container):
                     ft.Container(height=PADDING_SMALL),
                     self.model_dropdown,
                     self.model_info_text,
-                    self.model_status_row,
+
                     ft.Divider(),
                     ft.Text("语音设置", size=14, weight=ft.FontWeight.W_500),
                     self.speaker_container,
@@ -287,7 +257,7 @@ class TextToSpeechView(ft.Container):
         )
 
         # ── Right: Output settings ──
-        self.format_dropdown = ft.Dropdown(
+        self.format_dropdown = workspace_dropdown(
             options=[
                 ft.dropdown.Option(key="wav", text="WAV（无损）"),
                 ft.dropdown.Option(key="mp3", text="MP3（压缩）"),
@@ -311,7 +281,7 @@ class TextToSpeechView(ft.Container):
         )
 
         self._default_output_dir = self.config_service.get_output_dir() / "tts_output"
-        self.custom_output_dir = ft.TextField(
+        self.custom_output_dir = workspace_text_field(
             label="输出目录",
             value=str(self._default_output_dir),
             disabled=True,
@@ -384,33 +354,30 @@ class TextToSpeechView(ft.Container):
             margin=ft.Margin.only(top=PADDING_MEDIUM, bottom=PADDING_SMALL),
         )
 
-        # ── Main layout (vertical scroll) ──
-        main_content = ft.Column(
-            controls=[
+        text_input_area.expand = True
+        text_input_area.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
+        for section in (model_settings_section, output_section):
+            _simplify_option_groups(section)
+            section.padding = 0
+            section.border = None
+            section.height = None
+            section.content.scroll = None
+        self.generate_button.content.tight = True
+        self.generate_button.style = ft.ButtonStyle(
+            color=ft.Colors.ON_PRIMARY, bgcolor=ft.Colors.PRIMARY,
+            shape=ft.RoundedRectangleBorder(radius=8),
+            padding=ft.Padding.symmetric(horizontal=16, vertical=10),
+        )
+        self.content = ft.Column([
+            header,
+            ft.Row([
                 text_input_area,
-                ft.Container(height=PADDING_LARGE),
-                ft.Row(
-                    controls=[
-                        ft.Container(content=model_settings_section, expand=True, height=450),
-                        ft.Container(content=output_section, expand=True, height=450),
-                    ],
-                    spacing=PADDING_LARGE,
-                ),
-                ft.Container(height=PADDING_MEDIUM),
-                self.progress_container,
-                generate_container,
-                ft.Container(height=PADDING_LARGE),
-            ],
-            scroll=ft.ScrollMode.HIDDEN,
-            spacing=0,
-            expand=True,
-        )
-
-        self.content = ft.Column(
-            controls=[header, ft.Divider(), main_content],
-            spacing=0,
-            expand=True,
-        )
+                workspace_panel(ft.Column([model_settings_section, output_section], spacing=16,
+                                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH), scroll=ft.ScrollMode.AUTO, width=400),
+            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_container,
+            ft.Row([self.generate_button], alignment=ft.MainAxisAlignment.END),
+        ], expand=True, spacing=10)
 
         self._refresh_button_states()
         self._update_output_controls()
@@ -425,12 +392,8 @@ class TextToSpeechView(ft.Container):
         if info:
             num_spk = actual_num_speakers if actual_num_speakers > 0 else info.num_speakers
             lines = [
-                f"架构: {info.model_type.upper()}",
-                f"语言: {info.language_support}",
-                f"说话人: {num_spk}",
-                f"大小: ~{info.size_mb} MB",
-                f"说明: {info.quality}",
-                f"性能: {info.performance}",
+                f"{info.language_support} · {num_spk} 种音色",
+                info.quality,
             ]
             self.model_info_text.value = "\n".join(lines)
         else:
@@ -441,13 +404,10 @@ class TextToSpeechView(ft.Container):
     # ------------------------------------------------------------------
 
     def _check_model_downloaded(self, key: str) -> bool:
-        info = TTS_MODELS.get(key)
-        if not info:
-            return False
-        model_dir = self.tts_service.get_model_dir(key)
-        model_path = model_dir / info.model_filename
-        tokens_path = model_dir / info.tokens_filename
-        return model_path.exists() and tokens_path.exists()
+        from services.model_store import get_model_store
+        store = get_model_store(self.config_service)
+        spec = store.catalog.get(f"tts:{key}")
+        return spec is not None and store.inventory(spec)[0] == "downloaded"
 
     def _update_model_status(self) -> None:
         key = self.model_dropdown.value
@@ -459,30 +419,49 @@ class TextToSpeechView(ft.Container):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已加载"
-            self.download_button.visible = False
-            self.load_button.visible = False
-            self.unload_button.visible = True
-            self.delete_model_button.visible = False
         elif self._check_model_downloaded(key):
             self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 (~{info.size_mb}MB)"
-            self.download_button.visible = False
-            self.load_button.visible = True
-            self.unload_button.visible = False
-            self.delete_model_button.visible = True
         else:
             self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
-            self.download_button.visible = True
-            self.load_button.visible = False
-            self.unload_button.visible = False
-            self.delete_model_button.visible = False
+
+    def _set_voice_choices(self):
+        info = TTS_MODELS[self.model_dropdown.value]
+        num_speakers = info.num_speakers
+        if num_speakers > 1 and info.speaker_names:
+            options = [
+                ft.dropdown.Option(
+                    key=str(sid),
+                    text=_format_speaker_name(name),
+                )
+                for sid, name in sorted(info.speaker_names.items())
+            ]
+            self.speaker_dropdown.options = options
+            self.speaker_dropdown.value = "0"
+            self.speaker_dropdown.visible = True
+            self.speaker_id_row.visible = False
+            self.speaker_slider.visible = False
+            self.speaker_container.visible = True
+        elif num_speakers > 1:
+            self.speaker_slider.max = num_speakers - 1
+            self.speaker_slider.divisions = min(num_speakers - 1, 100)
+            self.speaker_slider.value = 0
+            self.speaker_input.value = "0"
+            self.speaker_total_text.value = f"/ {num_speakers - 1}"
+            self.speaker_dropdown.visible = False
+            self.speaker_id_row.visible = True
+            self.speaker_slider.visible = True
+            self.speaker_container.visible = True
+        else:
+            self.speaker_container.visible = False
 
     def _on_model_select(self, e) -> None:
         key = self.model_dropdown.value
         self.config_service.set_config_value("tts_model_key", key)
+        self._set_voice_choices()
         self._update_model_info()
         self._update_model_status()
         self._refresh_button_states()
@@ -564,139 +543,13 @@ class TextToSpeechView(ft.Container):
     # Download / Load / Unload
     # ------------------------------------------------------------------
 
-    async def _on_download_click(self, e) -> None:
-        if self.is_downloading:
-            return
-        key = self.model_dropdown.value
-        info = TTS_MODELS.get(key)
-        if not info:
-            return
-
-        self.is_downloading = True
-        self.download_button.visible = False
-        self.model_status_icon.name = ft.Icons.DOWNLOADING
-        self.model_status_icon.color = ft.Colors.BLUE
-        self.model_status_text.value = "正在下载..."
-        self.progress_container.visible = True
-        self.progress_bar.value = 0
-        self.progress_text.value = "准备下载..."
-        self._page.update()
-
-        try:
-            def on_progress(progress: float, message: str):
-                self.progress_bar.value = progress
-                self.progress_text.value = message
-                self._page.update()
-
-            await asyncio.to_thread(
-                self.tts_service.download_model, key, info, on_progress
-            )
-
-            self._show_snackbar("模型下载完成", ft.Colors.GREEN)
-        except Exception as ex:
-            logger.error(f"TTS 模型下载失败: {ex}")
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.ERROR
-            self.model_status_text.value = f"下载失败: {str(ex)[:60]}"
-            self.download_button.visible = True
-            self._show_snackbar(f"下载失败: {ex}", ft.Colors.ERROR)
-        finally:
-            self.is_downloading = False
-            self.progress_container.visible = False
-            self._update_model_status()
-            self._refresh_button_states()
-            self._page.update()
-
-    async def _on_load_click(self, e) -> None:
-        key = self.model_dropdown.value
-        info = TTS_MODELS.get(key)
-        if not info:
-            return
-
-        self.load_button.visible = False
-        self.delete_model_button.visible = False
-        self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
-        self.model_status_icon.color = ft.Colors.BLUE
-        self.model_status_text.value = "正在加载..."
-        self._page.update()
-
-        try:
-            await asyncio.to_thread(
-                self.tts_service.load_model,
-                key, info, None, 4,
-            )
-
-            num_speakers = self.tts_service.get_num_speakers()
-            if num_speakers > 1 and info.speaker_names:
-                options = [
-                    ft.dropdown.Option(
-                        key=str(sid),
-                        text=_format_speaker_name(name),
-                    )
-                    for sid, name in sorted(info.speaker_names.items())
-                ]
-                self.speaker_dropdown.options = options
-                self.speaker_dropdown.value = "0"
-                self.speaker_dropdown.visible = True
-                self.speaker_id_row.visible = False
-                self.speaker_slider.visible = False
-                self.speaker_container.visible = True
-            elif num_speakers > 1:
-                self.speaker_slider.max = num_speakers - 1
-                self.speaker_slider.divisions = min(num_speakers - 1, 100)
-                self.speaker_slider.value = 0
-                self.speaker_input.value = "0"
-                self.speaker_total_text.value = f"/ {num_speakers - 1}"
-                self.speaker_dropdown.visible = False
-                self.speaker_id_row.visible = True
-                self.speaker_slider.visible = True
-                self.speaker_container.visible = True
-            else:
-                self.speaker_container.visible = False
-
-            self._update_model_info(actual_num_speakers=num_speakers)
-            self._show_snackbar("模型加载成功", ft.Colors.GREEN)
-        except Exception as ex:
-            logger.error(f"TTS 模型加载失败: {ex}")
-            self.model_status_icon.name = ft.Icons.ERROR
-            self.model_status_icon.color = ft.Colors.ERROR
-            self.model_status_text.value = f"加载失败: {str(ex)[:60]}"
-            self._show_snackbar(f"加载失败: {ex}", ft.Colors.ERROR)
-        finally:
-            self._update_model_status()
-            self._refresh_button_states()
-            self._page.update()
-
-    def _on_unload_click(self, e) -> None:
-        self.tts_service.unload_model()
-        self.speaker_container.visible = False
-        self._update_model_status()
-        self._refresh_button_states()
-        self._page.update()
-
-    async def _on_delete_model(self, e) -> None:
-        key = self.model_dropdown.value
-        info = TTS_MODELS.get(key)
-        if not info:
-            return
-        import shutil
-        model_dir = self.tts_service.get_model_dir(key)
-        if model_dir.exists():
-            try:
-                shutil.rmtree(model_dir)
-                self._show_snackbar("模型已删除", ft.Colors.GREEN)
-            except Exception as ex:
-                self._show_snackbar(f"删除失败: {ex}", ft.Colors.ERROR)
-        self._update_model_status()
-        self._refresh_button_states()
-        self._page.update()
-
     # ------------------------------------------------------------------
     # Preview (play last generated file)
     # ------------------------------------------------------------------
     # Generate file
     # ------------------------------------------------------------------
 
+    @model_action
     async def _on_generate_click(self, e) -> None:
         text = (self.text_input.value or "").strip()
         if not text or not self.tts_service.is_loaded():
@@ -769,11 +622,10 @@ class TextToSpeechView(ft.Container):
         return int(self.speaker_slider.value)
 
     def _refresh_button_states(self) -> None:
-        loaded = self.tts_service.is_loaded()
         has_text = bool((self.text_input.value or "").strip())
 
         self.model_dropdown.disabled = self.is_downloading or self.is_processing
-        self.generate_button.disabled = not (loaded and has_text) or self.is_processing
+        self.generate_button.disabled = not has_text or self.is_processing
 
     def _show_snackbar(self, message: str, color: str = None) -> None:
         snackbar = ft.SnackBar(
@@ -787,7 +639,15 @@ class TextToSpeechView(ft.Container):
     # Cleanup
     # ------------------------------------------------------------------
 
-    def cleanup(self) -> None:
+    def _release_sessions(self):
+        self.tts_service.unload_model()
+
+    async def prepare_models(self):
+        key = self.model_dropdown.value
+        if not self.tts_service.is_loaded() or self.tts_service.current_model != key:
+            await asyncio.to_thread(self.tts_service.load_model, key, TTS_MODELS[key], None, 4)
+
+    def _dispose_tool(self) -> None:
         import gc
 
         self._last_generated_file = None
