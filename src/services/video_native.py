@@ -139,11 +139,14 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             accel = _decoder_device(av, codec) if use_gpu else None
             src = stack.enter_context(av.open(str(source), hwaccel=accel))
             video = src.streams[stream_index]
-            video.thread_type = "AUTO"
+            # 避免帧级并行队列与推理线程池争抢 CPU，并限制高分辨率缓存。
+            video.thread_type = "SLICE"
+            video.codec_context.thread_count = 2
             audio = next(iter(src.streams.audio), None)
             dst = stack.enter_context(av.open(str(pending), "w"))
             out = dst.add_stream(codec, rate=fps)
             out.width, out.height = width, height
+            out.codec_context.thread_count = 2
             out.pix_fmt = "yuv444p" if width % 2 or height % 2 else "yuv420p"
             out.codec_context.time_base = video.time_base
             out.codec_context.sample_aspect_ratio = sar

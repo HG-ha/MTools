@@ -150,11 +150,11 @@ class _FileQueuePanel(ft.Column):
         super().before_update()
         placeholder = self._files.empty_placeholder()
         empty = placeholder is not None or not self._files.controls
-        self.alignment = ft.MainAxisAlignment.CENTER if empty else ft.MainAxisAlignment.START
-        self._list_slot.expand = not empty
-        self._list_slot.height = 104 if empty else None
+        self.alignment = ft.MainAxisAlignment.START
+        self._list_slot.expand = True
+        self._list_slot.height = None
         self._divider.visible = not empty
-        first = self._list_slot if empty else self._toolbar
+        first = self._toolbar
         if self.controls[0] is not first:
             self.controls.reverse()
         self._toolbar.alignment = ft.MainAxisAlignment.CENTER if empty else ft.MainAxisAlignment.START

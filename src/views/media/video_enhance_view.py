@@ -837,14 +837,16 @@ class VideoEnhanceView(ModelToolView):
         process_future = asyncio.ensure_future(asyncio.to_thread(_do_process))
         
         # 轮询进度并更新UI
+        last_progress = None
         while not process_future.done():
             await asyncio.sleep(0.3)
-            if self._pending_progress and not self._left_tool:
+            if self._pending_progress and self._pending_progress != last_progress and not self._left_tool:
                 value, text = self._pending_progress
+                last_progress = (value, text)
                 self.progress_bar.value = value
                 self.progress_text.value = text
                 try:
-                    self._page.update()
+                    self._page.update(self.progress_bar, self.progress_text)
                 except Exception:
                     pass
         

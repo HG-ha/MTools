@@ -63,6 +63,23 @@ class VideoFrameTests(unittest.TestCase):
         list(enhancer.enhance_video_frames([changed]))
         self.assertEqual(len(calls), 5)
 
+    def test_video_row_blending_matches_full_frame_blending(self):
+        enhancer = ImageEnhancer.__new__(ImageEnhancer)
+        enhancer.tile_size, enhancer.tile_overlap = 16, 4
+        enhancer.using_gpu = False
+        enhancer.sess = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(shape=[1, 3, 16, 16])])
+        rng = np.random.default_rng(42)
+        for scale in (1, 2, 4):
+            enhancer.current_scale = enhancer.model_scale = scale
+            enhancer._process_tile = lambda tile: np.repeat(np.repeat(tile, scale, axis=0), scale, axis=1)
+            for h, w in ((5, 9), (16, 24), (45, 51), (60, 40)):
+                frame = rng.integers(0, 256, (h, w, 3), dtype=np.uint8)
+                positioned = [(enhancer._process_tile(tile), t, b, l, r)
+                              for tile, t, b, l, r in enhancer._split_into_tiles(frame)]
+                expected = enhancer._merge_tiles(positioned, h * scale, w * scale)
+                actual, = enhancer.enhance_video_frames([frame])
+                np.testing.assert_array_equal(actual, expected)
+
     def test_equal_area_masks_move_at_the_exact_frame_even_with_mutable_buffer(self):
         svc = SubtitleRemoveService()
         svc.is_model_loaded = lambda: True

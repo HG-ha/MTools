@@ -42,6 +42,15 @@ def main(page: ft.Page) -> None:
     """
     # 加载配置
     config_service = ConfigService()
+
+    # 原生推理或编解码崩溃无法被 Python 的异常处理器捕获。
+    # 保留文件句柄，让打包版下次出现致命信号时也能留下线程栈。
+    try:
+        import faulthandler
+        page._native_crash_log = (config_service.config_file.parent / "native_crash.log").open("a")
+        faulthandler.enable(file=page._native_crash_log, all_threads=True)
+    except (OSError, RuntimeError):
+        pass
     
     # 初始化日志系统 - 根据配置决定是否启用文件日志
     save_logs = config_service.get_config_value("save_logs", False)

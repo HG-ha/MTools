@@ -2408,9 +2408,11 @@ class ImageEnhancer:
         sess_options.log_severity_level = 3  # ERROR级别
         
         # 应用性能优化参数
-        if cpu_threads > 0:
-            sess_options.intra_op_num_threads = cpu_threads
-            sess_options.inter_op_num_threads = cpu_threads
+        # 自动模式为桌面渲染和编解码预留 CPU，禁用推理线程池空转。
+        sess_options.intra_op_num_threads = cpu_threads if cpu_threads > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
+        sess_options.inter_op_num_threads = 1
+        sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
         
         # 执行模式
         if execution_mode == "parallel":
@@ -2767,37 +2769,85 @@ class ImageEnhancer:
         return np.rint(output, out=output).astype(np.uint8)
 
     def _enhance_video_tiles(self, frame, previous, previous_tiles, batch_size, cancelled):
-        tiles = self._split_into_tiles(frame)
-        results, changed = {}, {}
-        for tile, top, bottom, left, right in tiles:
-            position = (top, bottom, left, right)
-            if position in results or position in changed:
-                continue
-            region = np.s_[top:bottom, left:right]
-            if position in previous_tiles and np.array_equal(frame[region], previous[region]):
-                results[position] = previous_tiles[position]
-            else:
-                changed[position] = tile
-        positions = list(changed)
-        for start in range(0, len(positions), batch_size):
-            if cancelled is not None and cancelled():
-                raise InterruptedError("已取消视频增强")
-            batch = positions[start:start + batch_size]
-            if len(batch) == 1:
-                results[batch[0]] = self._process_tile(changed[batch[0]])
-            else:
-                enhanced = self._process_tiles_batch([changed[pos] for pos in batch], batch_size)
-                results.update(zip(batch, enhanced, strict=True))
+        # 只保留一行图块的浮点合成缓冲，避免 4x 视频为整帧申请数倍内存。
+        from itertools import groupby
 
-        h, w = frame.shape[:2]
-        if len(tiles) == 1:
-            output = next(iter(results.values()))[:h * self.model_scale, :w * self.model_scale]
-        else:
-            # Keep the original grid (and weighting) even when edge tiles coincide.
-            positioned = [(results[top, bottom, left, right], top, bottom, left, right)
-                          for _, top, bottom, left, right in tiles]
-            output = self._merge_tiles(positioned, h * self.model_scale, w * self.model_scale)
-        cache = results if sum(t.nbytes for t in results.values()) <= 64 * 1024**2 else {}
+        height, width = frame.shape[:2]
+        scale = self.model_scale
+        output = np.empty((height * scale, width * scale, 3), dtype=np.uint8)
+        band_height = min(self.tile_size, height) * scale
+        band = np.zeros((band_height, width * scale, 3), dtype=np.float32)
+        weights = np.zeros((band_height, width * scale), dtype=np.float32)
+        origin = 0
+        cache, cache_bytes = {}, 0
+        cache_limit = 64 * 1024**2
+        masks = {}
+
+        def flush(end):
+            nonlocal origin
+            count = min(end - origin, band_height)
+            if count <= 0:
+                return
+            # 分段转换，保持浮点临时数组的大小与行数相关。
+            for start in range(0, count, 64):
+                stop = min(start + 64, count)
+                values = band[start:stop] / np.maximum(weights[start:stop, :, None], 1e-8)
+                np.clip(values, 0, 255, out=values)
+                output[origin + start:origin + stop] = np.rint(values).astype(np.uint8)
+            band[:band_height - count] = band[count:]
+            weights[:band_height - count] = weights[count:]
+            band[band_height - count:] = 0
+            weights[band_height - count:] = 0
+            origin += count
+
+        tiles = self._split_into_tiles(frame)
+        for top, row in groupby(tiles, key=lambda tile: tile[1]):
+            flush(top * scale)
+            row = list(row)
+            results = {}
+            changed = {}
+            for tile, t, bottom, left, right in row:
+                position = (t, bottom, left, right)
+                if position in results or position in changed:
+                    continue
+                region = np.s_[t:bottom, left:right]
+                if position in previous_tiles and np.array_equal(frame[region], previous[region]):
+                    results[position] = previous_tiles[position]
+                else:
+                    changed[position] = tile
+            positions = list(changed)
+            for start in range(0, len(positions), batch_size):
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("已取消视频增强")
+                batch = positions[start:start + batch_size]
+                if len(batch) == 1:
+                    results[batch[0]] = self._process_tile(changed[batch[0]])
+                else:
+                    enhanced = self._process_tiles_batch([changed[pos] for pos in batch], batch_size)
+                    results.update(zip(batch, enhanced, strict=True))
+            for _, t, bottom, left, right in row:
+                position = (t, bottom, left, right)
+                tile = results[position]
+                h, w = (bottom - t) * scale, (right - left) * scale
+                if (h, w) not in masks:
+                    mask = np.ones((h, w), dtype=np.float32)
+                    overlap = self.tile_overlap * scale
+                    for i in range(min(overlap, h)):
+                        mask[i] *= (i + 1) / (overlap + 1)
+                        mask[-1-i] *= (i + 1) / (overlap + 1)
+                    for i in range(min(overlap, w)):
+                        mask[:, i] *= (i + 1) / (overlap + 1)
+                        mask[:, -1-i] *= (i + 1) / (overlap + 1)
+                    masks[h, w] = mask
+                mask = masks[h, w]
+                y = slice(t * scale - origin, bottom * scale - origin)
+                x = slice(left * scale, right * scale)
+                band[y, x] += tile[:h, :w] * mask[:, :, None]
+                weights[y, x] += mask
+                if position not in cache and cache_bytes + tile.nbytes <= cache_limit:
+                    cache[position] = tile
+                    cache_bytes += tile.nbytes
+        flush(height * scale)
         return output, cache
 
     def enhance_video_frames(self, frames, *, cancelled=None):

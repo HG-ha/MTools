@@ -338,9 +338,16 @@ class UIWorkflowTests(unittest.TestCase):
             view.selected_files = files
             view._update_file_list()
             queue.before_update()
-            self.assertIs(queue.controls[0 if files else -1], toolbar)
+            self.assertIs(queue.controls[0], toolbar)
             self.assertEqual(queue._clear_actions[0].visible, bool(files))
-            self.assertEqual(queue._list_slot.expand, bool(files))
+            self.assertTrue(queue._list_slot.expand)
+            self.assertIsNone(queue._list_slot.height)
+            if not files:
+                view.file_list_view.before_update()
+                placeholder = view.file_list_view.empty_placeholder()
+                self.assertTrue(placeholder.expand)
+                self.assertIsNone(placeholder.height)
+                self.assertIsNotNone(placeholder.on_click)
 
     def test_watermark_without_content_previews_source(self):
         view = ImageWatermarkView(self.page, self.config, self.image_service)
