@@ -197,6 +197,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             decoded = _decoded_frames(av, src, dst, video, audio, out_audio, fps=fps,
                                      rotation=rotation, limit=max_frames,
                                      copy_audio=audio_codec == "copy")
+            stack.callback(decoded.close)
             first = next(decoded, None)
         except (av.FFmpegError, ValueError, NotImplementedError) as exc:
             logger.debug(f"进程内编解码初始化失败，使用 FFmpeg 视频管道：{exc}")
@@ -216,39 +217,57 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                     packet.duration = max(1, round(duration / packet.time_base))
                 dst.mux(packet)
 
+        transformed_frames = iter(transform(frames, output_fps or float(fps)))
+        if hasattr(transformed_frames, "close"):
+            stack.callback(transformed_frames.close)
         count = 0
-        for transformed in transform(frames, output_fps or float(fps)):
-            timed = isinstance(transformed, TimedFrame)
-            pixels = transformed.pixels if timed else transformed
-            if pixels.dtype != np.uint8 or pixels.shape != (height, width, 3):
-                raise ValueError("处理后的帧尺寸或格式错误")
-            if not timed and not frames.timings:
-                raise ValueError("处理后的帧数超过输入帧数")
-            # libav accepts padded rows directly. Only repack rotated or strided pixels.
-            if pixels.strides[0] < width * 3 or pixels.strides[1:] != (3, 1):
-                pixels = np.ascontiguousarray(pixels)
-            # 插帧的模型输出可能是大数组的裁剪视图，编码队列只持有独立帧。
-            result = (av.VideoFrame.from_ndarray(pixels, format="bgr24") if timed
-                      else av.VideoFrame.from_numpy_buffer(pixels, format="bgr24"))
-            if timed:
-                result.time_base = out.codec_context.time_base
-                start = frames.start_pts * video.time_base
-                result.pts = round((start + transformed.timestamp) / result.time_base)
-                result.duration = max(1, round(transformed.duration / result.time_base))
-                frames.timings.clear()
-            else:
-                result.pts, result.duration = frames.timings.popleft()
-                result.time_base = video.time_base
-            encoder_tick = out.codec_context.time_base
-            pts = round(result.pts * result.time_base / encoder_tick) * encoder_tick
-            durations[pts] = result.duration * result.time_base
-            mux_video(out.encode(result))
-            count += 1
-            if progress:
-                progress(count, total)
-        if not count or frames.timings or next(frames, None) is not None:
-            raise ValueError("处理后的帧数与输入不一致")
-        if output_fps and count != ceil((frames.timestamp_fraction + frames.duration_fraction) * output_fps):
-            raise ValueError("插帧输出帧数与源时间轴不一致")
-        mux_video(out.encode())
+        try:
+            for transformed in transformed_frames:
+                timed = isinstance(transformed, TimedFrame)
+                pixels = transformed.pixels if timed else transformed
+                if pixels.dtype != np.uint8 or pixels.shape != (height, width, 3):
+                    raise ValueError("处理后的帧尺寸或格式错误")
+                if not timed and not frames.timings:
+                    raise ValueError("处理后的帧数超过输入帧数")
+                # libav accepts padded rows directly. Only repack rotated or strided pixels.
+                if pixels.strides[0] < width * 3 or pixels.strides[1:] != (3, 1):
+                    pixels = np.ascontiguousarray(pixels)
+                # 编码器拥有独立像素缓冲，异步驱动退出时不再回调 Python 数组所有者。
+                result = av.VideoFrame.from_ndarray(pixels, format="bgr24")
+                if timed:
+                    result.time_base = out.codec_context.time_base
+                    start = frames.start_pts * video.time_base
+                    result.pts = round((start + transformed.timestamp) / result.time_base)
+                    result.duration = max(1, round(transformed.duration / result.time_base))
+                    frames.timings.clear()
+                else:
+                    result.pts, result.duration = frames.timings.popleft()
+                    result.time_base = video.time_base
+                encoder_tick = out.codec_context.time_base
+                pts = round(result.pts * result.time_base / encoder_tick) * encoder_tick
+                durations[pts] = result.duration * result.time_base
+                mux_video(out.encode(result))
+                count += 1
+                if progress:
+                    progress(count, total)
+            if not count or frames.timings or next(frames, None) is not None:
+                raise ValueError("处理后的帧数与输入不一致")
+            if output_fps and count != ceil((frames.timestamp_fraction + frames.duration_fraction) * output_fps):
+                raise ValueError("插帧输出帧数与源时间轴不一致")
+            mux_video(out.encode())
+        except InterruptedError:
+            # 先结束图像生成器，再在原工作线程排空编码器，最后由 ExitStack 关闭容器。
+            # 异步硬件编码仍可能持有提交的帧，不能依赖异常后的 GC 代为释放。
+            if hasattr(transformed_frames, "close"):
+                transformed_frames.close()
+            decoded.close()
+            try:
+                for _ in out.encode():
+                    pass
+                if out_audio is not None and audio_codec != "copy":
+                    for _ in out_audio.encode():
+                        pass
+            except Exception as exc:
+                logger.debug(f"取消时排空编码器：{exc}")
+            raise
         return count

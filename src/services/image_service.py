@@ -9,6 +9,7 @@ import os
 import platform
 import subprocess
 import sys
+import threading
 import zipfile
 import shutil
 from pathlib import Path
@@ -2387,6 +2388,9 @@ class ImageEnhancer:
             execution_mode: 执行模式（sequential/parallel）
             enable_model_cache: 是否启用模型缓存优化
         """
+        self._video_cancel_lock = threading.Lock()
+        self._video_cancel_event = None
+        self._active_run_options = None
         try:
             import onnxruntime as ort
         except ImportError:
@@ -2432,6 +2436,11 @@ class ImageEnhancer:
             use_gpu, gpu_device_id, gpu_memory_limit,
             allowed_providers=("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "ROCMExecutionProvider"),
         )
+        if any((provider[0] if isinstance(provider, tuple) else provider) == "DmlExecutionProvider"
+               for provider in providers):
+            # DirectML 不支持 memory pattern 和 parallel，覆盖不兼容的通用配置。
+            sess_options.enable_mem_pattern = False
+            sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         
         try:
             self.sess = ort.InferenceSession(
@@ -2591,6 +2600,46 @@ class ImageEnhancer:
         except Exception:
             pass
     
+    def begin_video_task(self):
+        with self._video_cancel_lock:
+            self._video_cancel_event = threading.Event()
+
+    def finish_video_task(self):
+        # 仅在推理线程返回后调用，不让 UI 线程销毁正在使用的 RunOptions。
+        with self._video_cancel_lock:
+            self._active_run_options = None
+            self._video_cancel_event = None
+
+    def request_cancel(self):
+        with self._video_cancel_lock:
+            if self._video_cancel_event is not None:
+                self._video_cancel_event.set()
+            if self._active_run_options is not None:
+                self._active_run_options.terminate = True
+
+    def _run_model(self, inputs):
+        event = getattr(self, "_video_cancel_event", None)
+        if event is None:
+            return self.sess.run([self.output_name], inputs)
+        import onnxruntime as ort
+        with self._video_cancel_lock:
+            if event.is_set():
+                raise InterruptedError("已取消视频增强")
+            options = ort.RunOptions()
+            self._active_run_options = options
+        try:
+            output = self.sess.run([self.output_name], inputs, run_options=options)
+            if event.is_set():
+                raise InterruptedError("已取消视频增强")
+            return output
+        except Exception:
+            if event.is_set():
+                raise InterruptedError("已取消视频增强") from None
+            raise
+        finally:
+            with self._video_cancel_lock:
+                self._active_run_options = None
+
     def _process_tile(self, tile: np.ndarray) -> np.ndarray:
         """处理单个图像块。
         
@@ -2605,7 +2654,9 @@ class ImageEnhancer:
         
         # 推理
         try:
-            output = self.sess.run([self.output_name], {self.input_name: input_tensor})[0]
+            output = self._run_model({self.input_name: input_tensor})[0]
+        except InterruptedError:
+            raise
         except Exception as e:
             from utils import parse_onnx_error
             error_info = parse_onnx_error(e)
@@ -2656,7 +2707,7 @@ class ImageEnhancer:
             
             # 批量推理 - 关键优化点！
             try:
-                batch_output = self.sess.run([self.output_name], {self.input_name: batch_input})[0]
+                batch_output = self._run_model({self.input_name: batch_input})[0]
                 
                 # 后处理每个输出
                 for j in range(actual_batch_size):
@@ -2666,6 +2717,8 @@ class ImageEnhancer:
                 
                 i += actual_batch_size
                 
+            except InterruptedError:
+                raise
             except Exception as e:
                 # 检测是否是显存不足
                 from utils import parse_onnx_error
@@ -2827,6 +2880,8 @@ class ImageEnhancer:
                 else:
                     enhanced = self._process_tiles_batch([changed[pos] for pos in batch], batch_size)
                     results.update(zip(batch, enhanced, strict=True))
+            if cancelled is not None and cancelled():
+                raise InterruptedError("已取消视频增强")
             for _, t, bottom, left, right in row:
                 position = (t, bottom, left, right)
                 tile = results[position]
@@ -2887,6 +2942,8 @@ class ImageEnhancer:
                                                                    batch_size, cancelled)
             else:
                 previous_tiles = {}
+            if cancelled is not None and cancelled():
+                raise InterruptedError("已取消视频增强")
             if abs(scale - self.model_scale) > 0.01:
                 output = cv2.resize(output, (int(w * scale), int(h * scale)),
                                     interpolation=cv2.INTER_LANCZOS4)

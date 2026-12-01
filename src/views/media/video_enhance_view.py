@@ -750,17 +750,21 @@ class VideoEnhanceView(ModelToolView):
     def _on_cancel(self, e: ft.ControlEvent) -> None:
         """取消处理按钮点击事件。"""
         self.should_cancel = True
+        enhancer = self.enhancer
+        if enhancer is not None:
+            enhancer.request_cancel()
+        self._pending_progress = None
         
         # 立即更新UI状态
         self.cancel_button.content.disabled = True  # 禁用取消按钮防止重复点击
-        self.progress_text.value = "⚠️ 正在取消并清理资源..."
+        self.progress_text.value = "正在取消，等待推理和编解码安全退出…"
         try:
             self.cancel_button.update()
             self.progress_text.update()
         except Exception:
             pass
         
-        self._show_snackbar("正在取消处理，立即停止并清理资源...", ft.Colors.ORANGE)
+        self._show_snackbar("正在取消处理，请稍候…", ft.Colors.ORANGE)
     
     @model_action
     async def _on_process(self, e: ft.ControlEvent) -> None:
@@ -812,6 +816,14 @@ class VideoEnhanceView(ModelToolView):
         files_snapshot = list(self.selected_files)
         
         def _do_process():
+            enhancer = self.enhancer
+            enhancer.begin_video_task()
+            try:
+                return _process_files()
+            finally:
+                enhancer.finish_video_task()
+
+        def _process_files():
             success_count = 0
             
             for file_idx, file_path in enumerate(files_snapshot):
@@ -846,7 +858,7 @@ class VideoEnhanceView(ModelToolView):
         last_progress = None
         while not process_future.done():
             await asyncio.sleep(0.3)
-            if self._pending_progress and self._pending_progress != last_progress and not self._left_tool:
+            if self._pending_progress and self._pending_progress != last_progress and not self._left_tool and not self.should_cancel:
                 value, text = self._pending_progress
                 last_progress = (value, text)
                 self.progress_bar.value = value
@@ -916,7 +928,8 @@ class VideoEnhanceView(ModelToolView):
             logger.info(f"视图已销毁，跳过完成回调（成功: {success_count}/{total}）")
             return  # 视图已销毁，不更新UI
         
-        self.progress_bar.value = 1.0
+        if not self.should_cancel and not self._resource_error and success_count == total:
+            self.progress_bar.value = 1.0
         
         if self.should_cancel:
             self.progress_text.value = f"处理已取消! 已完成: {success_count}/{total}"
@@ -928,7 +941,7 @@ class VideoEnhanceView(ModelToolView):
             self.progress_text.value = f"处理完成! 成功: {success_count}/{total}"
         
         button = self.process_button.content
-        button.disabled = False
+        button.disabled = self._model_task_active
         self.cancel_button.visible = False
         
         try:
@@ -1032,6 +1045,12 @@ class VideoEnhanceView(ModelToolView):
         except Exception:
             pass
     
+    def will_unmount(self):
+        super().will_unmount()
+        enhancer = self.enhancer
+        if self._model_task_active and enhancer is not None:
+            enhancer.request_cancel()
+
     def _release_sessions(self):
         if self.enhancer is not None:
             self.enhancer.unload_model()
@@ -1050,14 +1069,6 @@ class VideoEnhanceView(ModelToolView):
         
         # 标记视图已销毁，防止后台线程更新UI
         self.is_destroyed = True
-        
-        if self.is_processing:
-            logger.warning("视图被销毁，取消正在进行的任务...")
-            self.should_cancel = True
-            
-            # 等待一小段时间让任务清理
-            import time
-            time.sleep(0.5)
         
         # 清理文件列表
         if hasattr(self, 'selected_files'):
