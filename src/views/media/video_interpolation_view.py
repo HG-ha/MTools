@@ -597,6 +597,7 @@ class VideoInterpolationView(ModelToolView):
     
     def _update_file_list(self) -> None:
         """更新文件列表显示。"""
+        self._update_process_button()
         if self.is_destroyed:
             return
         
@@ -728,7 +729,7 @@ class VideoInterpolationView(ModelToolView):
         
         try:
             button = self.process_button.content
-            button.disabled = not (self.selected_files)
+            button.disabled = not self.selected_files or self.is_processing or self._model_task_active
             self._page.update()
         except Exception:
             pass

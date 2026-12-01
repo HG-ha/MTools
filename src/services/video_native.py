@@ -95,16 +95,18 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
                     pending_audio.append(packet)
 
     decoded = decoded_video()
-    for frame in decoded:
+    frame = next(decoded, None)
+    while frame is not None:
         pts = frame.pts if frame.pts is not None else next_pts
         duration = frame.duration or nominal_duration
         received += 1
-        if received == limit:
-            # With reordered video packets, a frame's packet duration can differ
-            # from how long it is displayed. Clip at the next presentation time.
-            following = next(decoded, None)
-            if following is not None and following.pts is not None and following.pts > pts:
-                duration = following.pts - pts
+        following = next(decoded, None)
+        if following is not None and following.pts is not None and following.pts > pts:
+            duration = following.pts - pts
+        elif following is None and video.duration is not None:
+            stream_end = (video.start_time or 0) + video.duration
+            if stream_end > pts:
+                duration = stream_end - pts
         next_pts = pts + duration
         cutoff = (next_pts if received == limit else pts) * video.time_base
         while pending_audio and pending_audio[0].dts * audio.time_base < cutoff:
@@ -118,6 +120,7 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
         yield pixels, pts - video_offset, duration
         if received == limit:
             break
+        frame = following
 
     if limit > 0 and received and audio:
         if received < limit:

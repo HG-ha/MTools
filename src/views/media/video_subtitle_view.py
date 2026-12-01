@@ -1076,6 +1076,7 @@ class VideoSubtitleView(ModelToolView):
     
     def _update_file_list(self) -> None:
         """更新文件列表显示。"""
+        self._update_process_button()
         if not self.selected_files:
             self._init_empty_state()
             return
@@ -2841,7 +2842,7 @@ class VideoSubtitleView(ModelToolView):
         """更新处理按钮状态。"""
         can_process = (
             len(self.selected_files) > 0 and
-            not self.is_processing
+            not self.is_processing and not self._model_task_active
         )
         self.process_btn.content.disabled = not can_process
         try:

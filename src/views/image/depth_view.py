@@ -4,6 +4,7 @@
 图片、动态图和视频共用，图片工具与媒体工具都会打开这个界面。
 """
 
+import base64
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -13,7 +14,7 @@ from components.model_controls import ModelToolView, attach_model_management, mo
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
-from components.workspace_ui import tool_header, batch_file_workspace
+from components.workspace_ui import tool_header, workspace_panel
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -51,6 +52,9 @@ class ImageDepthView(ModelToolView):
         self.selected_files: List[Path] = []
         self.estimator: Optional[DepthEstimator] = None
         self.is_model_loading = False
+        self.should_cancel = False
+        self._job_preview = None
+        self._completed = 0
         self.expand = True
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
@@ -66,6 +70,8 @@ class ImageDepthView(ModelToolView):
         self._job_progress = (0, 1, "")
         self._build_ui()
         attach_model_management(self, "depth")
+        self._model_selectors.extend([self.color_switch, self.output_mode_radio,
+                                      self.custom_output_dir, self.browse_output_button])
 
     def _model(self):
         return DEPTH_MODELS[self.current_model_key]
@@ -84,43 +90,9 @@ class ImageDepthView(ModelToolView):
         header = tool_header('深度估计', "", self._on_back)
 
         self.file_list_view = FileWorkspaceColumn(on_empty_click=self._on_select_files, spacing=PADDING_MEDIUM // 2, scroll=ft.ScrollMode.ADAPTIVE)
-        file_select_area = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("选择文件:", size=14, weight=ft.FontWeight.W_500),
-                        ft.Button("选择文件", icon=ft.Icons.FILE_UPLOAD, on_click=self._on_select_files),
-                        ft.Button("选择文件夹", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_folder),
-                        ft.TextButton("清空列表", icon=ft.Icons.CLEAR_ALL, on_click=self._on_clear),
-                    ],
-                    spacing=PADDING_MEDIUM,
-                    wrap=True,
-                ),
-                ft.Container(
-                    content=ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text(
-                                "支持 JPG/PNG/WebP、GIF/动态 WebP/APNG，以及 MP4/MOV/MKV 等视频",
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                            ),
-                        ],
-                        spacing=8,
-                    ),
-                    margin=ft.Margin.only(left=4, bottom=4),
-                ),
-                SurfaceContainer(
-                    content=self.file_list_view,
-                    expand=True,
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=BORDER_RADIUS_MEDIUM,
-                    padding=PADDING_MEDIUM,
-                ),
-            ],
-            spacing=PADDING_MEDIUM,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-        )
+        self.select_files_button = ft.OutlinedButton("添加文件", icon=ft.Icons.ADD, on_click=self._on_select_files)
+        self.select_folder_button = ft.TextButton("添加文件夹", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_select_folder)
+        self.clear_files_button = ft.TextButton("清空", icon=ft.Icons.CLEAR_ALL, on_click=self._on_clear)
 
         self.model_selector = workspace_dropdown(
             options=[
@@ -135,6 +107,7 @@ class ImageDepthView(ModelToolView):
             dense=True,
             text_size=13,
         )
+        self.model_selector.tooltip = self._model_info_label()
         self.model_info_text = ft.Text(
             self._model_info_label(),
             size=11,
@@ -144,20 +117,13 @@ class ImageDepthView(ModelToolView):
         self.model_status_text = ft.Text("正在检查模型...", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
         saved_color = bool(self.config_service.get_config_value("depth_colorize", False))
         self.color_switch = ft.Switch(
-            label="彩色深度图（关闭为灰度）",
+            label="彩色深度图",
             value=saved_color,
             on_change=self._on_color_change,
         )
-        self.output_mode_radio = ft.RadioGroup(
-            content=ft.Column(
-                controls=[
-                    ft.Radio(value="new", label="保存为新文件（添加后缀 _depth）"),
-                    ft.Radio(value="custom", label="自定义输出目录"),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-            ),
-            value="new",
-            on_change=self._on_output_mode_change,
+        self.output_mode_radio = workspace_dropdown(
+            options=[ft.dropdown.Option("new", "源文件旁"), ft.dropdown.Option("custom", "指定目录")],
+            label="保存位置", value="new", width=180, on_select=self._on_output_mode_change,
         )
         self.custom_output_dir = workspace_text_field(
             label="输出目录",
@@ -172,68 +138,37 @@ class ImageDepthView(ModelToolView):
             disabled=True,
         )
 
-        process_options = ft.Container(
-            content=ft.Column(
-                controls=[
-                    self.model_selector,
-                    self.model_info_text,
-                    ft.Container(height=PADDING_SMALL),
-                    ft.Row(
-                        controls=[
-                            self.model_status_icon,
-                            self.model_status_text,
-                        ],
-                        spacing=PADDING_MEDIUM // 2,
-                        wrap=True,
-                    ),
-                    ft.Container(height=PADDING_SMALL),
-                    self.color_switch,
-                    ft.Text(
-                        "相对深度适合预览；室内/室外模型输出近似米制距离。动态图保留帧间隔，视频保留原音轨。",
-                        size=11,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
-                    ft.Container(height=PADDING_SMALL),
-                    self.output_mode_radio,
-                    ft.Row(
-                        controls=[self.custom_output_dir, self.browse_output_button],
-                        spacing=PADDING_MEDIUM // 2,
-                    ),
-                ],
-                spacing=PADDING_MEDIUM // 2,
-                scroll=ft.ScrollMode.AUTO,
-            ),
-            padding=PADDING_MEDIUM,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=BORDER_RADIUS_MEDIUM,
-        )
-
+        self.output_directory_row = ft.Row([self.custom_output_dir, self.browse_output_button], visible=False)
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
-        self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
-        self.process_button = ft.Container(
-            content=ft.Button(
-                content=ft.Row(
-                    controls=[
-                        ft.Icon(ft.Icons.LAYERS, size=24),
-                        ft.Text("开始估计", size=18, weight=ft.FontWeight.W_600),
-                    ],
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=PADDING_MEDIUM,
-                ),
-                on_click=self._on_process,
-                disabled=True,
-                style=ft.ButtonStyle(
-                    padding=ft.Padding.symmetric(horizontal=PADDING_LARGE * 2, vertical=PADDING_LARGE),
-                    shape=ft.RoundedRectangleBorder(radius=BORDER_RADIUS_MEDIUM),
-                ),
-            ),
-            alignment=ft.Alignment.CENTER,
-        )
-        self.content = batch_file_workspace(
-            header, file_select_area, self.file_list_view, [process_options],
-            self.process_button, status=ft.Column([self.progress_bar, self.progress_text], spacing=4),
-            options_width=400,
-        )
+        self.progress_text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False, expand=True)
+        self.process_button = ft.Container(content=ft.FilledButton("开始估计", icon=ft.Icons.LAYERS,
+                                                                 on_click=self._on_process, disabled=True))
+        self.cancel_button = ft.TextButton("取消", on_click=self._on_cancel, visible=False)
+        self.preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, expand=True, visible=False)
+        self.preview_label = ft.Text("深度图预览", size=13, weight=ft.FontWeight.W_500)
+        self.preview_placeholder = ft.Container(content=ft.Text("处理后显示深度图", color=ft.Colors.ON_SURFACE_VARIANT),
+                                                alignment=ft.Alignment.CENTER, expand=True)
+        self.preview_panel = workspace_panel(ft.Column([
+            self.preview_label, self.preview_placeholder, self.preview_image,
+        ], expand=True, spacing=8), expand=3)
+        self.preview_panel.visible = False
+        file_panel = workspace_panel(ft.Column([
+            ft.Row([self.select_files_button, self.select_folder_button, self.clear_files_button], wrap=True, spacing=8),
+            self.file_list_view,
+        ], expand=True, spacing=8), expand=2)
+        self.file_list_view.expand = True
+        self.content = ft.Column([
+            header,
+            ft.Row([self.model_selector, self.output_mode_radio, self.color_switch], spacing=16, wrap=True),
+            self.output_directory_row,
+            ft.Text("支持图片、动态图与视频。默认灰度显示，输出文件添加 _depth 后缀。", size=12,
+                    color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Row([file_panel, self.preview_panel], expand=True, spacing=12,
+                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            self.progress_bar,
+            ft.Row([self.progress_text, self.cancel_button, self.process_button],
+                   alignment=ft.MainAxisAlignment.END, spacing=8),
+        ], expand=True, spacing=10)
         self._update_file_list()
         self._page.run_task(self._check_model_status_async)
 
@@ -255,6 +190,7 @@ class ImageDepthView(ModelToolView):
 
     def _on_output_mode_change(self, e) -> None:
         custom = self.output_mode_radio.value == "custom"
+        self.output_directory_row.visible = custom
         self.custom_output_dir.disabled = not custom
         self.browse_output_button.disabled = not custom
         self.update()
@@ -291,14 +227,14 @@ class ImageDepthView(ModelToolView):
             pass
 
     def _update_process_button(self) -> None:
-        ready = bool(self.selected_files) and not self.is_model_loading
+        ready = bool(self.selected_files) and not self.is_model_loading and not self._model_task_active
         self.process_button.content.disabled = not ready
 
     async def _check_model_status_async(self) -> None:
         import asyncio
         await asyncio.sleep(0.3)
         if self._model_path().exists():
-            self._update_model_status("unloaded", "模型已下载，点击加载")
+            self._update_model_status("unloaded", "模型已下载，处理时自动加载")
         else:
             self._update_model_status("need_download", f"需要下载 {self._model().filename}")
 
@@ -309,6 +245,7 @@ class ImageDepthView(ModelToolView):
         self.current_model_key = key
         self.config_service.set_config_value("depth_model_key", key)
         self.model_info_text.value = self._model_info_label()
+        self.model_selector.tooltip = self._model_info_label()
         if self.estimator:
             self.estimator.unload_model()
             self.estimator = None
@@ -319,6 +256,8 @@ class ImageDepthView(ModelToolView):
             self.on_back(e)
 
     def add_files(self, files: List[Path]) -> None:
+        if self._model_task_active:
+            return
         for path in files:
             if path.is_dir():
                 for child in path.rglob("*"):
@@ -329,6 +268,7 @@ class ImageDepthView(ModelToolView):
         self._update_file_list()
 
     def _update_file_list(self) -> None:
+        self.preview_panel.visible = bool(self.selected_files) and self.preview_image.visible
         self.file_list_view.controls.clear()
         if not self.selected_files:
             self.file_list_view.controls.append(
@@ -396,7 +336,7 @@ class ImageDepthView(ModelToolView):
             pass
 
     def _remove_file(self, index: int) -> None:
-        if 0 <= index < len(self.selected_files):
+        if not self._model_task_active and 0 <= index < len(self.selected_files):
             self.selected_files.pop(index)
             self._update_file_list()
 
@@ -422,7 +362,12 @@ class ImageDepthView(ModelToolView):
             self.add_files([Path(result)])
 
     def _on_clear(self, e) -> None:
+        if self._model_task_active:
+            return
         self.selected_files.clear()
+        self.progress_bar.visible = self.progress_text.visible = False
+        self.preview_image.visible = False
+        self._job_preview = None
         self._update_file_list()
 
     async def _load_model_task(self) -> None:
@@ -438,7 +383,7 @@ class ImageDepthView(ModelToolView):
                 self.estimator.unload_model()
             use_gpu = self.config_service.get_config_value("gpu_acceleration", True)
             device_id = int(self.config_service.get_config_value("gpu_device_id", 0) or 0)
-            self.estimator = DepthEstimator(self._model_path(), use_gpu=use_gpu, gpu_device_id=device_id)
+            self.estimator = DepthEstimator(self._model_path(), use_gpu=use_gpu, gpu_device_id=device_id, config_service=self.config_service)
 
         try:
             await asyncio.to_thread(_load)
@@ -447,9 +392,11 @@ class ImageDepthView(ModelToolView):
         except Exception as exc:
             self.estimator = None
             self._update_model_status("error", f"加载失败: {exc}")
+            raise
 
     @model_action
     async def _on_process(self, e) -> None:
+        self.should_cancel = False
         await self._process_task()
 
     async def _process_task(self) -> None:
@@ -462,6 +409,15 @@ class ImageDepthView(ModelToolView):
             if self.estimator is None:
                 return
 
+        if self._left_tool:
+            return
+        files = self.selected_files[:]
+        estimator = self.estimator
+        self._completed = 0
+        self.cancel_button.visible = True
+        self.cancel_button.disabled = False
+        for control in [self.select_files_button, self.select_folder_button, self.clear_files_button]:
+            control.disabled = True
         self.progress_bar.visible = True
         self.progress_bar.value = 0
         self.progress_text.visible = True
@@ -474,9 +430,22 @@ class ImageDepthView(ModelToolView):
         def _report(done: int, total: int, label: str) -> None:
             self._job_progress = (done, total, label)
 
+        def cancelled():
+            return self.should_cancel or self._left_tool
+
+        def preview(vis, src):
+            import cv2
+            h, w = vis.shape[:2]
+            scale = min(1, 800 / max(h, w))
+            thumbnail = cv2.resize(vis, (max(1, int(w * scale)), max(1, int(h * scale))))
+            ok, encoded = cv2.imencode(".jpg", thumbnail, [cv2.IMWRITE_JPEG_QUALITY, 80])
+            if ok:
+                self._job_preview = ("data:image/jpeg;base64," + base64.b64encode(encoded).decode("ascii"), src.name)
+
         def _run() -> int:
-            count = len(self.selected_files)
-            for index, src in enumerate(self.selected_files, start=1):
+            count = len(files)
+            for index, src in enumerate(files, start=1):
+                estimator._check_cancelled(cancelled)
                 if is_video_path(src):
                     out = self._output_path(src, ".mp4")
 
@@ -484,8 +453,9 @@ class ImageDepthView(ModelToolView):
                         total = frame_total or frame_index
                         _report(frame_index, total, f"视频 {index}/{count}：{src.name} {frame_index}/{total} 帧")
 
-                    self.estimator.estimate_video(
+                    estimator.estimate_video(
                         src, out, grayscale=grayscale, config_service=self.config_service, progress=_on_frames,
+                        cancelled=cancelled, preview=lambda vis, src=src: preview(vis, src),
                     )
                 elif is_animated_image(src):
                     out = self._output_path(src, src.suffix.lower())
@@ -494,22 +464,35 @@ class ImageDepthView(ModelToolView):
                         total = frame_total or frame_index
                         _report(frame_index, total, f"动态图 {index}/{count}：{src.name} {frame_index}/{total} 帧")
 
-                    self.estimator.estimate_animation(src, out, grayscale=grayscale, progress=_on_anim)
+                    estimator.estimate_animation(src, out, grayscale=grayscale, progress=_on_anim,
+                                                 cancelled=cancelled, preview=lambda vis, src=src: preview(vis, src))
                 else:
                     out = self._output_path(src, ".png")
                     _report(index, count, f"图片 {index}/{count}：{src.name}")
-                    self.estimator.estimate_file(src, out, grayscale=grayscale)
+                    estimator.estimate_file(src, out, grayscale=grayscale, cancelled=cancelled,
+                                            preview=lambda vis, src=src: preview(vis, src))
+                self._completed += 1
             return count
 
         async def _poll() -> None:
+            previous = None
             while not finished:
-                done, total, label = self._job_progress
-                self.progress_bar.value = done / total if total else None
-                self.progress_text.value = label
-                try:
-                    self.update()
-                except Exception:
-                    pass
+                if self._left_tool:
+                    await asyncio.sleep(0.1)
+                    continue
+                state = self._job_progress
+                if state != previous:
+                    done, total, label = state
+                    self.progress_bar.value = done / total if total else None
+                    self.progress_text.value = label
+                    previous = state
+                    self._page.update(self.progress_bar, self.progress_text)
+                if self._job_preview is not None:
+                    self.preview_image.src, self.preview_label.value = self._job_preview
+                    self._job_preview = None
+                    self.preview_image.visible = self.preview_panel.visible = True
+                    self.preview_placeholder.visible = False
+                    self._page.update(self.preview_panel)
                 await asyncio.sleep(0.3)
 
         poll_task = asyncio.create_task(_poll())
@@ -521,14 +504,32 @@ class ImageDepthView(ModelToolView):
                 where = "原文件所在目录"
             self.progress_text.value = f"完成 {count} 个文件，已保存到{where}"
             self.progress_bar.value = 1
+        except InterruptedError:
+            self.progress_text.value = f"已取消，已完成 {self._completed}/{len(files)} 个文件"
         except Exception as exc:
+            if isinstance(exc, MemoryError):
+                self._release_sessions()
             logger.exception("深度估计失败")
             self.progress_text.value = f"处理失败: {exc}"
         finally:
             finished = True
             await poll_task
-            self._update_process_button()
-            self.update()
+            self.cancel_button.visible = False
+            for control in [self.select_files_button, self.select_folder_button, self.clear_files_button]:
+                control.disabled = False
+            if not self._left_tool:
+                if self._job_preview is not None:
+                    self.preview_image.src, self.preview_label.value = self._job_preview
+                    self._job_preview = None
+                    self.preview_image.visible = self.preview_panel.visible = True
+                    self.preview_placeholder.visible = False
+                self._update_process_button()
+                self.update()
+
+    def _on_cancel(self, e=None):
+        self.should_cancel = True
+        self.cancel_button.disabled = True
+        self.cancel_button.update()
 
     def _release_sessions(self):
         if self.estimator is not None:

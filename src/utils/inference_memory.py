@@ -1,4 +1,4 @@
-"""视频模型在分配大块内存之前检查可用资源。"""
+"""模型在分配大块内存之前检查可用资源。"""
 
 import psutil
 import subprocess
@@ -30,4 +30,4 @@ class InferenceMemoryGuard:
         reserve = max(512 * 1024**2, int(memory.total * .1))
         limit = min(8 * 1024**3, int(memory.total * .5))
         if memory.available - required < reserve or self.process.memory_info().rss + required > limit:
-            raise MemoryError("可用内存不足，已停止处理。请降低输入视频分辨率或关闭占用内存较大的程序后重试。")
+            raise MemoryError("可用内存不足，已停止处理。请降低输入尺寸或关闭占用内存较大的程序后重试。")

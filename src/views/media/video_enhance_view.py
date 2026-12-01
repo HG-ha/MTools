@@ -619,6 +619,7 @@ class VideoEnhanceView(ModelToolView):
     
     def _update_file_list(self) -> None:
         """更新文件列表显示。"""
+        self._update_process_button()
         if self.is_destroyed:
             return  # 视图已销毁，不更新UI
         
@@ -741,7 +742,7 @@ class VideoEnhanceView(ModelToolView):
         
         try:
             button = self.process_button.content
-            button.disabled = not (self.selected_files)
+            button.disabled = not self.selected_files or self.is_processing or self._model_task_active
             self.process_button.update()
         except Exception:
             pass

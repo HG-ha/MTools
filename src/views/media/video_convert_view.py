@@ -454,6 +454,7 @@ class VideoConvertView(ft.Container):
     
     def _update_file_list(self) -> None:
         """更新文件列表显示。"""
+        self._update_convert_button()
         self.file_list_view.controls.clear()
         
         if not self.selected_files:
@@ -528,7 +529,7 @@ class VideoConvertView(ft.Container):
     
     def _update_convert_button(self) -> None:
         """更新转换按钮状态。"""
-        self.convert_button.content.disabled = not self.selected_files
+        self.convert_button.content.disabled = not self.selected_files or self.is_converting
         try:
             self.convert_button.update()
         except Exception:

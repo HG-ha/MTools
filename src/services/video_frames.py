@@ -191,6 +191,10 @@ def process_video_frames(
         c, d = map(int, rows[1][:2])
         reflected = a * d - b * c < 0
     interlaced = deinterlace and stream.get("field_order") in {"tt", "bb", "tb", "bt"}
+    source_end = None
+    if stream.get("duration") not in (None, "N/A", "0"):
+        start = stream.get("start_time")
+        source_end = Fraction(str(stream["duration"])) + (Fraction(str(start)) if start not in (None, "N/A") else 0)
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         pending = Path(tmp) / destination.name
         count = None
@@ -204,7 +208,7 @@ def process_video_frames(
         if count is None:
             count = _pipe_export(ff, source, pending, stream["index"], fps, transform, width, height,
                                  out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled,
-                                 output_fps, interlaced)
+                                 output_fps, interlaced, source_end)
         if cancelled and cancelled():
             raise InterruptedError("视频处理已取消")
         pending.replace(destination)
@@ -213,7 +217,7 @@ def process_video_frames(
 
 def _pipe_export(ff, source, pending, stream_index, fps, transform, width, height,
                  out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled,
-                 output_fps=None, interlaced=False):
+                 output_fps=None, interlaced=False, source_end=None):
     binary = ff.get_ffmpeg_path()
     if not binary:
         raise FileNotFoundError("未找到 FFmpeg")
@@ -229,6 +233,9 @@ def _pipe_export(ff, source, pending, stream_index, fps, transform, width, heigh
         decode += ["-vf", "yadif=mode=send_frame:parity=auto:deint=interlaced"]
     timeline = pending.parent / "timestamps.txt"
     total, regular, end, last_pts, last_duration = _pipe_timeline(decode, timeline, fps, max_frames, cancelled)
+    if max_frames <= 0 and source_end is not None and source_end > last_pts:
+        # 解码后的末帧 packet duration 可能仍对应 B 帧解码顺序，使用流的显示终点。
+        end, last_duration = source_end, source_end - last_pts
     with timeline.open(encoding="ascii") as timestamps:
         _, first_pts, first_base = timestamps.readline().split()
         first_time = int(first_pts) * Fraction(first_base)
@@ -251,7 +258,8 @@ def _pipe_export(ff, source, pending, stream_index, fps, transform, width, heigh
     encode += ["-c:v", codec]
     for key, value in options.items():
         encode += [f"-{key}", value]
-    if output_fps:
+    if output_fps or not regular:
+        # 避免 VFR 的尾帧时长在 B 帧重排后被 MP4 封装器重新推导。
         encode += ["-bf", "0"]
     encode += ["-pix_fmt", "yuv444p" if out_w % 2 or out_h % 2 else "yuv420p"]
     filters = [f"setsar={sar}:max=65535"]

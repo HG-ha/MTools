@@ -28,6 +28,8 @@ tests/*
 !tests/test_video_processing.py
 !tests/test_window_geometry.py
 !tests/test_component_opacity.py
+!tests/test_depth_processing.py
+!tests/test_dropped_files.py
 .pytest_cache/
 .DS_Store
 
