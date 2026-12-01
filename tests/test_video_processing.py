@@ -1,6 +1,8 @@
 """Regressions for temporal masks, exact-frame reuse and streaming exports."""
 
 from fractions import Fraction
+from math import ceil
+from contextlib import nullcontext
 from importlib.util import find_spec
 import shutil
 import subprocess
@@ -8,19 +10,118 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import patch, Mock
 
 import cv2
 import numpy as np
 
 from services.ffmpeg_service import FFmpegService
 from services.image_service import ImageEnhancer
+from services.frame_interpolation_service import FrameInterpolationService
+from services.video_native import TimedFrame
+from utils.inference_memory import InferenceMemoryGuard, cuda_memory_limit
 from services.subtitle_remove_service import SubtitleRemoveService
 from services.video_frames import process_video_frames
 from views.media.subtitle_remove_view import SubtitleRemoveView
 
 
 class VideoFrameTests(unittest.TestCase):
+    def test_interpolation_reuses_prepared_frames_and_preserves_fractional_timing(self):
+        service = FrameInterpolationService()
+        prepared, steps = [], []
+        service._prepare_frame = lambda frame: prepared.append(frame.copy()) or frame
+        def predict(a, b, t, h, w):
+            steps.append(t)
+            return np.rint(a * (1-t) + b * t).astype(np.uint8)
+        service._interpolate_prepared = predict
+
+        class Frames:
+            def __iter__(self):
+                for value, time in ((0, Fraction(0)), (100, Fraction(1, 2)), (200, Fraction(3, 4))):
+                    self.timestamp_fraction = time
+                    self.duration_fraction = Fraction(1, 4)
+                    yield np.full((4, 6, 3), value, np.uint8)
+
+        output = list(service.interpolate_video_frames(Frames(), Fraction(10)))
+        self.assertEqual(len(output), 10)
+        self.assertEqual(len(prepared), 3)
+        self.assertEqual([f.timestamp for f in output], [Fraction(i, 10) for i in range(10)])
+        self.assertEqual(output[-1].timestamp + output[-1].duration, Fraction(1))
+        self.assertTrue(all(isinstance(f, TimedFrame) for f in output))
+        self.assertEqual(int(output[2].pixels[0, 0, 0]), 40)
+
+    def test_repeated_interpolation_frames_skip_inference_and_cancel_promptly(self):
+        service = FrameInterpolationService()
+        service._prepare_frame = lambda _: self.fail("identical frames must skip inference")
+        class Frames:
+            def __iter__(self):
+                for i in range(3):
+                    self.timestamp_fraction = Fraction(i, 4)
+                    self.duration_fraction = Fraction(1, 4)
+                    yield np.full((4, 6, 3), 30, np.uint8)
+        output = list(service.interpolate_video_frames(Frames(), Fraction(10)))
+        self.assertEqual(len(output), 8)
+        self.assertEqual(output[-1].duration, Fraction(1, 20))
+        self.assertEqual(output[-1].timestamp + output[-1].duration, Fraction(3, 4))
+        with self.assertRaises(InterruptedError):
+            list(service.interpolate_video_frames(Frames(), Fraction(10), cancelled=lambda: True))
+
+    def test_resource_pressure_stops_before_inference_allocations(self):
+        guard = InferenceMemoryGuard()
+        low = SimpleNamespace(total=8*1024**3, available=128*1024**2)
+        with patch("utils.inference_memory.psutil.virtual_memory", return_value=low):
+            with self.assertRaises(MemoryError):
+                guard.check(1024)
+            service = FrameInterpolationService()
+            service.preprocess_frame = Mock()
+            with self.assertRaises(MemoryError):
+                service._prepare_frame(np.zeros((32, 32, 3), np.uint8))
+            service.preprocess_frame.assert_not_called()
+        result = SimpleNamespace(returncode=0, stdout="1000\n")
+        with patch("utils.inference_memory.subprocess.run", return_value=result):
+            self.assertEqual(cuda_memory_limit(8192, 0), 800)
+            self.assertEqual(cuda_memory_limit(512, 0), 512)
+
+    def test_gpu_allocation_failure_releases_session_and_retries_cpu(self):
+        service = FrameInterpolationService()
+        service._model_path = Path("fixture.onnx")
+        inputs = [SimpleNamespace(name="input", shape=[1,8,32,32])]
+        service.sess = SimpleNamespace(
+            get_providers=lambda: ["DmlExecutionProvider"], get_inputs=lambda: inputs,
+            get_provider_options=lambda: {},
+            run=Mock(side_effect=RuntimeError("out of memory")),
+        )
+        def load(path, *, force_cpu):
+            self.assertTrue(force_cpu)
+            service.sess = SimpleNamespace(
+                get_providers=lambda: ["CPUExecutionProvider"],
+                run=lambda _, feeds: [feeds["input"][:, :3].copy()],
+            )
+        service.load_model = Mock(side_effect=load)
+        output = service._interpolate_prepared(np.zeros((1,3,32,32),np.float32),
+                                               np.ones((1,3,32,32),np.float32),.5,32,32)
+        self.assertEqual(output.shape,(32,32,3))
+        service.load_model.assert_called_once_with(Path("fixture.onnx"), force_cpu=True)
+
+    def test_cpu_retry_allocation_failure_stops_with_resource_error(self):
+        service = FrameInterpolationService()
+        service._model_path = Path("fixture.onnx")
+        service.sess = SimpleNamespace(
+            get_providers=lambda: ["DmlExecutionProvider"],
+            get_inputs=lambda: [SimpleNamespace(name="input", shape=[1, 8, 32, 32])],
+            get_provider_options=lambda: {},
+            run=Mock(side_effect=RuntimeError("out of memory")),
+        )
+        def load(path, *, force_cpu):
+            service.sess = SimpleNamespace(
+                get_providers=lambda: ["CPUExecutionProvider"],
+                run=Mock(side_effect=RuntimeError("out of memory")),
+            )
+        service.load_model = load
+        with self.assertRaisesRegex(MemoryError, "CPU 重试"):
+            service._interpolate_prepared(np.zeros((1, 3, 32, 32), np.float32),
+                                          np.zeros((1, 3, 32, 32), np.float32), .5, 32, 32)
+
     def test_fast_inpainting_keeps_every_frame_and_reduces_temporal_passes(self):
         svc = SubtitleRemoveService()
         calls = []
@@ -150,6 +251,73 @@ class VideoExportTests(unittest.TestCase):
         self.ff = FFmpegService()
         self.ff.get_ffmpeg_path = lambda: shutil.which("ffmpeg")
         self.ff.get_ffprobe_path = lambda: shutil.which("ffprobe")
+
+    def test_interpolation_exports_all_frames_with_audio_in_native_and_pipe_paths(self):
+        service = FrameInterpolationService()
+        service._prepare_frame = lambda frame: frame
+        service._interpolate_prepared = lambda a, b, t, h, w: np.rint(a*(1-t)+b*t).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "input.mp4"
+            subprocess.run([self.ff.get_ffmpeg_path(), "-loglevel", "error",
+                            "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=4:duration=1",
+                            "-f", "lavfi", "-i", "sine=duration=1",
+                            "-c:v", "libx264", "-c:a", "aac", str(source)], check=True)
+            for pipe in (False, True):
+                for multiplier in (2, 2.5):
+                    with self.subTest(pipe=pipe, multiplier=multiplier):
+                        output = Path(tmp) / f"out-{pipe}-{multiplier}.mp4"
+                        def transform(frames, fps):
+                            return service.interpolate_video_frames(frames, fps)
+                        if pipe:
+                            with patch("services.video_frames.try_native_export", return_value=None):
+                                count = process_video_frames(self.ff, source, output, transform,
+                                                             fps_multiplier=multiplier, use_gpu=False)
+                        else:
+                            count = process_video_frames(self.ff, source, output, transform,
+                                                         fps_multiplier=multiplier, use_gpu=False)
+                        info = self.ff.safe_probe(str(output))
+                        video = info["streams"][0]
+                        self.assertEqual(count, int(4 * multiplier))
+                        self.assertEqual(int(video["nb_frames"]), count)
+                        self.assertEqual(Fraction(video["avg_frame_rate"]), 4 * multiplier)
+                        self.assertAlmostEqual(float(video["duration"]), 1, places=4)
+                        self.assertEqual(info["streams"][1]["codec_name"], "aac")
+
+    def test_interpolation_preserves_vfr_rotation_and_atomic_cancellation(self):
+        service = FrameInterpolationService()
+        service._prepare_frame = lambda frame: frame
+        service._interpolate_prepared = lambda a, b, t, h, w: np.rint(a*(1-t)+b*t).astype(np.uint8)
+        transform = lambda frames, fps: service.interpolate_video_frames(frames, fps)
+        with tempfile.TemporaryDirectory() as tmp:
+            source, rotated = (Path(tmp)/name for name in ("source.mp4", "rotated.mp4"))
+            subprocess.run([self.ff.get_ffmpeg_path(), "-loglevel", "error",
+                            "-f", "lavfi", "-i", "testsrc2=size=64x48:rate=8:duration=1",
+                            "-f", "lavfi", "-i", "sine=duration=1",
+                            "-vf", "select='not(eq(n,2)+eq(n,4))'", "-fps_mode", "vfr",
+                            "-c:v", "libx264", "-c:a", "aac", str(source)], check=True)
+            subprocess.run([self.ff.get_ffmpeg_path(), "-loglevel", "error",
+                            "-display_rotation", "90", "-i", str(source), "-c", "copy", str(rotated)], check=True)
+            for pipe in (False, True):
+                with self.subTest(pipe=pipe):
+                    output = Path(tmp)/f"result-{pipe}.mp4"
+                    native = "services.video_frames.try_native_export"
+                    with patch(native, return_value=None) if pipe else nullcontext():
+                        count = process_video_frames(self.ff, rotated, output, transform,
+                                                     fps_multiplier=2.5, use_gpu=False, max_frames=3)
+                    video = self.ff.safe_probe(str(output))["streams"][0]
+                    self.assertEqual((video["width"], video["height"]), (48, 64))
+                    source_rate = Fraction(self.ff.safe_probe(str(rotated))["streams"][0]["avg_frame_rate"])
+                    self.assertEqual(count, ceil(Fraction(5, 8) * source_rate * Fraction(5, 2)))
+                    self.assertAlmostEqual(float(video["duration"]), .625, places=4)
+                    previous = output.read_bytes()
+                    done = []
+                    with self.assertRaises(InterruptedError):
+                        process_video_frames(self.ff, rotated, output, transform, fps_multiplier=2.5,
+                                             use_gpu=False, cancelled=lambda: bool(done),
+                                             progress=lambda *args: done.append(True))
+                    self.assertEqual(output.read_bytes(), previous)
+            self.assertEqual({p.name for p in Path(tmp).iterdir()},
+                             {"source.mp4", "rotated.mp4", "result-False.mp4", "result-True.mp4"})
 
     def test_muxes_audio_limits_frames_and_preserves_destination_on_failure(self):
         ff = self.ff

@@ -261,6 +261,13 @@ def get_sherpa_provider() -> str:
     return "cuda"
 
 
+def configure_memory_safety(options):
+    """避开 Apple Silicon 连续变化输入触发的 KleidiAI 缓存增长。"""
+    import sys
+    if sys.platform == "darwin":
+        options.add_session_config_entry("mlas.disable_kleidiai", "1")
+
+
 def create_session_options(
     enable_memory_arena: bool = True,
     enable_mem_pattern: bool = True,
@@ -292,6 +299,7 @@ def create_session_options(
         raise ImportError(f"需要安装 onnxruntime 库 ({_ort_import_error})" if _ort_import_error else "需要安装 onnxruntime 库")
     
     sess_options = ort.SessionOptions()
+    configure_memory_safety(sess_options)
     
     # DirectML 特殊处理：需要禁用 mem_pattern 和使用 sequential 模式
     # 参考: https://onnxruntime.ai/docs/execution-providers/DirectML-ExecutionProvider.html
@@ -379,12 +387,14 @@ def create_provider_options(
         if 'CUDAExecutionProvider' in available_providers:
             # 验证 device_id 是否有效（CUDA 设备数量可能少于 WMI 检测到的 GPU 数量）
             valid_device_id = _validate_cuda_device_id(gpu_device_id)
+            from utils.inference_memory import cuda_memory_limit
+            memory_limit = cuda_memory_limit(gpu_memory_limit, valid_device_id)
             providers.append(('CUDAExecutionProvider', {
                 'device_id': valid_device_id,
                 # kSameAsRequested: 精确分配所需内存，减少浪费
                 # kNextPowerOfTwo: 分配2的幂次方大小，可能浪费内存
                 'arena_extend_strategy': 'kSameAsRequested',
-                'gpu_mem_limit': gpu_memory_limit * 1024 * 1024,
+                'gpu_mem_limit': memory_limit * 1024 * 1024,
                 # HEURISTIC: 启发式快速选择算法，显存占用低
                 # EXHAUSTIVE: 尝试所有算法找最快的，但需要大量额外显存（不推荐）
                 'cudnn_conv_algo_search': 'HEURISTIC',

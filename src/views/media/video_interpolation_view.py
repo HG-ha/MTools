@@ -5,9 +5,6 @@
 """
 
 import gc
-import queue
-import subprocess
-import threading
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -19,8 +16,6 @@ from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, batch_file_workspace
-import ffmpeg
-import numpy as np
 
 from constants import (
     FRAME_INTERPOLATION_MODELS,
@@ -33,6 +28,7 @@ from constants import (
 from constants.model_config import FrameInterpolationModelInfo
 from services import ConfigService, FFmpegService
 from services.frame_interpolation_service import FrameInterpolationService
+from services.video_frames import process_video_frames
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
@@ -97,6 +93,11 @@ class VideoInterpolationView(ModelToolView):
         # 构建界面
         self._build_ui()
         attach_model_management(self, "interpolation")
+        if hasattr(self, "_model_selectors"):
+            self._model_selectors.extend([
+                self.fps_multiplier_radio, self.custom_multiplier_field, self.quality_slider,
+                self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
+            ])
     
     def _get_model_path(self) -> Path:
         """获取模型文件路径。"""
@@ -914,6 +915,7 @@ class VideoInterpolationView(ModelToolView):
         import asyncio
         success_count = 0
         total_files = len(files)
+        self._resource_error = None
         self._task_finished = False
         self._pending_task_progress = None
         self._pending_snackbars: list = []
@@ -923,7 +925,7 @@ class VideoInterpolationView(ModelToolView):
                 if self._pending_task_progress is not None:
                     value, text, current_file, stage = self._pending_task_progress
                     self._pending_task_progress = None
-                    if not self.is_destroyed:
+                    if not self.is_destroyed and not self._left_tool:
                         self.progress_bar.value = value
                         self.progress_text.value = text
                         if current_file:
@@ -931,7 +933,7 @@ class VideoInterpolationView(ModelToolView):
                         if stage:
                             self.stage_text.value = f"⚙️ {stage}"
                         try:
-                            self._page.update()
+                            self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
                         except Exception:
                             pass
                 while self._pending_snackbars:
@@ -942,7 +944,7 @@ class VideoInterpolationView(ModelToolView):
             if self._pending_task_progress is not None:
                 value, text, current_file, stage = self._pending_task_progress
                 self._pending_task_progress = None
-                if not self.is_destroyed:
+                if not self.is_destroyed and not self._left_tool:
                     self.progress_bar.value = value
                     self.progress_text.value = text
                     if current_file:
@@ -950,7 +952,7 @@ class VideoInterpolationView(ModelToolView):
                     if stage:
                         self.stage_text.value = f"⚙️ {stage}"
                     try:
-                        self._page.update()
+                        self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
                     except Exception:
                         pass
             while self._pending_snackbars:
@@ -964,7 +966,7 @@ class VideoInterpolationView(ModelToolView):
             output_format = self.output_format_dropdown.value
             
             for idx, input_path in enumerate(files, 1):
-                if self.should_cancel:
+                if self.should_cancel or self._left_tool:
                     break
                 
                 try:
@@ -988,9 +990,16 @@ class VideoInterpolationView(ModelToolView):
                     
                     success_count += 1
                     
+                except InterruptedError:
+                    break
+                except MemoryError as e:
+                    self._resource_error = str(e)
+                    self._pending_snackbars.append((str(e), ft.Colors.RED))
+                    self._release_sessions()
+                    break
                 except Exception as e:
                     logger.error(f"处理视频失败 {input_path.name}: {e}")
-                    self._pending_snackbars.append((f"处理失败: {input_path.name}", ft.Colors.RED))
+                    self._pending_snackbars.append((f"处理失败: {input_path.name} · {e}", ft.Colors.RED))
         
         try:
             poll_task = asyncio.create_task(_poll_task())
@@ -1021,501 +1030,40 @@ class VideoInterpolationView(ModelToolView):
             current_idx: 当前文件索引
             total_count: 总文件数
         """
-        logger.info(f"开始插帧: {input_path.name}")
-        logger.info(f"  倍率: {multiplier}x")
-        
-        # 确定输出路径
-        if output_dir is None:
-            # 保存到源文件目录
-            if output_format == "same":
-                output_path = input_path.parent / f"{input_path.stem}_interpolated{input_path.suffix}"
-            else:
-                output_path = input_path.parent / f"{input_path.stem}_interpolated.{output_format}"
-        else:
-            # 保存到自定义目录
-            if output_format == "same":
-                output_path = output_dir / f"{input_path.stem}_interpolated{input_path.suffix}"
-            else:
-                output_path = output_dir / f"{input_path.stem}_interpolated.{output_format}"
-        
-        # 根据全局设置决定是否添加序号
-        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-        output_path = get_unique_path(output_path, add_sequence=add_sequence)
-        
-        logger.info(f"  输出: {output_path}")
-        
-        # 阶段1: 获取视频信息
-        self._update_progress(
-            (current_idx - 1) / total_count,
-            f"正在处理 ({current_idx}/{total_count})",
-            input_path.name,
-            "分析视频信息..."
+        suffix = input_path.suffix if output_format == "same" else f".{output_format}"
+        directory = output_dir if output_dir is not None else input_path.parent
+        output_path = get_unique_path(
+            directory / f"{input_path.stem}_interpolated{suffix}",
+            add_sequence=self.config_service.get_config_value("output_add_sequence", False),
         )
-        
-        # 获取FFmpeg路径
-        ffmpeg_path = self.ffmpeg_service.get_ffmpeg_path()
-        ffprobe_path = self.ffmpeg_service.get_ffprobe_path()
-        
-        # 获取视频信息
-        probe_result = self.ffmpeg_service.safe_probe(str(input_path))
-        if not probe_result:
-            raise RuntimeError(f"无法获取视频信息: {input_path}")
-        
-        video_info = next((s for s in probe_result['streams'] if s['codec_type'] == 'video'), None)
-        if not video_info:
-            raise RuntimeError(f"视频中没有视频流: {input_path}")
-        
-        width = int(video_info['width'])
-        height = int(video_info['height'])
-        
-        # 检查尺寸是否需要对齐（很多编码器要求是2的倍数）
-        if width % 2 != 0 or height % 2 != 0:
-            logger.warning(f"视频尺寸 {width}x{height} 不是偶数，将自动调整")
-            # 调整为偶数（向下取整到最近的偶数）
-            width = width - (width % 2)
-            height = height - (height % 2)
-            logger.info(f"调整后尺寸: {width}x{height}")
-        
-        fps_str = video_info.get('r_frame_rate', '30/1')
-        fps_parts = fps_str.split('/')
-        original_fps = int(fps_parts[0]) / int(fps_parts[1])
-        target_fps = original_fps * multiplier
-        
-        # 获取总帧数
-        duration = float(probe_result['format']['duration'])
-        total_frames = int(duration * original_fps)
-        
-        logger.info(f"  视频信息: {width}x{height} @ {original_fps:.2f}fps")
-        logger.info(f"  目标帧率: {target_fps:.2f}fps")
-        logger.info(f"  预计总帧数: {total_frames}")
-        
-        # 阶段2: 检查是否有音频
-        has_audio = any(s['codec_type'] == 'audio' for s in probe_result['streams'])
-        if has_audio:
-            logger.info("检测到音频流，将在处理完成后合并")
-        
-        # 阶段3: 启动解码器和编码器
-        self._update_progress(
-            (current_idx - 1 + 0.1) / total_count,
-            f"正在处理 ({current_idx}/{total_count})",
-            input_path.name,
-            "启动视频解码器..."
-        )
-        
-        # 解码器进程（输出原始RGB帧）
-        decoder_process = None
-        encoder_process = None
-        
-        try:
-            logger.info("启动解码器...")
-            
-            # 构建解码器流
-            decoder_stream = ffmpeg.input(str(input_path))
-            
-            # 先用idet检测交错，再用yadif去交错
-            logger.info("应用去交错处理（idet+yadif）防止画面撕裂...")
-            decoder_stream = (
-                decoder_stream
-                .filter('idet')  # 检测交错
-                .filter('yadif', mode=0, parity=-1, deint=1)  # 强制去交错
-            )
-            
-            # 如果尺寸需要调整，添加scale滤镜
-            original_width = int(video_info['width'])
-            original_height = int(video_info['height'])
-            if width != original_width or height != original_height:
-                logger.info(f"应用scale滤镜: {original_width}x{original_height} → {width}x{height}")
-                decoder_stream = decoder_stream.filter('scale', width, height)
-            
-            # 构建解码器命令并启动
-            # 注意：不能用 run_async(quiet=True)，因为它会设置 stderr=PIPE 而不是 DEVNULL
-            decoder_cmd = (
-                decoder_stream
-                .output('pipe:', format='rawvideo', pix_fmt='rgb24')
-                .compile(cmd=ffmpeg_path)
-            )
-            decoder_process = subprocess.Popen(
-                decoder_cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL  # 必须是 DEVNULL，避免缓冲区阻塞
-            )
-            
-            # 启动编码器
-            self._update_progress(
-                (current_idx - 1 + 0.12) / total_count,
-                f"正在处理 ({current_idx}/{total_count})",
-                input_path.name,
-                "启动视频编码器..."
-            )
-            
-            logger.info("启动编码器...")
-            encoder_input = ffmpeg.input(
-                'pipe:',
-                format='rawvideo',
-                pix_fmt='rgb24',
-                s=f'{width}x{height}',
-                r=target_fps
-            )
-            
-            # 检测并使用GPU编码器
-            gpu_encoder = self.ffmpeg_service.get_preferred_gpu_encoder()
-            
-            if gpu_encoder:
-                logger.info(f"✓ 使用GPU编码器: {gpu_encoder}")
-                # GPU编码器参数
-                if 'nvenc' in gpu_encoder:
-                    # NVIDIA NVENC
-                    output_params = {
-                        'vcodec': gpu_encoder,
-                        'preset': 'p4',  # p1-p7, p4是平衡点
-                        'cq': quality,  # NVENC使用cq而不是crf
-                        'pix_fmt': 'yuv420p',
-                        'g': 250,  # GOP大小
-                        'bf': 0,  # 禁用B帧，避免帧序列问题
-                        'flags': '+cgop',  # 关闭场景切换检测
-                        'forced-idr': '1',  # 强制IDR帧
-                    }
-                elif 'amf' in gpu_encoder:
-                    # AMD AMF
-                    output_params = {
-                        'vcodec': gpu_encoder,
-                        'quality': 'balanced',
-                        'rc': 'cqp',
-                        'qp_p': quality,
-                        'pix_fmt': 'yuv420p',
-                        'g': 250,
-                    }
-                elif 'qsv' in gpu_encoder:
-                    # Intel Quick Sync
-                    output_params = {
-                        'vcodec': gpu_encoder,
-                        'preset': 'medium',
-                        'global_quality': quality,
-                        'pix_fmt': 'yuv420p',
-                        'g': 250,
-                    }
-                else:
-                    # 其他GPU编码器，使用通用参数
-                    output_params = {
-                        'vcodec': gpu_encoder,
-                        'crf': quality,
-                        'preset': 'medium',
-                        'pix_fmt': 'yuv420p',
-                        'g': 250,
-                    }
-            else:
-                # CPU编码器（回退方案）
-                logger.info("使用CPU编码器: libx264")
-                output_params = {
-                    'vcodec': 'libx264',
-                    'crf': quality,
-                    'preset': 'medium',
-                    'pix_fmt': 'yuv420p',
-                    'g': 250,  # GOP大小
-                    'bf': 0,  # 禁用B帧，避免帧序列问题
-                    'flags': '+cgop',  # 关闭场景切换检测
-                }
-            
-            # 阶段4: 处理帧（插帧）- 先计算预期输出帧数
-            logger.info("开始插帧处理...")
-            frame_size = width * height * 3
-            processed_frames = 0
-            original_frames_read = 0
-            
-            # 计算预期的总输出帧数
-            # 公式：原始帧数 + (原始帧数-1) * (插入帧数)
-            n_interpolate = int(multiplier) - 1
-            expected_total = total_frames + (total_frames - 1) * n_interpolate
-            logger.info(f"预期输出帧数: {expected_total} 帧 (原始 {total_frames} + 插值 {(total_frames - 1) * n_interpolate})")
-            
-            # 构建编码器命令并启动
-            # 注意：不能用 run_async(quiet=True)，因为它会设置 stderr=PIPE 而不是 DEVNULL
-            encoder_cmd = (
-                encoder_input
-                .output(str(output_path), **output_params)
-                .global_args('-fflags', '+genpts')  # 生成presentation时间戳
-                .global_args('-vsync', 'cfr')  # 恒定帧率（Constant Frame Rate）
-                .overwrite_output()
-                .compile(cmd=ffmpeg_path)
-            )
-            
-            logger.info(f"编码器命令: {' '.join(encoder_cmd)}")
-            
-            encoder_process = subprocess.Popen(
-                encoder_cmd,
-                stdin=subprocess.PIPE,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL  # 必须是 DEVNULL，避免缓冲区阻塞
-            )
-            
-            # 🚀 使用队列和写入线程，避免 stdin.write() 阻塞主线程
-            frame_queue: queue.Queue = queue.Queue(maxsize=30)  # 最多缓存30帧
-            write_error = threading.Event()
-            write_done = threading.Event()
-            frames_written = [0]  # 使用列表以便在闭包中修改
-            
-            def writer_thread():
-                """写入线程：从队列取帧写入FFmpeg stdin"""
-                try:
-                    while True:
-                        try:
-                            frame_data = frame_queue.get(timeout=0.5)
-                        except queue.Empty:
-                            if write_done.is_set() and frame_queue.empty():
-                                logger.info("队列已空且处理完成，写入线程退出")
-                                break
-                            continue
-                        
-                        if frame_data is None:  # 结束信号
-                            logger.info("收到结束信号，写入线程退出")
-                            break
-                        
-                        try:
-                            encoder_process.stdin.write(frame_data)
-                            frames_written[0] += 1
-                        except BrokenPipeError:
-                            logger.error("编码器管道断开")
-                            write_error.set()
-                            break
-                        except Exception as e:
-                            logger.error(f"写入帧失败: {e}")
-                            write_error.set()
-                            break
-                except Exception as e:
-                    logger.error(f"写入线程异常: {e}")
-                    write_error.set()
-                finally:
-                    try:
-                        encoder_process.stdin.close()
-                        logger.info("已关闭编码器stdin")
-                    except Exception as e:
-                        logger.warning(f"关闭stdin失败: {e}")
-                    logger.info(f"写入线程结束，共写入 {frames_written[0]} 帧")
-            
-            # 启动写入线程
-            writer = threading.Thread(target=writer_thread, daemon=True)
-            writer.start()
-            
-            # 读取第一帧
-            prev_frame_data = decoder_process.stdout.read(frame_size)
-            if not prev_frame_data or len(prev_frame_data) != frame_size:
-                write_done.set()
-                frame_queue.put(None)
-                raise RuntimeError("无法读取视频帧")
-            
-            prev_frame = np.frombuffer(prev_frame_data, dtype=np.uint8).reshape((height, width, 3))
-            original_frames_read += 1
-            
-            # 写入第一帧到队列
-            frame_queue.put(prev_frame.tobytes())
-            processed_frames += 1
-            
-            # 初始进度更新
-            base_progress = (current_idx - 1) / total_count
-            self._update_progress(
-                base_progress + 0.15,
-                f"正在处理 ({current_idx}/{total_count})",
-                input_path.name,
-                f"插帧处理中... 1/{expected_total} 帧 (0%)"
-            )
-            
-            # 主处理循环
-            while not self.should_cancel and not write_error.is_set():
-                # 读取下一帧
-                curr_frame_data = decoder_process.stdout.read(frame_size)
-                if not curr_frame_data or len(curr_frame_data) != frame_size:
-                    logger.info(f"视频帧读取完成，共读取 {original_frames_read} 帧")
-                    break
-                
-                curr_frame = np.frombuffer(curr_frame_data, dtype=np.uint8).reshape((height, width, 3))
-                original_frames_read += 1
-                
-                # 在两帧之间插帧
-                if n_interpolate > 0:
-                    try:
-                        # ✓✓✓ 关键优化：使用超高性能版本以最大化GPU利用率
-                        interpolated_frames = self.interpolator.interpolate_n_times_highperf(
-                            prev_frame,
-                            curr_frame,
-                            n_interpolate,
-                            aggressive=True  # 启用激进模式
-                        )
-                        
-                        # 将插值帧放入队列（非阻塞放置）
-                        for interp_frame in interpolated_frames:
-                            if write_error.is_set() or self.should_cancel:
-                                break
-                            try:
-                                # ✓ 使用put_nowait避免阻塞GPU处理
-                                frame_queue.put_nowait(interp_frame.tobytes())
-                                processed_frames += 1
-                            except queue.Full:
-                                # 队列满时短暂等待而不是长时间阻塞
-                                try:
-                                    frame_queue.put(interp_frame.tobytes(), timeout=0.5)
-                                    processed_frames += 1
-                                except queue.Full:
-                                    logger.debug("帧缓冲满，跳过以保持GPU流畅")
-                    except Exception as e:
-                        logger.error(f"插帧失败: {e}")
 
-                if write_error.is_set() or self.should_cancel:
-                    break
-                
-                # 将当前帧放入队列
-                try:
-                    frame_queue.put(curr_frame.tobytes(), timeout=5.0)
-                    processed_frames += 1
-                except queue.Full:
-                    logger.warning("帧队列满，跳过当前帧")
-                
-                # 更新进度（不会被阻塞）
-                base_progress = (current_idx - 1) / total_count
-                frame_progress = (processed_frames / expected_total) * 0.7
-                total_progress = base_progress + 0.15 + frame_progress
-                percentage = min(processed_frames * 100 // expected_total, 99)
-                
-                self._update_progress(
-                    total_progress,
-                    f"正在处理 ({current_idx}/{total_count})",
-                    input_path.name,
-                    f"插帧处理中... {processed_frames}/{expected_total} 帧 ({percentage}%)"
-                )
-                
-                # 准备下一轮
-                prev_frame = curr_frame
-            
-            # 通知写入线程结束
-            logger.info(f"✓ 帧处理完成，共输出 {processed_frames} 帧，等待写入完成...")
-            write_done.set()
-            
+        def cancelled():
+            return self.should_cancel or self._left_tool
+
+        def transform(frames, output_fps):
+            if multiplier == 1:
+                yield from frames
+            else:
+                yield from self.interpolator.interpolate_video_frames(frames, output_fps, cancelled=cancelled)
+
+        def progress(count, total):
+            fraction = min(count / total, .99) if total else 0
             self._update_progress(
-                (current_idx - 1 + 0.85) / total_count,
+                (current_idx - 1 + fraction) / total_count,
                 f"正在处理 ({current_idx}/{total_count})",
-                input_path.name,
-                "等待帧写入完成..."
+                input_path.name, f"插帧处理中 · 已输出 {count} 帧",
             )
-            
-            # 发送结束信号（使用循环避免阻塞）
-            for _ in range(100):  # 最多尝试100次
-                try:
-                    frame_queue.put(None, timeout=0.5)
-                    break
-                except queue.Full:
-                    # 队列满，等待写入线程消费
-                    if not writer.is_alive():
-                        break
-            
-            # 等待写入线程结束
-            writer.join(timeout=60.0)  # 最多等60秒
-            if writer.is_alive():
-                logger.warning("写入线程超时，强制终止")
-            
-            self._update_progress(
-                (current_idx - 1 + 0.90) / total_count,
-                f"正在处理 ({current_idx}/{total_count})",
-                input_path.name,
-                "FFmpeg编码收尾中，请稍候..."
-            )
-            
-            # 等待编码器和解码器完成
-            try:
-                encoder_process.wait(timeout=120.0)  # 最多等2分钟
-            except subprocess.TimeoutExpired:
-                logger.warning("FFmpeg编码超时，强制终止")
-                encoder_process.kill()
-            
-            try:
-                decoder_process.wait(timeout=10.0)
-            except subprocess.TimeoutExpired:
-                decoder_process.kill()
-            
-            logger.info(f"✓ 插帧完成，处理了 {processed_frames} 帧")
-            
-            self._update_progress(
-                (current_idx - 1 + 0.95) / total_count,
-                f"正在处理 ({current_idx}/{total_count})",
-                input_path.name,
-                "✓ 视频编码完成"
-            )
-            
-            # 如果有音频，用FFmpeg快速合并
-            if has_audio and not self.should_cancel:
-                self._update_progress(
-                    (current_idx - 1 + 0.96) / total_count,
-                    f"正在处理 ({current_idx}/{total_count})",
-                    input_path.name,
-                    "正在合并音频..."
-                )
-                
-                logger.info("使用FFmpeg快速合并音频...")
-                temp_video = output_path.with_suffix('.temp.mp4')
-                output_path.rename(temp_video)
-                
-                try:
-                    # 使用copy模式快速合并，不重新编码
-                    video_stream = ffmpeg.input(str(temp_video))
-                    audio_stream = ffmpeg.input(str(input_path)).audio
-                    
-                    (
-                        ffmpeg
-                        .output(
-                            video_stream,
-                            audio_stream,
-                            str(output_path),
-                            vcodec='copy',  # 复制视频流
-                            acodec='copy',  # 复制音频流
-                        )
-                        .overwrite_output()
-                        .run(cmd=ffmpeg_path, capture_stdout=True, capture_stderr=True, quiet=True)
-                    )
-                    
-                    temp_video.unlink()
-                    logger.info("✓ 音频合并完成")
-                except Exception as e:
-                    logger.error(f"音频合并失败: {e}")
-                    # 恢复临时文件
-                    if temp_video.exists():
-                        temp_video.rename(output_path)
-            
-            if not self.should_cancel:
-                self._update_progress(
-                    current_idx / total_count,
-                    f"正在处理 ({current_idx}/{total_count})",
-                    input_path.name,
-                    "✓ 完成"
-                )
-                self._pending_snackbars.append((f"插帧完成: {input_path.name}", ft.Colors.GREEN))
-            
-        except Exception as e:
-            logger.error(f"视频处理失败: {e}", exc_info=True)
-            raise
-        
-        finally:
-            # 清理子进程
-            if decoder_process and decoder_process.poll() is None:
-                decoder_process.terminate()
-                try:
-                    decoder_process.kill()
-                except Exception:
-                    pass
-            
-            if encoder_process and encoder_process.poll() is None:
-                encoder_process.terminate()
-                try:
-                    encoder_process.kill()
-                except Exception:
-                    pass
-            
-            # ✓ 无需清理临时音频文件（零临时文件架构）
-            
-            if self.should_cancel and output_path.exists():
-                try:
-                    output_path.unlink()
-                    logger.info(f"已删除不完整的输出文件: {output_path}")
-                except Exception:
-                    pass
-    
+
+        self._update_progress((current_idx - 1) / total_count,
+                              f"正在处理 ({current_idx}/{total_count})", input_path.name, "准备视频解码和编码…")
+        process_video_frames(
+            self.ffmpeg_service, input_path, output_path, transform,
+            fps_multiplier=multiplier, crf=quality,
+            deinterlace=True,
+            use_gpu=self.config_service.get_config_value("gpu_acceleration", True),
+            progress=progress, cancelled=cancelled,
+        )
+
     def _update_progress(self, value: float, text: str, current_file: str = "", stage: str = "") -> None:
         """更新进度显示（线程安全：仅设置待更新数据，由轮询协程应用到UI）。
         
@@ -1532,15 +1080,20 @@ class VideoInterpolationView(ModelToolView):
     
     def _on_process_complete(self, success_count: int, total: int, output_dir: Optional[Path]) -> None:
         """处理完成回调。"""
-        if self.is_destroyed:
-            return
-        
         self.is_processing = False
+        if self.is_destroyed or self._left_tool:
+            return
         self.progress_bar.value = 1.0
         
         if self.should_cancel:
             self.progress_text.value = f"处理已取消 - 已完成: {success_count}/{total}"
             self.stage_text.value = ""
+        elif self._resource_error:
+            self.progress_text.value = self._resource_error
+            self.stage_text.value = f"已停止任务 · 已完成 {success_count}/{total}"
+        elif success_count < total:
+            self.progress_text.value = f"插帧完成 · 成功 {success_count}/{total}，失败 {total - success_count}"
+            self.stage_text.value = "请查看失败提示"
         else:
             self.progress_text.value = f"✓ 处理完成 - 成功: {success_count}/{total}"
             self.stage_text.value = "所有文件处理完成"
@@ -1556,6 +1109,8 @@ class VideoInterpolationView(ModelToolView):
         
         if self.should_cancel:
             self._show_snackbar(f"处理已取消，已完成 {success_count} 个文件", ft.Colors.ORANGE)
+        elif success_count < total:
+            self._show_snackbar(self.progress_text.value, ft.Colors.ERROR)
         elif output_dir is None:
             self._show_snackbar(
                 f"插帧完成! 成功处理 {success_count} 个文件，保存在源文件目录",

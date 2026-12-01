@@ -2,13 +2,22 @@
 
 from collections import deque
 from contextlib import ExitStack
+from dataclasses import dataclass
 from fractions import Fraction
 from itertools import chain
+from math import ceil
 import sys
 
 import numpy as np
 
 from utils import logger
+
+
+@dataclass
+class TimedFrame:
+    pixels: np.ndarray
+    timestamp: Fraction
+    duration: Fraction
 
 
 def _decoder_device(av, encoder):
@@ -31,6 +40,8 @@ class _TransformFrames:
         self.time_base = time_base
         self.start_pts = None
         self.timestamp = 0.0
+        self.timestamp_fraction = Fraction(0)
+        self.duration_fraction = Fraction(0)
         self.timings = deque()
 
     def __iter__(self):
@@ -40,7 +51,9 @@ class _TransformFrames:
         pixels, pts, duration = next(self.decoded)
         if self.start_pts is None:
             self.start_pts = pts
-        self.timestamp = float((pts - self.start_pts) * self.time_base)
+        self.timestamp_fraction = (pts - self.start_pts) * self.time_base
+        self.timestamp = float(self.timestamp_fraction)
+        self.duration_fraction = duration * self.time_base
         self.timings.append((pts, duration))
         return pixels
 
@@ -124,7 +137,8 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
 
 
 def try_native_export(source, pending, stream_index, fps, transform, *, width, height,
-                      rotation, sar, codec_options, audio_codec, use_gpu, total, progress, max_frames):
+                      rotation, sar, codec_options, audio_codec, use_gpu, total, progress, max_frames,
+                      output_fps=None):
     """Return None only when initialization fails, before the transform has run."""
     try:
         import av
@@ -144,11 +158,13 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             video.codec_context.thread_count = 2
             audio = next(iter(src.streams.audio), None)
             dst = stack.enter_context(av.open(str(pending), "w"))
-            out = dst.add_stream(codec, rate=fps)
+            out = dst.add_stream(codec, rate=output_fps or fps)
             out.width, out.height = width, height
             out.codec_context.thread_count = 2
             out.pix_fmt = "yuv444p" if width % 2 or height % 2 else "yuv420p"
-            out.codec_context.time_base = video.time_base
+            out.codec_context.time_base = Fraction(1, 1_000_000) if output_fps else video.time_base
+            if output_fps:
+                out.codec_context.max_b_frames = 0
             out.codec_context.sample_aspect_ratio = sar
             out.codec_context.flags |= av.codec.context.Flags.frame_duration
             if "b:v" in opts:
@@ -198,17 +214,28 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 dst.mux(packet)
 
         count = 0
-        for pixels in transform(frames, float(fps)):
+        for transformed in transform(frames, output_fps or float(fps)):
+            timed = isinstance(transformed, TimedFrame)
+            pixels = transformed.pixels if timed else transformed
             if pixels.dtype != np.uint8 or pixels.shape != (height, width, 3):
                 raise ValueError("处理后的帧尺寸或格式错误")
-            if not frames.timings:
+            if not timed and not frames.timings:
                 raise ValueError("处理后的帧数超过输入帧数")
             # libav accepts padded rows directly. Only repack rotated or strided pixels.
             if pixels.strides[0] < width * 3 or pixels.strides[1:] != (3, 1):
                 pixels = np.ascontiguousarray(pixels)
-            result = av.VideoFrame.from_numpy_buffer(pixels, format="bgr24")
-            result.pts, result.duration = frames.timings.popleft()
-            result.time_base = video.time_base
+            # 插帧的模型输出可能是大数组的裁剪视图，编码队列只持有独立帧。
+            result = (av.VideoFrame.from_ndarray(pixels, format="bgr24") if timed
+                      else av.VideoFrame.from_numpy_buffer(pixels, format="bgr24"))
+            if timed:
+                result.time_base = out.codec_context.time_base
+                start = frames.start_pts * video.time_base
+                result.pts = round((start + transformed.timestamp) / result.time_base)
+                result.duration = max(1, round(transformed.duration / result.time_base))
+                frames.timings.clear()
+            else:
+                result.pts, result.duration = frames.timings.popleft()
+                result.time_base = video.time_base
             encoder_tick = out.codec_context.time_base
             pts = round(result.pts * result.time_base / encoder_tick) * encoder_tick
             durations[pts] = result.duration * result.time_base
@@ -218,5 +245,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 progress(count, total)
         if not count or frames.timings or next(frames, None) is not None:
             raise ValueError("处理后的帧数与输入不一致")
+        if output_fps and count != ceil((frames.timestamp_fraction + frames.duration_fraction) * output_fps):
+            raise ValueError("插帧输出帧数与源时间轴不一致")
         mux_video(out.encode())
         return count

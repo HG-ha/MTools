@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager, suppress
 from fractions import Fraction
+from math import ceil, isfinite
 from pathlib import Path
 import subprocess
 import tempfile
@@ -10,7 +11,7 @@ import tempfile
 import numpy as np
 
 from services.ffmpeg_service import FFmpegService, _decode_ffmpeg_stderr
-from services.video_native import try_native_export
+from services.video_native import TimedFrame, try_native_export
 
 
 def _encoding_options(suffix, gpu_encoder, crf):
@@ -107,11 +108,13 @@ def _pipe_timeline(decode, path, fps, limit, cancelled):
 
 
 class _PipeFrames:
-    def __init__(self, reader, width, height, timeline):
+    def __init__(self, reader, width, height, timeline, last_duration=Fraction(0)):
         self.frames = _decoded_frames(reader, width, height)
         self.timeline = timeline
         self.start = None
         self.timestamp = 0.0
+        self.timestamp_fraction = Fraction(0)
+        self.duration_fraction = last_duration
 
     def __iter__(self):
         return self
@@ -125,14 +128,17 @@ class _PipeFrames:
         time = int(pts) * Fraction(base)
         if self.start is None:
             self.start = time
-        self.timestamp = float(time - self.start)
+        self.timestamp_fraction = time - self.start
+        self.timestamp = float(self.timestamp_fraction)
         return frame
 
 
 def process_video_frames(
     ff: FFmpegService, source: Path, destination: Path,
-    transform: Callable[[Iterable[np.ndarray], float], Iterable[np.ndarray]],
+    transform: Callable[[Iterable[np.ndarray], float | Fraction], Iterable[np.ndarray | TimedFrame]],
     *, scale=1.0, crf=23, use_gpu=True, progress=None, max_frames=0, cancelled=None,
+    fps_multiplier=1.0,
+    deinterlace=False,
 ):
     """Decode, transform and encode once. Publish only a complete video, with source audio."""
     if cancelled and cancelled():
@@ -151,6 +157,9 @@ def process_video_frames(
                 if stream.get(k) not in (None, "N/A", "0/0", "0/1", "0")), None)
     if not fps or fps <= 0:
         raise ValueError("无法读取视频帧率")
+    if not isfinite(float(fps_multiplier)) or not 1 <= fps_multiplier <= 10:
+        raise ValueError("插帧倍率必须在 1 到 10 之间")
+    output_fps = fps * Fraction(str(fps_multiplier)).limit_denominator(10_000) if fps_multiplier != 1 else None
     duration = stream.get("duration") or info.get("format", {}).get("duration") or 0
     count_hint = stream.get("nb_frames") or ""
     total = int(count_hint) if str(count_hint).isdigit() else 0
@@ -181,17 +190,21 @@ def process_video_frames(
         a, b = map(int, rows[0][:2])
         c, d = map(int, rows[1][:2])
         reflected = a * d - b * c < 0
+    interlaced = deinterlace and stream.get("field_order") in {"tt", "bb", "tb", "bt"}
     with tempfile.TemporaryDirectory(dir=destination.parent) as tmp:
         pending = Path(tmp) / destination.name
         count = None
-        if angle % 90 == 0 and not reflected:
+        if angle % 90 == 0 and not reflected and not interlaced:
             count = try_native_export(source, pending, stream["index"], fps, transform,
                                       width=out_w, height=out_h, rotation=int(angle), sar=sar,
-                                      codec_options=codec_options, audio_codec=audio_codec, use_gpu=use_gpu, total=total,
-                                      progress=progress, max_frames=max_frames)
+                                      codec_options=codec_options, audio_codec=audio_codec, use_gpu=use_gpu,
+                                      total=ceil(total * output_fps / fps) if output_fps else total,
+                                      progress=progress, max_frames=max_frames,
+                                      output_fps=output_fps)
         if count is None:
             count = _pipe_export(ff, source, pending, stream["index"], fps, transform, width, height,
-                                 out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled)
+                                 out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled,
+                                 output_fps, interlaced)
         if cancelled and cancelled():
             raise InterruptedError("视频处理已取消")
         pending.replace(destination)
@@ -199,7 +212,8 @@ def process_video_frames(
 
 
 def _pipe_export(ff, source, pending, stream_index, fps, transform, width, height,
-                 out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled):
+                 out_w, out_h, codec_options, audio_codec, use_gpu, progress, max_frames, sar, cancelled,
+                 output_fps=None, interlaced=False):
     binary = ff.get_ffmpeg_path()
     if not binary:
         raise FileNotFoundError("未找到 FFmpeg")
@@ -211,43 +225,64 @@ def _pipe_export(ff, source, pending, stream_index, fps, transform, width, heigh
     source = source.resolve()
     pending = pending.resolve()
     decode += ["-i", str(source), "-map", f"0:{stream_index}", "-fps_mode", "passthrough"]
+    if interlaced:
+        decode += ["-vf", "yadif=mode=send_frame:parity=auto:deint=interlaced"]
     timeline = pending.parent / "timestamps.txt"
     total, regular, end, last_pts, last_duration = _pipe_timeline(decode, timeline, fps, max_frames, cancelled)
+    with timeline.open(encoding="ascii") as timestamps:
+        _, first_pts, first_base = timestamps.readline().split()
+        first_time = int(first_pts) * Fraction(first_base)
+    expected = ceil((end - first_time) * output_fps) if output_fps else total
     if max_frames > 0:
         decode += ["-frames:v", str(max_frames)]
     decode += ["-pix_fmt", "bgr24", "-f", "rawvideo", "pipe:1"]
-    encode = base + ["-y", "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{out_w}x{out_h}",
-                     "-framerate", str(fps), "-i", "pipe:0", "-i", str(source),
-                     "-map", "0:v:0", "-map", "1:a:0?", "-c:a", audio_codec]
+    encode = base + ["-y"]
+    if output_fps:
+        encode += ["-itsoffset", str(float(first_time))]
+    encode += ["-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{out_w}x{out_h}",
+               "-framerate", str(output_fps or fps), "-i", "pipe:0"]
+    if output_fps:
+        # 对音频输入限时，输出级 -t 会按帧率取整并丢弃不足一帧的末帧。
+        encode += ["-t", str(float(end))]
+    encode += ["-i", str(source), "-map", "0:v:0", "-map", "1:a:0?", "-c:a", audio_codec]
     if audio_codec != "copy":
         encode += ["-b:a", "192k"]
     codec, options = codec_options
     encode += ["-c:v", codec]
     for key, value in options.items():
         encode += [f"-{key}", value]
+    if output_fps:
+        encode += ["-bf", "0"]
     encode += ["-pix_fmt", "yuv444p" if out_w % 2 or out_h % 2 else "yuv420p"]
     filters = [f"setsar={sar}:max=65535"]
-    if not regular:
+    if output_fps:
+        last_output_pts = first_time + (expected - 1) / output_fps
+        tail = end - last_output_pts
+        expression = f"if(eq(PTS,round(({last_output_pts})/TB)),round(({tail})/TB),DURATION)"
+        encode += ["-fps_mode", "passthrough", "-enc_time_base", "1:1000000",
+                   "-bsf:v", "setts=pts=PTS:dts=DTS:duration='" + expression + "'"]
+    elif not regular:
         filters.insert(0, "fsync=file=timestamps.txt")
         # fsync emits a single tick for the last frame. Restore its display duration.
         duration_expr = f"if(eq(PTS,round(({last_pts})/TB)),round(({last_duration})/TB),DURATION)"
         encode += ["-fps_mode", "passthrough", "-enc_time_base", "filter", "-bsf:v",
                    "setts=pts=PTS:dts=DTS:duration='" + duration_expr + "'"]
     encode += ["-vf", ",".join(filters)]
-    if max_frames > 0:
+    if max_frames > 0 and not output_fps:
         encode += ["-t", str(float(end))]
     with (timeline.open(encoding="ascii") as times,
           _ffmpeg_pipe(decode, writing=False) as reader,
           _ffmpeg_pipe(encode + [str(pending)], writing=True, cwd=pending.parent) as writer):
-        frames = _PipeFrames(reader, width, height, times)
+        frames = _PipeFrames(reader, width, height, times, last_duration)
         count = 0
-        for frame in transform(frames, float(fps)):
+        for transformed in transform(frames, output_fps or float(fps)):
+            frame = transformed.pixels if isinstance(transformed, TimedFrame) else transformed
             if frame.dtype != np.uint8 or frame.shape != (out_h, out_w, 3):
                 raise ValueError("处理后的帧尺寸或格式错误")
             writer.write(memoryview(np.ascontiguousarray(frame)))
             count += 1
             if progress:
-                progress(count, total)
-        if count != total or times.readline():
+                progress(count, expected)
+        if count != expected or times.readline():
             raise ValueError("处理后的帧数与输入不一致")
     return count

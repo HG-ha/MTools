@@ -806,6 +806,7 @@ class VideoEnhanceView(ModelToolView):
         
         output_dir = self._current_output_dir
         self._pending_progress = None
+        self._resource_error = None
         total_files = len(self.selected_files)
         files_snapshot = list(self.selected_files)
         
@@ -829,6 +830,10 @@ class VideoEnhanceView(ModelToolView):
                     if success:
                         success_count += 1
                     
+                except MemoryError as ex:
+                    self._resource_error = str(ex)
+                    self._release_sessions()
+                    break
                 except Exception as ex:
                     logger.error(f"处理失败 {file_path.name}: {ex}")
             
@@ -890,6 +895,9 @@ class VideoEnhanceView(ModelToolView):
         except InterruptedError:
             return False
         except Exception as exc:
+            from utils import parse_onnx_error
+            if isinstance(exc, MemoryError) or parse_onnx_error(exc)["type"] == "gpu_memory":
+                raise MemoryError("超分内存或显存不足，已释放模型并停止任务，请降低输入分辨率后重试。") from exc
             logger.error(f"增强失败 {input_path.name}: {exc}")
             return False
 
@@ -911,6 +919,8 @@ class VideoEnhanceView(ModelToolView):
         
         if self.should_cancel:
             self.progress_text.value = f"处理已取消! 已完成: {success_count}/{total}"
+        elif self._resource_error:
+            self.progress_text.value = self._resource_error
         elif success_count < total:
             self.progress_text.value = f"增强完成 {success_count}/{total}，失败 {total - success_count} 个文件"
         else:

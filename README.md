@@ -1,3 +1,9 @@
+> **我的另一个开源项目 · [ArgusAI](https://github.com/HG-ha/Argusai)**
+>
+> 跨平台的 Agent 原生安全工作台，支持自主 Agent、多智能体协作、实时流量分析与全平台逆向，可由 Claude Code、Codex、Cursor 等本地 Agent 驱动。
+
+---
+
 <div align="center">
 
 <img src="./src/assets/icon.png" alt="MTools Logo" width="128" height="128">
@@ -161,9 +167,9 @@ MTools 内置 **Streamable HTTP MCP**，可在应用内开启后供 OpenClaw、H
 | 平台 | 默认版本 | GPU 支持 | 说明 |
 |------|---------|---------|------|
 | **Windows** | `onnxruntime-directml==1.24.4` | ✅ DirectML | 自动支持 Intel/AMD/NVIDIA GPU |
-| **macOS (Apple Silicon)** | `onnxruntime==1.24.4` | ✅ CoreML | 内置硬件加速 |
-| **macOS (Intel)** | `onnxruntime==1.24.4` | ⚠️ CPU | 无 GPU 加速 |
-| **Linux** | `onnxruntime==1.24.4` | ⚠️ CPU | 可选 `onnxruntime-gpu` (CUDA) |
+| **macOS (Apple Silicon)** | `onnxruntime>=1.26.0` | ⚠️ CPU | 使用兼容配置控制连续推理内存占用 |
+| **macOS (Intel)** | `onnxruntime>=1.22.0,<1.24.0` | ⚠️ CPU | 无 GPU 加速 |
+| **Linux** | `onnxruntime>=1.26.0` | ⚠️ CPU | 可选 `onnxruntime-gpu` (CUDA) |
 
 > 💡 **提示**：DirectML 版本不支持限制显存，只有CUDA可限制显存大小
 

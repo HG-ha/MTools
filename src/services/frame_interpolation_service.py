@@ -5,6 +5,8 @@
 """
 
 import gc
+import os
+from fractions import Fraction
 import logging
 import threading
 from pathlib import Path
@@ -18,7 +20,8 @@ from constants.model_config import (
     FRAME_INTERPOLATION_MODELS,
     FrameInterpolationModelInfo,
 )
-from utils import create_onnx_session
+from utils import create_onnx_session_config
+from utils.inference_memory import InferenceMemoryGuard
 
 if TYPE_CHECKING:
     import onnxruntime as ort
@@ -50,10 +53,13 @@ class FrameInterpolationService:
         self.model_info: Optional[FrameInterpolationModelInfo] = None
         self.inference_lock = threading.Lock()  # 线程安全锁
         self._first_inference = True  # 标记是否是首次推理（用于调试日志）
+        self._memory_guard = InferenceMemoryGuard()
+        self._model_path = None
+        self._cpu_fallback = False
         
         logger.info(f"初始化 RIFE 插帧服务: {model_name}")
     
-    def load_model(self, model_path: Path) -> None:
+    def load_model(self, model_path: Path, *, force_cpu=False) -> None:
         """加载 RIFE 模型。
         
         Args:
@@ -66,6 +72,7 @@ class FrameInterpolationService:
         if not model_path.exists():
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
         
+        self._memory_guard.check(model_path.stat().st_size * 4)
         try:
             import onnxruntime as ort
             available_providers = ort.get_available_providers()
@@ -89,11 +96,22 @@ class FrameInterpolationService:
             # 3. 执行模式: ORT_SEQUENTIAL（单帧处理更优）
             # 4. CPU内存池: enable_cpu_mem_arena=True（减少分配开销）
             # 5. DirectML优化: 启用图捕获和元命令（如果使用GPU）
-            self.sess = create_onnx_session(
+            options, providers = create_onnx_session_config(
                 model_path=model_path,
-                config_service=self.config_service
+                config_service=self.config_service,
+                cpu_threads=(self.config_service.get_config_value("onnx_cpu_threads", 0) if self.config_service else 0)
+                            or max(1, min(4, (os.cpu_count() or 2) // 2)),
             )
             
+            options.inter_op_num_threads = 1
+            options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+            options.add_session_config_entry("session.inter_op.allow_spinning", "0")
+            if force_cpu:
+                providers = ["CPUExecutionProvider"]
+            self.sess = ort.InferenceSession(str(model_path), sess_options=options, providers=providers)
+            self._model_path = model_path
+            self._cpu_fallback = force_cpu
+
             # 获取实际使用的执行提供者
             actual_providers = self.sess.get_providers()
             logger.info(f"✓ RIFE 模型加载成功")
@@ -131,6 +149,7 @@ class FrameInterpolationService:
         """卸载模型并释放内存。"""
         if self.sess:
             self.sess = None
+            self._combined_input = None
             self._first_inference = True  # 重置标志
             gc.collect()
             logger.info("RIFE 模型已卸载")
@@ -227,102 +246,110 @@ class FrameInterpolationService:
         if self.sess is None:
             raise RuntimeError("模型未加载，请先调用 load_model()")
         
-        # 获取原始尺寸
+        if frame0.shape != frame1.shape:
+            raise ValueError("插帧输入的尺寸必须一致")
         orig_h, orig_w = frame0.shape[:2]
-        
-        # 计算填充后的尺寸
-        pad_h = ((orig_h - 1) // pad_to_multiple + 1) * pad_to_multiple
-        pad_w = ((orig_w - 1) // pad_to_multiple + 1) * pad_to_multiple
-        
-        # 优化：使用 np.pad 进行边缘填充（比零填充效果更好，比手动拷贝更快）
-        if orig_h != pad_h or orig_w != pad_w:
-            pad_h_diff = pad_h - orig_h
-            pad_w_diff = pad_w - orig_w
-            # 使用 'edge' 模式：边缘像素复制（比零填充效果更好）
-            frame0 = np.pad(frame0, ((0, pad_h_diff), (0, pad_w_diff), (0, 0)), mode='edge')
-            frame1 = np.pad(frame1, ((0, pad_h_diff), (0, pad_w_diff), (0, 0)), mode='edge')
-        
-        # 预处理（优化版本会自动处理连续内存）
-        img0 = self.preprocess_frame(frame0)
-        img1 = self.preprocess_frame(frame1)
-        
-        # 准备输入
-        # RIFE 模型的输入格式
-        input_names = [inp.name for inp in self.sess.get_inputs()]
-        input_shapes = [inp.shape for inp in self.sess.get_inputs()]
-        
-        # 构建输入字典
-        inputs = {}
-        
-        if len(input_names) == 1:
-            # 单输入模式：检查期望的通道数
-            expected_channels = input_shapes[0][1] if len(input_shapes[0]) > 1 else None
-            
-            if expected_channels == 8:
-                # 需要 8 通道：img0 (3) + img1 (3) + timestep_map (2)
-                # 创建 timestep 通道（两个通道，值都是 timestep）
-                h, w = img0.shape[2], img0.shape[3]
-                timestep_map = np.full((1, 2, h, w), timestep, dtype=img0.dtype)
-                concatenated = np.concatenate([img0, img1, timestep_map], axis=1)
-                
-                if self._first_inference:
-                    logger.info(f"✓ 使用8通道模式 (6ch frames + 2ch timestep): {input_names[0]}")
-                    logger.info(f"  shape: {concatenated.shape}, dtype: {concatenated.dtype}")
-            
-            elif expected_channels == 7:
-                # 需要 7 通道：img0 (3) + img1 (3) + timestep (1)
-                h, w = img0.shape[2], img0.shape[3]
-                timestep_map = np.full((1, 1, h, w), timestep, dtype=img0.dtype)
-                concatenated = np.concatenate([img0, img1, timestep_map], axis=1)
-                
-                if self._first_inference:
-                    logger.info(f"✓ 使用7通道模式 (6ch frames + 1ch timestep): {input_names[0]}")
-                    logger.info(f"  shape: {concatenated.shape}, dtype: {concatenated.dtype}")
-            
-            else:
-                # 标准 6 通道：img0 (3) + img1 (3)
-                concatenated = np.concatenate([img0, img1], axis=1)
-                
-                if self._first_inference:
-                    logger.info(f"✓ 使用6通道模式 (标准): {input_names[0]}")
-                    logger.info(f"  shape: {concatenated.shape}, dtype: {concatenated.dtype}")
-            
-            inputs[input_names[0]] = concatenated
-        
-        elif len(input_names) >= 2:
-            # 多输入模式：分别输入img0和img1
-            inputs[input_names[0]] = img0
-            inputs[input_names[1]] = img1
-            
-            if self._first_inference:
-                logger.info(f"✓ 使用多输入模式: {input_names[0]}, {input_names[1]}, dtype: {img0.dtype}")
-            
-            # 某些 RIFE 版本需要 timestep 参数
-            if len(input_names) >= 3:
-                timestep_input = np.array([timestep], dtype=np.float32)
-                if self.model_info and self.model_info.precision == "fp16":
-                    timestep_input = timestep_input.astype(np.float16)
-                inputs[input_names[2]] = timestep_input
-                
-                if self._first_inference:
-                    logger.info(f"✓ 添加 timestep 参数: {input_names[2]}")
-        
-        if self._first_inference:
-            self._first_inference = False
-        
-        # 推理（加锁以支持 DirectML）
+        img0 = self._prepare_frame(frame0, pad_to_multiple)
+        img1 = self._prepare_frame(frame1, pad_to_multiple)
+        return self._interpolate_prepared(img0, img1, timestep, orig_h, orig_w)
+
+    def _prepare_frame(self, frame, multiple=32):
+        h, w = frame.shape[:2]
+        padded_h = (h + multiple - 1) // multiple * multiple
+        padded_w = (w + multiple - 1) // multiple * multiple
+        self._memory_guard.check(padded_h * padded_w * 2048)
+        padding = ((0, -h % multiple), (0, -w % multiple), (0, 0))
+        if padding[0][1] or padding[1][1]:
+            frame = np.pad(frame, padding, mode="edge")
+        return np.ascontiguousarray(self.preprocess_frame(frame))
+
+    def _interpolate_prepared(self, img0, img1, timestep, orig_h, orig_w):
         with self.inference_lock:
-            outputs = self.sess.run(None, inputs)
-        
-        # 后处理
-        output_frame = self.postprocess_frame(outputs[0])
-        
-        # 如果进行了填充，裁剪回原始尺寸
-        if output_frame.shape[0] != orig_h or output_frame.shape[1] != orig_w:
-            output_frame = output_frame[:orig_h, :orig_w]
-        
-        return output_frame
-    
+            # 估算 RIFE 多层特征图的峰值，分配前保留系统和桌面所需空间。
+            required = img0.shape[2] * img0.shape[3] * 2048
+            self._memory_guard.check(required)
+            gpu = self.sess.get_providers()[0] != "CPUExecutionProvider"
+            configured = self.config_service.get_config_value("gpu_memory_limit", 8192) if self.config_service else 8192
+            budget = int(configured) * 1024**2
+            if gpu:
+                provider = self.sess.get_providers()[0]
+                budget = int(self.sess.get_provider_options().get(provider, {}).get("gpu_mem_limit", budget))
+            if gpu and required > budget * .8:
+                self.unload_model()
+                self.load_model(self._model_path, force_cpu=True)
+                gpu = False
+            # 准备输入
+            # RIFE 模型的输入格式
+            input_names = [inp.name for inp in self.sess.get_inputs()]
+            input_shapes = [inp.shape for inp in self.sess.get_inputs()]
+
+            # 构建输入字典
+            inputs = {}
+
+            if len(input_names) == 1:
+                channels = input_shapes[0][1] if len(input_shapes[0]) > 1 else 6
+                channels = channels if channels in (7, 8) else 6
+                shape = (img0.shape[0], channels, *img0.shape[2:])
+                buffer = getattr(self, "_combined_input", None)
+                if buffer is None or buffer.shape != shape or buffer.dtype != img0.dtype:
+                    buffer = np.empty(shape, dtype=img0.dtype)
+                    self._combined_input = buffer
+                buffer[:, :3] = img0
+                buffer[:, 3:6] = img1
+                if channels > 6:
+                    buffer[:, 6:].fill(timestep)
+                inputs[input_names[0]] = buffer
+
+            elif len(input_names) >= 2:
+                # 多输入模式：分别输入img0和img1
+                inputs[input_names[0]] = img0
+                inputs[input_names[1]] = img1
+
+                if self._first_inference:
+                    logger.info(f"✓ 使用多输入模式: {input_names[0]}, {input_names[1]}, dtype: {img0.dtype}")
+
+                # 某些 RIFE 版本需要 timestep 参数
+                if len(input_names) >= 3:
+                    timestep_input = np.array([timestep], dtype=np.float32)
+                    if self.model_info and self.model_info.precision == "fp16":
+                        timestep_input = timestep_input.astype(np.float16)
+                    inputs[input_names[2]] = timestep_input
+
+                    if self._first_inference:
+                        logger.info(f"✓ 添加 timestep 参数: {input_names[2]}")
+
+            if self._first_inference:
+                self._first_inference = False
+
+            try:
+                outputs = self.sess.run(None, inputs)
+            except Exception as exc:
+                from utils import parse_onnx_error
+                if parse_onnx_error(exc)["type"] != "gpu_memory":
+                    raise
+                if not gpu:
+                    raise MemoryError("插帧推理内存不足，请降低输入分辨率后重试。") from exc
+                logger.warning("RIFE 显存不足，释放 GPU 会话并使用 CPU 重试")
+                exc.__traceback__ = None
+                self.unload_model()
+                self.load_model(self._model_path, force_cpu=True)
+                self._memory_guard.check(required)
+                try:
+                    outputs = self.sess.run(None, inputs)
+                except Exception as retry_error:
+                    if isinstance(retry_error, MemoryError) or parse_onnx_error(retry_error)["type"] == "gpu_memory":
+                        raise MemoryError("CPU 重试时内存仍不足，已停止插帧。请降低输入分辨率后重试。") from retry_error
+                    raise
+
+            # 后处理
+            output_frame = self.postprocess_frame(outputs[0])
+
+            # 如果进行了填充，裁剪回原始尺寸
+            if output_frame.shape[0] != orig_h or output_frame.shape[1] != orig_w:
+                output_frame = output_frame[:orig_h, :orig_w]
+
+            return output_frame
+
     def interpolate_n_times(
         self,
         frame0: np.ndarray,
@@ -339,14 +366,72 @@ class FrameInterpolationService:
         Returns:
             中间帧列表，长度为 n
         """
-        frames = []
-        for i in range(1, n + 1):
-            timestep = i / (n + 1)
-            frame = self.interpolate(frame0, frame1, timestep)
-            frames.append(frame)
-        
-        return frames
-    
+        if n <= 0:
+            return []
+        if self.sess is None:
+            raise RuntimeError("模型未加载")
+        if frame0.shape != frame1.shape:
+            raise ValueError("插帧输入的尺寸必须一致")
+        if np.array_equal(frame0, frame1):
+            return [frame0.copy() for _ in range(n)]
+        h, w = frame0.shape[:2]
+        img0, img1 = self._prepare_frame(frame0), self._prepare_frame(frame1)
+        return [self._interpolate_prepared(img0, img1, i / (n + 1), h, w)
+                for i in range(1, n + 1)]
+
+    def interpolate_video_frames(self, frames, output_fps, *, cancelled=None):
+        """按原始时间戳采样目标帧率，只缓存相邻原帧及其模型输入。"""
+        from services.video_native import TimedFrame
+
+        rate = Fraction(output_fps)
+        if rate <= 0:
+            raise ValueError("目标帧率必须大于零")
+        iterator = iter(frames)
+        previous = next(iterator, None)
+        if previous is None:
+            return
+        previous_time = frames.timestamp_fraction
+        previous_duration = frames.duration_fraction
+        previous_input = None
+        tick = 0
+
+        def check_cancelled():
+            if cancelled and cancelled():
+                raise InterruptedError("已取消视频插帧")
+
+        for current in iterator:
+            check_cancelled()
+            current_time = frames.timestamp_fraction
+            current_duration = frames.duration_fraction
+            if current_time <= previous_time:
+                raise ValueError("源视频帧时间戳必须递增")
+            current_input = None
+            identical = np.array_equal(previous, current)
+            h, w = previous.shape[:2]
+            while Fraction(tick, 1) / rate < current_time:
+                check_cancelled()
+                timestamp = Fraction(tick, 1) / rate
+                if timestamp <= previous_time or identical:
+                    pixels = previous
+                else:
+                    if previous_input is None:
+                        previous_input = self._prepare_frame(previous[:, :, ::-1])
+                    if current_input is None:
+                        current_input = self._prepare_frame(current[:, :, ::-1])
+                    timestep = float((timestamp - previous_time) / (current_time - previous_time))
+                    pixels = self._interpolate_prepared(previous_input, current_input, timestep, h, w)[:, :, ::-1]
+                yield TimedFrame(pixels, timestamp, Fraction(1, 1) / rate)
+                tick += 1
+            previous, previous_time = current, current_time
+            previous_duration, previous_input = current_duration, current_input
+        # 保留末帧的显示时长，避免旧流程少输出一段视频、导致音画长度不一致。
+        end = previous_time + previous_duration
+        while Fraction(tick, 1) / rate < end:
+            check_cancelled()
+            timestamp = Fraction(tick, 1) / rate
+            yield TimedFrame(previous, timestamp, min(Fraction(1, 1) / rate, end - timestamp))
+            tick += 1
+
     def interpolate_n_times_highperf(
         self,
         frame0: np.ndarray,

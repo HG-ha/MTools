@@ -2401,6 +2401,8 @@ class ImageEnhancer:
         
         # 配置会话选项，启用内存优化
         sess_options = ort.SessionOptions()
+        from utils.onnx_helper import configure_memory_safety
+        configure_memory_safety(sess_options)
         sess_options.enable_mem_pattern = True
         sess_options.enable_mem_reuse = True
         sess_options.enable_cpu_mem_arena = enable_memory_arena
@@ -2852,6 +2854,8 @@ class ImageEnhancer:
 
     def enhance_video_frames(self, frames, *, cancelled=None):
         """Yield BGR frames in order. Reuse only byte-identical inputs within this clip."""
+        from utils.inference_memory import InferenceMemoryGuard
+        memory_guard = InferenceMemoryGuard()
         scale = self.current_scale
         previous = last_output = None
         previous_tiles = {}
@@ -2866,6 +2870,9 @@ class ImageEnhancer:
                 continue
 
             h, w = frame.shape[:2]
+            native_pixels = h * w * self.model_scale**2
+            target_pixels = int(h * scale) * int(w * scale)
+            memory_guard.check(native_pixels * 3 + target_pixels * 6 + self.tile_size**2 * 2048 * batch_size)
             output = None
             # A small rectangular frame fits the same inference memory budget as
             # one square tile. Dynamic models can use its true image boundaries.
