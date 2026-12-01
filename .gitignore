@@ -27,6 +27,7 @@ tests/*
 !tests/test_model_store.py
 !tests/test_video_processing.py
 !tests/test_window_geometry.py
+!tests/test_component_opacity.py
 .pytest_cache/
 .DS_Store
 

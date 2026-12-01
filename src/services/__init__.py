@@ -1,108 +1,45 @@
-# -*- coding: utf-8 -*-
-"""业务服务模块初始化文件。
+"""按需导入公开组件，避免启动时加载未使用的功能。"""
 
-依赖重量级原生库（onnxruntime / cv2 等）的服务用 try/except 保护，
-避免某个 DLL 缺失导致整个应用无法启动。
-"""
+from importlib import import_module
 
-import logging as _logging
+_EXPORTS = {
+    'AudioService': ('.audio_service', 'AudioService'),
+    'SogouSearchService': ('.sogou_search_service', 'SogouSearchService'),
+    'ConfigService': ('.config_service', 'ConfigService'),
+    'EncodingService': ('.encoding_service', 'EncodingService'),
+    'FFmpegService': ('.ffmpeg_service', 'FFmpegService'),
+    'HttpService': ('.http_service', 'HttpService'),
+    'WeatherService': ('.weather_service', 'WeatherService'),
+    'WebSocketService': ('.websocket_service', 'WebSocketService'),
+    'UpdateService': ('.update_service', 'UpdateService'),
+    'UpdateInfo': ('.update_service', 'UpdateInfo'),
+    'UpdateStatus': ('.update_service', 'UpdateStatus'),
+    'AutoUpdater': ('.auto_updater', 'AutoUpdater'),
+    'TranslateService': ('.translate_service', 'TranslateService'),
+    'SUPPORTED_LANGUAGES': ('.translate_service', 'SUPPORTED_LANGUAGES'),
+    'GlobalHotkeyService': ('.global_hotkey_service', 'GlobalHotkeyService'),
+    'McpServerService': ('.mcp_server_service', 'McpServerService'),
+    'ImageService': ('.image_service', 'ImageService'),
+    'OCRService': ('.ocr_service', 'OCRService'),
+    'VADService': ('.vad_service', 'VADService'),
+    'VocalSeparationService': ('.vocal_separation_service', 'VocalSeparationService'),
+    'SpeechRecognitionService': ('.speech_recognition_service', 'SpeechRecognitionService'),
+    'FaceDetector': ('.face_detection_service', 'FaceDetector'),
+    'FaceDetectionResult': ('.face_detection_service', 'FaceDetectionResult'),
+    'IDPhotoService': ('.id_photo_service', 'IDPhotoService'),
+    'IDPhotoParams': ('.id_photo_service', 'IDPhotoParams'),
+    'IDPhotoResult': ('.id_photo_service', 'IDPhotoResult'),
+    'SubtitleRemoveService': ('.subtitle_remove_service', 'SubtitleRemoveService'),
+    'TTSService': ('.tts_service', 'TTSService'),
+    'AISubtitleFixService': ('.ai_subtitle_fix_service', 'AISubtitleFixService'),
+}
 
-_logger = _logging.getLogger(__name__)
+__all__ = list(_EXPORTS)
 
-# ── 核心服务（纯 Python 或仅依赖轻量级库，必须可用）──────────
-from .audio_service import AudioService
-from .sogou_search_service import SogouSearchService
-from .config_service import ConfigService
-from .encoding_service import EncodingService
-from .ffmpeg_service import FFmpegService
-from .http_service import HttpService
-from .weather_service import WeatherService
-from .websocket_service import WebSocketService
-from .update_service import UpdateService, UpdateInfo, UpdateStatus
-from .auto_updater import AutoUpdater
-from .translate_service import TranslateService, SUPPORTED_LANGUAGES
-from .global_hotkey_service import GlobalHotkeyService
-from .mcp_server_service import McpServerService
-
-# ── 可选服务（依赖 onnxruntime / cv2 / numpy 等原生库）────────
-try:
-    from .image_service import ImageService
-except Exception as _e:
-    _logger.warning("服务模块 image_service 导入失败: %s", _e)
-
-try:
-    from .ocr_service import OCRService
-except Exception as _e:
-    _logger.warning("服务模块 ocr_service 导入失败: %s", _e)
-
-try:
-    from .vad_service import VADService
-except Exception as _e:
-    _logger.warning("服务模块 vad_service 导入失败: %s", _e)
-
-try:
-    from .vocal_separation_service import VocalSeparationService
-except Exception as _e:
-    _logger.warning("服务模块 vocal_separation_service 导入失败: %s", _e)
-
-try:
-    from .speech_recognition_service import SpeechRecognitionService
-except Exception as _e:
-    _logger.warning("服务模块 speech_recognition_service 导入失败: %s", _e)
-
-try:
-    from .face_detection_service import FaceDetector, FaceDetectionResult
-except Exception as _e:
-    _logger.warning("服务模块 face_detection_service 导入失败: %s", _e)
-
-try:
-    from .id_photo_service import IDPhotoService, IDPhotoParams, IDPhotoResult
-except Exception as _e:
-    _logger.warning("服务模块 id_photo_service 导入失败: %s", _e)
-
-try:
-    from .subtitle_remove_service import SubtitleRemoveService
-except Exception as _e:
-    _logger.warning("服务模块 subtitle_remove_service 导入失败: %s", _e)
-
-try:
-    from .tts_service import TTSService
-except Exception as _e:
-    _logger.warning("服务模块 tts_service 导入失败: %s", _e)
-
-try:
-    from .ai_subtitle_fix_service import AISubtitleFixService
-except Exception as _e:
-    _logger.warning("服务模块 ai_subtitle_fix_service 导入失败: %s", _e)
-
-__all__ = [
-    "AudioService",
-    "SogouSearchService",
-    "ConfigService",
-    "EncodingService",
-    "FFmpegService",
-    "HttpService",
-    "ImageService",
-    "OCRService",
-    "VADService",
-    "VocalSeparationService",
-    "SpeechRecognitionService",
-    "WeatherService",
-    "WebSocketService",
-    "UpdateService",
-    "UpdateInfo",
-    "UpdateStatus",
-    "AutoUpdater",
-    "FaceDetector",
-    "FaceDetectionResult",
-    "IDPhotoService",
-    "IDPhotoParams",
-    "IDPhotoResult",
-    "SubtitleRemoveService",
-    "TranslateService",
-    "SUPPORTED_LANGUAGES",
-    "AISubtitleFixService",
-    "GlobalHotkeyService",
-    "McpServerService",
-    "TTSService",
-]
+def __getattr__(name):
+    if name not in _EXPORTS:
+        raise AttributeError(f"{__name__!r} has no attribute {name!r}")
+    module, attribute = _EXPORTS[name]
+    value = getattr(import_module(module, __name__), attribute)
+    globals()[name] = value
+    return value

@@ -25,8 +25,7 @@ from constants import (
     PADDING_SMALL,
     PRIMARY_COLOR,
 )
-from services import ConfigService, GlobalHotkeyService, McpServerService
-from views.main_view import MainView
+from services import ConfigService
 from utils import logger
 from utils.window_geometry import configure_window, save_window_state
 from components.app_theme import build_app_theme
@@ -80,6 +79,7 @@ def main(page: ft.Page) -> None:
         page.window.title_bar_buttons_hidden = True
     
     # 强调色保留用户选择，深浅主题的表面层次保持中性。
+    page.theme_animation_style = ft.AnimationStyle.no_animation()
     page.theme = build_app_theme(saved_theme_color, saved_font)
     page.dark_theme = build_app_theme(saved_theme_color, saved_font, dark=True)
 
@@ -95,12 +95,29 @@ def main(page: ft.Page) -> None:
     page.padding = 0
     page.spacing = 0
     
+    # 先发送保存的主题，随后再导入并构建工具界面。
+    custom_font = config_service.get_config_value("custom_font_file")
+    if custom_font:
+        from pathlib import Path
+        font_path = Path(custom_font)
+        if font_path.is_file():
+            page.fonts[f"CustomFont_{font_path.stem}"] = str(font_path)
+    page.window.opacity = config_service.get_config_value("window_opacity", 1.0)
+    page.update()
+
+    from views.main_view import MainView
+    from services import GlobalHotkeyService, McpServerService
+
     # 创建主视图实例（但不直接添加到页面）
     main_view: MainView = MainView(page, config_service)
     
     # 保存主视图引用到page，供路由处理器使用
     page._main_view_instance = main_view
     
+    # 背景与主题在首次挂载时一起应用。
+    if main_view._pending_bg_image:
+        main_view.apply_background(main_view._pending_bg_image, main_view._pending_bg_fit, update=False)
+
     # 将主视图添加到页面（不使用 page.views，避免 page 引用丢失）
     page.add(main_view)
 
@@ -134,15 +151,6 @@ def main(page: ft.Page) -> None:
     # 导航到初始路由（根据配置决定显示推荐页还是图片处理页）
     show_recommendations = config_service.get_config_value("show_recommendations_page", True)
     initial_route = "/" if show_recommendations else "/image"
-    
-    # 应用窗口透明度
-    if hasattr(main_view, '_pending_opacity'):
-        page.window.opacity = main_view._pending_opacity
-        page.update()
-    
-    # 应用背景图片（如果有配置）
-    if hasattr(main_view, '_pending_bg_image') and main_view._pending_bg_image:
-        main_view.apply_background(main_view._pending_bg_image, main_view._pending_bg_fit)
     
     # 启动时检查更新，方法留存
     # auto_check = config_service.get_config_value("auto_check_update", True)

@@ -529,22 +529,30 @@ class CustomTitleBar(ft.Container):
         if not page:
             return
         
-        # 一键切换主题，所有组件自动更新
-        if page.theme_mode == ft.ThemeMode.LIGHT:
-            page.theme_mode = ft.ThemeMode.DARK
-        else:
-            page.theme_mode = ft.ThemeMode.LIGHT
-        
+        dark = page.theme_mode == ft.ThemeMode.DARK or (
+            page.theme_mode == ft.ThemeMode.SYSTEM and page.platform_brightness == ft.Brightness.DARK
+        )
+        mode = ft.ThemeMode.LIGHT if dark else ft.ThemeMode.DARK
+        page.theme_mode = mode
         self._update_theme_icon()
+        main_view = getattr(page, "_main_view", None)
+        settings = getattr(main_view, "settings_view", None)
+        if settings is not None and hasattr(settings, "theme_mode_group"):
+            settings.theme_mode_group.value = mode.value
         page.update()
-    
+        if self.config_service:
+            self.config_service.set_config_value("theme_mode", mode.value)
+
     def _update_theme_icon(self) -> None:
         """更新主题图标。"""
         page = self._get_page()
         if not page:
             return
             
-        if page.theme_mode == ft.ThemeMode.LIGHT:
+        dark = page.theme_mode == ft.ThemeMode.DARK or (
+            page.theme_mode == ft.ThemeMode.SYSTEM and page.platform_brightness == ft.Brightness.DARK
+        )
+        if not dark:
             self.theme_icon.icon = ft.Icons.LIGHT_MODE_OUTLINED
             self.theme_icon.tooltip = "切换到深色模式"
         else:

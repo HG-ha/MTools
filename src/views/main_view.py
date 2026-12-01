@@ -280,7 +280,6 @@ class MainView(ft.Column):
             width=float('inf'),  # 占满可用宽度
             height=float('inf'),  # 占满可用高度
             opacity=1.0,
-            animate_opacity=ft.Animation(250, ft.AnimationCurve.EASE_IN_OUT),  # 250ms 淡入淡出动画
         )
         
         # 注册所有工具（需要在创建视图前注册）
@@ -336,10 +335,10 @@ class MainView(ft.Column):
             expand=True,
         )
         self.content_bg = ft.Container(
-            content=self.content_stack,
             expand=True,
         )
-        content_area = self.content_bg
+        # 背景作为独立叶节点，调整透明度时无需遍历内部工具和设置控件。
+        content_area = ft.Stack([self.content_bg, self.content_stack], expand=True)
         
         # 主内容区域（导航栏 + 内容）
         main_content: ft.Row = ft.Row(
@@ -1281,7 +1280,7 @@ class MainView(ft.Column):
             )
             self.content_bg.bgcolor = None
 
-    def apply_background(self, image_path: Optional[str], fit_mode: Optional[str]) -> None:
+    def apply_background(self, image_path: Optional[str], fit_mode: Optional[str], *, update: bool = True) -> None:
         """应用背景图片到主界面。
 
         使用 Container + DecorationImage 作为背景层，覆盖整个窗口
@@ -1323,13 +1322,13 @@ class MainView(ft.Column):
 
                 self.controls = [self._bg_wrapper]
                 self._apply_bg_opacity_from_config()
-                if self._page:
+                if self._page and update:
                     self._page.update()
             else:
                 self._bg_decoration.src = image_path
                 self._bg_decoration.fit = fit
                 self._apply_bg_opacity_from_config()
-                if self._page:
+                if self._page and update:
                     self._page.update()
         else:
             if hasattr(self, '_bg_wrapper') and hasattr(self, '_original_controls'):
@@ -1340,5 +1339,5 @@ class MainView(ft.Column):
                 delattr(self, '_original_controls')
 
                 self._apply_bg_opacity_from_config()
-                if self._page:
+                if self._page and update:
                     self._page.update()

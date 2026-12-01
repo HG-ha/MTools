@@ -17,7 +17,7 @@ from utils.file_utils import get_system_fonts, pick_files, get_directory_path, s
 
 import flet as ft
 from components.workspace_ui import workspace_dropdown, workspace_text_field, workspace_panel
-from components.surface import COMPONENT_SURFACES, SurfaceContainer, normalized_opacity
+from components.surface import COMPONENT_SURFACES, SurfaceContainer, SurfaceTextField, SurfaceDropdown, normalized_opacity
 import httpx
 
 from constants import (
@@ -212,15 +212,21 @@ class SettingsView(ft.Container):
             ], breakpoints={"xs": 0, "lg": 880}, spacing=24, run_spacing=12,
                vertical_alignment=ft.CrossAxisAlignment.START)
 
-        groups = {
-            "通用": [section(self._build_interface_section), section(self._build_hotkey_section),
-                   section(self._build_about_section)],
-            "外观": [section(self._build_theme_mode_section), section(self._build_theme_color_section),
-                   section(self._build_appearance_section), section(self._build_font_section)],
-            "壁纸": [section(self._build_wallpaper_section)],
-            "存储与性能": [storage_and_performance()],
-            "MCP 服务": [section(self._build_mcp_section)],
+        group_builders = {
+            "通用": [self._build_interface_section, self._build_hotkey_section, self._build_about_section],
+            "外观": [self._build_theme_mode_section, self._build_theme_color_section,
+                   self._build_appearance_section, self._build_font_section],
+            "壁纸": [self._build_wallpaper_section],
+            "存储与性能": [],
+            "MCP 服务": [self._build_mcp_section],
         }
+        groups = {}
+        for index, (name, builders) in enumerate(group_builders.items()):
+            first = len(self._deferred_section_plan)
+            groups[name] = [storage_and_performance()] if name == "存储与性能" else [section(b) for b in builders]
+            for placeholder, _ in self._deferred_section_plan[first:]:
+                placeholder.data = index
+        self._active_settings_tab = 0
         pages = [
             ft.Column(controls, key=f"settings-{name}", scroll=ft.ScrollMode.AUTO, spacing=8,
                       horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
@@ -228,7 +234,7 @@ class SettingsView(ft.Container):
         ]
 
         self.content = ft.Tabs(
-            length=len(groups), expand=True,
+            length=len(groups), expand=True, on_change=self._on_settings_tab_change,
             content=ft.Column([
                 ft.Row([
                     ft.Text("设置", size=20, weight=ft.FontWeight.W_600),
@@ -258,6 +264,10 @@ class SettingsView(ft.Container):
     def did_mount(self) -> None:
         self._schedule_deferred_sections_build()
 
+    def _on_settings_tab_change(self, event) -> None:
+        self._active_settings_tab = event.control.selected_index
+        self._schedule_deferred_sections_build()
+
     def _schedule_deferred_sections_build(self) -> None:
         if self._building_sections or not self._deferred_section_plan:
             return
@@ -266,15 +276,21 @@ class SettingsView(ft.Container):
         async def build_sections():
             import asyncio
             try:
-                while self._deferred_section_plan and self._saved_page.route == "/settings":
-                    placeholder, builder = self._deferred_section_plan.pop(0)
+                while self._saved_page.route == "/settings":
+                    pending = next((item for item in self._deferred_section_plan
+                                    if item[0].data == self._active_settings_tab), None)
+                    if pending is None:
+                        break
+                    self._deferred_section_plan.remove(pending)
+                    placeholder, builder = pending
                     try:
-                        self._apply_section_to_placeholder(placeholder, builder())
+                        self._apply_section_to_placeholder(placeholder, await asyncio.to_thread(builder))
                     except Exception as ex:
                         logger.error(f"构建设置分区失败: {builder.__name__}, error={ex}")
                         self._set_section_load_failed(placeholder, "该分区加载失败")
-                    self._safe_page_update()
-                    await asyncio.sleep(0.008)
+                    if self._saved_page.route == "/settings" and self.parent is not None:
+                        placeholder.update()
+                    await asyncio.sleep(0)
             finally:
                 self._building_sections = False
 
@@ -310,6 +326,7 @@ class SettingsView(ft.Container):
             content=ft.Row([ft.Radio(value=value, label=name) for value, name in modes], spacing=12),
             on_change=lambda e: self._on_theme_mode_container_click(e.control.value),
         )
+        self.theme_mode_group = group
         return ft.Container(ft.Row([
             ft.Text("主题模式", size=13, width=90), group,
         ], spacing=8))
@@ -334,6 +351,9 @@ class SettingsView(ft.Container):
                     page.theme_mode = ft.ThemeMode.DARK
             
             if page:
+                main_view = getattr(page, "_main_view", None)
+                if main_view is not None:
+                    main_view.title_bar._update_theme_icon()
                 page.update()
             self._show_snackbar(f"已切换到{self._get_mode_name(mode)}", ft.Colors.GREEN)
         else:
@@ -784,6 +804,7 @@ class SettingsView(ft.Container):
         self.opacity_slider = ft.Slider(
             min=0.3, max=1, divisions=14, value=current, expand=True,
             on_change=self._on_opacity_change,
+            on_change_end=self._save_appearance_changes,
         )
         return ft.Container(ft.Column([
             ft.Row([
@@ -909,6 +930,7 @@ class SettingsView(ft.Container):
             min=0.1, max=0.9, divisions=16,
             value=self.config_service.get_config_value("bg_titlebar_opacity", 0.55),
             on_change=self._on_bg_titlebar_opacity,
+            on_change_end=self._save_appearance_changes,
         )
         self._bg_titlebar_label = ft.Text(
             f"{int(self.config_service.get_config_value('bg_titlebar_opacity', 0.55) * 100)}%",
@@ -924,6 +946,7 @@ class SettingsView(ft.Container):
             min=0.1, max=0.9, divisions=16,
             value=self.config_service.get_config_value("bg_navbar_opacity", 0.25),
             on_change=self._on_bg_navbar_opacity,
+            on_change_end=self._save_appearance_changes,
         )
         self._bg_navbar_label = ft.Text(
             f"{int(self.config_service.get_config_value('bg_navbar_opacity', 0.25) * 100)}%",
@@ -939,6 +962,7 @@ class SettingsView(ft.Container):
             min=0.1, max=0.9, divisions=16,
             value=self.config_service.get_config_value("bg_content_opacity", 0.10),
             on_change=self._on_bg_content_opacity,
+            on_change_end=self._save_appearance_changes,
         )
         self._bg_content_label = ft.Text(
             f"{int(self.config_service.get_config_value('bg_content_opacity', 0.10) * 100)}%",
@@ -999,6 +1023,7 @@ class SettingsView(ft.Container):
                 ),
             ], spacing=8),
         }
+        self._component_opacity_previews = previews
         rows = []
         for role, (key, label) in COMPONENT_SURFACES.items():
             value = normalized_opacity(self.config_service.get_config_value(key, 1.0))
@@ -1006,6 +1031,7 @@ class SettingsView(ft.Container):
             slider = ft.Slider(
                 min=0, max=1, divisions=20, value=value, expand=True,
                 on_change=lambda e, role=role: self._on_component_opacity_change(role, e),
+                on_change_end=self._save_appearance_changes,
             )
             self._component_opacity_sliders[role] = slider
             self._component_opacity_labels[role] = percentage
@@ -1029,16 +1055,28 @@ class SettingsView(ft.Container):
     def _on_component_opacity_change(self, role, e) -> None:
         value = normalized_opacity(e.control.value)
         key = COMPONENT_SURFACES[role][0]
-        self.config_service.set_config_value(key, value)
+        self.config_service.config[key] = value
         self._component_opacity_labels[role].value = f"{value:.0%}"
+        preview = self._component_opacity_previews[role]
+        def apply(control):
+            if isinstance(control, (SurfaceContainer, SurfaceTextField, SurfaceDropdown)):
+                control.apply_background_opacity(value)
+            if isinstance(control, (ft.Row, ft.Column)):
+                for child in control.controls:
+                    apply(child)
+        apply(preview)
+        self._saved_page.update(self._component_opacity_labels[role], preview)
+
+    def _save_appearance_changes(self, event=None) -> None:
+        self.config_service.save_config()
         self._saved_page.update()
 
     def _reset_component_opacity(self, _=None) -> None:
         for role, (key, _label) in COMPONENT_SURFACES.items():
-            self.config_service.set_config_value(key, 1.0)
+            self.config_service.config[key] = 1.0
             self._component_opacity_sliders[role].value = 1.0
             self._component_opacity_labels[role].value = "100%"
-        self._saved_page.update()
+        self._save_appearance_changes()
     
     def _on_opacity_change(self, e: ft.ControlEvent) -> None:
         """透明度改变事件。"""
@@ -1046,7 +1084,7 @@ class SettingsView(ft.Container):
         self.opacity_value_text.value = f"{int(value * 100)}%"
         
         # 保存配置
-        self.config_service.set_config_value("window_opacity", value)
+        self.config_service.config["window_opacity"] = value
         
         # 使用保存的页面引用
         page = getattr(self, '_saved_page', self._page)
@@ -1068,7 +1106,10 @@ class SettingsView(ft.Container):
                 if hasattr(mv, 'title_bar'):
                     mv.title_bar.bgcolor = ft.Colors.with_opacity(0.95 * value, ft.Colors.SURFACE_CONTAINER_LOW)
         
-        page.update()
+        targets = [page.window, self.opacity_value_text]
+        if hasattr(page, "_main_view"):
+            targets.append(page._main_view.title_bar)
+        page.update(*targets)
     
     # ── 背景各区域透明度事件 ──
 
@@ -1077,7 +1118,13 @@ class SettingsView(ft.Container):
         page = getattr(self, '_saved_page', self._page)
         if page and hasattr(page, '_main_view'):
             page._main_view._apply_bg_opacity_from_config()
-            page.update()
+            targets = [page._main_view.title_bar, page._main_view.navigation_container,
+                       page._main_view.content_bg]
+            targets.extend(getattr(self, name) for name in (
+                "_bg_titlebar_label", "_bg_navbar_label", "_bg_content_label",
+                "_bg_titlebar_slider", "_bg_navbar_slider", "_bg_content_slider"
+            ) if hasattr(self, name))
+            page.update(*targets)
 
     def _on_bg_titlebar_switch(self, e: ft.ControlEvent) -> None:
         on = e.control.value
@@ -1088,7 +1135,7 @@ class SettingsView(ft.Container):
     def _on_bg_titlebar_opacity(self, e: ft.ControlEvent) -> None:
         v = e.control.value
         self._bg_titlebar_label.value = f"{int(v * 100)}%"
-        self.config_service.set_config_value("bg_titlebar_opacity", v)
+        self.config_service.config["bg_titlebar_opacity"] = v
         self._refresh_bg_opacity()
 
     def _on_bg_navbar_switch(self, e: ft.ControlEvent) -> None:
@@ -1100,7 +1147,7 @@ class SettingsView(ft.Container):
     def _on_bg_navbar_opacity(self, e: ft.ControlEvent) -> None:
         v = e.control.value
         self._bg_navbar_label.value = f"{int(v * 100)}%"
-        self.config_service.set_config_value("bg_navbar_opacity", v)
+        self.config_service.config["bg_navbar_opacity"] = v
         self._refresh_bg_opacity()
 
     def _on_bg_content_switch(self, e: ft.ControlEvent) -> None:
@@ -1112,7 +1159,7 @@ class SettingsView(ft.Container):
     def _on_bg_content_opacity(self, e: ft.ControlEvent) -> None:
         v = e.control.value
         self._bg_content_label.value = f"{int(v * 100)}%"
-        self.config_service.set_config_value("bg_content_opacity", v)
+        self.config_service.config["bg_content_opacity"] = v
         self._refresh_bg_opacity()
 
     async def _on_pick_bg_image(self, e: ft.ControlEvent) -> None:

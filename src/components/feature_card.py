@@ -108,21 +108,12 @@ class FeatureCard(SurfaceContainer):
         self.border_radius = 12
         self.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
         self.border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
-        self.animate = ft.Animation(160, ft.AnimationCurve.EASE_OUT)
         self.ink = bool(self.click_handler)
         self.on_click = self.click_handler
-        self.on_hover = self._on_hover
         self.margin = self.card_margin
         resolved_key = self.card_key or self.tool_id
         if resolved_key:
             self.key = resolved_key
-
-    def _on_hover(self, e: ft.HoverEvent) -> None:
-        """用表面层次反馈悬停，不改变卡片位置。"""
-        hovered = e.data == "true"
-        self.bgcolor = ft.Colors.SURFACE_CONTAINER_HIGH if hovered else ft.Colors.SURFACE_CONTAINER_LOW
-        if self.page:
-            self.update()
 
     def _on_right_click(self, e: ft.TapEvent) -> None:
         """右键点击事件处理（显示上下文菜单）。

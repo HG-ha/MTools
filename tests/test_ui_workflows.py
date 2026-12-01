@@ -3,6 +3,9 @@ import asyncio
 import base64
 import io
 import tempfile
+import subprocess
+import sys
+import os
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -417,12 +420,30 @@ class UIWorkflowTests(unittest.TestCase):
         self.assertEqual(self.page.theme.color_scheme_seed, "#F5F5F5")
         self.assertEqual(bar.bgcolor, ft.Colors.SURFACE_CONTAINER_LOW)
         self.assertEqual(bar.theme_icon.icon_color, ft.Colors.ON_SURFACE)
+        bar._toggle_theme(None)
+        self.assertEqual(self.page.theme_mode, ft.ThemeMode.DARK)
+        self.assertEqual(config.get_config_value("theme_mode"), "dark")
+        self.page.theme_mode = ft.ThemeMode.SYSTEM
+        self.page.platform_brightness = ft.Brightness.DARK
+        bar._toggle_theme(None)
+        self.assertEqual(self.page.theme_mode, ft.ThemeMode.LIGHT)
+        self.assertEqual(config.get_config_value("theme_mode"), "light")
         self.assertEqual(CustomTitleBar(self.page, config).bgcolor, ft.Colors.SURFACE_CONTAINER_LOW)
         with patch("components.custom_title_bar.sys.platform", "win32"):
             windows_bar = CustomTitleBar(self.page, config)
         self.assertEqual(len(windows_bar.window_buttons), 3)
         self.assertTrue(all(button.icon_color == ft.Colors.ON_SURFACE
                             for button in windows_bar.window_buttons))
+
+    def test_startup_import_defers_tool_views_and_model_services(self):
+        environment = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[1] / "src"))
+        subprocess.run([
+            sys.executable, "-c",
+            "import main, sys; "
+            "assert not any(name.startswith('views.') for name in sys.modules); "
+            "assert 'cv2' not in sys.modules; "
+            "assert 'services.speech_recognition_service' not in sys.modules"
+        ], env=environment, check=True, capture_output=True, text=True)
 
     def test_search_filters_and_opens_selected_tool(self):
         opened = []
