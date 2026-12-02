@@ -1486,7 +1486,18 @@ class SettingsView(ft.Container):
             value=get("show_weather", True), on_change=self._on_show_weather_switch_change)
         self.minimize_to_tray_switch = ft.Switch(label="关闭窗口时收起到菜单栏" if sys.platform == "darwin" else "关闭窗口时最小化到托盘",
             value=get("minimize_to_tray", False), on_change=self._on_minimize_to_tray_switch_change)
-        self.auto_start_switch = ft.Switch(label="开机自启动（暂不可用）", value=False, disabled=True)
+        from services.auto_start_service import AutoStartService
+        self.auto_start_service = AutoStartService()
+        startup_registered = False
+        try:
+            startup_registered = bool(self.auto_start_service.registered_command())
+        except OSError as exc:
+            logger.warning("读取开机自启动状态失败: %s", exc)
+        self.auto_start_switch = ft.Switch(
+            label="开机自启动" if self.auto_start_service.supported() else "开机自启动（仅 Windows）",
+            value=startup_registered, disabled=not self.auto_start_service.supported(),
+            tooltip="登录 Windows 后自动启动 MTools；若在系统启动应用中禁用，需在系统中重新启用",
+            on_change=self._on_auto_start_switch_change)
         switches = [self.recommendations_switch, self.show_weather_switch, self.minimize_to_tray_switch,
                     self.save_logs_switch, self.auto_start_switch]
         return ft.Container(ft.Column([
@@ -1777,122 +1788,36 @@ class SettingsView(ft.Container):
         else:
             self._show_snackbar("设置更新失败", ft.Colors.RED)
     
-    @staticmethod
-    def _is_compiled() -> bool:
-        """检查是否为编译后的版本（支持 Nuitka 和 flet build）。"""
-        if getattr(sys, 'frozen', False):
-            return True
-        if os.environ.get("FLET_ASSETS_DIR") or os.environ.get("FLET_APP_CONSOLE"):
-            return True
-        if os.environ.get("SERIOUS_PYTHON_SITE_PACKAGES"):
-            return True
-        exe_name = os.path.basename(sys.executable).lower()
-        if sys.executable.endswith('.exe'):
-            return exe_name not in ('python.exe', 'python3.exe', 'pythonw.exe')
-        return exe_name not in ('python', 'python3', 'python2')
-    
     def _on_auto_start_switch_change(self, e: ft.ControlEvent) -> None:
-        """开机自启动开关改变事件（功能暂时禁用）。"""
-        self._show_snackbar("此功能暂时不可用，将在后续版本中修复", ft.Colors.ORANGE)
-        e.control.value = False
-        self._page.update()
-        return
-
-        # --- 以下代码暂时禁用 ---
-        enabled = e.control.value
-
-        if not self._is_compiled():
-            self._show_snackbar("此功能仅在编译后的版本中可用", ft.Colors.ORANGE)
-            e.control.value = False
-            self._page.update()
-            return
-
-        success = self._set_auto_start(enabled)
-        
-        if success:
-            self.config_service.set_config_value("auto_start", enabled)
-            status = "已启用" if enabled else "已禁用"
-            self._show_snackbar(f"开机自启动{status}", ft.Colors.GREEN)
-        else:
-            self._show_snackbar("设置开机自启动失败，请检查权限", ft.Colors.RED)
-            e.control.value = not enabled
-            self._page.update()
-    
-    @staticmethod
-    def _get_app_exe_path() -> str | None:
-        """获取应用主程序 exe 路径（支持 Nuitka 和 flet build）。"""
-        from pathlib import Path
-
-        # Nuitka: sys.argv[0] 就是 exe
-        if getattr(sys, 'frozen', False):
-            p = Path(sys.argv[0])
-            if p.suffix.lower() == '.exe':
-                return str(p.resolve())
-
-        # flet build: SERIOUS_PYTHON_SITE_PACKAGES 在 <app_dir>/app_packages
-        sp = os.environ.get("SERIOUS_PYTHON_SITE_PACKAGES")
-        if sp:
-            app_dir = Path(sp).parent
-            candidate = app_dir / "MTools.exe"
-            if candidate.exists():
-                return str(candidate.resolve())
-
-        # Fallback: sys.executable 本身
-        p = Path(sys.executable)
-        if p.suffix.lower() == '.exe' and p.stem.lower() not in (
-            'python', 'python3', 'pythonw',
-        ):
-            return str(p.resolve())
-
-        return None
-
-    def _set_auto_start(self, enable: bool) -> bool:
-        """设置开机自启动（注册表方式）。
-
-        Args:
-            enable: 是否启用
-
-        Returns:
-            是否成功
-        """
-        if sys.platform != 'win32':
-            return False
-
+        """Update the user startup entry; preserve the old state on failure."""
+        enabled = bool(e.control.value)
+        service = self.auto_start_service
+        previous_setting = self.config_service.get_config_value("auto_start", False)
+        previous = None
+        changed = False
         try:
-            import winreg
-
-            app_name = "MTools"
-            key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
-
-            key = winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                key_path,
-                0,
-                winreg.KEY_SET_VALUE | winreg.KEY_READ,
-            )
-
-            if enable:
-                exe_path = self._get_app_exe_path()
-                if not exe_path:
-                    winreg.CloseKey(key)
-                    return False
-                startup_cmd = f'"{exe_path}" --minimized'
-                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, startup_cmd)
-                logger.info(f"开机自启动已设置: {startup_cmd}")
-            else:
+            previous = service.registered_command()
+            service.set_enabled(enabled)
+            changed = True
+            if not self.config_service.set_config_value("auto_start", enabled):
+                # ConfigService changes its in-memory dict before saving.
+                self.config_service.set_config_value("auto_start", previous_setting)
+                raise RuntimeError("配置保存失败")
+        except Exception as exc:
+            if changed:
                 try:
-                    winreg.DeleteValue(key, app_name)
-                    logger.info("开机自启动已移除")
-                except FileNotFoundError:
-                    pass
-            
-            winreg.CloseKey(key)
-            return True
+                    service.restore(previous)
+                except Exception as restore_error:
+                    logger.error("恢复开机启动项失败: %s", restore_error)
+            try:
+                e.control.value = bool(service.registered_command())
+            except OSError:
+                e.control.value = bool(previous)
+            self._page.update()
+            self._show_snackbar(f"设置开机自启动失败：{exc}", ft.Colors.RED)
+            return
+        self._show_snackbar("开机自启动已启用，登录 Windows 后生效" if enabled else "开机自启动已关闭", ft.Colors.GREEN)
 
-        except Exception as e:
-            logger.error(f"设置开机自启动失败: {e}")
-            return False
-    
     def _build_gpu_acceleration_section(self) -> ft.Container:
         """构建GPU加速设置部分，包括高级参数配置。"""
 

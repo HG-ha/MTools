@@ -184,6 +184,7 @@ class ConfigService:
             "window_width": None,
             "window_height": None,
             "window_maximized": False,
+            "auto_start": False,
             "window_opacity": 1.0,
             "background_image": None,
             "background_image_fit": "cover",

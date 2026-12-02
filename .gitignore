@@ -33,6 +33,8 @@ tests/*
 !tests/test_video_cancellation.py
 !tests/test_extension_store.py
 !tests/test_tray_menu.py
+!tests/test_window_resize.py
+!tests/test_auto_start.py
 .pytest_cache/
 .DS_Store
 

@@ -39,7 +39,11 @@ from views.others.windows_update_view import WindowsUpdateView
 
 
 class TestPage:
+    __test__ = False
     on_window_event = None
+    def __init__(self):
+        self.window = ft.Window()
+
     def update(self):
         pass
 

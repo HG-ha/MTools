@@ -514,7 +514,16 @@ class CustomTitleBar(ft.Container):
                 left=PADDING_MEDIUM, right=PADDING_MEDIUM, bottom=mac_bottom
             )
         else:
-            self.padding = ft.Padding.symmetric(horizontal=PADDING_MEDIUM)
+            # Keep the resize strip outside the title row's horizontal padding
+            # and above WindowDragArea, including both top corners.
+            from components.window_resize import TopResizeArea
+            self.padding = 0
+            self.top_resize_area = TopResizeArea(self._page)
+            self.content = ft.Stack([
+                ft.Container(title_bar_content, padding=ft.Padding.symmetric(
+                    horizontal=PADDING_MEDIUM), left=0, right=0, top=0, bottom=0),
+                self.top_resize_area,
+            ], expand=True)
         self.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
         
         # 初始化主题图标

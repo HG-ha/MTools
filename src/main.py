@@ -157,11 +157,6 @@ def main(page: ft.Page) -> None:
     # if auto_check:
     #     _check_update_on_startup(page, config_service)
 
-    # 清理残留的开机自启动注册表项和配置（功能已禁用）
-    _cleanup_auto_start_registry()
-    if config_service.get_config_value("auto_start", False):
-        config_service.set_config_value("auto_start", False)
-
     # 首次使用或版本更新后提示官方群。同一版本只提示一次，
     # 这次就不叠加快捷方式 / Applications 弹窗。
     if _should_show_official_group(config_service):
@@ -173,6 +168,10 @@ def main(page: ft.Page) -> None:
     def on_window_event(e):
         if _is_macos:
             main_view.title_bar.handle_mac_window_event(e.type)
+        elif e.type in (ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
+                        ft.WindowEventType.ENTER_FULL_SCREEN, ft.WindowEventType.LEAVE_FULL_SCREEN):
+            # Refresh hit testing after native maximize/fullscreen transitions.
+            main_view.title_bar.update()
         if e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED,
                       ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
                       ft.WindowEventType.CLOSE):
@@ -674,29 +673,6 @@ def _check_macos_applications(page: ft.Page, config_service: ConfigService) -> N
             logger.error(traceback.format_exc())
 
     threading.Thread(target=check_task, daemon=True).start()
-
-
-def _cleanup_auto_start_registry() -> None:
-    """清理注册表中残留的开机自启动项。"""
-    if sys.platform != 'win32':
-        return
-    try:
-        import winreg
-        key = winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Run",
-            0,
-            winreg.KEY_READ | winreg.KEY_SET_VALUE,
-        )
-        try:
-            winreg.QueryValueEx(key, "MTools")
-            winreg.DeleteValue(key, "MTools")
-            logger.info("已清理残留的开机自启动注册表项")
-        except FileNotFoundError:
-            pass
-        winreg.CloseKey(key)
-    except Exception:
-        pass
 
 
 # 启动应用
