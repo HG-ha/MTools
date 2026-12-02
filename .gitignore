@@ -35,6 +35,7 @@ tests/*
 !tests/test_tray_menu.py
 !tests/test_window_resize.py
 !tests/test_auto_start.py
+!tests/test_macos_package_signing.py
 .pytest_cache/
 .DS_Store
 

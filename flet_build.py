@@ -609,7 +609,28 @@ def run_flet_build(args: list[str]) -> int:
     if rc == 0:
         _bundle_vcrt_extra_dlls()
         _restore_opencv_loader_sources()
+        _seal_macos_bundles()
     return rc
+
+
+def _seal_macos_bundles() -> None:
+    """Seal resource changes made after Flutter signed the macOS app."""
+    if sys.platform != "darwin":
+        return
+    apps = sorted((PROJECT_ROOT / "build" / "macos").glob("*.app"))
+    if not apps:
+        raise RuntimeError("未找到 macOS 应用，无法验证发布包签名")
+    for app in apps:
+        # The native frameworks are already signed. Only Python loader sources
+        # were restored, so refresh the outer seal while retaining entitlements.
+        subprocess.run([
+            "/usr/bin/codesign", "--force", "--sign", "-",
+            "--preserve-metadata=identifier,entitlements,flags,runtime", str(app),
+        ], check=True)
+        subprocess.run([
+            "/usr/bin/codesign", "--verify", "--deep", "--strict", str(app),
+        ], check=True)
+        print(f"  [post-build] macOS 资源签名已刷新并验证：{app.name}")
 
 
 def _restore_opencv_loader_sources() -> None:
