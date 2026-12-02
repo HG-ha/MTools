@@ -1490,13 +1490,14 @@ class SettingsView(ft.Container):
         self.auto_start_service = AutoStartService()
         startup_registered = False
         try:
-            startup_registered = bool(self.auto_start_service.registered_command())
+            startup_registered = self.auto_start_service.is_enabled()
         except OSError as exc:
             logger.warning("读取开机自启动状态失败: %s", exc)
         self.auto_start_switch = ft.Switch(
-            label="开机自启动" if self.auto_start_service.supported() else "开机自启动（仅 Windows）",
+            label="开机自启动" if self.auto_start_service.supported() else "开机自启动（仅 Windows / macOS）",
             value=startup_registered, disabled=not self.auto_start_service.supported(),
-            tooltip="登录 Windows 后自动启动 MTools；若在系统启动应用中禁用，需在系统中重新启用",
+            tooltip="登录 macOS 后自动启动当前应用" if sys.platform == "darwin" else
+                    "登录 Windows 后自动启动 MTools；若在系统启动应用中禁用，需在系统中重新启用",
             on_change=self._on_auto_start_switch_change)
         switches = [self.recommendations_switch, self.show_weather_switch, self.minimize_to_tray_switch,
                     self.save_logs_switch, self.auto_start_switch]
@@ -1810,13 +1811,13 @@ class SettingsView(ft.Container):
                 except Exception as restore_error:
                     logger.error("恢复开机启动项失败: %s", restore_error)
             try:
-                e.control.value = bool(service.registered_command())
+                e.control.value = service.is_enabled()
             except OSError:
                 e.control.value = bool(previous)
             self._page.update()
             self._show_snackbar(f"设置开机自启动失败：{exc}", ft.Colors.RED)
             return
-        self._show_snackbar("开机自启动已启用，登录 Windows 后生效" if enabled else "开机自启动已关闭", ft.Colors.GREEN)
+        self._show_snackbar("开机自启动已启用，下次登录系统后生效" if enabled else "开机自启动已关闭", ft.Colors.GREEN)
 
     def _build_gpu_acceleration_section(self) -> ft.Container:
         """构建GPU加速设置部分，包括高级参数配置。"""
