@@ -491,7 +491,7 @@ class ImageService:
             if system in ["Darwin", "Linux"]:
                 # macOS/Linux: 解压 tar.bz2
                 with tarfile.open(archive_path, 'r:bz2') as tar_ref:
-                    tar_ref.extractall(extract_dir)
+                    tar_ref.extractall(extract_dir, filter="data")
             else:
                 # Windows: 解压 zip
                 with zipfile.ZipFile(archive_path, 'r') as zip_ref:

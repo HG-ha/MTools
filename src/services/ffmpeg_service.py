@@ -472,7 +472,7 @@ class FFmpegService:
                 # Linux: 解压 tar.xz
                 import tarfile
                 with tarfile.open(archive_path, 'r:xz') as tar_ref:
-                    tar_ref.extractall(extract_dir)
+                    tar_ref.extractall(extract_dir, filter="data")
             else:
                 # Windows: 解压 zip
                 with zipfile.ZipFile(archive_path, 'r') as zip_ref:

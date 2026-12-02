@@ -7,6 +7,12 @@
 
 from typing import Final
 
+DEFAULT_COMPONENT_OPACITIES: Final[dict[str, float]] = {
+    "card_background_opacity": 0.45,
+    "panel_background_opacity": 0.65,
+    "input_background_opacity": 0.40,
+}
+
 # 应用基本信息
 APP_TITLE: Final[str] = "MTools"
 APP_VERSION: Final[str] = "0.2.5"

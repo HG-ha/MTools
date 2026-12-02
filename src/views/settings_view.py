@@ -32,6 +32,7 @@ from constants import (
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
 from services.auto_updater import AutoUpdater
 from constants import APP_DESCRIPTION, OFFICIAL_QQ_GROUP
+from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 
 
 def get_full_version_string() -> str:
@@ -243,6 +244,8 @@ class SettingsView(ft.Container):
                         expand=True, tab_alignment=ft.TabAlignment.START,
                         divider_color=ft.Colors.TRANSPARENT,
                     ),
+                    ft.TextButton("扩展管理", icon=ft.Icons.EXTENSION_OUTLINED,
+                                  on_click=self._open_extension_manager),
                     ft.TextButton("模型管理", icon=ft.Icons.INVENTORY_2_OUTLINED,
                                   on_click=self._open_model_manager),
                 ], spacing=12),
@@ -254,6 +257,10 @@ class SettingsView(ft.Container):
     def _open_model_manager(self, _):
         from components.model_manager import show_model_manager
         show_model_manager(self._page, self.config_service)
+
+    def _open_extension_manager(self, _):
+        from components.extension_manager import show_extension_manager
+        show_extension_manager(self._page, self.config_service)
 
     def _build_deferred_section_placeholder(self, text: str) -> ft.Container:
         return ft.Container(ft.Row([
@@ -1026,7 +1033,8 @@ class SettingsView(ft.Container):
         self._component_opacity_previews = previews
         rows = []
         for role, (key, label) in COMPONENT_SURFACES.items():
-            value = normalized_opacity(self.config_service.get_config_value(key, 1.0))
+            default = DEFAULT_COMPONENT_OPACITIES[key]
+            value = normalized_opacity(self.config_service.get_config_value(key, default), default)
             percentage = ft.Text(f"{value:.0%}", size=12, width=40, text_align=ft.TextAlign.END)
             slider = ft.Slider(
                 min=0, max=1, divisions=20, value=value, expand=True,
@@ -1053,8 +1061,8 @@ class SettingsView(ft.Container):
         ], spacing=8)
 
     def _on_component_opacity_change(self, role, e) -> None:
-        value = normalized_opacity(e.control.value)
         key = COMPONENT_SURFACES[role][0]
+        value = normalized_opacity(e.control.value, DEFAULT_COMPONENT_OPACITIES[key])
         self.config_service.config[key] = value
         self._component_opacity_labels[role].value = f"{value:.0%}"
         preview = self._component_opacity_previews[role]
@@ -1073,9 +1081,10 @@ class SettingsView(ft.Container):
 
     def _reset_component_opacity(self, _=None) -> None:
         for role, (key, _label) in COMPONENT_SURFACES.items():
-            self.config_service.config[key] = 1.0
-            self._component_opacity_sliders[role].value = 1.0
-            self._component_opacity_labels[role].value = "100%"
+            value = DEFAULT_COMPONENT_OPACITIES[key]
+            self.config_service.config[key] = value
+            self._component_opacity_sliders[role].value = value
+            self._component_opacity_labels[role].value = f"{value:.0%}"
         self._save_appearance_changes()
     
     def _on_opacity_change(self, e: ft.ControlEvent) -> None:
@@ -1496,6 +1505,9 @@ class SettingsView(ft.Container):
     def _get_mcp_server_service(self):
         """从主视图获取 MCP 服务实例。"""
         try:
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            if main_view is not None:
+                return getattr(main_view, "mcp_server_service", None)
             if self._page and self._page.controls:
                 main_view = self._page.controls[0]
                 return getattr(main_view, "mcp_server_service", None)
@@ -1527,6 +1539,8 @@ class SettingsView(ft.Container):
             return
         service = self._get_mcp_server_service()
         enabled = self.config_service.get_config_value("mcp_enabled", False)
+        if hasattr(self, "mcp_switch"):
+            self.mcp_switch.value = enabled
         if enabled and service and service.is_running:
             status = "运行中"
             note = service.get_port_fallback_note()
@@ -3242,12 +3256,14 @@ class SettingsView(ft.Container):
     def _storage_change_available(self):
         from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
         store = get_model_store(self.config_service)
-        if any(job.state in ACTIVE_DOWNLOAD_STATES for job in store.jobs.copy().values()):
+        from services.extension_store import get_extension_store
+        extension_store = get_extension_store(self.config_service)
+        if any(job.state in ACTIVE_DOWNLOAD_STATES for job in [*store.jobs.copy().values(), *extension_store.jobs.copy().values()]):
             is_custom = self.config_service.get_data_dir() != self.config_service._get_default_data_dir()
             self.dir_type_radio.value = "custom" if is_custom else "default"
             self.browse_button.disabled = not is_custom
             self._page.update()
-            self._show_snackbar("请先等待模型下载完成或在模型管理中取消下载，再更改数据目录。", ft.Colors.ORANGE)
+            self._show_snackbar("请先等待模型或扩展安装完成，或在管理界面取消任务后，再更改数据目录。", ft.Colors.ORANGE)
             return False
         return True
 

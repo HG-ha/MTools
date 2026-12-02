@@ -31,6 +31,8 @@ tests/*
 !tests/test_depth_processing.py
 !tests/test_dropped_files.py
 !tests/test_video_cancellation.py
+!tests/test_extension_store.py
+!tests/test_tray_menu.py
 .pytest_cache/
 .DS_Store
 

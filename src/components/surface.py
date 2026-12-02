@@ -3,6 +3,7 @@
 import math
 
 import flet as ft
+from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 
 
 # Keep foregrounds, focus outlines, popup menus and image pixels opaque.
@@ -44,7 +45,8 @@ class _SurfaceOpacity:
         except RuntimeError:  # Also allow constructing controls off-page.
             config = None
         key = COMPONENT_SURFACES[self._surface_role][0]
-        opacity = normalized_opacity(config.get_config_value(key, 1.0)) if config else 1.0
+        default = DEFAULT_COMPONENT_OPACITIES[key]
+        opacity = normalized_opacity(config.get_config_value(key, default), default) if config else default
         self.apply_background_opacity(opacity)
 
     def apply_background_opacity(self, opacity):

@@ -5,6 +5,14 @@ from Foundation import NSOperationQueue
 
 
 class MToolsTrayTarget(NSObject):
+    def performAction_(self, sender):
+        action = self.actions.get(sender.representedObject())
+        if action:
+            action()
+
+    def menuNeedsUpdate_(self, menu):
+        self.rebuild(menu)
+
     def restoreWindow_(self, sender):
         self.restore()
 
@@ -13,12 +21,14 @@ class MToolsTrayTarget(NSObject):
 
 
 class MacMenuBarItem:
-    def __init__(self, icon_path, restore, quit_app, on_ready, on_error):
+    def __init__(self, icon_path, restore, quit_app, on_ready, on_error, menu_provider=None):
         self._item = None
         self._target = None
         self._stopped = False
         self.ready = False
         self._window = None
+        self._menu = None
+        self._menu_provider = menu_provider
 
         def install():
             if self._stopped:
@@ -28,10 +38,14 @@ class MacMenuBarItem:
                 self._target.restore = restore
                 self._target.quit_app = quit_app
                 menu = NSMenu.alloc().initWithTitle_("MTools")
-                for label, selector in (("显示窗口", "restoreWindow:"), ("退出应用", "quitApplication:")):
-                    action = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(label, selector, "")
-                    action.setTarget_(self._target)
-                    menu.addItem_(action)
+                self._menu = menu
+                self._target.actions = {}
+                self._target.rebuild = self._rebuild_menu
+                menu.setDelegate_(self._target)
+                menu.setAutoenablesItems_(False)
+                self._restore = restore
+                self._quit = quit_app
+                self._rebuild_menu(menu)
                 self._item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
                 button = self._item.button()
                 image = NSImage.alloc().initWithContentsOfFile_(icon_path)
@@ -50,6 +64,31 @@ class MacMenuBarItem:
                 on_error(exc)
 
         NSOperationQueue.mainQueue().addOperationWithBlock_(install)
+
+    def _rebuild_menu(self, menu):
+        from components.tray_menu import TrayAction
+        entries = self._menu_provider() if self._menu_provider else [
+            TrayAction("show", "显示窗口", self._restore), TrayAction("quit", "退出应用", self._quit)]
+        menu.removeAllItems()
+        self._target.actions = {}
+        for entry in entries:
+            if entry is None:
+                menu.addItem_(NSMenuItem.separatorItem())
+                continue
+            action = NSMenuItem.alloc().initWithTitle_action_keyEquivalent_(entry.label, "performAction:" if entry.action else None, "")
+            action.setTarget_(self._target)
+            action.setRepresentedObject_(entry.key)
+            action.setEnabled_(entry.enabled)
+            if entry.checked is not None:
+                action.setState_(1 if entry.checked else 0)
+            self._target.actions[entry.key] = entry.action
+            menu.addItem_(action)
+
+    def refresh_menu(self):
+        def refresh():
+            if self.ready and self._menu is not None:
+                self._rebuild_menu(self._menu)
+        NSOperationQueue.mainQueue().addOperationWithBlock_(refresh)
 
     def hide_window(self, fallback):
         def hide():
@@ -83,6 +122,6 @@ class MacMenuBarItem:
         def remove():
             if self._item is not None:
                 NSStatusBar.systemStatusBar().removeStatusItem_(self._item)
-                self._item = self._target = None
+                self._item = self._target = self._menu = None
 
         NSOperationQueue.mainQueue().addOperationWithBlock_(remove)

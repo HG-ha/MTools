@@ -84,6 +84,7 @@ class CustomTitleBar(ft.Container):
         self.weather_data: Optional[dict] = None
         
         # 托盘图标相关
+        self._tray_controller = None
         self.tray_icon: Optional[Icon] = None
         self.minimize_to_tray: bool = False  # 是否启用最小化到托盘
         
@@ -644,12 +645,72 @@ class CustomTitleBar(ft.Container):
         
         return image
     
+    def _get_tray_mcp_service(self):
+        main = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+        return getattr(main, "mcp_server_service", None)
+
+    def _tray_entries(self):
+        from components.tray_menu import TrayAction
+        return [TrayAction("show", "显示窗口", self._show_window_from_tray), None,
+                *self._tray_controller.entries(), None,
+                TrayAction("quit", "退出应用", self._exit_app_from_tray)]
+
+    def _refresh_tray_menu(self):
+        icon = self.tray_icon
+        if icon is None:
+            return
+        try:
+            if sys.platform == "darwin":
+                icon.refresh_menu()
+            else:
+                icon.menu = Menu(*(Menu.SEPARATOR if entry is None else MenuItem(
+                    entry.label, entry.action,
+                    enabled=entry.enabled, checked=(lambda _item, checked=entry.checked: checked)
+                    if entry.checked is not None else None, default=entry.key == "show")
+                    for entry in self._tray_entries()))
+                icon.update_menu()
+        except Exception as exc:
+            from utils import logger
+            logger.debug(f"刷新托盘菜单失败：{exc}")
+
+    def _tray_mcp_changed(self):
+        self._refresh_tray_menu()
+        async def update_settings():
+            main = getattr(self._page, "_main_view", None)
+            settings = getattr(main, "settings_view", None)
+            if settings is not None:
+                settings._update_mcp_status_ui()
+                self._page.update()
+        self._page.run_task(update_settings)
+
+    def _copy_tray_mcp_endpoint(self, text):
+        async def copy():
+            await ft.Clipboard().set(text)
+        self._page.run_task(copy)
+
+    def _tray_mcp_error(self, message):
+        self._show_window_from_tray()
+        self._page.show_dialog(ft.SnackBar(ft.Text(message)))
+
+    def _watch_tray_status(self, icon):
+        previous = None
+        while self.tray_icon is icon:
+            signature = tuple((e.key, e.label, e.enabled, e.checked) if e else None for e in self._tray_entries())
+            if signature != previous:
+                previous = signature
+                self._refresh_tray_menu()
+            threading.Event().wait(1)
+
     def _setup_tray_icon(self) -> None:
         """设置系统托盘图标。"""
         if self.tray_icon is not None:
             return  # 已经初始化过了
         
         try:
+            from components.tray_menu import McpTrayController
+            self._tray_controller = McpTrayController(
+                self.config_service, self._get_tray_mcp_service, self._page.run_task,
+                self._copy_tray_mcp_endpoint, self._tray_mcp_error, self._tray_mcp_changed)
             if sys.platform == "darwin":
                 from components.macos_tray import MacMenuBarItem
                 from utils import logger
@@ -663,21 +724,18 @@ class CustomTitleBar(ft.Container):
                     _get_icon_abs_path(), self._show_window_from_tray, self._exit_app_from_tray,
                     lambda: self._page.run_task(enable_close_event),
                     lambda exc: logger.error(f"菜单栏图标创建失败: {exc}"),
+                    menu_provider=self._tray_entries,
                 )
+                threading.Thread(target=self._watch_tray_status, args=(self.tray_icon,), daemon=True).start()
                 return
 
             # 创建托盘图标图像
             icon_image = self._create_tray_icon_image()
             
-            # 创建托盘菜单
-            menu = Menu(
-                MenuItem("显示窗口", self._show_window_from_tray, default=True),
-                MenuItem("退出应用", self._exit_app_from_tray)
-            )
-            
-            # 创建托盘图标
-            self.tray_icon = Icon(APP_TITLE, icon_image, APP_TITLE, menu)
-            
+            self.tray_icon = Icon(APP_TITLE, icon_image, APP_TITLE, Menu())
+            self._refresh_tray_menu()
+            threading.Thread(target=self._watch_tray_status, args=(self.tray_icon,), daemon=True).start()
+
             # 在单独的线程中运行托盘图标
             tray_thread = threading.Thread(target=self.tray_icon.run, daemon=True)
             tray_thread.start()

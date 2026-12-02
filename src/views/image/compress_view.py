@@ -136,7 +136,8 @@ class ImageCompressView(ft.Container):
         self.compress_options = workspace_panel(ft.Column(controls=[
             ft.Text("压缩设置", size=16, weight=ft.FontWeight.BOLD),
             ft.Text("压缩模式", size=12, weight=ft.FontWeight.W_500), self.mode_radio,
-            ft.Text("标准模式需要额外工具；快速模式无需安装", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Row([ft.Text("快速模式无需安装扩展", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.TextButton("扩展管理", on_click=self._open_extension_manager)], wrap=True),
             self.quality_text, self.quality_slider,
             ft.Divider(height=1),
             ft.Text("保存方式", size=12, weight=ft.FontWeight.W_500), self.output_mode_radio,
@@ -395,10 +396,14 @@ class ImageCompressView(ft.Container):
         
         # 如果选择标准模式，检查工具是否已安装
         if mode == "balanced":
-            tools_status = self.image_service.check_tools_installed()
-            if not tools_status["all_installed"]:
+            import platform
+            needs_png = any(p.suffix.lower() == '.png' for p in self.selected_files)
+            needs_jpeg = platform.system() == 'Windows' and any(
+                p.suffix.lower() in {'.jpg', '.jpeg', '.jfif'} for p in self.selected_files)
+            if ((needs_png and not self.image_service._is_tool_available('pngquant')) or
+                    (needs_jpeg and not self.image_service._is_tool_available('mozjpeg'))):
                 # 显示提示消息
-                self._show_message("标准模式需要图片压缩工具，请先安装工具或选择快速模式", ft.Colors.ORANGE)
+                self._open_extension_manager()
                 return
         
         # 显示进度
@@ -484,6 +489,10 @@ class ImageCompressView(ft.Container):
             self._show_message("没有图片被成功压缩，请检查文件和压缩设置", ft.Colors.ORANGE)
     
     
+    def _open_extension_manager(self, _=None):
+        from components.extension_manager import show_extension_manager
+        show_extension_manager(self._page, self.config_service)
+
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
         if self.on_back:

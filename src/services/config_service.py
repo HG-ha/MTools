@@ -17,6 +17,7 @@ from typing import Any, Dict, Optional
 from flet.security import encrypt, decrypt
 
 from constants import PRIMARY_COLOR
+from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 
 
 class ConfigService:
@@ -186,9 +187,7 @@ class ConfigService:
             "window_opacity": 1.0,
             "background_image": None,
             "background_image_fit": "cover",
-            "card_background_opacity": 1.0,
-            "panel_background_opacity": 1.0,
-            "input_background_opacity": 1.0,
+            **DEFAULT_COMPONENT_OPACITIES,
             "gpu_acceleration": platform.system() != "Darwin",
             "gpu_memory_limit": 8192,
             "gpu_device_id": 0,
@@ -223,12 +222,13 @@ class ConfigService:
         except (TypeError, ValueError):
             config["window_opacity"] = 1.0
 
-        for key in ("card_background_opacity", "panel_background_opacity", "input_background_opacity"):
+        for key, default in DEFAULT_COMPONENT_OPACITIES.items():
+            default = defaults.get(key, default)
             try:
-                value = float(config.get(key, 1.0))
-                config[key] = min(1.0, max(0.0, value)) if math.isfinite(value) else 1.0
+                value = float(config.get(key, default))
+                config[key] = min(1.0, max(0.0, value)) if math.isfinite(value) else default
             except (TypeError, ValueError):
-                config[key] = 1.0
+                config[key] = default
 
         # font_family: 必须是字符串
         if not isinstance(config.get("font_family"), str) or not config["font_family"]:

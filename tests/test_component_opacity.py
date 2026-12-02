@@ -9,6 +9,7 @@ import flet as ft
 
 from components.feature_card import FeatureCard
 from components.surface import COMPONENT_SURFACES, SurfaceContainer
+from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 from components.workspace_ui import workspace_panel, workspace_text_field, workspace_dropdown
 from services.config_service import ConfigService
 from views.settings_view import SettingsView
@@ -29,6 +30,8 @@ class ComponentOpacityTests(unittest.TestCase):
             control.before_update()
 
     def test_independent_preferences_survive_reloading(self):
+        self.assertEqual([self.config.get_config_value(key) for key, _ in COMPONENT_SURFACES.values()],
+                         [0.45, 0.65, 0.40])
         values = [0.65, 0.8, 0.45]
         for (key, _), value in zip(COMPONENT_SURFACES.values(), values):
             self.assertTrue(self.config.set_config_value(key, value))
@@ -78,26 +81,28 @@ class ComponentOpacityTests(unittest.TestCase):
         view._build_component_opacity_section()
         view._on_component_opacity_change('card', SimpleNamespace(control=SimpleNamespace(value=0.35)))
         self.assertEqual(self.config.get_config_value('card_background_opacity'), 0.35)
-        self.assertEqual(ConfigService().get_config_value('card_background_opacity'), 1.0)
+        self.assertEqual(ConfigService().get_config_value('card_background_opacity'), 0.45)
         view._save_appearance_changes()
         self.assertEqual(ConfigService().get_config_value('card_background_opacity'), 0.35)
         self.assertEqual(view._component_opacity_labels['card'].value, '35%')
-        self.assertEqual(self.config.get_config_value('panel_background_opacity'), 1.0)
+        self.assertEqual(self.config.get_config_value('panel_background_opacity'), 0.65)
         view._reset_component_opacity()
         reloaded = ConfigService()
         for role, (key, _) in COMPONENT_SURFACES.items():
-            self.assertEqual(reloaded.get_config_value(key), 1.0)
-            self.assertEqual(view._component_opacity_sliders[role].value, 1.0)
+            self.assertEqual(reloaded.get_config_value(key), DEFAULT_COMPONENT_OPACITIES[key])
+            self.assertEqual(view._component_opacity_sliders[role].value, DEFAULT_COMPONENT_OPACITIES[key])
+            self.assertEqual(view._component_opacity_labels[role].value, f'{DEFAULT_COMPONENT_OPACITIES[key]:.0%}')
         self.assertEqual(self.page.update.call_count, 3)
 
     def test_imported_invalid_opacity_is_sanitized(self):
         keys = [key for key, _ in COMPONENT_SURFACES.values()]
-        cases = [('bad', 1.0), (None, 1.0), (float('nan'), 1.0),
-                 (float('inf'), 1.0), (-0.3, 0.0), (5, 1.0), ('0.4', 0.4)]
+        cases = [('bad', None), (None, None), (float('nan'), None),
+                 (float('inf'), None), (-0.3, 0.0), (5, 1.0), ('0.4', 0.4)]
         for value, expected in cases:
             with self.subTest(value=value):
                 config = self.config._sanitize_config(dict.fromkeys(keys, value), {})
-                self.assertEqual([config[key] for key in keys], [expected] * 3)
+                self.assertEqual([config[key] for key in keys],
+                                 [DEFAULT_COMPONENT_OPACITIES[key] if expected is None else expected for key in keys])
 
     def test_input_previews_are_not_masked_by_a_panel_background(self):
         view = SettingsView.__new__(SettingsView)

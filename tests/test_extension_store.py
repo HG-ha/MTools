@@ -1,0 +1,144 @@
+"""Extensions share data paths and preserve working binaries across failed jobs."""
+
+import tempfile
+import threading
+import time
+import unittest
+import weakref
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from services.extension_store import ExtensionStore, get_extension_store
+from services.model_store import ACTIVE_DOWNLOAD_STATES
+
+
+class ExtensionStoreTests(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.config = SimpleNamespace(get_data_dir=lambda: self.root)
+        self.store = ExtensionStore(self.config)
+        self.enterContext(patch.object(self.store, '_ensure_idle'))
+
+    def wait(self, job):
+        end = time.monotonic() + 3
+        while job.state in ACTIVE_DOWNLOAD_STATES and time.monotonic() < end:
+            time.sleep(.01)
+        self.assertNotIn(job.state, ACTIVE_DOWNLOAD_STATES)
+
+    def populate(self, root, key, data):
+        for path in self.store.binaries(key, root):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+
+    @staticmethod
+    def version(path, key):
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        return path.read_bytes().decode()
+
+    def test_repair_publishes_all_files_only_after_validation(self):
+        self.populate(self.store.root/'ffmpeg', 'ffmpeg', b'old')
+        def install(key, staging, progress):
+            self.populate(staging/'tools'/key, key, b'new')
+            return True, 'done'
+        self.store._install = install
+        self.store._version = self.version
+        job = self.store.start('ffmpeg')
+        self.wait(job)
+        self.assertEqual(job.state, 'complete')
+        self.assertTrue(all(p.read_bytes() == b'new' for p in self.store.binaries('ffmpeg')))
+        self.assertEqual(self.store.inspect('ffmpeg').state, 'installed')
+        self.assertFalse(list(self.store.root.glob('.install-*')))
+        self.store.delete('ffmpeg')
+        self.assertFalse((self.store.root/'ffmpeg').exists())
+
+    def test_incomplete_download_preserves_existing_installation(self):
+        self.populate(self.store.root/'ffmpeg', 'ffmpeg', b'old')
+        def install(key, staging, progress):
+            file = self.store.binaries(key, staging/'tools'/key)[0]
+            file.parent.mkdir(parents=True)
+            file.write_bytes(b'incomplete')
+            return True, 'installer claimed success'
+        self.store._install = install
+        self.store._version = self.version
+        job = self.store.start('ffmpeg')
+        self.wait(job)
+        self.assertEqual(job.state, 'error')
+        self.assertTrue(all(p.read_bytes() == b'old' for p in self.store.binaries('ffmpeg')))
+        self.assertFalse(list(self.store.root.glob('.install-*')))
+
+    def test_duplicate_and_cancel_do_not_replace_working_binaries(self):
+        self.populate(self.store.root/'ffmpeg', 'ffmpeg', b'old')
+        entered, proceed = threading.Event(), threading.Event()
+        def install(key, staging, progress):
+            self.populate(staging/'tools'/key, key, b'new')
+            entered.set()
+            proceed.wait(2)
+            return True, 'done'
+        self.store._install = install
+        self.store._version = self.version
+        job = self.store.start('ffmpeg')
+        self.assertTrue(entered.wait(1))
+        self.assertIs(self.store.start('ffmpeg'), job)
+        with self.assertRaises(RuntimeError):
+            self.store.delete('ffmpeg')
+        self.store.cancel('ffmpeg')
+        proceed.set()
+        self.wait(job)
+        self.assertEqual(job.state, 'cancelled')
+        self.assertTrue(all(p.read_bytes() == b'old' for p in self.store.binaries('ffmpeg')))
+
+    def test_external_tools_are_detected_but_never_uninstalled(self):
+        external = self.root/'system'
+        self.populate(external, 'ffmpeg', b'system binary')
+        binaries = self.store.binaries('ffmpeg', external)
+        with patch('services.extension_store.FFmpegService.get_ffmpeg_path', return_value=str(binaries[0])), \
+             patch('services.extension_store.FFmpegService.get_ffprobe_path', return_value=str(binaries[1])):
+            self.store._version = self.version
+            info = self.store.inspect('ffmpeg')
+            self.assertEqual(info.state, 'external')
+            self.assertFalse(info.managed)
+        self.store.delete('ffmpeg')
+        self.assertTrue(all(p.exists() for p in binaries))
+
+    def test_storage_change_uses_new_root_and_platform_specific_catalog(self):
+        self.assertEqual(get_extension_store(self.config).root, self.root/'tools')
+        directory = self.root/'changed'
+        self.config.get_data_dir = lambda: directory
+        self.assertEqual(get_extension_store(self.config).root, directory/'tools')
+        with patch('services.extension_store.platform.system', return_value='Darwin'):
+            self.assertEqual(self.store.inspect('mozjpeg').state, 'unsupported')
+            with self.assertRaises(ValueError):
+                self.store.start('mozjpeg')
+        with self.assertRaises(ValueError):
+            self.store.delete('../other')
+
+    def test_wrapping_extension_and_compression_rows_have_bounded_children(self):
+        import flet as ft
+        from components.extension_manager import ExtensionManager
+        from services.image_service import ImageService
+        from views.image.compress_view import ImageCompressView
+        self.config.get_output_dir = lambda: self.root
+        page = Mock()
+        controls = [ExtensionManager(page, self.config), ImageCompressView(page, self.config, ImageService(self.config))]
+        def visit(control):
+            if isinstance(control, ft.Row) and control.wrap:
+                self.assertFalse(any(child.expand for child in control.controls),
+                                 'Expanded children cannot be placed in a wrapping row')
+            for child in getattr(control, 'controls', []):
+                visit(child)
+            content = getattr(control, 'content', None)
+            if isinstance(content, ft.Control):
+                visit(content)
+        for control in controls:
+            visit(control)
+
+    def test_processing_task_blocks_replacement(self):
+        store = ExtensionStore(self.config)
+        runtime = Mock()
+        runtime._model_task_active = True
+        with patch('services.model_store.get_model_store', return_value=SimpleNamespace(_runtimes=[weakref.ref(runtime)])):
+            with self.assertRaisesRegex(RuntimeError, '处理任务'):
+                store.start('ffmpeg')
+            self.assertFalse(store.jobs)

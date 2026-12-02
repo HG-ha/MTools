@@ -5,8 +5,6 @@
 """
 
 import asyncio
-import threading
-from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
@@ -111,6 +109,7 @@ class FFmpegInstallView(ft.Container):
                     ),
                     ft.Container(height=PADDING_LARGE),
                     self.auto_install_button,
+                    ft.TextButton("扩展管理", icon=ft.Icons.EXTENSION_OUTLINED, on_click=self._open_extensions),
                     manual_install_button,
                     ft.Container(height=PADDING_MEDIUM),
                     self.download_progress_bar,
@@ -135,6 +134,12 @@ class FFmpegInstallView(ft.Container):
             expand=True,
         )
     
+    def _open_extensions(self, _=None):
+        from components.extension_manager import show_extension_manager
+        from services import ConfigService
+        config = self.ffmpeg_service.config_service or ConfigService()
+        show_extension_manager(self._page, config, 'ffmpeg')
+
     def _open_ffmpeg_guide(self) -> None:
         """打开FFmpeg安装教程。"""
         import webbrowser
@@ -172,37 +177,21 @@ class FFmpegInstallView(ft.Container):
     
     async def _download_ffmpeg_async(self) -> None:
         """异步下载FFmpeg（轮询模式）。"""
-        self._download_progress = 0.0
-        self._download_status = "准备下载..."
-        self._download_done = False
-        self._download_result = None
-        
-        def progress_callback(progress: float, message: str) -> None:
-            self._download_progress = progress
-            self._download_status = message
-        
-        def do_download():
-            result = self.ffmpeg_service.download_ffmpeg(progress_callback)
-            self._download_result = result
-            self._download_done = True
-        
-        # 在后台线程执行下载
-        thread = threading.Thread(target=do_download, daemon=True)
-        thread.start()
-        
-        # 轮询进度更新UI
-        while not self._download_done:
-            self.download_progress_bar.value = self._download_progress
-            self.download_progress_text.value = self._download_status
-            try:
-                self._page.update()
-            except Exception:
-                pass
-            await asyncio.sleep(0.1)
-        
-        # 下载完成
-        success, message = self._download_result
-        
+        from services.extension_store import get_extension_store
+        from services.model_store import ACTIVE_DOWNLOAD_STATES
+        from services import ConfigService
+        config = self.ffmpeg_service.config_service or ConfigService()
+        try:
+            job = get_extension_store(config).start('ffmpeg')
+            while job.state in ACTIVE_DOWNLOAD_STATES:
+                self.download_progress_bar.value = job.progress
+                self.download_progress_text.value = job.message
+                self._page.update(self.download_progress_bar, self.download_progress_text)
+                await asyncio.sleep(.25)
+            success, message = job.state == 'complete', job.message
+        except Exception as exc:
+            success, message = False, str(exc)
+
         if success:
             self.download_progress_text.value = "✓ " + message
             self._show_snackbar("FFmpeg 安装成功！", ft.Colors.GREEN)
