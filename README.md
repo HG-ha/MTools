@@ -49,6 +49,10 @@ Base URL：<code>https://api.atlascloud.ai/v1</code> · <a href="./docs/ai_provi
 <img src="./assets/dmc_logo.png" alt="DMC" height="48">
 </a><br>
 <b><a href="https://dmc.cc/">DMC dmc.cc</a></b> — 国产开源大模型 API，OpenAI 兼容，适用于字幕修复、AI 翻译等功能
+<br><br>
+<b><a href="https://sub2api.chenhaibot.com/">辰亥聚合 API</a></b> — AI API 中转服务，欢迎体验。
+<br><br>
+<b><a href="https://batianai.cc/">霸天 AI</a></b> — 多模型 API 中转服务，欢迎体验。
 </div>
 
 ---

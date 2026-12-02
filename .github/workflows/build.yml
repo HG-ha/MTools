@@ -685,6 +685,10 @@ jobs:
           with open(os.environ['GITHUB_OUTPUT'], 'a') as f:
               f.write(f'version={version}\n')
 
+              notes_path = f'docs/releases/v{version}.md'
+              if os.path.isfile(notes_path):
+                  f.write(f'notes_path={notes_path}\n')
+
       - name: Download all artifacts
         uses: actions/download-artifact@v4
         with:
@@ -716,6 +720,7 @@ jobs:
           # 不会触发更新提醒。正式版打普通 tag（如 v0.1.6）照常发布。
           prerelease: ${{ contains(github.ref_name, '-beta') || contains(github.ref_name, '-alpha') || contains(github.ref_name, '-rc') || contains(github.ref_name, '-test') || contains(github.ref_name, '-dev') }}
           generate_release_notes: true
+          body_path: ${{ steps.version.outputs.notes_path }}
           files: |
             artifacts/**/*.zip
             artifacts/**/*.tar.gz
