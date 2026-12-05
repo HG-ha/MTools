@@ -36,6 +36,22 @@ tests/*
 !tests/test_window_resize.py
 !tests/test_auto_start.py
 !tests/test_macos_package_signing.py
+!tests/test_db_redis_lan_excel.py
+!tests/test_document_tools.py
+!tests/test_edge_tts.py
+!tests/test_model_lifecycle.py
+!tests/test_new_dev_and_others_tools.py
+!tests/test_new_image_tools.py
+!tests/test_new_media_tools.py
+!tests/test_pro_suite_27_tools.py
+!tests/test_realtime_and_new_zero_dep_tools.py
+!tests/test_realworld_qa_regressions.py
+!tests/test_remote_and_cloud_dns.py
+!tests/test_remote_workspace_and_leak_safety.py
+!tests/test_ui_layout_audit.py
+!tests/test_ux_polish_mtr_and_github_accel.py
+!tests/test_wave4_20_tools.py
+!tests/test_zero_dep_dev_expansion.py
 .pytest_cache/
 .DS_Store
 

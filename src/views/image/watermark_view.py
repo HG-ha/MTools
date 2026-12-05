@@ -12,7 +12,7 @@ from typing import Callable, List, Optional
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import image_canvas, compact_file_toolbar
+from components.workspace_ui import ResizableSplitRow, image_canvas, compact_file_toolbar
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
@@ -720,11 +720,13 @@ class ImageWatermarkView(ft.Container):
         ], expand=True, spacing=8)
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([file_section, self.preview_section], spacing=10,
                                           expand=True), expand=True),
                 workspace_panel(ft.Column([watermark_section, output_section], spacing=12), scroll=ft.ScrollMode.AUTO, width=380),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.60,
+            ),
             self.progress_text, self.progress_bar, self.process_button,
         ], expand=True, spacing=10)
 

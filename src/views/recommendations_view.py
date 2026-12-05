@@ -9,10 +9,11 @@ from typing import Optional, List
 
 import flet as ft
 from components.workspace_ui import tool_grid, tool_grid_index
-import flet_dropzone as ftd  # type: ignore[import-untyped]
+from utils.file_utils import wrap_dropzone
 
 from components import FeatureCard
 from constants import (
+    NAVIGATION_RAIL_WIDTH,
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
@@ -29,6 +30,11 @@ class RecommendationsView(ft.Container):
     - 根据使用频率推荐
     - 智能推荐常用工具
     """
+
+    _keep_mounted: bool = True
+
+    def is_isolated(self) -> bool:
+        return True
 
     def __init__(
         self,
@@ -65,6 +71,8 @@ class RecommendationsView(ft.Container):
         """构建用户界面。"""
         # 获取推荐的工具ID列表（置顶优先）
         recommended_tool_ids = self._get_recommended_tool_ids()
+        self._last_recommended_ids = list(recommended_tool_ids)
+        self._last_pinned_ids = list(self.config_service.get_pinned_tools())
         
         # 构建工具卡片
         recommended_cards = self._build_tool_cards(recommended_tool_ids)
@@ -172,8 +180,8 @@ class RecommendationsView(ft.Container):
                 is_pinned=is_pinned,
                 on_pin_change=self._on_pin_change,
             )
-            wrapped = ftd.Dropzone(
-                content=card,
+            wrapped = wrap_dropzone(
+                card,
                 on_dropped=lambda e, tid=tool_id: self._on_card_drop(e, tid),
             )
             
@@ -225,31 +233,43 @@ class RecommendationsView(ft.Container):
             self.on_tool_click_handler(tool_id)
     
     def refresh(self) -> None:
-        """刷新推荐列表。"""
+        """刷新推荐列表（内容未变化时跳过重建；变化时仅局部更新本隔离视图）。"""
         # 获取推荐的工具ID列表（置顶优先）
         recommended_tool_ids = self._get_recommended_tool_ids()
+        pinned_ids = list(self.config_service.get_pinned_tools())
+        if (
+            getattr(self, "_last_recommended_ids", None) == recommended_tool_ids
+            and getattr(self, "_last_pinned_ids", None) == pinned_ids
+        ):
+            return
+        self._last_recommended_ids = list(recommended_tool_ids)
+        self._last_pinned_ids = pinned_ids
         
         # 构建工具卡片
         recommended_cards = self._build_tool_cards(recommended_tool_ids)
         
         # 更新内容
         if hasattr(self, 'content') and self.content and isinstance(self.content, ft.Column):
-            # 获取现有的 Column 中的 Row
+            grid = tool_grid(
+                controls=recommended_cards if recommended_cards else [
+                    ft.Text("暂无推荐工具，右键点击任意工具卡片可置顶", color=ft.Colors.ON_SURFACE_VARIANT)
+                ],
+                wrap=True,
+                spacing=PADDING_LARGE,
+                run_spacing=PADDING_LARGE,
+                alignment=ft.MainAxisAlignment.START,
+            )
             if len(self.content.controls) > 0:
-                row = self.content.controls[0]
-                if isinstance(row, ft.Row):
-                    # 更新 Row 中的卡片
-                    row.controls = recommended_cards if recommended_cards else [
-                        ft.Text("暂无推荐工具，右键点击任意工具卡片可置顶", color=ft.Colors.ON_SURFACE_VARIANT)
-                    ]
-                    
-                    # 更新页面
-                    try:
-                        if self._saved_page:
-                            self._saved_page.update()
-                    except Exception:
-                        # 如果更新失败，静默处理
-                        pass
+                self.content.controls[0] = grid
+            else:
+                self.content.controls.append(grid)
+
+            # 隔离视图需显式调用 self.update() 以局部刷新卡片网格
+            try:
+                if getattr(self, "page", None) is not None:
+                    self.update()
+            except Exception:
+                pass
     
     def handle_dropped_files_at(self, files: list, x: int, y: int) -> None:
         """处理拖放到推荐视图的文件。
@@ -271,7 +291,7 @@ class RecommendationsView(ft.Container):
             return
         
         # 计算点击的是哪个工具卡片
-        nav_width = 100  # 导航栏宽度
+        nav_width = NAVIGATION_RAIL_WIDTH  # 导航栏宽度
         title_height = 32  # 系统标题栏高度
         
         # 调整坐标

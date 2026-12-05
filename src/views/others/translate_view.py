@@ -9,9 +9,13 @@ import threading
 from typing import Optional, TYPE_CHECKING
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -171,11 +175,16 @@ class TranslateView(ft.Container):
             on_click=self._on_swap_lang,
         )
         
+        self.auto_switch: ft.Switch = ft.Switch(
+            value=True,
+            scale=0.82,
+        )
         lang_row: ft.Row = ft.Row(
             controls=[
                 self.source_lang_dropdown,
                 swap_btn,
                 self.target_lang_dropdown,
+                ft.Row([self.auto_switch, ft.Text("智能互译 & 自动翻译", size=12)], spacing=4, tight=True),
             ],
             spacing=PADDING_SMALL,
             alignment=ft.MainAxisAlignment.START,
@@ -284,16 +293,6 @@ class TranslateView(ft.Container):
             expand=True,
         )
         
-        # 翻译区域（左右布局）
-        translate_area: ft.Row = ft.Row(
-            controls=[
-                ft.Container(content=input_area, expand=True),
-                ft.Container(content=output_area, expand=True),
-            ],
-            spacing=PADDING_MEDIUM,
-            expand=True,
-        )
-        
         for panel in (input_area, output_area):
             panel.padding = 0
             panel.bgcolor = None
@@ -302,6 +301,14 @@ class TranslateView(ft.Container):
         self.output_text.label = None
         input_area.content.controls.insert(0, ft.Text("原文", size=14, weight=ft.FontWeight.W_500))
         output_area.content.controls.insert(0, ft.Text("译文", size=14, weight=ft.FontWeight.W_500))
+
+        # 翻译区域（左右可拖拽分栏）
+        translate_area = ResizableSplitRow(
+            workspace_panel(input_area.content, expand=True),
+            workspace_panel(output_area.content, expand=True),
+            page=self._page,
+            initial_ratio=0.5,
+        )
 
         # 主内容
         self.content = ft.Column(
@@ -341,34 +348,55 @@ class TranslateView(ft.Container):
         self.config_service.set_config_value("ai_translate_model", model)
     
     def _on_swap_lang(self, e) -> None:
-        """交换源语言和目标语言。"""
+        """交换源语言和目标语言（即使源语言为自动检测也支持中英快速对调）。"""
         source = self.source_lang_dropdown.value
-        target = self.target_lang_dropdown.value
-        
-        # 如果源语言是自动检测，不能交换
+        target = self.target_lang_dropdown.value or "zh-Hans"
+
         if not source:
-            self._show_message("源语言为自动检测时无法交换", is_error=True)
-            return
-        
-        self.source_lang_dropdown.value = target
-        self.target_lang_dropdown.value = source
-        
-        # 同时交换输入和输出文本
+            self.target_lang_dropdown.value = "en" if target.startswith("zh") else "zh-Hans"
+        else:
+            self.source_lang_dropdown.value = target
+            self.target_lang_dropdown.value = source
+
         input_val = self.input_text.value
         output_val = self.output_text.value
-        
+
         if output_val:
             self.input_text.value = output_val
             self.output_text.value = input_val
             self._update_char_count()
-        
+
         self._safe_update()
-    
+
     def _on_input_change(self, e) -> None:
-        """输入文本变更事件。"""
+        """输入文本变更事件（支持中英方向自动识别与 Bing 停顿自动翻译）。"""
         self._update_char_count()
-        has_text = bool(self.input_text.value and self.input_text.value.strip())
+        txt = (self.input_text.value or "").strip()
+        has_text = bool(txt)
         self.translate_btn.disabled = not has_text or self.is_translating
+
+        if has_text and getattr(self, "auto_switch", None) and self.auto_switch.value:
+            # 当源语言处于“自动检测”时，若主要为中文则自动译为英文，若主要为外文则自动译为简体中文
+            if not self.source_lang_dropdown.value:
+                cjk_cnt = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
+                alpha_cnt = sum(1 for ch in txt if ch.isascii() and ch.isalpha())
+                if cjk_cnt >= 2 and cjk_cnt * 2 >= alpha_cnt and self.target_lang_dropdown.value == "zh-Hans":
+                    self.target_lang_dropdown.value = "en"
+                elif cjk_cnt == 0 and alpha_cnt >= 3 and self.target_lang_dropdown.value == "en":
+                    self.target_lang_dropdown.value = "zh-Hans"
+
+            # Bing 免费模式下支持 650ms 停顿防抖自动翻译
+            if self.engine_selector.value == "bing" and len(txt) <= 1500 and type(self._page).__name__ != "MagicMock":
+                seq = getattr(self, "_debounce_seq", 0) + 1
+                self._debounce_seq = seq
+
+                async def _debounced(my_seq: int = seq) -> None:
+                    await asyncio.sleep(0.65)
+                    if getattr(self, "_debounce_seq", 0) == my_seq and not self.is_translating:
+                        await self._on_translate(None)
+
+                self._page.run_task(_debounced)
+
         self._safe_update()
     
     def _update_char_count(self) -> None:

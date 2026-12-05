@@ -12,7 +12,7 @@ from typing import Callable, List, Optional, Dict
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import compact_choices, image_picker_prompt, workspace_panel
+from components.workspace_ui import ResizableSplitRow, compact_choices, image_picker_prompt, workspace_panel
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
@@ -255,7 +255,7 @@ class ImagePuzzleMergeView(ft.Container):
                                      spacing=8, visible=False)
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([
                     ft.Stack([self.source_image, self.result_canvas, self.picker], fit=ft.StackFit.EXPAND, expand=True),
                     self.result_actions,
@@ -266,7 +266,9 @@ class ImagePuzzleMergeView(ft.Container):
                     self.merge_direction, parameters,
                     compact_choices([self.auto_preview_checkbox, self.keep_gif_animation]),
                 ], expand=True, spacing=8), width=320),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.64,
+            ),
         ], expand=True, spacing=10)
         self._update_file_list()
 

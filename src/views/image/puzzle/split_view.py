@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import compact_choices, image_picker_prompt, workspace_panel
+from components.workspace_ui import ResizableSplitRow, compact_choices, image_picker_prompt, workspace_panel
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header
@@ -384,7 +384,7 @@ class ImagePuzzleSplitView(ft.Container):
                                      spacing=8, visible=False)
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([
                     self.source_bar, canvas,
                     self.result_actions,
@@ -395,7 +395,9 @@ class ImagePuzzleSplitView(ft.Container):
                     self.gif_frame_selector, self.performance_warning,
                     ft.ResponsiveRow(options_area.controls, spacing=8, run_spacing=8),
                 ], horizontal_alignment=ft.CrossAxisAlignment.STRETCH, spacing=10), scroll=ft.ScrollMode.AUTO, width=320),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.64,
+            ),
         ], expand=True, spacing=10)
 
     def _on_back_click(self, e: ft.ControlEvent) -> None:

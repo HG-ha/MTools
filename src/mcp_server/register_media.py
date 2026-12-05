@@ -44,9 +44,10 @@ def register(mcp) -> None:
 
 def _mtools_audio_impl():
     def mtools_audio(
-        action: Literal["format", "compress", "speed", "vocal_extraction", "to_text", "text_to_speech"],
+        action: Literal["format", "compress", "speed", "vocal_extraction", "to_text", "text_to_speech", "edit", "effects", "split_track"],
         input_path: str = "",
         output_path: str = "",
+        input_paths: str = "",
         text: str = "",
         speed: float = 1.0,
         quality: Literal["high", "medium", "low"] = "medium",
@@ -57,6 +58,27 @@ def _mtools_audio_impl():
         language: str = "zh",
         model_key: str = "",
         vocal_output: Literal["vocals", "instrumental", "both"] = "both",
+        tts_engine: Literal["local", "edge"] = "local",
+        voice: str = "zh-CN-XiaoxiaoNeural",
+        pitch: str = "+0Hz",
+        volume: str = "+0%",
+        audio_edit_mode: Literal["trim", "concat", "loudnorm", "gain"] = "trim",
+        start_time: str = "0",
+        end_time: str = "",
+        fade_in: float = 0.0,
+        fade_out: float = 0.0,
+        target_lufs: float = -16.0,
+        gain_db: float = 0.0,
+        audio_fx_op: Literal["effects", "waveform"] = "effects",
+        denoise: bool = True,
+        channel_mode: Literal["keep", "mono", "left", "right", "swap"] = "keep",
+        bass_db: float = 0.0,
+        treble_db: float = 0.0,
+        color: str = "#4FACFE",
+        split_mode: Literal["fixed", "timestamps", "silence"] = "fixed",
+        segment_seconds: int = 300,
+        noise_db: float = -35.0,
+        min_silence: float = 0.6,
     ) -> str:
         """音频处理：格式转换/压缩/倍速/人声分离/语音转文字/文字转语音。"""
         try:
@@ -65,16 +87,40 @@ def _mtools_audio_impl():
             if action == "text_to_speech":
                 if not text.strip():
                     return fail("需要 text")
+                engine = "edge" if (tts_engine == "edge" or model_key == "edge") else "local"
+                fmt = (target_format or ("mp3" if engine == "edge" else "wav")).lower().lstrip(".")
+                if engine == "edge":
+                    import asyncio
+                    from services.edge_tts_service import EdgeTTSService, speed_to_edge_rate
+                    out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"edge_tts.{fmt}"
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    rate = speed_to_edge_rate(speed)
+                    asyncio.run(
+                        EdgeTTSService().synthesize_to_file(
+                            text,
+                            out,
+                            voice=voice or "zh-CN-XiaoxiaoNeural",
+                            rate=rate,
+                            volume=volume or "+0%",
+                            pitch=pitch or "+0Hz",
+                            output_format=fmt,
+                            ffmpeg_service=ff,
+                        )
+                    )
+                    return ok({"output_path": str(out), "engine": "edge", "voice": voice})
+                from constants import DEFAULT_TTS_MODEL_KEY, TTS_MODELS
                 from services.tts_service import TTSService
                 tts = TTSService(cfg.get_data_dir() / "models" / "tts", ff)
-                key = model_key or cfg.get_config_value("tts_model_key", "vits-zh-hf-fanchen")
-                if not tts.load_model(key):
-                    return fail("TTS 模型未下载")
-                out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / "tts.wav"
+                key = model_key or cfg.get_config_value("tts_model_key", DEFAULT_TTS_MODEL_KEY)
+                info = TTS_MODELS.get(key)
+                if info is None:
+                    return fail(f"未知 TTS 模型: {key}")
+                tts.load_model(key, info)
+                out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"tts.{fmt}"
                 out.parent.mkdir(parents=True, exist_ok=True)
-                ok2, msg = tts.synthesize_to_file(text, out)
+                tts.generate_to_file(text, out, speed=speed, output_format=fmt)
                 tts.unload_model()
-                return ok({"output_path": str(out), "message": msg}) if ok2 else fail(msg)
+                return ok({"output_path": str(out), "engine": "local", "model_key": key})
             src = resolve_input(input_path)
             if action == "format":
                 from services.audio_service import AudioService
@@ -112,6 +158,44 @@ def _mtools_audio_impl():
                 result = svc.recognize(src, language=language)
                 svc.unload_model()
                 return ok({"text": result, "engine": engine})
+            if action == "edit":
+                from services.media_edit_service import MediaEditService
+                edit_svc = MediaEditService(ff)
+                if audio_edit_mode == "concat":
+                    paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                    if len(paths) < 2:
+                        return fail("concat 模式需要 input_paths（至少 2 个路径）")
+                    out = resolve_output(paths[0], output_path or None)
+                    edit_svc.concat_audio(paths, out)
+                    return ok({"output_path": str(out)})
+                if audio_edit_mode == "trim":
+                    out = resolve_output(src, output_path or None)
+                    edit_svc.trim_audio(src, out, start_time=start_time, end_time=end_time, fade_in=fade_in, fade_out=fade_out)
+                    return ok({"output_path": str(out)})
+                if audio_edit_mode in ("loudnorm", "gain"):
+                    out = resolve_output(src, output_path or None)
+                    edit_svc.normalize_audio(src, out, mode=audio_edit_mode, target_lufs=target_lufs, gain_db=gain_db)
+                    return ok({"output_path": str(out)})
+                return fail(f"未知 audio_edit_mode: {audio_edit_mode}")
+            if action == "effects":
+                from services.media_pro_service import MediaProService
+                mpro = MediaProService(ff)
+                if audio_fx_op == "waveform":
+                    out = resolve_output(src, output_path or None, suffix="_waveform.png")
+                    return ok(mpro.render_waveform_png(src, out, color=color or "#4FACFE"))
+                out = resolve_output(src, output_path or None)
+                return ok(mpro.process_audio_effects(
+                    src, out, denoise=denoise, channel_mode=channel_mode, bass_db=bass_db, treble_db=treble_db,
+                ))
+            if action == "split_track":
+                from services.media_creative_service import MediaCreativeService
+                mc = MediaCreativeService(ff)
+                out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}_splits"
+                if split_mode == "timestamps":
+                    return ok(mc.split_audio_by_timestamps(src, out_dir, text))
+                if split_mode == "silence":
+                    return ok(mc.split_audio_by_silence(src, out_dir, noise_db=float(noise_db), min_silence=float(min_silence)))
+                return ok(mc.split_audio_fixed(src, out_dir, segment_seconds=int(segment_seconds)))
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))
@@ -124,7 +208,8 @@ def _mtools_video_impl():
         action: Literal[
             "compress", "convert", "extract_audio", "speed", "vocal_separation", "watermark",
             "repair", "enhance", "interpolation", "subtitle_remove", "subtitle", "screen_record",
-            "ts_merge",
+            "ts_merge", "silence_remove", "trim_merge", "to_gif", "media_info",
+            "subtitle_tool", "transform", "bgm_mix", "contact_sheet", "compose_fx",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -157,6 +242,34 @@ def _mtools_video_impl():
         target_lang: str = "",
         bilingual: bool = False,
         burn_in: bool = False,
+        silence_mode: Literal["ffmpeg", "vad"] = "ffmpeg",
+        noise_db: float = -35.0,
+        min_silence: float = 0.6,
+        video_edit_mode: Literal["trim", "merge"] = "trim",
+        start_time: str = "0",
+        end_time: str = "",
+        lossless: bool = True,
+        gif_mode: Literal["gif", "webp", "frames", "thumbnail_grid"] = "gif",
+        width: int = 480,
+        duration: str = "",
+        grid_cols: int = 4,
+        grid_rows: int = 4,
+        sub_op: Literal["shift", "bilingual", "clean"] = "shift",
+        secondary_path: str = "",
+        offset_seconds: float = 0.0,
+        crop_box: str = "",
+        auto_crop: bool = False,
+        rotate_deg: int = 0,
+        flip_h: bool = False,
+        flip_v: bool = False,
+        bgm_mode: Literal["mix", "replace"] = "mix",
+        orig_volume: float = 1.0,
+        bgm_volume: float = 0.35,
+        loop_bgm: bool = True,
+        height: int = 0,
+        compose_mode: Literal["hstack", "vstack", "pip", "chromakey"] = "hstack",
+        pip_position: Literal["top_left", "top_right", "bottom_left", "bottom_right"] = "bottom_right",
+        key_color: str = "0x00FF00",
     ) -> str:
         """视频处理：压缩/转格式/提取音频/倍速/人声分离/水印/修复/增强/插帧/去字幕/生成字幕/TS合并。"""
         try:
@@ -175,6 +288,20 @@ def _mtools_video_impl():
                 out.parent.mkdir(parents=True, exist_ok=True)
                 success, message = merge_ts_files(ff, paths, out)
                 return ok({"output_path": str(out), "message": message}) if success else fail(message)
+            if action == "trim_merge":
+                from services.media_edit_service import MediaEditService
+                edit_svc = MediaEditService(ff)
+                if video_edit_mode == "merge":
+                    paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                    if len(paths) < 2:
+                        return fail("merge 模式需要 input_paths（至少 2 个文件）")
+                    out = resolve_output(paths[0], output_path or None)
+                    edit_svc.merge_videos(paths, out, lossless=lossless)
+                    return ok({"output_path": str(out)})
+                src = resolve_input(input_path)
+                out = resolve_output(src, output_path or None)
+                edit_svc.trim_video(src, out, start_time=start_time, end_time=end_time, lossless=lossless)
+                return ok({"output_path": str(out)})
 
             src = resolve_input(input_path)
             if action == "compress":
@@ -253,6 +380,85 @@ def _mtools_video_impl():
                     burn_in=burn_in,
                 ))
                 return ok(result)
+            if action == "media_info":
+                from services.media_edit_service import MediaEditService
+                info = MediaEditService(ff).probe_media_info(src)
+                info.pop("raw", None)
+                return ok(info)
+            if action == "silence_remove":
+                from services.media_edit_service import MediaEditService
+                out = resolve_output(src, output_path or None)
+                vad_svc = None
+                if silence_mode == "vad":
+                    from constants import DEFAULT_VAD_MODEL_KEY, VAD_MODELS
+                    from services.vad_service import VADService
+                    vad_svc = VADService(cfg.get_data_dir() / "models" / "vad")
+                    vad_info = VAD_MODELS[DEFAULT_VAD_MODEL_KEY]
+                    mp = vad_svc.get_model_dir(DEFAULT_VAD_MODEL_KEY) / vad_info.filename
+                    if not mp.exists():
+                        return fail("Silero VAD 模型未下载")
+                    vad_svc.load_model(mp)
+                res = MediaEditService(ff).remove_silence(
+                    src, out, mode=silence_mode, noise_db=noise_db, min_silence=min_silence, vad_service=vad_svc,
+                )
+                return ok(res)
+            if action == "to_gif":
+                from services.media_edit_service import MediaEditService
+                edit_svc = MediaEditService(ff)
+                use_fps = fps if fps > 0 else 12.0
+                if gif_mode == "webp":
+                    out = resolve_output(src, output_path or None, suffix=".webp")
+                    edit_svc.video_to_webp(src, out, fps=int(use_fps), width=width, start_time=start_time, duration=duration)
+                    return ok({"output_path": str(out)})
+                if gif_mode == "frames":
+                    out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}_frames"
+                    frames = edit_svc.extract_frames(src, out_dir, fps=use_fps)
+                    return ok({"output_dir": str(out_dir), "count": len(frames)})
+                if gif_mode == "thumbnail_grid":
+                    out = resolve_output(src, output_path or None, suffix="_grid.jpg")
+                    edit_svc.create_thumbnail_grid(src, out, cols=grid_cols, rows=grid_rows, tile_width=max(120, width))
+                    return ok({"output_path": str(out)})
+                out = resolve_output(src, output_path or None, suffix=".gif")
+                edit_svc.video_to_gif(src, out, fps=int(use_fps), width=width, start_time=start_time, duration=duration)
+                return ok({"output_path": str(out)})
+            if action == "subtitle_tool":
+                from services.media_pro_service import MediaProService
+                fmt = (target_format if target_format in ("srt", "vtt", "ass", "lrc", "txt") else src.suffix.lstrip(".")) or "srt"
+                out = resolve_output(src, output_path or None, suffix=f"_{sub_op}.{fmt}")
+                if sub_op == "bilingual":
+                    return ok(MediaProService.merge_bilingual_subtitles(src, resolve_input(secondary_path), out, target_format=fmt))
+                if sub_op == "clean":
+                    return ok(MediaProService.clean_subtitle(src, out, target_format=fmt))
+                return ok(MediaProService.shift_subtitle(src, out, offset_seconds=float(offset_seconds), target_format=fmt))
+            if action == "transform":
+                from services.media_pro_service import MediaProService
+                out = resolve_output(src, output_path or None)
+                return ok(MediaProService(ff).transform_video(
+                    src, out, crop=crop_box, rotate=int(rotate_deg), flip_h=flip_h, flip_v=flip_v, auto_crop=auto_crop,
+                ))
+            if action == "bgm_mix":
+                from services.media_pro_service import MediaProService
+                out = resolve_output(src, output_path or None)
+                return ok(MediaProService(ff).mix_video_bgm(
+                    src, resolve_input(secondary_path), out, mode=bgm_mode,
+                    orig_volume=orig_volume, bgm_volume=bgm_volume, loop_bgm=loop_bgm,
+                ))
+            if action == "contact_sheet":
+                from services.media_creative_service import MediaCreativeService
+                out = resolve_output(src, output_path or None, suffix="_contact.jpg")
+                return ok(MediaCreativeService(ff).generate_contact_sheet(
+                    src, out, cols=int(grid_cols or 4), rows=int(grid_rows or 4), tile_width=int(width or 320),
+                ))
+            if action == "compose_fx":
+                from services.media_creative_service import MediaCreativeService
+                mc = MediaCreativeService(ff)
+                src_b = resolve_input(secondary_path)
+                out = resolve_output(src, output_path or None, suffix=f"_{compose_mode}.mp4")
+                if compose_mode == "pip":
+                    return ok(mc.compose_pip_video(src, src_b, out, position=pip_position))
+                if compose_mode == "chromakey":
+                    return ok(mc.chroma_key_video(src, src_b, out, key_color=key_color or "0x00FF00"))
+                return ok(mc.compare_videos_split(src, src_b, out, layout=compose_mode, target_height=int(height or 720)))
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

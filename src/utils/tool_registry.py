@@ -326,6 +326,170 @@ def register_all_tools():
         tool_id="image.border",
         gradient_colors=("#8E2DE2", "#4A00E0"),
     )
+
+    register_tool_manual(
+        name="人脸打码",
+        description="自动检测人脸或指定区域高斯模糊/马赛克/Emoji遮挡",
+        category="图片处理",
+        keywords=[
+            "人脸", "打码", "马赛克", "隐私", "模糊", "遮挡", "emoji",
+            "face", "blur", "mosaic", "privacy", "redact", "censor",
+        ],
+        icon="FACE_RETOUCHING_OFF",
+        tool_id="image.face_blur",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="二维码识别",
+        description="批量识别解码图片中的二维码内容",
+        category="图片处理",
+        keywords=[
+            "二维码", "识别", "解码", "扫码", "qr", "qrcode", "decode", "scan",
+        ],
+        icon="QR_CODE_SCANNER",
+        tool_id="image.qrcode_decode",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="文档扫描",
+        description="透视拉直拍照文档，去阴影与黑白漂白增强",
+        category="图片处理",
+        keywords=[
+            "文档", "扫描", "矫正", "透视", "去阴影", "漂白", "发票", "合同",
+            "scan", "document", "perspective", "deskew", "shadow",
+        ],
+        icon="DOCUMENT_SCANNER",
+        tool_id="image.doc_scan",
+        gradient_colors=("#2193b0", "#6dd5ed"),
+    )
+
+    register_tool_manual(
+        name="App 图标",
+        description="一键生成 .ico / .icns / 多尺寸 PNG 图标包",
+        category="图片处理",
+        keywords=[
+            "图标", "ico", "icns", "icon", "app icon", "切图", "圆角", "favicon",
+        ],
+        icon="APPS",
+        tool_id="image.app_icon",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="截图美化",
+        description="添加渐变背景、圆角阴影与 macOS 窗口框",
+        category="图片处理",
+        keywords=[
+            "截图", "美化", "渐变", "阴影", "圆角", "shots", "screenshot", "beautify", "mockup",
+        ],
+        icon="AUTO_AWESOME_MOSAIC",
+        tool_id="image.screenshot_beautify",
+        gradient_colors=("#FF7E5F", "#FEB47B"),
+    )
+
+    register_tool_manual(
+        name="相似图清理",
+        description="dHash 感知哈希查重，发现并清理相似图片",
+        category="图片处理",
+        keywords=[
+            "相似", "重复", "图片", "查重", "清理", "dhash", "dedup", "duplicate", "similar",
+        ],
+        icon="FIND_REPLACE",
+        tool_id="image.dedup",
+        gradient_colors=("#3A7BD5", "#00D2FF"),
+    )
+
+    register_tool_manual(
+        name="图片对比",
+        description="计算两图 PSNR/相似度并输出差异高亮或热力图",
+        category="图片处理",
+        keywords=["图片对比", "diff", "像素差异", "psnr", "heatmap", "找茬", "ui回归"],
+        icon="COMPARE",
+        tool_id="image.diff",
+        gradient_colors=("#FC466B", "#3F5EFB"),
+    )
+
+    register_tool_manual(
+        name="主色提取",
+        description="K-Means 提取图片主色，生成色卡海报与 CSS 变量",
+        category="图片处理",
+        keywords=["主色调", "色卡", "调色板", "palette", "kmeans", "配色", "css变量"],
+        icon="COLOR_LENS",
+        tool_id="image.palette",
+        gradient_colors=("#FF9A9E", "#FAD0C4"),
+    )
+
+    register_tool_manual(
+        name="滤镜调色",
+        description="复古/素描/像素风/赛博朋克滤镜及亮度对比度微调",
+        category="图片处理",
+        keywords=["滤镜", "调色", "复古", "素描", "像素风", "pixel art", "filter", "暗角"],
+        icon="PHOTO_FILTER",
+        tool_id="image.filter",
+        gradient_colors=("#A770EF", "#CF8BF3"),
+    )
+
+    register_tool_manual(
+        name="隐形水印",
+        description="DCT 频域嵌入肉眼不可见的版权盲水印并无原图提取",
+        category="图片处理",
+        keywords=["盲水印", "隐形水印", "版权", "dct", "blind watermark", "溯源"],
+        icon="ENHANCED_ENCRYPTION",
+        tool_id="image.blind_watermark",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="社媒裁剪",
+        description="小红书/公众号/B站预设裁剪、Code128条码与ASCII字符画",
+        category="图片处理",
+        keywords=["社媒裁剪", "小红书", "公众号封面", "条形码", "barcode", "code128", "ascii", "字符画"],
+        icon="ASPECT_RATIO",
+        tool_id="image.social_ascii",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="台词长图",
+        description="首图全幅+后续仅拼字幕条，支持超长图按高度分页切片",
+        category="图片处理",
+        keywords=["电影台词", "台词长图", "字幕拼接", "长图切片", "subtitle stitch", "long image slice"],
+        icon="THEATERS",
+        tool_id="image.subtitle_long",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+
+    register_tool_manual(
+        name="CSS 雪碧图",
+        description="多图标紧凑合成雪碧图+CSS坐标，透明图集自动拆成独立PNG",
+        category="图片处理",
+        keywords=["雪碧图", "sprite", "css sprite", "图集拆分", "atlas", "unpack sprite"],
+        icon="GRID_VIEW",
+        tool_id="image.sprite_sheet",
+        gradient_colors=("#4FACFE", "#00F2FE"),
+    )
+
+    register_tool_manual(
+        name="EXIF 与 GPS",
+        description="批量偏移照片拍摄时间/写版权，提取GPS并互转高德/百度坐标",
+        category="图片处理",
+        keywords=["exif", "拍摄时间", "校准", "gps", "经纬度", "wgs84", "gcj02", "bd09", "火星坐标"],
+        icon="LOCATION_ON",
+        tool_id="image.exif_gps",
+        gradient_colors=("#FF7E5F", "#FEB47B"),
+    )
+
+    register_tool_manual(
+        name="配色与壁纸",
+        description="无障碍配色 AA/AAA 检测与推荐，离线渲染弥散/极光/晶体壁纸",
+        category="图片处理",
+        keywords=["wcag", "对比度", "无障碍", "配色", "壁纸", "mesh", "lowpoly", "极光", "wallpaper"],
+        icon="WALLPAPER",
+        tool_id="image.wcag_wallpaper",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
     
     # ==================== 媒体处理工具 ====================
     
@@ -404,10 +568,10 @@ def register_all_tools():
     
     register_tool_manual(
         name="文字转语音",
-        description="AI语音合成，多模型多语言TTS",
+        description="AI语音合成，支持本地模型与 Edge TTS 在线语音",
         category="媒体处理",
         keywords=[
-            "语音合成", "文字转语音", "TTS", "朗读", "配音",
+            "语音合成", "文字转语音", "TTS", "朗读", "配音", "Edge TTS", "edge", "微软", "在线语音",
             "text to speech", "tts", "speech synthesis", "voice",
             "合成语音", "语音生成", "文本转语音", "AI配音",
             "sherpa", "vits", "kokoro", "piper", "matcha",
@@ -415,6 +579,39 @@ def register_all_tools():
         icon="RECORD_VOICE_OVER",
         tool_id="audio.text_to_speech",
         gradient_colors=("#6a11cb", "#2575fc"),
+    )
+
+    register_tool_manual(
+        name="音频剪辑",
+        description="裁剪淡入淡出、多段拼接与 EBU R128 响度标准化",
+        category="媒体处理",
+        keywords=[
+            "音频", "裁剪", "拼接", "合并", "淡入", "淡出", "音量", "增益", "响度", "loudnorm",
+            "audio", "trim", "concat", "gain", "normalize", "lufs",
+        ],
+        icon="AUDIO_FILE",
+        tool_id="audio.edit",
+        gradient_colors=("#43cea2", "#185a9d"),
+    )
+
+    register_tool_manual(
+        name="音频降噪",
+        description="FFT 降噪、高低音 EQ、声道拆分与高清波形 PNG 导出",
+        category="媒体处理",
+        keywords=["音频降噪", "afftdn", "声道", "单声道", "波形图", "waveform", "eq", "audio effects"],
+        icon="GRAPHIC_EQ",
+        tool_id="audio.effects",
+        gradient_colors=("#00C9FF", "#92FE9D"),
+    )
+
+    register_tool_manual(
+        name="音频切片",
+        description="按固定时长、时间点/CUE 表或静音停顿拆分长音频",
+        category="媒体处理",
+        keywords=["音频分轨", "切片", "cue", "静音拆分", "播客切片", "audio split", "segment"],
+        icon="CONTENT_CUT",
+        tool_id="audio.split_track",
+        gradient_colors=("#667EEA", "#764BA2"),
     )
     
     register_tool_manual(
@@ -600,6 +797,104 @@ def register_all_tools():
         icon="VIDEOCAM",
         tool_id="video.screen_record",
         gradient_colors=("#FF416C", "#FF4B2B"),
+    )
+
+    register_tool_manual(
+        name="静音切除",
+        description="自动识别并裁掉口播/播客中的停顿气口与空白片段",
+        category="媒体处理",
+        keywords=[
+            "静音", "切除", "口播", "播客", "粗剪", "vad", "silence", "remove", "trim",
+        ],
+        icon="CONTENT_CUT",
+        tool_id="video.silence_remove",
+        gradient_colors=("#F7971E", "#FFD200"),
+    )
+
+    register_tool_manual(
+        name="视频剪辑",
+        description="无损截取视频片段、多段视频拼接合并",
+        category="媒体处理",
+        keywords=[
+            "视频", "裁剪", "截取", "片段", "合并", "拼接", "trim", "merge", "cut", "concat",
+        ],
+        icon="MOVIE_EDIT",
+        tool_id="video.trim_merge",
+        gradient_colors=("#56ab2f", "#a8e063"),
+    )
+
+    register_tool_manual(
+        name="视频转动图",
+        description="视频转 GIF / WebP 动图、批量抽帧与缩略图预览墙",
+        category="媒体处理",
+        keywords=[
+            "gif", "webp", "动图", "抽帧", "缩略图", "预览墙", "video to gif", "frames", "thumbnail",
+        ],
+        icon="GIF",
+        tool_id="video.to_gif",
+        gradient_colors=("#ee0979", "#ff6a00"),
+    )
+
+    register_tool_manual(
+        name="媒体信息",
+        description="ffprobe 流信息探测与音视频元数据/封面编辑",
+        category="媒体处理",
+        keywords=[
+            "媒体信息", "ffprobe", "编码", "码率", "帧率", "id3", "标签", "封面", "metadata", "probe",
+        ],
+        icon="INFO_OUTLINE",
+        tool_id="video.media_info",
+        gradient_colors=("#2193b0", "#6dd5ed"),
+    )
+
+    register_tool_manual(
+        name="字幕编辑",
+        description="字幕平移偏移、双语两条合并与样式标签清理",
+        category="媒体处理",
+        keywords=["字幕偏移", "时间轴", "双语字幕", "合并字幕", "srt", "vtt", "ass", "subtitle shift"],
+        icon="CLOSED_CAPTION",
+        tool_id="video.subtitle_tool",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="视频裁切",
+        description="自动检测去黑边、自定义裁切、旋转与水平/垂直镜像",
+        category="媒体处理",
+        keywords=["去黑边", "cropdetect", "视频裁切", "视频旋转", "镜像", "翻转", "video transform"],
+        icon="CROP_ROTATE",
+        tool_id="video.transform",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="视频配乐",
+        description="保留原画质替换音轨或叠加循环背景音乐",
+        category="媒体处理",
+        keywords=["bgm", "混音", "背景音乐", "换音轨", "配乐", "video audio mix"],
+        icon="LIBRARY_MUSIC",
+        tool_id="video.bgm_mix",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+
+    register_tool_manual(
+        name="视频预览墙",
+        description="均匀抽帧拼成带时间戳与文件信息的高清 Contact Sheet",
+        category="媒体处理",
+        keywords=["预览墙", "contact sheet", "缩略图", "视频抽帧", "封面墙", "video thumbnail grid"],
+        icon="GRID_ON",
+        tool_id="video.contact_sheet",
+        gradient_colors=("#4FACFE", "#00F2FE"),
+    )
+
+    register_tool_manual(
+        name="视频合成",
+        description="左右/上下分屏对比、画中画叠加及绿幕抠像换背景",
+        category="媒体处理",
+        keywords=["分屏对比", "画中画", "pip", "绿幕抠像", "chromakey", "视频对比", "video compose"],
+        icon="MOVIE_FILTER",
+        tool_id="video.compose_fx",
+        gradient_colors=("#11998E", "#38EF7D"),
     )
     
     # ==================== 开发工具 ====================
@@ -879,6 +1174,459 @@ def register_all_tools():
         gradient_colors=("#A770EF", "#CF8BF3"),
     )
 
+    register_tool_manual(
+        name="SSL 证书",
+        description="在线域名证书检测与本地 PEM/CRT 解析",
+        category="开发工具",
+        keywords=[
+            "ssl", "tls", "证书", "pem", "crt", "https", "过期", "san", "certificate",
+        ],
+        icon="VERIFIED_USER",
+        tool_id="dev.ssl_cert",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="子网计算",
+        description="网段计算、子网划分与 IP 归属检测",
+        category="开发工具",
+        keywords=[
+            "ip", "cidr", "子网", "掩码", "网段", "ipv4", "ipv6", "subnet", "netmask",
+        ],
+        icon="LAN",
+        tool_id="dev.subnet_calc",
+        gradient_colors=("#3A7BD5", "#00D2FF"),
+    )
+
+    register_tool_manual(
+        name="JSON 转代码",
+        description="生成 TypeScript / Python / Go / Java 模型",
+        category="开发工具",
+        keywords=[
+            "json", "typescript", "pydantic", "dataclass", "go", "java", "struct", "interface", "代码生成",
+        ],
+        icon="INTEGRATION_INSTRUCTIONS",
+        tool_id="dev.json_to_code",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="cURL 转代码",
+        description="cURL 命令转为 httpx / requests / fetch / Go",
+        category="开发工具",
+        keywords=[
+            "curl", "http", "httpx", "requests", "fetch", "axios", "go", "转换",
+        ],
+        icon="TERMINAL",
+        tool_id="dev.curl_convert",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+
+    register_tool_manual(
+        name="JSON 对比",
+        description="JSONPath 表达式查询、语义结构 Diff、扁平/反扁平与 JSON Schema 推导",
+        category="开发工具",
+        keywords=[
+            "json", "jsonpath", "diff", "json对比", "flatten", "扁平化", "json schema", "查询",
+        ],
+        icon="MANAGE_SEARCH",
+        tool_id="dev.json_query_diff",
+        gradient_colors=("#4FACFE", "#00F2FE"),
+    )
+
+    register_tool_manual(
+        name="CSV 表格",
+        description="CSV / TSV / JSON / Markdown 表格 / SQL INSERT 互转与去重排序",
+        category="开发工具",
+        keywords=[
+            "csv", "tsv", "json", "markdown", "table", "sql", "insert", "表格", "转换",
+        ],
+        icon="TABLE_CHART",
+        tool_id="dev.csv_tool",
+        gradient_colors=("#43E97B", "#38F9D7"),
+    )
+
+    register_tool_manual(
+        name="URL 解析",
+        description="拆解 URL 协议/主机/端口/路径与可视化编辑 Query 参数重组 URL",
+        category="开发工具",
+        keywords=[
+            "url", "uri", "querystring", "query", "解析", "构造", "参数", "encode", "decode",
+        ],
+        icon="LINK",
+        tool_id="dev.url_parser",
+        gradient_colors=("#FA709A", "#FEE140"),
+    )
+
+    register_tool_manual(
+        name="进制转换",
+        description="2/8/10/16/Base32/Base58/Base62 互转、补码、位运算、IEEE-754 与存储单位换算",
+        category="开发工具",
+        keywords=[
+            "进制", "二进制", "八进制", "十六进制", "base32", "base58", "base62",
+            "位运算", "xor", "ieee754", "radix", "bitwise", "字节", "mib", "gb",
+        ],
+        icon="CALCULATE",
+        tool_id="dev.radix_calc",
+        gradient_colors=("#30CFD0", "#330867"),
+    )
+
+    register_tool_manual(
+        name="密钥生成",
+        description="生成 Ed25519/RSA/ECDSA 密钥对、提取 SSH 指纹、HMAC 签名与自签名证书",
+        category="开发工具",
+        keywords=[
+            "ssh", "rsa", "ed25519", "ecdsa", "keygen", "密钥", "指纹", "hmac", "pem", "自签名证书",
+        ],
+        icon="VPN_KEY",
+        tool_id="dev.keygen",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="文本处理",
+        description="文本去重/排序/编号/合并统计与 camelCase / snake_case 批量转换",
+        category="开发工具",
+        keywords=[
+            "文本", "去重", "排序", "行号", "统计", "字数", "命名", "camelcase", "snake_case", "pascalcase", "kebab",
+        ],
+        icon="TEXT_FIELDS",
+        tool_id="dev.text_process",
+        gradient_colors=("#FF9A9E", "#FAD0C4"),
+    )
+
+    register_tool_manual(
+        name=".env 工具",
+        description=".env / Java .properties / JSON / YAML 互转、对比与敏感值脱敏生成模板",
+        category="开发工具",
+        keywords=[
+            "env", "dotenv", "properties", "环境变量", "配置", "脱敏", "example", "对比",
+        ],
+        icon="TUNE",
+        tool_id="dev.env_tool",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="Mock 数据",
+        description="按字段规则批量生成测试用户/订单/商品/日志数据 (JSON / CSV / SQL)",
+        category="开发工具",
+        keywords=[
+            "mock", "假数据", "测试数据", "生成", "faker", "json", "csv", "sql",
+        ],
+        icon="AUTO_AWESOME",
+        tool_id="dev.mock_data",
+        gradient_colors=("#A770EF", "#CF8BF3"),
+    )
+
+    register_tool_manual(
+        name="权限速查",
+        description="交互式 chmod 权限计算器与 HTTP 状态码 / MIME / 常用正则速查表",
+        category="开发工具",
+        keywords=[
+            "chmod", "linux", "权限", "755", "644", "http状态码", "mime", "正则", "速查", "cheatsheet",
+        ],
+        icon="ADMIN_PANEL_SETTINGS",
+        tool_id="dev.chmod_cheatsheet",
+        gradient_colors=("#F7971E", "#FFD200"),
+    )
+
+    register_tool_manual(
+        name="端口进程",
+        description="查看本机 TCP/UDP 端口占用 PID、进程命令行与 CPU/内存/磁盘状态",
+        category="开发工具",
+        keywords=[
+            "端口占用", "进程", "pid", "lsof", "netstat", "listen", "tcp", "udp", "port", "process", "资源监控",
+        ],
+        icon="MEMORY",
+        tool_id="dev.port_process",
+        gradient_colors=("#FC466B", "#3F5EFB"),
+    )
+
+    register_tool_manual(
+        name="数据库管理",
+        description="统一连接 MySQL / PostgreSQL / SQLite，浏览表数据、结构索引 DDL 与执行 SQL",
+        category="开发工具",
+        keywords=[
+            "数据库", "mysql", "mariadb", "postgres", "postgresql", "sqlite", "sqlite3",
+            "db", "sql", "表结构", "ddl", "索引", "查表", "数据导出",
+        ],
+        icon="STORAGE",
+        tool_id="dev.sqlite_viewer",
+        gradient_colors=("#2193b0", "#6dd5ed"),
+    )
+
+    register_tool_manual(
+        name="静态服务器",
+        description="一键启动本地/局域网 HTTP 共享目录，支持 CORS 与手机扫码访问",
+        category="开发工具",
+        keywords=["静态服务器", "http server", "局域网", "文件共享", "扫码传文件", "cors"],
+        icon="WIFI_TETHERING",
+        tool_id="dev.local_server",
+        gradient_colors=("#43cea2", "#185a9d"),
+    )
+
+    register_tool_manual(
+        name="Webhook 抓包",
+        description="本地 RequestBin，实时抓取 HTTP 回调并自定义 Mock 响应",
+        category="开发工具",
+        keywords=["webhook", "抓包", "requestbin", "mock", "回调", "http调试"],
+        icon="CELL_TOWER",
+        tool_id="dev.webhook_inspector",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="HTTP 压测",
+        description="并发基准压测，输出 QPS 与 P50/P90/P95/P99 延迟分布",
+        category="开发工具",
+        keywords=["压测", "benchmark", "qps", "p99", "并发", "ab", "wrk", "http性能"],
+        icon="SPEED",
+        tool_id="dev.http_bench",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+
+    register_tool_manual(
+        name="TOTP 验证码",
+        description="实时生成 6/8 位动态验证码、解析 otpauth:// 与生成绑定二维码",
+        category="开发工具",
+        keywords=["2fa", "totp", "hotp", "otp", "authenticator", "otpauth", "动态口令", "验证码"],
+        icon="PHONELINK_LOCK",
+        tool_id="dev.totp_tool",
+        gradient_colors=("#00C9FF", "#92FE9D"),
+    )
+
+    register_tool_manual(
+        name="Docker 转换",
+        description="docker run 命令与 docker-compose.yml 双向互转",
+        category="开发工具",
+        keywords=["docker", "docker run", "docker-compose", "compose", "容器", "yaml"],
+        icon="VIEW_IN_AR",
+        tool_id="dev.docker_convert",
+        gradient_colors=("#3A7BD5", "#00D2FF"),
+    )
+
+    register_tool_manual(
+        name="配置生成",
+        description="可视化生成 Nginx 反代/HTTPS、.gitignore、.editorconfig 与 LICENSE",
+        category="开发工具",
+        keywords=["nginx", "gitignore", "editorconfig", "license", "反向代理", "配置生成"],
+        icon="SETTINGS_APPLICATIONS",
+        tool_id="dev.config_gen",
+        gradient_colors=("#56ab2f", "#a8e063"),
+    )
+
+    register_tool_manual(
+        name="ID 工具",
+        description="UUID v7 / ULID / Snowflake / ObjectId / NanoID 生成与时间戳反解",
+        category="开发工具",
+        keywords=["uuid7", "ulid", "snowflake", "雪花id", "objectid", "nanoid", "反解", "分布式id"],
+        icon="BADGE",
+        tool_id="dev.id_inspector",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="Unicode 检测",
+        description="逐字符查看码点与字节，检测清除零宽字符与全角标点问题",
+        category="开发工具",
+        keywords=["unicode", "零宽字符", "隐形字符", "码点", "utf8", "bom", "全角", "nfkc"],
+        icon="FIND_IN_PAGE",
+        tool_id="dev.unicode_inspector",
+        gradient_colors=("#FF7E5F", "#FEB47B"),
+    )
+
+    register_tool_manual(
+        name="日志分析",
+        description=".log/.jsonl 级别统计、正则过滤、高频报错聚合与字段展开",
+        category="开发工具",
+        keywords=["日志", "log", "jsonl", "ndjson", "过滤", "error", "分析"],
+        icon="ARTICLE",
+        tool_id="dev.log_analyzer",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="前端工具",
+        description="前端代码压缩格式化、HTML 提纯及毛玻璃/渐变/阴影 CSS 生成",
+        category="开发工具",
+        keywords=["html", "css", "js", "压缩", "minify", "毛玻璃", "glassmorphism", "渐变", "阴影"],
+        icon="STYLE",
+        tool_id="dev.web_css_tool",
+        gradient_colors=("#A770EF", "#CF8BF3"),
+    )
+
+    register_tool_manual(
+        name="Token 工具",
+        description="离线估算多模型 Token 与费用、RAG 切片、Prompt 模板与版本对比",
+        category="开发工具",
+        keywords=["llm", "token", "gpt", "claude", "gemini", "rag", "切片", "chunk", "prompt", "费用"],
+        icon="AUTO_AWESOME",
+        tool_id="dev.llm_token",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="HTTP 代理",
+        description="本地代理转发上游 API，实时抓取请求响应并重放导出 cURL",
+        category="开发工具",
+        keywords=["反向代理", "抓包", "charles", "proxy", "重放", "replay", "curl", "接口调试"],
+        icon="SWAP_HORIZ",
+        tool_id="dev.reverse_proxy",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="OpenAPI Mock",
+        description="解析 OpenAPI/Swagger 生成 TS/Python 客户端并一键启动本地 Mock Server",
+        category="开发工具",
+        keywords=["openapi", "swagger", "mock", "api文档", "客户端代码", "联调", "mock server"],
+        icon="API",
+        tool_id="dev.openapi_mock",
+        gradient_colors=("#4FACFE", "#00F2FE"),
+    )
+
+    register_tool_manual(
+        name="HTTP 诊断",
+        description="DNS/TCP/TLS/TTFB 瀑布耗时剖析、安全响应头评级与批量 URL 巡检",
+        category="开发工具",
+        keywords=["链路耗时", "ttfb", "瀑布图", "安全头", "csp", "hsts", "巡检", "http probe"],
+        icon="NETWORK_CHECK",
+        tool_id="dev.http_probe",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="Hex 查看器",
+        description="Offset/Hex/ASCII 视图、文件头魔数识别、字节搜索与数值解码",
+        category="开发工具",
+        keywords=["hex", "十六进制", "二进制", "魔数", "magic bytes", "偏移", "binary", "文件头"],
+        icon="MEMORY",
+        tool_id="dev.hex_inspector",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="Git 日志",
+        description="按规范提交生成 CHANGELOG.md、贡献者统计与 Patch 补丁剖析",
+        category="开发工具",
+        keywords=["git", "changelog", "提交统计", "贡献者", "patch", "diff", "conventional commits"],
+        icon="ACCOUNT_TREE",
+        tool_id="dev.git_changelog",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+
+    register_tool_manual(
+        name="Mermaid 表格",
+        description="SQL DDL/JSON 生成 Mermaid ER/类图，多格式表格与 HTML→MD",
+        category="开发工具",
+        keywords=["mermaid", "er图", "类图", "ddl", "表格转换", "latex", "html转markdown", "excel表格"],
+        icon="SCHEMA",
+        tool_id="dev.mermaid_table",
+        gradient_colors=("#56AB2F", "#A8E063"),
+    )
+    register_tool_manual(
+        name="远程连接",
+        description="软件内多标签 SSH 交互终端与远程文件管理、纯 Python VNC 实时桌面操控及 RDP 预检托管",
+        category="开发工具",
+        keywords=[
+            "ssh", "rdp", "vnc", "远程连接", "远程桌面", "主机管理", "服务器", "终端", "sftp",
+            "ssh config", "ssh隧道", "端口转发", "socks5", "mstsc", "屏幕共享", "跳板机", "探活", "多标签",
+        ],
+        icon="SETTINGS_REMOTE",
+        tool_id="dev.remote_manager",
+        gradient_colors=("#2B5876", "#4E4376"),
+    )
+    register_tool_manual(
+        name="多云 DNS",
+        description="统一管理 Cloudflare/阿里云/腾讯云/华为云/Porkbun DNS 与 DDNS",
+        category="开发工具",
+        keywords=[
+            "dns", "云dns", "域名解析", "cloudflare", "阿里云", "alidns", "腾讯云", "dnspod",
+            "华为云", "porkbun", "ddns", "bind zone", "生效核验", "a记录", "cname", "txt",
+        ],
+        icon="DNS",
+        tool_id="dev.cloud_dns",
+        gradient_colors=("#00B4DB", "#0083B0"),
+    )
+    register_tool_manual(
+        name="Redis 管理",
+        description="非阻塞 SCAN 浏览 Key 前缀树与 TTL，可视化读写五大数据结构及命令终端",
+        category="开发工具",
+        keywords=[
+            "redis", "缓存", "kv", "key", "ttl", "hash", "zset", "stream", "scan", "redis客户端", "redis管理",
+        ],
+        icon="MEMORY",
+        tool_id="dev.redis_manager",
+        gradient_colors=("#DC2424", "#4A569D"),
+    )
+    register_tool_manual(
+        name="MCP 调试台",
+        description="连接 Streamable HTTP / Stdio / SSE MCP 服务，自动生成 Schema 表单并追踪调用",
+        category="开发工具",
+        keywords=[
+            "mcp", "model context protocol", "inspector", "调试", "stdio", "sse", "agent", "tool call", "jsonrpc",
+        ],
+        icon="HUB_OUTLINED",
+        tool_id="dev.mcp_inspector",
+        gradient_colors=("#7F00FF", "#E100FF"),
+    )
+    register_tool_manual(
+        name="Docker 面板",
+        description="自动探测本机 Docker / OrbStack / Colima，可视化启停容器与查看实时日志",
+        category="开发工具",
+        keywords=[
+            "docker", "container", "容器", "镜像", "orbstack", "colima", "日志", "docker ps", "docker logs",
+        ],
+        icon="VIEW_IN_AR_OUTLINED",
+        tool_id="dev.docker_panel",
+        gradient_colors=("#0072FF", "#00C6FF"),
+    )
+    register_tool_manual(
+        name="HAR 分析",
+        description="离线解析浏览器 .har 抓包瀑布流、慢请求阶段耗时、cURL 还原与敏感凭证脱敏",
+        category="开发工具",
+        keywords=[
+            "har", "抓包", "瀑布图", "waterfall", "慢请求", "ttfb", "devtools", "脱敏", "network", "curl",
+        ],
+        icon="WATERFALL_CHART",
+        tool_id="dev.har_analyzer",
+        gradient_colors=("#F7971E", "#FFD200"),
+    )
+    register_tool_manual(
+        name="MQTT 客户端",
+        description="零依赖 MQTT 3.1.1 实时调试客户端，支持通配符订阅、QoS 0/1 发布与循环模拟器",
+        category="开发工具",
+        keywords=[
+            "mqtt", "mqtts", "物联网", "iot", "broker", "emqx", "mosquitto", "pubsub", "topic", "订阅", "发布",
+        ],
+        icon="SENSORS",
+        tool_id="dev.mqtt_client",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+    register_tool_manual(
+        name="MTR 路由追踪",
+        description="结合 Traceroute 与逐跳持续 Ping / TCP 测速，实时诊断网络丢包率、抖动与瓶颈跳点",
+        category="开发工具",
+        keywords=[
+            "mtr", "traceroute", "tracert", "ping", "tcpping", "路由追踪", "丢包", "抖动", "延迟", "网络诊断",
+        ],
+        icon="ALT_ROUTE",
+        tool_id="dev.mtr_tool",
+        gradient_colors=("#3A7BD5", "#00D2FF"),
+    )
+    register_tool_manual(
+        name="GitHub 加速",
+        description="免装根证书本地 DoH+TLS 智能直连代理、全域名测速优选 Hosts、一键 Git 加速与链接转换",
+        category="开发工具",
+        keywords=[
+            "github", "fastgithub", "github加速", "git clone", "doh", "hosts", "raw.githubusercontent", "release下载", "ssh 443",
+        ],
+        icon="ROCKET_LAUNCH_OUTLINED",
+        tool_id="dev.github_accel",
+        gradient_colors=("#24292E", "#0366D6"),
+    )
+
     # ==================== 其他工具 ====================
     register_tool_manual(
         name="Windows更新管理",
@@ -964,4 +1712,264 @@ def register_all_tools():
         icon="TRANSLATE",
         tool_id="others.translate",
         gradient_colors=("#00C9FF", "#92FE9D"),
+    )
+
+    register_tool_manual(
+        name="PDF 工具",
+        description="合并、拆分、删页、旋转、加密、水印与图片互转",
+        category="其他工具",
+        keywords=[
+            "pdf", "合并", "拆分", "旋转", "删页", "加密", "解密", "水印", "提取文本", "图片转pdf",
+        ],
+        icon="PICTURE_AS_PDF",
+        tool_id="others.pdf_tool",
+        gradient_colors=("#FF416C", "#FF4B2B"),
+    )
+
+    register_tool_manual(
+        name="Word 工具",
+        description="DOCX 转 Markdown/HTML/文本、提原图与隐私清理",
+        category="其他工具",
+        keywords=[
+            "word", "docx", "markdown", "html", "提取图片", "元数据", "隐私清理", "文档转换",
+        ],
+        icon="ARTICLE",
+        tool_id="others.docx_tool",
+        gradient_colors=("#2193b0", "#6dd5ed"),
+    )
+
+    register_tool_manual(
+        name="批量重命名",
+        description="正则替换、递增编号、EXIF/修改日期命名与撤销",
+        category="其他工具",
+        keywords=[
+            "重命名", "批量重命名", "正则", "编号", "exif", "rename", "batch rename",
+        ],
+        icon="DRIVE_FILE_RENAME_OUTLINE",
+        tool_id="others.batch_rename",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="文件哈希",
+        description="MD5/SHA256 校验比对与目录重复文件清理",
+        category="其他工具",
+        keywords=[
+            "哈希", "校验", "md5", "sha256", "sha1", "重复文件", "查重", "hash", "checksum", "duplicate",
+        ],
+        icon="TAG",
+        tool_id="others.file_hash",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="工具流水线",
+        description="串联多个工具预设一键批处理，支持 MCP 调用",
+        category="其他工具",
+        keywords=[
+            "流水线", "工作流", "批处理", "预设", "自动化", "workflow", "pipeline",
+        ],
+        icon="ACCOUNT_TREE",
+        tool_id="others.workflow",
+        gradient_colors=("#F7971E", "#FFD200"),
+    )
+
+    register_tool_manual(
+        name="代码统计",
+        description="生成项目目录结构树并统计各语言文件数与代码/注释/空行数",
+        category="其他工具",
+        keywords=[
+            "目录树", "tree", "代码统计", "行数", "loc", "cloc", "项目结构", "project",
+        ],
+        icon="FOLDER_SPECIAL",
+        tool_id="others.project_stats",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="SVG 压缩",
+        description="纯 Python SVG 清理压缩、色板检查及 Data URI / CSS / JSX 生成",
+        category="其他工具",
+        keywords=[
+            "svg", "压缩", "优化", "svgo", "data uri", "jsx", "css", "矢量图",
+        ],
+        icon="POLYLINE",
+        tool_id="others.svg_tool",
+        gradient_colors=("#FC466B", "#3F5EFB"),
+    )
+
+    register_tool_manual(
+        name="压缩包工具",
+        description="免解压预览 ZIP/TAR、批量打包与 ZIP 中文文件名乱码修复",
+        category="其他工具",
+        keywords=["zip", "tar", "压缩包", "解压", "乱码修复", "gbk", "archive", "打包"],
+        icon="FOLDER_ZIP",
+        tool_id="others.archive_tool",
+        gradient_colors=("#3A7BD5", "#00D2FF"),
+    )
+
+    register_tool_manual(
+        name="目录同步",
+        description="双目录差异比对、Dry-Run 预览与单向增量同步",
+        category="其他工具",
+        keywords=["目录对比", "同步", "sync", "diff", "文件夹比对", "备份", "增量"],
+        icon="SYNC",
+        tool_id="others.dir_sync",
+        gradient_colors=("#43cea2", "#185a9d"),
+    )
+
+    register_tool_manual(
+        name="磁盘分析",
+        description="扫描目录体积排行、扩展名占比、大文件与空目录定位",
+        category="其他工具",
+        keywords=["磁盘分析", "空间占用", "大文件", "清理", "空目录", "disk", "du", "体积"],
+        icon="PIE_CHART",
+        tool_id="others.disk_analyzer",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="文件加密",
+        description="PBKDF2 + AES-256-GCM 认证加密任意文件 (.mtenc)，防篡改",
+        category="其他工具",
+        keywords=["文件加密", "解密", "aes-gcm", "保险箱", "mtenc", "encrypt", "vault"],
+        icon="ENHANCED_ENCRYPTION",
+        tool_id="others.file_encrypt",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="信息脱敏",
+        description="自动打码手机号/身份证/邮箱/IP/API Key/JWT 方便安全分享",
+        category="其他工具",
+        keywords=["脱敏", "打码", "隐私", "pii", "redact", "手机号", "身份证", "api key"],
+        icon="PRIVACY_TIP",
+        tool_id="others.pii_redact",
+        gradient_colors=("#FF7E5F", "#FEB47B"),
+    )
+
+    register_tool_manual(
+        name="代码片段",
+        description="本地持久化管理常用命令、SQL、Prompt 与代码片段",
+        category="其他工具",
+        keywords=["代码片段", "收藏夹", "snippet", "常用命令", "prompt", "模板"],
+        icon="BOOKMARKS",
+        tool_id="others.snippet_vault",
+        gradient_colors=("#A770EF", "#CF8BF3"),
+    )
+
+    register_tool_manual(
+        name="单位换算",
+        description="CSS (px/rem/vw)、物理单位换算与安全科学公式计算器",
+        category="其他工具",
+        keywords=["单位换算", "计算器", "css", "rem", "px", "vw", "温度", "长度", "数学表达式"],
+        icon="STRAIGHTEN",
+        tool_id="others.unit_calc",
+        gradient_colors=("#00C9FF", "#92FE9D"),
+    )
+
+    register_tool_manual(
+        name="剪贴板历史",
+        description="本地剪贴板历史搜索置顶，自动识别内容一键发送到对应工具",
+        category="其他工具",
+        keywords=["剪贴板", "历史", "clipboard", "智能识别", "路由", "粘贴板"],
+        icon="CONTENT_PASTE_SEARCH",
+        tool_id="others.clipboard_history",
+        gradient_colors=("#667EEA", "#764BA2"),
+    )
+
+    register_tool_manual(
+        name="目录监控",
+        description="监听指定文件夹新文件落盘，自动执行预设批处理工作流",
+        category="其他工具",
+        keywords=["目录监控", "文件夹监听", "watcher", "自动化", "流水线", "auto pipeline"],
+        icon="RADAR",
+        tool_id="others.folder_watcher",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+
+    register_tool_manual(
+        name="全文检索",
+        description="高速检索代码/文本/PDF/DOCX 内容，支持 Dry-Run 批量替换",
+        category="其他工具",
+        keywords=["全文检索", "搜索", "ripgrep", "grep", "批量替换", "pdf搜索", "docx搜索", "fulltext"],
+        icon="MANAGE_SEARCH",
+        tool_id="others.fulltext_search",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
+
+    register_tool_manual(
+        name="数据图表",
+        description="分组统计 SUM/AVG/COUNT，离线渲染高清柱状/折线/饼图 PNG",
+        category="其他工具",
+        keywords=["图表", "柱状图", "折线图", "饼图", "聚合", "csv统计", "chart", "pivot"],
+        icon="BAR_CHART",
+        tool_id="others.data_chart",
+        gradient_colors=("#4FACFE", "#00F2FE"),
+    )
+
+    register_tool_manual(
+        name="密钥分片",
+        description="M-of-N 门限密钥分片与二维码恢复卡，本地口令熵值体检",
+        category="其他工具",
+        keywords=["shamir", "密钥分片", "秘密共享", "助记词", "应急卡", "密码强度", "口令体检", "熵值"],
+        icon="SECURITY",
+        tool_id="others.shamir_secret",
+        gradient_colors=("#2C3E50", "#4CA1AF"),
+    )
+
+    register_tool_manual(
+        name="Hosts 与时区",
+        description="多套 Hosts 环境管理校验，全球会议黄金时段对齐与工作日差",
+        category="其他工具",
+        keywords=["hosts", "switchhosts", "时区", "世界时钟", "跨国会议", "工作日", "timezone"],
+        icon="PUBLIC",
+        tool_id="others.hosts_timezone",
+        gradient_colors=("#F093FB", "#F5576C"),
+    )
+    register_tool_manual(
+        name="局域网快传",
+        description="手机扫码双向互传大文件/相册照片与共享文本剪贴板，支持一次性 PIN 码防蹭网",
+        category="其他工具",
+        keywords=[
+            "局域网快传", "快传", "手机传文件", "扫码传照片", "隔空投送", "airdrop", "localsend",
+            "共享剪贴板", "互传", "lan transfer",
+        ],
+        icon="WIFI_TETHERING",
+        tool_id="others.lan_transfer",
+        gradient_colors=("#00C6FF", "#0072FF"),
+    )
+    register_tool_manual(
+        name="Excel 工具",
+        description="免装 Office 预览多工作表 .xlsx，支持与 CSV/JSON/SQL/MD 互转及多表合并拆分",
+        category="其他工具",
+        keywords=[
+            "excel", "xlsx", "工作表", "sheet", "表格预览", "合并excel", "拆分excel",
+            "excel转csv", "excel转json", "csv转excel", "电子表格",
+        ],
+        icon="TABLE_VIEW",
+        tool_id="others.excel_tool",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+    register_tool_manual(
+        name="系统监控",
+        description="实时监控 CPU 分核热力、内存与交换分区、实时上下行网速、网卡 IP 与 Top 进程",
+        category="其他工具",
+        keywords=[
+            "系统监控", "cpu", "内存", "网速", "磁盘", "进程", "top", "htop", "活动监视器", "任务管理器", "本机ip",
+        ],
+        icon="MONITOR_HEART_OUTLINED",
+        tool_id="others.system_monitor",
+        gradient_colors=("#FF416C", "#FF4B2B"),
+    )
+    register_tool_manual(
+        name="PPT 与电子书",
+        description="免装 Office 提取 .pptx / .epub 正文备注转 Markdown、导出原图及 Markdown 生成 PPTX",
+        category="其他工具",
+        keywords=[
+            "ppt", "pptx", "epub", "电子书", "幻灯片", "演讲者备注", "提取图片", "markdown转ppt", "演示文稿",
+        ],
+        icon="SLIDESHOW_OUTLINED",
+        tool_id="others.pptx_epub_tool",
+        gradient_colors=("#EB3349", "#F45C43"),
     )

@@ -4,34 +4,39 @@
 提供图片格式转换、尺寸调整、滤镜效果等功能的用户界面。
 """
 
-from typing import Optional
+from __future__ import annotations
+
+from typing import Optional, TYPE_CHECKING
 
 import flet as ft
 from components.workspace_ui import tool_grid, tool_grid_index
-import flet_dropzone as ftd  # type: ignore[import-untyped]
+from utils.file_utils import wrap_dropzone
 
 from components import FeatureCard
 from constants import (
+    NAVIGATION_RAIL_WIDTH,
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_XLARGE,
 )
 from services import ConfigService, ImageService
 from utils import logger
-from views.image.background_view import ImageBackgroundView
-from views.image.compress_view import ImageCompressView
-from views.image.crop_view import ImageCropView
-from views.image.depth_view import ImageDepthView
-from views.image.enhance_view import ImageEnhanceView
-from views.image.format_view import ImageFormatView
-from views.image.gif_adjustment_view import GifAdjustmentView
-from views.image.info_view import ImageInfoView
-from views.image.puzzle.split_view import ImagePuzzleSplitView
-from views.image.puzzle.merge_view import ImagePuzzleMergeView
-from views.image.resize_view import ImageResizeView
-from views.image.search_view import ImageSearchView
-from views.image.watermark_remove_view import ImageWatermarkRemoveView
-from views.image.border_view import ImageBorderView
+
+if TYPE_CHECKING:
+    from views.image.background_view import ImageBackgroundView
+    from views.image.compress_view import ImageCompressView
+    from views.image.crop_view import ImageCropView
+    from views.image.depth_view import ImageDepthView
+    from views.image.enhance_view import ImageEnhanceView
+    from views.image.format_view import ImageFormatView
+    from views.image.gif_adjustment_view import GifAdjustmentView
+    from views.image.info_view import ImageInfoView
+    from views.image.puzzle.split_view import ImagePuzzleSplitView
+    from views.image.puzzle.merge_view import ImagePuzzleMergeView
+    from views.image.resize_view import ImageResizeView
+    from views.image.search_view import ImageSearchView
+    from views.image.watermark_remove_view import ImageWatermarkRemoveView
+    from views.image.border_view import ImageBorderView
 
 
 class ImageView(ft.Container):
@@ -43,6 +48,11 @@ class ImageView(ft.Container):
     - 批量处理
     - 滤镜效果
     """
+
+    _keep_mounted: bool = True
+
+    def is_isolated(self) -> bool:
+        return True
 
     def __init__(self, page: ft.Page, config_service: ConfigService, image_service: ImageService, parent_container: Optional[ft.Container] = None) -> None:
         """初始化图片处理视图。
@@ -92,6 +102,21 @@ class ImageView(ft.Container):
         self.ocr_view = None  # OCR视图
         self.color_space_view = None  # 颜色空间转换视图
         self.border_view = None  # 图片边框视图
+        self.face_blur_view = None  # AI人脸打码视图
+        self.qrcode_decode_view = None  # 二维码识别视图
+        self.doc_scan_view = None  # 文档扫描矫正视图
+        self.app_icon_view = None  # App图标生成器视图
+        self.screenshot_beautify_view = None  # 截图美化视图
+        self.image_dedup_view = None  # 相似图片清理视图
+        self.image_diff_view = None  # 图片像素差异对比视图
+        self.image_palette_view = None  # 主色调与色卡视图
+        self.image_filter_view = None  # 滤镜与调色视图
+        self.blind_watermark_view = None  # 频域盲水印视图
+        self.social_ascii_view = None  # 社媒裁剪/条形码/字符画视图
+        self.subtitle_long_view = None  # 电影台词长图与切片视图
+        self.sprite_sheet_view = None  # CSS 雪碧图与图集拆分视图
+        self.exif_gps_view = None  # EXIF 时间校准与 GPS 视图
+        self.wcag_wallpaper_view = None  # WCAG 对比度与壁纸视图
         
         # 记录当前显示的视图（用于状态恢复）
         self.current_sub_view: Optional[ft.Container] = None
@@ -108,14 +133,14 @@ class ImageView(ft.Container):
             page.update()
     
     def _hide_search_button(self) -> None:
-        """隐藏主视图的搜索按钮。"""
+        """隐藏主视图的搜索按钮（随界面更新一起提交）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.hide_search_button()
+            self._page._main_view.hide_search_button(update=False)
     
     def _show_search_button(self) -> None:
-        """显示主视图的搜索按钮。"""
+        """显示主视图的搜索按钮（随界面更新一起提交）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.show_search_button()
+            self._page._main_view.show_search_button(update=False)
     
     def _on_pin_change(self, tool_id: str, is_pinned: bool) -> None:
         """处理置顶状态变化。"""
@@ -142,8 +167,8 @@ class ImageView(ft.Container):
             is_pinned=self.config_service.is_tool_pinned(tool_id),
             on_pin_change=self._on_pin_change,
         )
-        return ftd.Dropzone(
-            content=card,
+        return wrap_dropzone(
+            card,
             on_dropped=lambda e, oc=on_click: self._on_card_drop(e, oc),
         )
 
@@ -339,6 +364,126 @@ class ImageView(ft.Container):
                     on_click=self._open_border_dialog,
                     tool_id="image.border",
                 ),
+                self._create_card(
+                    icon=ft.Icons.FACE_RETOUCHING_OFF,
+                    title="人脸打码",
+                    description="自动检测人脸或指定区域高斯模糊/马赛克/Emoji",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=self._open_face_blur_dialog,
+                    tool_id="image.face_blur",
+                ),
+                self._create_card(
+                    icon=ft.Icons.QR_CODE_SCANNER,
+                    title="二维码识别",
+                    description="批量识别解码图片中的二维码内容",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_qrcode_decode_dialog,
+                    tool_id="image.qrcode_decode",
+                ),
+                self._create_card(
+                    icon=ft.Icons.DOCUMENT_SCANNER,
+                    title="文档扫描",
+                    description="透视拉直拍照文档，去阴影与黑白漂白增强",
+                    gradient_colors=("#2193b0", "#6dd5ed"),
+                    on_click=self._open_doc_scan_dialog,
+                    tool_id="image.doc_scan",
+                ),
+                self._create_card(
+                    icon=ft.Icons.APPS,
+                    title="App 图标",
+                    description="一键生成 .ico / .icns / 多尺寸 PNG 图标包",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=self._open_app_icon_dialog,
+                    tool_id="image.app_icon",
+                ),
+                self._create_card(
+                    icon=ft.Icons.AUTO_AWESOME_MOSAIC,
+                    title="截图美化",
+                    description="添加渐变背景、圆角阴影与 macOS 窗口框",
+                    gradient_colors=("#FF7E5F", "#FEB47B"),
+                    on_click=self._open_screenshot_beautify_dialog,
+                    tool_id="image.screenshot_beautify",
+                ),
+                self._create_card(
+                    icon=ft.Icons.FIND_REPLACE,
+                    title="相似图清理",
+                    description="dHash 感知哈希查重，发现并清理相似图片",
+                    gradient_colors=("#3A7BD5", "#00D2FF"),
+                    on_click=self._open_dedup_dialog,
+                    tool_id="image.dedup",
+                ),
+                self._create_card(
+                    icon=ft.Icons.COMPARE,
+                    title="图片对比",
+                    description="计算两图 PSNR/相似度并输出差异高亮或热力图",
+                    gradient_colors=("#FC466B", "#3F5EFB"),
+                    on_click=self._open_diff_dialog,
+                    tool_id="image.diff",
+                ),
+                self._create_card(
+                    icon=ft.Icons.COLOR_LENS,
+                    title="主色提取",
+                    description="K-Means 提取图片主色，生成色卡海报与 CSS 变量",
+                    gradient_colors=("#FF9A9E", "#FAD0C4"),
+                    on_click=self._open_palette_dialog,
+                    tool_id="image.palette",
+                ),
+                self._create_card(
+                    icon=ft.Icons.PHOTO_FILTER,
+                    title="滤镜调色",
+                    description="复古/素描/像素风/赛博朋克滤镜及亮度对比度微调",
+                    gradient_colors=("#A770EF", "#CF8BF3"),
+                    on_click=self._open_filter_dialog,
+                    tool_id="image.filter",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ENHANCED_ENCRYPTION,
+                    title="隐形水印",
+                    description="DCT 频域嵌入肉眼不可见的版权盲水印并无原图提取",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=self._open_blind_watermark_dialog,
+                    tool_id="image.blind_watermark",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ASPECT_RATIO,
+                    title="社媒裁剪",
+                    description="小红书/公众号/B站预设裁剪、Code128条码与ASCII字符画",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_social_ascii_dialog,
+                    tool_id="image.social_ascii",
+                ),
+                self._create_card(
+                    icon=ft.Icons.THEATERS,
+                    title="台词长图",
+                    description="首图全幅+后续仅拼字幕条，支持超长图按高度分页切片",
+                    gradient_colors=("#F093FB", "#F5576C"),
+                    on_click=self._open_subtitle_long_dialog,
+                    tool_id="image.subtitle_long",
+                ),
+                self._create_card(
+                    icon=ft.Icons.GRID_VIEW,
+                    title="CSS 雪碧图",
+                    description="多图标紧凑合成雪碧图+CSS坐标，透明图集自动拆成独立PNG",
+                    gradient_colors=("#4FACFE", "#00F2FE"),
+                    on_click=self._open_sprite_sheet_dialog,
+                    tool_id="image.sprite_sheet",
+                ),
+                self._create_card(
+                    icon=ft.Icons.LOCATION_ON,
+                    title="EXIF 与 GPS",
+                    description="批量偏移照片拍摄时间/写版权，提取GPS并互转高德/百度坐标",
+                    gradient_colors=("#FF7E5F", "#FEB47B"),
+                    on_click=self._open_exif_gps_dialog,
+                    tool_id="image.exif_gps",
+                ),
+                self._create_card(
+                    icon=ft.Icons.WALLPAPER,
+                    title="配色与壁纸",
+                    description="无障碍配色 AA/AAA 检测与推荐，离线渲染弥散/极光/晶体壁纸",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=self._open_wcag_wallpaper_dialog,
+                    tool_id="image.wcag_wallpaper",
+                ),
             ],
             wrap=True,  # 自动换行
             spacing=PADDING_LARGE,
@@ -391,6 +536,21 @@ class ImageView(ft.Container):
             ("OCR 文字识别", _img_no_gif, self._open_ocr_dialog, "ocr_view"),
             ("颜色空间转换", _img_no_gif, self._open_color_space_dialog, "color_space_view"),
             ("图片边框", _img_exts, self._open_border_dialog, "border_view"),
+            ("AI 人脸打码", _img_no_gif, self._open_face_blur_dialog, "face_blur_view"),
+            ("二维码识别", _img_no_gif, self._open_qrcode_decode_dialog, "qrcode_decode_view"),
+            ("文档扫描矫正", _img_no_gif, self._open_doc_scan_dialog, "doc_scan_view"),
+            ("App 图标生成器", _img_no_gif, self._open_app_icon_dialog, "app_icon_view"),
+            ("截图美化", _img_no_gif, self._open_screenshot_beautify_dialog, "screenshot_beautify_view"),
+            ("相似图片清理", _img_no_gif, self._open_dedup_dialog, "image_dedup_view"),
+            ("图片像素差异对比", _img_no_gif, self._open_diff_dialog, "image_diff_view"),
+            ("图片主色调与色卡", _img_no_gif, self._open_palette_dialog, "image_palette_view"),
+            ("图片滤镜与调色工坊", _img_no_gif, self._open_filter_dialog, "image_filter_view"),
+            ("频域隐形盲水印", _img_no_gif, self._open_blind_watermark_dialog, "blind_watermark_view"),
+            ("社媒裁剪 / 条形码 / 字符画", _img_no_gif, self._open_social_ascii_dialog, "social_ascii_view"),
+            ("电影台词长图与长图切片", _img_no_gif, self._open_subtitle_long_dialog, "subtitle_long_view"),
+            ("CSS 雪碧图与图集拆分", _img_no_gif, self._open_sprite_sheet_dialog, "sprite_sheet_view"),
+            ("EXIF 校准与 GPS 转换", _img_no_gif, self._open_exif_gps_dialog, "exif_gps_view"),
+            ("WCAG 对比度与 4K 壁纸", set(), None, None),
         ]
         
         # 卡片布局参数（需要与 FeatureCard 的实际尺寸匹配）
@@ -414,7 +574,7 @@ class ImageView(ft.Container):
         
         # 计算点击的是哪个工具卡片
         # 注意：需要考虑导航栏宽度和标题栏高度
-        nav_width = 100  # 导航栏宽度
+        nav_width = NAVIGATION_RAIL_WIDTH  # 导航栏宽度
         title_height = 32  # 自定义标题栏高度
         
         # 调整坐标（减去导航栏、标题栏和内容padding，加上滚动偏移量）
@@ -527,6 +687,7 @@ class ImageView(ft.Container):
         
         # 创建压缩视图（如果还没创建）
         if not self.compress_view:
+            from views.image.compress_view import ImageCompressView
             self.compress_view = ImageCompressView(
                 self._saved_page,
                 self.config_service,
@@ -558,6 +719,7 @@ class ImageView(ft.Container):
         
         # 创建尺寸调整视图（如果还没创建）
         if not self.resize_view:
+            from views.image.resize_view import ImageResizeView
             self.resize_view = ImageResizeView(
                 self._saved_page,
                 self.config_service,
@@ -588,6 +750,7 @@ class ImageView(ft.Container):
         
         # 创建格式转换视图（如果还没创建）
         if not self.format_view:
+            from views.image.format_view import ImageFormatView
             self.format_view = ImageFormatView(
                 self._saved_page,
                 self.config_service,
@@ -616,28 +779,23 @@ class ImageView(ft.Container):
         # 隐藏搜索按钮
         self._hide_search_button()
         
-        # 使用异步延迟切换，让点击动画先完成（Material Design 涟漪动画约150-200ms）
-        async def delayed_create_and_switch():
-            import asyncio
-            await asyncio.sleep(0.2)
-            # 创建背景移除视图（如果还没创建）
-            if not self.background_view:
-                self.background_view = ImageBackgroundView(
-                    self._saved_page,
-                    self.config_service,
-                    self.image_service,
-                    on_back=self._back_to_main
-                )
-            
-            # 记录当前子视图
-            self.current_sub_view = self.background_view
-            self.current_sub_view_type = "background"
-            
-            # 切换到背景移除视图
-            self.parent_container.content = self.background_view
-            self._safe_page_update()
+        # 创建背景移除视图（如果还没创建）
+        if not self.background_view:
+            from views.image.background_view import ImageBackgroundView
+            self.background_view = ImageBackgroundView(
+                self._saved_page,
+                self.config_service,
+                self.image_service,
+                on_back=self._back_to_main
+            )
         
-        self._saved_page.run_task(delayed_create_and_switch)
+        # 记录当前子视图
+        self.current_sub_view = self.background_view
+        self.current_sub_view_type = "background"
+        
+        # 切换到背景移除视图
+        self.parent_container.content = self.background_view
+        self._safe_page_update()
     
     def _open_enhance_dialog(self, e: ft.ControlEvent) -> None:
         """切换到图像增强工具界面。
@@ -652,27 +810,23 @@ class ImageView(ft.Container):
         # 隐藏搜索按钮
         self._hide_search_button()
         
-        async def delayed_create_and_switch():
-            import asyncio
-            await asyncio.sleep(0.2)
-            # 创建图像增强视图（如果还没创建）
-            if not self.enhance_view:
-                self.enhance_view = ImageEnhanceView(
-                    self._saved_page,
-                    self.config_service,
-                    self.image_service,
-                    on_back=self._back_to_main
-                )
-            
-            # 记录当前子视图
-            self.current_sub_view = self.enhance_view
-            self.current_sub_view_type = "enhance"
-            
-            # 切换到图像增强视图
-            self.parent_container.content = self.enhance_view
-            self._safe_page_update()
+        # 创建图像增强视图（如果还没创建）
+        if not self.enhance_view:
+            from views.image.enhance_view import ImageEnhanceView
+            self.enhance_view = ImageEnhanceView(
+                self._saved_page,
+                self.config_service,
+                self.image_service,
+                on_back=self._back_to_main
+            )
         
-        self._saved_page.run_task(delayed_create_and_switch)
+        # 记录当前子视图
+        self.current_sub_view = self.enhance_view
+        self.current_sub_view_type = "enhance"
+        
+        # 切换到图像增强视图
+        self.parent_container.content = self.enhance_view
+        self._safe_page_update()
 
     def _open_depth_dialog(self, e: ft.ControlEvent) -> None:
         """切换到深度估计界面。"""
@@ -681,22 +835,18 @@ class ImageView(ft.Container):
             return
         self._hide_search_button()
 
-        async def delayed_create_and_switch():
-            import asyncio
-            await asyncio.sleep(0.2)
-            if not self.depth_view:
-                self.depth_view = ImageDepthView(
-                    self._saved_page,
-                    self.config_service,
-                    self.image_service,
-                    on_back=self._back_to_main,
-                )
-            self.current_sub_view = self.depth_view
-            self.current_sub_view_type = "depth"
-            self.parent_container.content = self.depth_view
-            self._safe_page_update()
-
-        self._saved_page.run_task(delayed_create_and_switch)
+        if not self.depth_view:
+            from views.image.depth_view import ImageDepthView
+            self.depth_view = ImageDepthView(
+                self._saved_page,
+                self.config_service,
+                self.image_service,
+                on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.depth_view
+        self.current_sub_view_type = "depth"
+        self.parent_container.content = self.depth_view
+        self._safe_page_update()
     
     def _open_split_dialog(self, e: ft.ControlEvent) -> None:
         """切换到九宫格切分工具界面。
@@ -713,6 +863,7 @@ class ImageView(ft.Container):
         
         # 创建切分视图（如果还没创建）
         if not self.split_view:
+            from views.image.puzzle.split_view import ImagePuzzleSplitView
             self.split_view = ImagePuzzleSplitView(
                 self._saved_page,
                 self.config_service,
@@ -743,6 +894,7 @@ class ImageView(ft.Container):
         
         # 创建合并视图（如果还没创建）
         if not self.merge_view:
+            from views.image.puzzle.merge_view import ImagePuzzleMergeView
             self.merge_view = ImagePuzzleMergeView(
                 self._saved_page,
                 self.config_service,
@@ -773,6 +925,7 @@ class ImageView(ft.Container):
         
         # 创建裁剪视图（如果还没创建）
         if not self.crop_view:
+            from views.image.crop_view import ImageCropView
             self.crop_view = ImageCropView(
                 self._saved_page,
                 self.config_service,
@@ -803,6 +956,7 @@ class ImageView(ft.Container):
         
         # 创建信息查看视图（如果还没创建）
         if not self.info_view:
+            from views.image.info_view import ImageInfoView
             self.info_view = ImageInfoView(
                 self._saved_page,
                 self.config_service,
@@ -833,6 +987,7 @@ class ImageView(ft.Container):
         
         # 创建 GIF 调整视图（如果还没创建）
         if not self.gif_adjustment_view:
+            from views.image.gif_adjustment_view import GifAdjustmentView
             self.gif_adjustment_view = GifAdjustmentView(
                 self._saved_page,
                 self.config_service,
@@ -1019,6 +1174,7 @@ class ImageView(ft.Container):
         
         # 创建图片去水印视图（如果还没创建）
         if not self.watermark_remove_view:
+            from views.image.watermark_remove_view import ImageWatermarkRemoveView
             self.watermark_remove_view = ImageWatermarkRemoveView(
                 self._saved_page,
                 self.config_service,
@@ -1048,6 +1204,7 @@ class ImageView(ft.Container):
         
         # 创建图片搜索视图（如果还没创建）
         if not self.search_view:
+            from views.image.search_view import ImageSearchView
             self.search_view = ImageSearchView(
                 self._saved_page,
                 on_back=self._back_to_main
@@ -1137,6 +1294,7 @@ class ImageView(ft.Container):
         
         # 创建图片边框视图（如果还没创建）
         if not self.border_view:
+            from views.image.border_view import ImageBorderView
             self.border_view = ImageBorderView(
                 self._saved_page,
                 self.config_service,
@@ -1151,16 +1309,219 @@ class ImageView(ft.Container):
         # 切换到图片边框视图
         self.parent_container.content = self.border_view
         self._safe_page_update()
+
+    def _open_face_blur_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.face_blur_view:
+            from views.image.face_blur_view import ImageFaceBlurView
+            self.face_blur_view = ImageFaceBlurView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.face_blur_view
+        self.current_sub_view_type = "face_blur"
+        self.parent_container.content = self.face_blur_view
+        self._safe_page_update()
+
+    def _open_qrcode_decode_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.qrcode_decode_view:
+            from views.image.qrcode_decode_view import QRCodeDecodeView
+            self.qrcode_decode_view = QRCodeDecodeView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.qrcode_decode_view
+        self.current_sub_view_type = "qrcode_decode"
+        self.parent_container.content = self.qrcode_decode_view
+        self._safe_page_update()
+
+    def _open_doc_scan_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.doc_scan_view:
+            from views.image.doc_scan_view import ImageDocScanView
+            self.doc_scan_view = ImageDocScanView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.doc_scan_view
+        self.current_sub_view_type = "doc_scan"
+        self.parent_container.content = self.doc_scan_view
+        self._safe_page_update()
+
+    def _open_app_icon_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.app_icon_view:
+            from views.image.app_icon_view import AppIconGeneratorView
+            self.app_icon_view = AppIconGeneratorView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.app_icon_view
+        self.current_sub_view_type = "app_icon"
+        self.parent_container.content = self.app_icon_view
+        self._safe_page_update()
+
+    def _open_screenshot_beautify_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.screenshot_beautify_view:
+            from views.image.screenshot_beautify_view import ScreenshotBeautifyView
+            self.screenshot_beautify_view = ScreenshotBeautifyView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.screenshot_beautify_view
+        self.current_sub_view_type = "screenshot_beautify"
+        self.parent_container.content = self.screenshot_beautify_view
+        self._safe_page_update()
+
+    def _open_dedup_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.image_dedup_view:
+            from views.image.image_dedup_view import ImageDedupView
+            self.image_dedup_view = ImageDedupView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.image_dedup_view
+        self.current_sub_view_type = "dedup"
+        self.parent_container.content = self.image_dedup_view
+        self._safe_page_update()
+
+    def _open_diff_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.image_diff_view:
+            from views.image.image_diff_view import ImageDiffView
+            self.image_diff_view = ImageDiffView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.image_diff_view
+        self.current_sub_view_type = "diff"
+        self.parent_container.content = self.image_diff_view
+        self._safe_page_update()
+
+    def _open_palette_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.image_palette_view:
+            from views.image.image_palette_view import ImagePaletteView
+            self.image_palette_view = ImagePaletteView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.image_palette_view
+        self.current_sub_view_type = "palette"
+        self.parent_container.content = self.image_palette_view
+        self._safe_page_update()
+
+    def _open_filter_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.image_filter_view:
+            from views.image.image_filter_view import ImageFilterView
+            self.image_filter_view = ImageFilterView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.image_filter_view
+        self.current_sub_view_type = "filter"
+        self.parent_container.content = self.image_filter_view
+        self._safe_page_update()
+
+    def _open_blind_watermark_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.blind_watermark_view:
+            from views.image.blind_watermark_view import BlindWatermarkView
+            self.blind_watermark_view = BlindWatermarkView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.blind_watermark_view
+        self.current_sub_view_type = "blind_watermark"
+        self.parent_container.content = self.blind_watermark_view
+        self._safe_page_update()
+
+    def _open_social_ascii_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.social_ascii_view:
+            from views.image.social_ascii_view import SocialAsciiView
+            self.social_ascii_view = SocialAsciiView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.social_ascii_view
+        self.current_sub_view_type = "social_ascii"
+        self.parent_container.content = self.social_ascii_view
+        self._safe_page_update()
+
+    def _open_subtitle_long_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.subtitle_long_view:
+            from views.image.subtitle_long_view import SubtitleLongImageView
+            self.subtitle_long_view = SubtitleLongImageView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.subtitle_long_view
+        self.current_sub_view_type = "subtitle_long"
+        self.parent_container.content = self.subtitle_long_view
+        self._safe_page_update()
+
+    def _open_sprite_sheet_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.sprite_sheet_view:
+            from views.image.sprite_sheet_view import SpriteSheetView
+            self.sprite_sheet_view = SpriteSheetView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.sprite_sheet_view
+        self.current_sub_view_type = "sprite_sheet"
+        self.parent_container.content = self.sprite_sheet_view
+        self._safe_page_update()
+
+    def _open_exif_gps_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.exif_gps_view:
+            from views.image.exif_gps_view import ExifGpsView
+            self.exif_gps_view = ExifGpsView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.exif_gps_view
+        self.current_sub_view_type = "exif_gps"
+        self.parent_container.content = self.exif_gps_view
+        self._safe_page_update()
+
+    def _open_wcag_wallpaper_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.wcag_wallpaper_view:
+            from views.image.wcag_wallpaper_view import WcagWallpaperView
+            self.wcag_wallpaper_view = WcagWallpaperView(
+                self._saved_page, self.config_service, self.image_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.wcag_wallpaper_view
+        self.current_sub_view_type = "wcag_wallpaper"
+        self.parent_container.content = self.wcag_wallpaper_view
+        self._safe_page_update()
     
-    def _back_to_main(self, e: ft.ControlEvent = None) -> None:
-        """返回主界面（使用路由导航）。
-        
-        Args:
-            e: 控件事件对象（可选）
-        """
-        import gc
-        
-        # 销毁当前子视图
+    def _dispose_current_sub_view(self) -> None:
+        """销毁当前图片子视图并卸载大图缓存与模型引用。"""
         if self.current_sub_view_type:
             view_map = {
                 "compress": "compress_view",
@@ -1184,33 +1545,55 @@ class ImageView(ft.Container):
                 "ocr": "ocr_view",
                 "color_space": "color_space_view",
                 "border": "border_view",
+                "face_blur": "face_blur_view",
+                "qrcode_decode": "qrcode_decode_view",
+                "doc_scan": "doc_scan_view",
+                "app_icon": "app_icon_view",
+                "screenshot_beautify": "screenshot_beautify_view",
+                "dedup": "image_dedup_view",
+                "diff": "image_diff_view",
+                "palette": "image_palette_view",
+                "filter": "image_filter_view",
+                "blind_watermark": "blind_watermark_view",
+                "social_ascii": "social_ascii_view",
+                "subtitle_long": "subtitle_long_view",
+                "sprite_sheet": "sprite_sheet_view",
+                "exif_gps": "exif_gps_view",
+                "wcag_wallpaper": "wcag_wallpaper_view",
                 "image_tools_install": "image_tools_install_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
             if view_attr:
                 view_instance = getattr(self, view_attr, None)
-                if view_instance:
-                    # 统一调用 cleanup 方法（每个视图自己负责清理资源和卸载模型）
-                    if hasattr(view_instance, 'cleanup'):
-                        try:
-                            view_instance.cleanup()
-                        except Exception as ex:
-                            logger.warning(f"清理视图资源失败: {ex}")
-                # 清空引用
+                if view_instance and hasattr(view_instance, "cleanup"):
+                    try:
+                        view_instance.cleanup()
+                    except Exception as ex:
+                        logger.warning(f"清理视图资源失败: {ex}")
                 setattr(self, view_attr, None)
-        
-        # 清除子视图状态
+        elif self.current_sub_view is not None and hasattr(self.current_sub_view, "cleanup"):
+            try:
+                self.current_sub_view.cleanup()
+            except Exception:
+                pass
         self.current_sub_view = None
         self.current_sub_view_type = None
+
+    def _back_to_main(self, e: ft.ControlEvent = None) -> None:
+        """返回主界面（使用路由导航）。"""
+        import gc
+
+        self._dispose_current_sub_view()
         
-        # 强制垃圾回收释放内存
-        gc.collect()
-        
-        # 直接恢复主界面（不依赖路由，因为打开工具时也是直接切换内容的）
+        # 先立即恢复主界面（配合常驻隔离槽位毫秒级返回），再异步回收重型资源
         if self.parent_container:
             self.parent_container.content = self
             self._show_search_button()
             self._safe_page_update()
+        import threading
+        t = threading.Timer(0.25, gc.collect)
+        t.daemon = True
+        t.start()
     
     def _show_image_tools_install_view(self) -> None:
         """显示图片压缩工具安装视图。"""
@@ -1273,6 +1656,9 @@ class ImageView(ft.Container):
                 self.parent_container.content = self.current_sub_view
                 self._safe_page_update()
             return
+
+        if self.current_sub_view is not None:
+            self._dispose_current_sub_view()
         
         # 记录工具使用次数
         from utils import get_tool
@@ -1304,6 +1690,21 @@ class ImageView(ft.Container):
             "depth": self._open_depth_dialog,
             "color_space": self._open_color_space_dialog,
             "border": self._open_border_dialog,
+            "face_blur": self._open_face_blur_dialog,
+            "qrcode_decode": self._open_qrcode_decode_dialog,
+            "doc_scan": self._open_doc_scan_dialog,
+            "app_icon": self._open_app_icon_dialog,
+            "screenshot_beautify": self._open_screenshot_beautify_dialog,
+            "dedup": self._open_dedup_dialog,
+            "diff": self._open_diff_dialog,
+            "palette": self._open_palette_dialog,
+            "filter": self._open_filter_dialog,
+            "blind_watermark": self._open_blind_watermark_dialog,
+            "social_ascii": self._open_social_ascii_dialog,
+            "subtitle_long": self._open_subtitle_long_dialog,
+            "sprite_sheet": self._open_sprite_sheet_dialog,
+            "exif_gps": self._open_exif_gps_dialog,
+            "wcag_wallpaper": self._open_wcag_wallpaper_dialog,
         }
         
         # 查找并调用对应的方法

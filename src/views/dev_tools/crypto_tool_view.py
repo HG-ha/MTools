@@ -9,9 +9,13 @@ import hashlib
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 from Crypto.Cipher import AES, DES, DES3, ARC4
 from Crypto.Util.Padding import pad, unpad
 
@@ -52,7 +56,8 @@ class CryptoToolView(ft.Container):
         self.iv_input = ft.Ref[ft.TextField]()
         self.input_text = ft.Ref[ft.TextField]()
         self.output_text = ft.Ref[ft.TextField]()
-        
+        self.upper_switch = ft.Switch(value=False, scale=0.8, on_change=lambda _: self._auto_hash_if_applicable())
+
         self._build_ui()
     
     def _build_ui(self):
@@ -107,6 +112,7 @@ class CryptoToolView(ft.Container):
                     visible=False,
                     dense=True,
                 ),
+                ft.Row([self.upper_switch, ft.Text("大写", size=12)], spacing=2, tight=True),
                 ft.Container(expand=True),
                 ft.Button(
                     content="加密/计算",
@@ -119,6 +125,11 @@ class CryptoToolView(ft.Container):
                     on_click=lambda _: self._process(False),
                 ),
                 ft.OutlinedButton(
+                    content="回填 ↰",
+                    tooltip="将右侧密文回填至左侧输入框",
+                    on_click=self._use_output_as_input,
+                ),
+                ft.OutlinedButton(
                     content="清空",
                     icon=ft.Icons.CLEAR,
                     on_click=self._clear,
@@ -128,82 +139,74 @@ class CryptoToolView(ft.Container):
         )
         
         # 输入区域
-        input_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输入", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
+        input_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("输入", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=16,
+                                tooltip="复制",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
+                            ),
+                        ],
+                    ),
+                    workspace_text_field(
                         ref=self.input_text,
                         key="crypto_input",
                         multiline=True,
-                        min_lines=20,
-                        hint_text="输入要加密/解密的文本...",
+                        expand=True,
+                        hint_text="输入文本（哈希模式下输入即实时计算）...",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
+                        on_change=lambda _: self._auto_hash_if_applicable(),
                     ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    expand=True,
-                ),
-            ],
-            spacing=5,
+                ],
+                spacing=6,
+                expand=True,
+            ),
             expand=True,
         )
-        
+
         # 输出区域
-        output_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输出", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
+        output_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("输出", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=16,
+                                tooltip="复制",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
+                            ),
+                        ],
+                    ),
+                    workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
-                        min_lines=20,
+                        expand=True,
                         read_only=True,
+                        hint_text="加密/解密或哈希计算结果将显示在此处",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
-                        bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                     ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                    expand=True,
-                ),
-            ],
-            spacing=5,
+                ],
+                spacing=6,
+                expand=True,
+            ),
             expand=True,
         )
-        
-        # 左右分栏
-        content_area = ft.Row(
-            controls=[
-                ft.Container(content=input_section, expand=1),
-                ft.Container(content=output_section, expand=1),
-            ],
-            spacing=PADDING_MEDIUM,
-            expand=True,
+
+        # 左右可拖拽分栏
+        content_area = ResizableSplitRow(
+            input_section,
+            output_section,
+            page=self._page,
+            initial_ratio=0.5,
         )
 
         self.content = ft.Column(
@@ -235,11 +238,23 @@ class CryptoToolView(ft.Container):
             self._on_mode_change(None)
         else:
             self.iv_input.current.visible = False
-        
+            self._auto_hash_if_applicable()
+
         self.update()
 
     def _on_algo_change(self, e):
         self._on_mode_change(None)
+        self._auto_hash_if_applicable()
+
+    def _auto_hash_if_applicable(self) -> None:
+        if self.category.current and "Hash" in (self.category.current.value or ""):
+            self._process(True, quiet=True)
+
+    def _use_output_as_input(self, e=None) -> None:
+        val = (self.output_text.current.value or "") if self.output_text.current else ""
+        if val and not val.startswith("❌"):
+            self.input_text.current.value = val
+            self.update()
         
     def _on_mode_change(self, e):
         """模式改变时更新IV输入框的可见性。"""
@@ -254,14 +269,21 @@ class CryptoToolView(ft.Container):
         self.iv_input.current.visible = needs_iv
         self.update()
 
-    def _process(self, is_encrypt: bool):
+    def _process(self, is_encrypt: bool, quiet: bool = False):
         """执行处理。"""
         cat = self.category.current.value
         algo = self.algorithm.current.value
         text = self.input_text.current.value
-        
+
         if not text:
-            self._show_snack("请输入内容", error=True)
+            if quiet and self.output_text.current:
+                self.output_text.current.value = ""
+                try:
+                    self.output_text.current.update()
+                except Exception:
+                    pass
+            elif not quiet:
+                self._show_snack("请输入内容", error=True)
             return
 
         try:
@@ -351,11 +373,19 @@ class CryptoToolView(ft.Container):
                     except Exception:
                         raise ValueError("解密失败，请检查密钥/IV或密文格式")
 
+            if "Hash" in cat and self.upper_switch.value:
+                result = result.upper()
             self.output_text.current.value = result
-            self.output_text.current.update()
-            self._show_snack("操作成功")
+            try:
+                self.output_text.current.update()
+            except Exception:
+                pass
+            if not quiet:
+                self._show_snack("操作成功")
 
         except Exception as e:
+            if quiet:
+                return
             # 在输出框显示详细错误信息
             error_msg = f"❌ 操作失败\n\n"
             error_msg += f"错误类型: {type(e).__name__}\n"

@@ -10,13 +10,103 @@ from typing import Optional, TYPE_CHECKING
 
 import flet as ft
 
-import flet_dropzone as ftd  # type: ignore[import-untyped]
+from utils.file_utils import wrap_dropzone
 
 from components import CustomTitleBar, ToolInfo, ToolSearchDialog
-from constants import APP_VERSION, BUILD_CUDA_VARIANT, DOWNLOAD_URL_GITHUB, DOWNLOAD_URL_CHINA
-from services import ConfigService, EncodingService, ImageService, FFmpegService, UpdateService, UpdateStatus
+from constants import (
+    APP_VERSION,
+    BUILD_CUDA_VARIANT,
+    DOWNLOAD_URL_CHINA,
+    DOWNLOAD_URL_GITHUB,
+    NAVIGATION_RAIL_WIDTH,
+)
+from services import ConfigService, UpdateService, UpdateStatus
 from utils.tool_registry import register_all_tools
 from utils import get_all_tools
+
+
+class _PersistentViewRouter:
+    """将高频分类视图常驻在隔离的 Stack 槽位中，切换与返回仅翻转 visible。
+
+    对外保留与 ``ft.Container`` 相同的 ``content`` / ``opacity`` 接口，
+    让所有现有视图（``self.parent_container.content = ...``）与拖放分发无需修改即可受益：
+    - 分类网格（推荐/图片/媒体/开发/其他）标记 ``_keep_mounted = True`` 且 ``is_isolated() -> True``
+    - 首次访问时懒挂载一次；后续切换或从工具页返回仅切换 ``visible``，
+      避免每次重复 diff/销毁/重建 300–560 个卡片控件，且主线程 ``page.update()`` 跳过隐藏网格。
+    """
+
+    def __init__(self) -> None:
+        self._tool_slot = ft.Container(expand=True, visible=False)
+        self._stack = ft.Stack(controls=[self._tool_slot], expand=True)
+        self.host = ft.Container(
+            content=self._stack,
+            expand=True,
+            alignment=ft.Alignment.TOP_LEFT,
+            width=float('inf'),
+            height=float('inf'),
+            opacity=1.0,
+        )
+        self._slots: dict[int, ft.Container] = {}
+        self._mounted_views: dict[int, ft.Control] = {}
+        self._active_slot: Optional[ft.Container] = None
+        self._active_view: Optional[ft.Control] = None
+
+    @property
+    def content(self) -> Optional[ft.Control]:
+        return self._active_view
+
+    @content.setter
+    def content(self, view: Optional[ft.Control]) -> None:
+        if view is self._active_view:
+            if view is None and self._active_slot is not None:
+                self._active_slot.visible = False
+                self._active_slot = None
+            return
+
+        # 隐藏上一个槽位；若之前是临时工具视图，卸载以释放内存
+        if self._active_slot is not None:
+            self._active_slot.visible = False
+            if self._active_slot is self._tool_slot:
+                self._tool_slot.content = None
+
+        self._active_view = view
+        if view is None:
+            self._active_slot = None
+            return
+
+        if getattr(view, "_keep_mounted", False):
+            vid = id(view)
+            slot = self._slots.get(vid)
+            if slot is None:
+                slot = ft.Container(content=view, expand=True, visible=True)
+                self._slots[vid] = slot
+                self._mounted_views[vid] = view
+                # 放在 tool_slot 之前，保证子工具层始终在顶层
+                self._stack.controls.insert(len(self._stack.controls) - 1, slot)
+            else:
+                slot.visible = True
+            self._active_slot = slot
+        else:
+            self._tool_slot.content = view
+            self._tool_slot.visible = True
+            self._active_slot = self._tool_slot
+
+    @property
+    def opacity(self) -> float:
+        return self.host.opacity
+
+    @opacity.setter
+    def opacity(self, value: float) -> None:
+        self.host.opacity = value
+
+    def refresh_mounted_views(self) -> None:
+        """通知所有已常驻的隔离分类视图刷新外观（如设置中调整卡片透明度后）。"""
+        for view in list(self._mounted_views.values()):
+            try:
+                if getattr(view, "page", None) is not None:
+                    view.update()
+            except Exception:
+                pass
 
 
 def get_full_version_string() -> str:
@@ -37,6 +127,7 @@ def get_full_version_string() -> str:
     else:
         return version
 if TYPE_CHECKING:
+    from services import EncodingService, FFmpegService, ImageService
     from views.media.media_view import MediaView
     from views.dev_tools.dev_tools_view import DevToolsView
     from views.others.others_view import OthersView
@@ -66,12 +157,12 @@ class MainView(ft.Column):
         self.expand: bool = True
         self.spacing: int = 0
         
-        # 创建服务
+        # 创建服务（重型服务按需懒加载，避免冷启动提前导入 OpenCV / FFmpeg）
         self.config_service: ConfigService = config_service or ConfigService()
         page._surface_config = self.config_service
-        self.image_service: ImageService = ImageService(self.config_service)
-        self.encoding_service: EncodingService = EncodingService()
-        self.ffmpeg_service: FFmpegService = FFmpegService(self.config_service)
+        self._image_service: Optional["ImageService"] = None
+        self._encoding_service: Optional["EncodingService"] = None
+        self._ffmpeg_service: Optional["FFmpegService"] = None
         
         # 创建自定义标题栏（传递配置服务以保存窗口状态）
         self.title_bar: CustomTitleBar = CustomTitleBar(page, self.config_service)
@@ -95,6 +186,8 @@ class MainView(ft.Column):
         
         # 关闭标记：防止关闭过程中后台任务继续操作 page
         self._is_closing: bool = False
+        self._immersive_fullscreen: bool = False
+        self._os_fullscreen_active: bool = False
         
         # 保存透明度配置，延迟到页面加载后应用
         self._pending_opacity = self.config_service.get_config_value("window_opacity", 1.0)
@@ -110,6 +203,32 @@ class MainView(ft.Column):
         auto_check_update = self.config_service.get_config_value("auto_check_update", True)
         if auto_check_update:
             self._check_update_on_startup()
+
+    @property
+    def image_service(self) -> "ImageService":
+        if self._image_service is None:
+            from services import ImageService
+            self._image_service = ImageService(self.config_service)
+        return self._image_service
+
+    @property
+    def encoding_service(self) -> "EncodingService":
+        if self._encoding_service is None:
+            from services import EncodingService
+            self._encoding_service = EncodingService()
+        return self._encoding_service
+
+    @property
+    def ffmpeg_service(self) -> "FFmpegService":
+        if self._ffmpeg_service is None:
+            from services import FFmpegService
+            self._ffmpeg_service = FFmpegService(self.config_service)
+        return self._ffmpeg_service
+
+    def refresh_category_surfaces(self) -> None:
+        """刷新已常驻的隔离分类卡片层表面样式（供设置页调整卡片透明度后调用）。"""
+        if hasattr(self.content_container, "refresh_mounted_views"):
+            self.content_container.refresh_mounted_views()
         
     def _on_files_dropped(self, e) -> None:
         """处理 flet-dropzone 拖放事件 - 分发文件到当前视图。"""
@@ -201,8 +320,8 @@ class MainView(ft.Column):
         self.navigation_rail: ft.NavigationRail = ft.NavigationRail(
             selected_index=0,
             label_type=ft.NavigationRailLabelType.ALL,
-            min_width=100,
-            min_extended_width=200,
+            min_width=NAVIGATION_RAIL_WIDTH,
+            min_extended_width=176,
             group_alignment=-0.9,
             expand=True,
             destinations=destinations,
@@ -218,19 +337,19 @@ class MainView(ft.Column):
             key="search_fab",
             content=ft.Row(
                 controls=[
-                    ft.Icon(ft.Icons.SEARCH, size=19),
-                    ft.Text("搜索", size=13, weight=ft.FontWeight.W_500),
+                    ft.Icon(ft.Icons.SEARCH, size=15),
+                    ft.Text("搜索", size=12, weight=ft.FontWeight.W_500),
                 ],
-                spacing=6,
+                spacing=4,
                 alignment=ft.MainAxisAlignment.CENTER,
             ),
-            width=76,
-            height=38,
-            border_radius=9,
+            width=64,
+            height=28,
+            border_radius=7,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            right=16,
-            bottom=16,
+            right=10,
+            bottom=10,
             tooltip="搜索工具 (⌘K / Ctrl+K)",
             on_click=self._open_search,
             ink=True,
@@ -240,13 +359,13 @@ class MainView(ft.Column):
         self.settings_button_container: ft.Container = ft.Container(
             content=ft.IconButton(
                 icon=ft.Icons.SETTINGS_OUTLINED,
-                icon_size=24,
+                icon_size=20,
                 tooltip="设置",
                 on_click=self._open_settings,
             ),
             alignment=ft.Alignment.CENTER,
-            padding=ft.Padding.symmetric(vertical=8),  # 减小垂直padding
-            width=100,  # 与导航栏宽度一致
+            padding=ft.Padding.symmetric(vertical=4),  # 减小垂直padding
+            width=NAVIGATION_RAIL_WIDTH,  # 与导航栏宽度一致
             bgcolor=ft.Colors.TRANSPARENT,  # 设为透明,与导航栏一致
         )
         
@@ -273,14 +392,8 @@ class MainView(ft.Column):
             ),
         )
         
-        # 创建内容容器（先创建占位容器，带动画）
-        self.content_container = ft.Container(
-            expand=True,
-            alignment=ft.Alignment.TOP_LEFT,  # 内容从左上角开始
-            width=float('inf'),  # 占满可用宽度
-            height=float('inf'),  # 占满可用高度
-            opacity=1.0,
-        )
+        # 创建内容容器（隔离常驻分类槽位路由器，切换/返回零重建）
+        self.content_container = _PersistentViewRouter()
         
         # 注册所有工具（需要在创建视图前注册）
         register_all_tools()
@@ -313,12 +426,14 @@ class MainView(ft.Column):
             )
             self.content_container.content = self.image_view
         
-        # 注册键盘快捷键
+        # 注册键盘快捷键（同时挂在 page._global_keyboard_handler 防止子视图覆盖后丢失）
+        self._active_search_dialog: Optional[ToolSearchDialog] = None
+        self._page._global_keyboard_handler = self._on_keyboard
         self._page.on_keyboard_event = self._on_keyboard
         
-        # 用 flet-dropzone 包裹内容区域以支持文件拖放（需要 flet build）
-        self.dropzone_wrapper = ftd.Dropzone(
-            content=self.content_container,
+        # 用 flet-dropzone 包裹内容区域以支持文件拖放（仅打包环境启用，源码模式自动降级）
+        self.dropzone_wrapper = wrap_dropzone(
+            self.content_container.host,
             on_dropped=self._on_files_dropped,
             expand=True,
         )
@@ -420,7 +535,12 @@ class MainView(ft.Column):
         
         async def _push():
             try:
-                await self._page.push_route(route)
+                if self._page.route == route:
+                    # 路由相同时（如从子工具返回列表后再点同一工具），强制重新触发路由打开
+                    self._last_route = None
+                    self.handle_route_change(route)
+                else:
+                    await self._page.push_route(route)
             except RuntimeError:
                 pass  # Session closed
         
@@ -445,21 +565,42 @@ class MainView(ft.Column):
         self._page.update()
     
     def _schedule_route_open(self, route: str, ticket: int, loading_title: str, open_fn) -> None:
-        """异步执行工具打开，允许路由快速切换时取消过期请求。"""
-        self._show_route_loading(loading_title)
-        
-        async def open_later():
-            import asyncio
-            await asyncio.sleep(0.03)  # 先让 loading 帧渲染出来
-            if self._is_closing:
-                return
-            if ticket != self._route_open_ticket:
-                return
-            if self._page.route != route:
-                return
-            open_fn()
-        
-        self._page.run_task(open_later)
+        """打开目标路由视图：直接切换避免多余 loading 帧与双重整页重绘。"""
+        self._hide_settings_layer()
+
+        def _deliver_handoff() -> None:
+            pending_text = getattr(self, "_pending_handoff_text", None)
+            pending_files = getattr(self, "_pending_handoff_files", None)
+            if pending_text is not None or pending_files is not None:
+                self._pending_handoff_text = None
+                self._pending_handoff_files = None
+                target = self.content_container.content
+                if pending_text:
+                    from utils.tool_handoff import apply_text_to_view
+                    apply_text_to_view(target, pending_text)
+                if pending_files and hasattr(target, "add_files"):
+                    target.add_files(pending_files)
+                self._page.update()
+
+        # 设置页等超大初次构造仍保留轻量 loading 提示，普通工具直接瞬时打开
+        if route == "/settings" and self.settings_view is None:
+            self._show_route_loading(loading_title)
+
+            async def open_later():
+                import asyncio
+                await asyncio.sleep(0.01)
+                if self._is_closing or ticket != self._route_open_ticket or self._page.route != route:
+                    return
+                open_fn()
+                _deliver_handoff()
+
+            self._page.run_task(open_later)
+            return
+
+        if self._is_closing or ticket != self._route_open_ticket:
+            return
+        open_fn()
+        _deliver_handoff()
     
     def _open_settings_view(self) -> None:
         """打开设置页面。"""
@@ -469,8 +610,44 @@ class MainView(ft.Column):
         self._show_settings_layer()
         self._page.update()
     
+    def set_immersive_fullscreen(
+        self,
+        enabled: bool,
+        *,
+        os_fullscreen: bool = False,
+        update: bool = True,
+    ) -> None:
+        """进入或退出沉浸全屏模式（隐藏左侧导航栏、浮动搜索入口，可选同时触发系统原生窗口全屏）。"""
+        self._immersive_fullscreen = bool(enabled)
+        if getattr(self, "navigation_container", None) is not None:
+            self.navigation_container.visible = not enabled
+        if getattr(self, "search_entry", None) is not None:
+            self.search_entry.visible = not enabled
+        if getattr(self, "title_bar", None) is not None:
+            self.title_bar.visible = not (enabled and os_fullscreen)
+
+        try:
+            win = getattr(self._page, "window", None)
+            if win is not None:
+                if enabled and os_fullscreen:
+                    self._os_fullscreen_active = True
+                    win.full_screen = True
+                elif self._os_fullscreen_active:
+                    self._os_fullscreen_active = False
+                    win.full_screen = False
+        except Exception:
+            pass
+
+        if update:
+            try:
+                self._page.update()
+            except Exception:
+                pass
+
     def _show_settings_layer(self) -> None:
         """显示设置常驻层。"""
+        if self._immersive_fullscreen:
+            self.set_immersive_fullscreen(False, update=False)
         if self.settings_view is None:
             return
         # 延迟挂载：仅在进入设置页时把大组件树挂回页面
@@ -508,6 +685,8 @@ class MainView(ft.Column):
         if hasattr(self, '_last_route') and self._last_route == route:
             return
         self._last_route = route
+        if self._immersive_fullscreen:
+            self.set_immersive_fullscreen(False, update=False)
         
         # 新路由到来，递增任务序号，取消之前未执行的打开任务
         self._route_open_ticket += 1
@@ -720,13 +899,7 @@ class MainView(ft.Column):
         Args:
             tool_id: 工具ID，格式如 "image.compress", "audio.format"
         """
-        # 记录工具使用次数
-        from utils import get_tool
-        tool_meta = get_tool(tool_id)
-        if tool_meta:
-            self.config_service.record_tool_usage(tool_meta.name)
-        
-        # 解析工具ID
+        # 解析工具ID（使用次数由对应分类视图打开工具时统一记录，避免重复写配置）
         parts = tool_id.split(".")
         if len(parts) < 2:
             return
@@ -755,6 +928,9 @@ class MainView(ft.Column):
                 "speed": "audio_speed",
                 "vocal_extraction": "vocal_extraction",
                 "to_text": "audio_to_text",
+                "edit": "audio_edit",
+                "effects": "audio_effects",
+                "split_track": "audio_split",
             }
             sub_view = audio_tool_map.get(tool_name, tool_name)
             self._safe_go(f"/media/{sub_view}")
@@ -773,6 +949,15 @@ class MainView(ft.Column):
                 "subtitle": "video_subtitle",
                 "subtitle_remove": "subtitle_remove",
                 "depth": "video_depth",
+                "silence_remove": "silence_remove",
+                "trim_merge": "video_trim_merge",
+                "to_gif": "video_to_gif",
+                "media_info": "media_info",
+                "subtitle_tool": "subtitle_tool",
+                "transform": "video_transform",
+                "bgm_mix": "video_bgm_mix",
+                "contact_sheet": "video_contact_sheet",
+                "compose_fx": "video_compose_fx",
             }
             sub_view = video_tool_map.get(tool_name, tool_name)
             self._safe_go(f"/media/{sub_view}")
@@ -780,6 +965,13 @@ class MainView(ft.Column):
             self._safe_go(f"/dev/{tool_name}")
         elif category == "others":
             self._safe_go(f"/others/{tool_name}")
+
+    def open_tool_with_payload(self, tool_id: str, *, text: Optional[str] = None, files: Optional[list] = None) -> None:
+        """打开目标工具并自动注入文本或文件（供剪贴板智能路由与跨工具一键流转使用）。"""
+        self._pending_handoff_text = text
+        self._pending_handoff_files = files
+        self._last_route = None
+        self._open_tool_by_id(tool_id)
     
     def _open_search(self, e: ft.ControlEvent = None) -> None:
         """打开搜索对话框。"""
@@ -801,27 +993,213 @@ class MainView(ft.Column):
             tools.append(tool_info)
         
         search_dialog = ToolSearchDialog(self._page, tools, self.config_service)
+        self._active_search_dialog = search_dialog
         self._page.show_dialog(search_dialog)
-    
+
+    def _navigate_back_current_tool(self) -> bool:
+        """从当前打开的子工具返回上一级分类页（供 ⌘[ / Alt+← 调用）。"""
+        active = self.content_container.content if self.content_container else None
+        if active is not None and not getattr(active, "_keep_mounted", False):
+            for fn_name in ("_on_back_click", "on_back"):
+                fn = getattr(active, fn_name, None)
+                if callable(fn):
+                    try:
+                        fn()
+                        return True
+                    except TypeError:
+                        try:
+                            fn(None)
+                            return True
+                        except Exception:
+                            pass
+        return False
+
     def _on_keyboard(self, e: ft.KeyboardEvent) -> None:
         """键盘事件处理。"""
+        # 若全局搜索面板已打开，优先响应 ↑ / ↓ / Escape 导航
+        if getattr(self, "_active_search_dialog", None) is not None:
+            if self._active_search_dialog.handle_key_event(e):
+                return
+
+        # 若当前打开的工具视图支持实时键盘接管（如远程连接 VNC/SSH 全屏与快捷键直通），优先交给工具处理
+        settings_layer = getattr(self, "settings_layer", None)
+        content_container = getattr(self, "content_container", None)
+        if not getattr(settings_layer, "visible", False) and content_container is not None:
+            active = content_container.content
+            target = getattr(active, "current_sub_view", None) or active
+            handler = getattr(target, "handle_key_event", None)
+            if callable(handler):
+                try:
+                    if handler(e):
+                        return
+                except Exception:
+                    pass
+
         # Windows/Linux 使用 Ctrl+K，macOS 使用 ⌘K。
         if e.key.upper() == "K" and (e.ctrl or e.meta) and not e.shift and not e.alt:
             self._open_search()
+            return
+
+        # 子工具一键返回分类页：macOS ⌘[ 或 Windows/Linux Alt+Arrow Left
+        if (e.meta and e.key == "[" and not e.shift and not e.alt) or (
+            e.alt and (e.key or "").lower() in ("arrow left", "left") and not e.ctrl and not e.meta
+        ):
+            if self._navigate_back_current_tool():
+                return
+        # 应用内剪贴板历史快捷键兜底（Linux 或 macOS 未授予辅助功能权限时依然可用）
+        if self.config_service.get_config_value("clipboard_hotkey_enabled", True):
+            cb_cfg = self.config_service.get_config_value(
+                "clipboard_hotkey", {"ctrl": True, "shift": True, "alt": False, "key": "V"}
+            )
+            want_key = str(cb_cfg.get("key", "V")).upper()
+            want_ctrl = bool(cb_cfg.get("ctrl", True))
+            want_alt = bool(cb_cfg.get("alt", False))
+            want_shift = bool(cb_cfg.get("shift", True))
+            if (
+                e.key.upper() == want_key
+                and bool(e.ctrl) == want_ctrl
+                and bool(e.alt) == want_alt
+                and bool(e.shift) == want_shift
+            ):
+                gh = getattr(self, "global_hotkey_service", None)
+                # 如果全局原生热键监听未运行，直接走应用内快选弹窗（避免重复弹出）
+                if gh is None or not (gh._hotkey_thread and gh._hotkey_thread.is_alive()):
+                    self.open_clipboard_quick_picker()
+
+    def open_clipboard_quick_picker(self) -> None:
+        """打开应用内类 Win+V 剪贴板历史快速选择弹窗（支持搜索、单击复制与直达工具）。"""
+        from services.platform_productivity_service import ClipboardHistoryService
+
+        svc = getattr(self, "clipboard_history_service", None) or getattr(self._page, "_clipboard_history_service", None)
+        if svc is None:
+            svc = ClipboardHistoryService(self.config_service)
+            self.clipboard_history_service = svc
+            self._page._clipboard_history_service = svc
+
+        try:
+            cur = svc.read_system_clipboard()
+            if cur and cur.strip() and cur != svc._last_seen_text:
+                svc._last_seen_text = cur
+                svc.add_entry(cur)
+        except Exception:
+            pass
+
+        list_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=340)
+        search_tf = ft.TextField(
+            hint_text="搜索剪贴板历史…",
+            dense=True,
+            autofocus=True,
+            prefix_icon=ft.Icons.SEARCH,
+        )
+
+        dlg: Optional[ft.AlertDialog] = None
+
+        def _pick_item(item: dict) -> None:
+            text = item.get("content") or ""
+            if text:
+                svc.copy_and_mark(text)
+            if dlg is not None:
+                self._page.pop_dialog()
+            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1500))
+
+        def _open_full(e=None) -> None:
+            if dlg is not None:
+                self._page.pop_dialog()
+            self._open_tool_by_id("others.clipboard_history")
+
+        def _render(query: str = "") -> None:
+            entries = svc.list_entries(query)[:40]
+            list_col.controls.clear()
+            for idx, it in enumerate(entries):
+                badge = "★" if it.get("pinned") else (str(idx + 1) if idx < 9 else "·")
+                list_col.controls.append(
+                    ft.Container(
+                        padding=10,
+                        border_radius=8,
+                        border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.ON_SURFACE)),
+                        ink=True,
+                        on_click=lambda e, item=it: _pick_item(item),
+                        content=ft.Row(
+                            controls=[
+                                ft.Container(
+                                    width=24,
+                                    height=24,
+                                    alignment=ft.Alignment.CENTER,
+                                    border_radius=5,
+                                    bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.AMBER if it.get("pinned") else ft.Colors.ON_SURFACE),
+                                    content=ft.Text(badge, size=11, weight=ft.FontWeight.W_600),
+                                ),
+                                ft.Column(
+                                    controls=[
+                                        ft.Text(it["preview"], max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, size=12),
+                                        ft.Text(
+                                            f"{it['created_at'][5:16]} · {len(it['content'])} 字",
+                                            size=10,
+                                            color=ft.Colors.ON_SURFACE_VARIANT,
+                                        ),
+                                    ],
+                                    expand=True,
+                                    spacing=2,
+                                ),
+                            ],
+                            spacing=10,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+            if not entries:
+                list_col.controls.append(
+                    ft.Text("暂无剪贴板历史，复制任意文本即可自动收录", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+                )
+            try:
+                self._page.update()
+            except Exception:
+                pass
+
+        search_tf.on_change = lambda e: _render(search_tf.value or "")
+        _render("")
+
+        dlg = ft.AlertDialog(
+            title=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.CONTENT_PASTE_GO, size=20),
+                    ft.Text("剪贴板历史", size=16, weight=ft.FontWeight.W_600, expand=True),
+                    ft.TextButton("完整管理 ↗", on_click=_open_full),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            content=ft.Container(
+                width=460,
+                content=ft.Column([search_tf, list_col], spacing=10, tight=True),
+            ),
+            actions=[ft.TextButton("关闭", on_click=lambda e: self._page.pop_dialog())],
+        )
+        self._page.show_dialog(dlg)
     
     def show_search_button(self, update: bool = True) -> None:
-        """显示搜索按钮。"""
+        """显示搜索按钮（局部更新避免触发整页 diff）。"""
         if self.search_entry:
+            if self.search_entry.visible is True:
+                return
             self.search_entry.visible = True
             if update and self._page:
-                self._page.update()
+                try:
+                    self.search_entry.update()
+                except Exception:
+                    self._page.update()
     
     def hide_search_button(self, update: bool = True) -> None:
-        """隐藏搜索按钮。"""
+        """隐藏搜索按钮（局部更新避免触发整页 diff）。"""
         if self.search_entry:
+            if self.search_entry.visible is False:
+                return
             self.search_entry.visible = False
             if update and self._page:
-                self._page.update()
+                try:
+                    self.search_entry.update()
+                except Exception:
+                    self._page.update()
     
     def navigate_to_screen_record(self) -> None:
         """导航到屏幕录制工具（供全局热键调用，使用路由）。"""

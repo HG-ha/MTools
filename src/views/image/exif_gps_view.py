@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""EXIF 拍摄时间批量校准与 GPS 坐标转换（WGS84 / GCJ-02 / BD-09）视图模块。"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from typing import Callable, Optional
+
+import flet as ft
+
+from components.workspace_ui import (
+    StructuredResultPanel,
+    kv_row,
+    segmented_tabs,
+    status_pill,
+    tool_header,
+    workspace_dropdown,
+    workspace_text_field,
+)
+from constants import PADDING_MEDIUM, PADDING_SMALL
+from services import ConfigService, ImageService
+from services.image_creative_service import ImageCreativeService
+from utils.file_utils import pick_files
+
+
+class ExifGpsView(ft.Container):
+    """批量偏移照片 EXIF 拍摄时间/写入版权信息，读取照片 GPS 并互转 WGS84/GCJ-02/BD-09。"""
+
+    def __init__(
+        self,
+        page: ft.Page,
+        config_service: ConfigService,
+        image_service: Optional[ImageService] = None,
+        on_back: Optional[Callable] = None,
+    ) -> None:
+        super().__init__()
+        self._page = page
+        self.config_service = config_service
+        self.image_service = image_service
+        self.on_back = on_back
+        self.expand = True
+        self.padding = ft.Padding.all(PADDING_MEDIUM)
+        self._build_ui()
+
+    def _build_ui(self) -> None:
+        header = tool_header(
+            "EXIF 与 GPS",
+            "批量偏移相机时差/写入版权作者，提取照片 GPS 经纬度并支持 WGS84 / 高德火星 / 百度坐标互转",
+            self._on_back_click,
+        )
+
+        self.img_input = workspace_text_field(label="照片路径（支持拖入多张，逗号分隔）", expand=True, dense=True)
+        self.offset_hours = workspace_text_field(label="时间偏移 (小时)", value="8", width=140, dense=True)
+        self.artist_input = workspace_text_field(label="作者 (Artist)", value="", width=145, dense=True)
+        self.copyright_input = workspace_text_field(label="版权信息", value="", width=175, dense=True)
+
+        self.lat_input = workspace_text_field(label="纬度 (Lat)", value="", hint_text="如 39.908722", width=155, dense=True)
+        self.lon_input = workspace_text_field(label="经度 (Lon)", value="", hint_text="如 116.397499", width=155, dense=True)
+        self.from_crs = workspace_dropdown(
+            label="源坐标系",
+            value="wgs84",
+            width=195,
+            dense=True,
+            options=[
+                ft.dropdown.Option(key="wgs84", text="WGS84 (GPS 国际)"),
+                ft.dropdown.Option(key="gcj02", text="GCJ-02 (高德/腾讯)"),
+                ft.dropdown.Option(key="bd09", text="BD-09 (百度)"),
+            ],
+        )
+        self.result_panel = StructuredResultPanel(
+            "EXIF / GPS 处理结果",
+            empty_icon=ft.Icons.LOCATION_ON_OUTLINED,
+            empty_title="选择照片或输入经纬度",
+            empty_hint="支持批量校准照片拍摄时间与版权，或直接转换 WGS84 / 高德 / 百度坐标",
+            expand=True,
+        )
+
+        self.exif_section = ft.Column(
+            controls=[
+                ft.Row(
+                    controls=[
+                        self.img_input,
+                        ft.OutlinedButton("选择照片", icon=ft.Icons.PHOTO_LIBRARY, on_click=self._on_pick),
+                        ft.OutlinedButton("读取 GPS", icon=ft.Icons.LOCATION_ON, on_click=self._on_read_gps),
+                    ],
+                    spacing=PADDING_SMALL,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.Row(
+                    controls=[
+                        self.offset_hours,
+                        self.artist_input,
+                        self.copyright_input,
+                        ft.FilledButton("批量校准 EXIF", icon=ft.Icons.SCHEDULE, on_click=self._on_shift_exif),
+                    ],
+                    spacing=PADDING_SMALL,
+                    run_spacing=PADDING_SMALL,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            ],
+            spacing=8,
+        )
+        self.gps_section = ft.Row(
+            controls=[
+                self.from_crs,
+                self.lat_input,
+                self.lon_input,
+                ft.FilledButton("转换经纬度坐标", icon=ft.Icons.MAP, on_click=lambda e: self._on_convert_coords()),
+            ],
+            spacing=PADDING_SMALL,
+            run_spacing=PADDING_SMALL,
+            wrap=True,
+            visible=False,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        tab_bar, self._set_tab = segmented_tabs(
+            [
+                ("exif", "照片 EXIF 与 GPS 提取", ft.Icons.SCHEDULE),
+                ("gps", "经纬度坐标系转换", ft.Icons.MAP),
+            ],
+            "exif",
+            self._on_tab_change,
+        )
+
+        self.content = ft.Column(
+            controls=[
+                header,
+                ft.Row([tab_bar]),
+                self.exif_section,
+                self.gps_section,
+                self.result_panel,
+            ],
+            expand=True,
+            spacing=10,
+        )
+
+    def _on_tab_change(self, tab: str) -> None:
+        if hasattr(self, "_set_tab"):
+            self._set_tab(tab)
+        self.exif_section.visible = tab == "exif"
+        self.gps_section.visible = tab == "gps"
+        self._safe_update()
+
+    async def _copy_text(self, text: str) -> None:
+        if text:
+            await ft.Clipboard().set(text)
+            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
+
+    def add_files(self, files: list[Path]) -> None:
+        valid = [str(Path(f)) for f in files if Path(f).is_file()]
+        if valid:
+            self.img_input.value = ",".join(valid)
+            self._safe_update()
+
+    async def _on_pick(self, e=None) -> None:
+        picked = await pick_files(
+            self._page,
+            dialog_title="选择照片",
+            allowed_extensions=["jpg", "jpeg", "png", "webp", "tif", "tiff"],
+            allow_multiple=True,
+        )
+        if picked:
+            self.add_files([Path(p.path) for p in picked])
+
+    def _on_shift_exif(self, e=None) -> None:
+        if self._page and hasattr(self._page, "run_task"):
+            self._page.run_task(self._shift_async)
+
+    async def _shift_async(self) -> None:
+        paths = [Path(p.strip()) for p in (self.img_input.value or "").split(",") if p.strip()]
+        if not paths:
+            self.result_panel.set_message("请先选择或拖入至少一张照片", tone="info")
+            self._safe_update()
+            return
+        try:
+            secs = int(round(float((self.offset_hours.value or "0").strip() or "0") * 3600))
+            out_dir = Path(self.config_service.get_output_dir()) / "exif_calibrated"
+            res = await asyncio.to_thread(
+                ImageCreativeService.shift_exif_datetime,
+                paths,
+                secs,
+                out_dir,
+                self.artist_input.value or "",
+                self.copyright_input.value or "",
+            )
+            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
+            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
+            self.result_panel.set_sections([ft.Row([status_pill("EXIF 校准完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+        except Exception as exc:
+            self.result_panel.set_message(f"校准失败: {exc}", tone="error")
+        self._safe_update()
+
+    def _on_read_gps(self, e=None) -> None:
+        try:
+            first = (self.img_input.value or "").split(",")[0].strip()
+            if not first:
+                self.result_panel.set_message("请先选择一张照片", tone="info")
+                self._safe_update()
+                return
+            res = ImageCreativeService.extract_gps_info(Path(first))
+            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
+            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
+            self.result_panel.set_sections([ft.Row([status_pill("GPS 读取完成", tone="ok" if res.get("has_gps") else "warn")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+        except Exception as exc:
+            self.result_panel.set_message(f"读取失败: {exc}", tone="error")
+        self._safe_update()
+
+    def _on_convert_coords(self) -> None:
+        raw_lat = (self.lat_input.value or "").strip()
+        raw_lon = (self.lon_input.value or "").strip()
+        if not raw_lat or not raw_lon:
+            self.result_panel.set_message("请输入纬度和经度数值（如 39.908722, 116.397499）", tone="info")
+            self._safe_update()
+            return
+        try:
+            lat = float(raw_lat)
+            lon = float(raw_lon)
+            src = self.from_crs.value or "wgs84"
+            res = ImageCreativeService.convert_coordinates(lat, lon, src, "gcj02")
+            all_res = res.get("all") or {}
+            wgs = all_res.get("wgs84") or {}
+            gcj = all_res.get("gcj02") or {}
+            bd = all_res.get("bd09") or {}
+            raw_json = json.dumps(all_res, ensure_ascii=False, indent=2)
+            def _fmt(item):
+                return f"{item.get('lat')}, {item.get('lon')}"
+            rows = [
+                kv_row("WGS84 (GPS 国际)", _fmt(wgs), label_width=145, on_copy=lambda _, v=_fmt(wgs): self._page.run_task(self._copy_text, v)),
+                kv_row("GCJ-02 (高德/腾讯)", _fmt(gcj), label_width=145, on_copy=lambda _, v=_fmt(gcj): self._page.run_task(self._copy_text, v)),
+                kv_row("BD-09 (百度地图)", _fmt(bd), label_width=145, on_copy=lambda _, v=_fmt(bd): self._page.run_task(self._copy_text, v)),
+            ]
+            self.result_panel.set_sections([ft.Row([status_pill(f"源坐标系: {src.upper()}", tone="info")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+        except Exception as exc:
+            self.result_panel.set_message(f"坐标转换失败: {exc}", tone="error")
+        self._safe_update()
+
+    def _on_back_click(self, e=None) -> None:
+        if self.on_back:
+            self.on_back()
+
+    def _safe_update(self) -> None:
+        try:
+            if self._page:
+                self._page.update()
+        except Exception:
+            pass
+
+    def cleanup(self) -> None:
+        self.on_back = None
+        self.content = None

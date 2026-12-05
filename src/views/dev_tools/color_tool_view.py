@@ -12,7 +12,7 @@ import re
 from typing import Callable, Optional, Tuple
 
 import flet as ft
-from components.workspace_ui import compact_scroll_sections
+from components.workspace_ui import ResizableSplitRow, compact_scroll_sections
 from components.workspace_ui import workspace_text_field
 
 from components.workspace_ui import tool_header
@@ -340,12 +340,14 @@ class ColorToolView(ft.Container):
                             field.expand = True
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 ft.Column([color_display_section, picker_section], expand=True, spacing=12,
                           scroll=ft.ScrollMode.AUTO, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
                 ft.Column(formats, expand=True, spacing=16, scroll=ft.ScrollMode.AUTO,
                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
-            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.48,
+            ),
         ], expand=True, spacing=10)
 
     def _build_preset_colors(self):

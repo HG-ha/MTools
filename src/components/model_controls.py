@@ -19,6 +19,12 @@ def _model_ids(view):
         return [f"background:{view.current_bg_model_key}", f"face:{model_config.DEFAULT_FACE_DETECTION_MODEL_KEY}"]
     if family == "inpaint":
         return [] if view.process_mode == "mask" else [f"inpaint:{model_config.DEFAULT_SUBTITLE_REMOVE_MODEL_KEY}"]
+    if family == "tts" and getattr(view, "tts_engine", "local") == "edge":
+        return []
+    if family == "face" and getattr(view, "detect_mode", "ai") != "ai":
+        return []
+    if family == "vad" and getattr(view, "detect_mode", "ffmpeg") != "vad":
+        return []
     selector = _first(view, "model_dropdown", "model_selector")
     key = selector.value if selector else view.current_model_key
     if family != "speech":

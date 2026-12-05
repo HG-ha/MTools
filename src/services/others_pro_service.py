@@ -1,0 +1,735 @@
+# -*- coding: utf-8 -*-
+"""零依赖效率与系统服务：压缩包修复、目录对比同步、磁盘分析、文件加密保险箱、PII 脱敏、代码片段库、单位/公式计算。"""
+
+from __future__ import annotations
+
+import ast
+import fnmatch
+import hashlib
+import json
+import math
+import operator
+import os
+import re
+import secrets
+import shutil
+import statistics
+import tarfile
+import uuid
+import zipfile
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+
+
+class SnippetVault:
+    """本地 JSON 持久化的代码片段 / 常用命令收藏夹。"""
+
+    DEFAULT_SNIPPETS: list[dict[str, Any]] = [
+        {
+            "id": "builtin-git-undo",
+            "title": "Git 撤销最近一次提交（保留修改）",
+            "tags": ["git", "shell"],
+            "language": "bash",
+            "content": "git reset --soft HEAD~1",
+        },
+        {
+            "id": "builtin-docker-clean",
+            "title": "Docker 清理悬空镜像与构建缓存",
+            "tags": ["docker", "devops"],
+            "language": "bash",
+            "content": "docker system prune -af --volumes",
+        },
+        {
+            "id": "builtin-find-large",
+            "title": "查找当前目录大于 100MB 的文件",
+            "tags": ["linux", "disk"],
+            "language": "bash",
+            "content": "find . -type f -size +100M -exec ls -lh {} +",
+        },
+        {
+            "id": "builtin-py-http",
+            "title": "Python 一行启动静态 HTTP 服务",
+            "tags": ["python", "http"],
+            "language": "bash",
+            "content": "python3 -m http.server 8000",
+        },
+    ]
+
+    def __init__(self, storage_path: Path) -> None:
+        self.storage_path = Path(storage_path).expanduser().resolve()
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.storage_path.exists():
+            self._save(list(self.DEFAULT_SNIPPETS))
+
+    def _load(self) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(self.storage_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    def _save(self, items: list[dict[str, Any]]) -> None:
+        self.storage_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    def list_snippets(self, query: str = "", tag: str = "") -> list[dict[str, Any]]:
+        items = self._load()
+        q = (query or "").strip().lower()
+        t = (tag or "").strip().lower()
+        res: list[dict[str, Any]] = []
+        for item in items:
+            if t and t not in [str(x).lower() for x in item.get("tags", [])]:
+                continue
+            if q:
+                blob = f"{item.get('title','')} {' '.join(item.get('tags',[]))} {item.get('content','')}".lower()
+                if q not in blob:
+                    continue
+            res.append(item)
+        return res
+
+    def upsert_snippet(
+        self,
+        title: str,
+        content: str,
+        tags: Optional[list[str]] = None,
+        language: str = "text",
+        snippet_id: str = "",
+    ) -> dict[str, Any]:
+        if not title.strip():
+            raise ValueError("标题不能为空")
+        items = self._load()
+        sid = snippet_id.strip() or f"snip-{uuid.uuid4().hex[:8]}"
+        entry = {
+            "id": sid,
+            "title": title.strip(),
+            "tags": [t.strip() for t in (tags or []) if t.strip()],
+            "language": (language or "text").strip(),
+            "content": content,
+            "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        updated = False
+        for i, item in enumerate(items):
+            if item.get("id") == sid:
+                items[i] = entry
+                updated = True
+                break
+        if not updated:
+            items.insert(0, entry)
+        self._save(items)
+        return entry
+
+    def delete_snippet(self, snippet_id: str) -> bool:
+        items = self._load()
+        new_items = [i for i in items if i.get("id") != snippet_id]
+        if len(new_items) == len(items):
+            return False
+        self._save(new_items)
+        return True
+
+
+class OthersProService:
+    """压缩包、目录同步、磁盘占用、AES-GCM 保险箱、PII 脱敏、单位换算与安全公式求值。"""
+
+    # ==================== 1. 压缩包工具箱（预览/打包/解压/ZIP 中文乱码修复） ====================
+
+    @staticmethod
+    def _decode_zip_filename(info: zipfile.ZipInfo, fallback_encoding: str = "gbk") -> tuple[str, bool]:
+        """检测并解码 Windows GBK 编码或 CP437 乱码的 ZIP 文件名。"""
+        name = info.filename
+        if name.isascii():
+            return name, False
+        if not (info.flag_bits & 0x800):
+            try:
+                raw = name.encode("cp437")
+                decoded = raw.decode(fallback_encoding)
+                return decoded, decoded != name
+            except Exception:
+                return name, False
+        # 兼容部分旧工具已误置 UTF-8 标志但仍按 CP437 写入乱码字节的场景
+        if not re.search(r"[\u4e00-\u9fff]", name):
+            try:
+                raw = name.encode("cp437")
+                decoded = raw.decode(fallback_encoding)
+                if decoded != name and re.search(r"[\u4e00-\u9fff]", decoded):
+                    return decoded, True
+            except Exception:
+                pass
+        return name, False
+
+    @classmethod
+    def list_archive(cls, archive_path: Path, source_encoding: str = "gbk") -> dict[str, Any]:
+        """免解压预览 ZIP / TAR / TAR.GZ / TAR.XZ 内部目录列表。"""
+        p = Path(archive_path).expanduser().resolve()
+        if not p.exists():
+            raise FileNotFoundError(f"压缩包不存在: {p}")
+
+        entries: list[dict[str, Any]] = []
+        garbled_count = 0
+        if zipfile.is_zipfile(p):
+            kind = "zip"
+            with zipfile.ZipFile(p, "r") as zf:
+                for info in zf.infolist():
+                    fixed_name, was_garbled = cls._decode_zip_filename(info, source_encoding)
+                    if was_garbled:
+                        garbled_count += 1
+                    entries.append({
+                        "name": fixed_name,
+                        "raw_name": info.filename,
+                        "garbled": was_garbled,
+                        "size": info.file_size,
+                        "compressed_size": info.compress_size,
+                        "is_dir": info.is_dir(),
+                    })
+        elif tarfile.is_tarfile(p):
+            kind = "tar"
+            with tarfile.open(p, "r:*") as tf:
+                for m in tf.getmembers():
+                    entries.append({
+                        "name": m.name,
+                        "raw_name": m.name,
+                        "garbled": False,
+                        "size": m.size,
+                        "compressed_size": m.size,
+                        "is_dir": m.isdir(),
+                    })
+        else:
+            raise ValueError("不支持的压缩包格式（支持 .zip / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
+
+        return {
+            "path": str(p),
+            "kind": kind,
+            "entry_count": len(entries),
+            "total_uncompressed_bytes": sum(e["size"] for e in entries),
+            "garbled_count": garbled_count,
+            "entries": entries[:500],
+        }
+
+    @classmethod
+    def pack_archive(cls, paths: list[Path], output_path: Path, fmt: str = "zip") -> dict[str, Any]:
+        """批量打包文件或目录为 ZIP 或 TAR.GZ。"""
+        out = Path(output_path).expanduser().resolve()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        resolved = [Path(p).expanduser().resolve() for p in paths]
+        if not resolved:
+            raise ValueError("打包输入列表不能为空")
+
+        count = 0
+        f = (fmt or "zip").strip().lower()
+        if f in ("tar.gz", "tgz"):
+            with tarfile.open(out, "w:gz") as tf:
+                for p in resolved:
+                    tf.add(p, arcname=p.name)
+                    count += 1
+        else:
+            with zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                for p in resolved:
+                    if p.is_dir():
+                        for sub in p.rglob("*"):
+                            if sub.is_file():
+                                zf.write(sub, arcname=str(Path(p.name) / sub.relative_to(p)))
+                                count += 1
+                    elif p.is_file():
+                        zf.write(p, arcname=p.name)
+                        count += 1
+        return {"output_path": str(out), "packed_count": count, "size_bytes": out.stat().st_size}
+
+    @classmethod
+    def extract_archive(
+        cls,
+        archive_path: Path,
+        output_dir: Path,
+        pattern: str = "",
+        fix_encoding: bool = True,
+        source_encoding: str = "gbk",
+    ) -> dict[str, Any]:
+        """安全解压 ZIP/TAR（防护路径穿越），支持通配符过滤与自动修复 ZIP GBK 中文文件名。"""
+        p = Path(archive_path).expanduser().resolve()
+        out_root = Path(output_dir).expanduser().resolve()
+        out_root.mkdir(parents=True, exist_ok=True)
+        extracted: list[str] = []
+
+        def _safe_target(rel: str) -> Path:
+            target = (out_root / rel).resolve()
+            if out_root != target and out_root not in target.parents:
+                raise ValueError(f"检测到非法解压路径穿越: {rel}")
+            return target
+
+        if zipfile.is_zipfile(p):
+            with zipfile.ZipFile(p, "r") as zf:
+                for info in zf.infolist():
+                    name, _ = cls._decode_zip_filename(info, source_encoding) if fix_encoding else (info.filename, False)
+                    if pattern and not fnmatch.fnmatch(name, pattern) and not fnmatch.fnmatch(Path(name).name, pattern):
+                        continue
+                    dest = _safe_target(name)
+                    if info.is_dir():
+                        dest.mkdir(parents=True, exist_ok=True)
+                    else:
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f)
+                        extracted.append(str(dest))
+        elif tarfile.is_tarfile(p):
+            with tarfile.open(p, "r:*") as tf:
+                for m in tf.getmembers():
+                    if pattern and not fnmatch.fnmatch(m.name, pattern) and not fnmatch.fnmatch(Path(m.name).name, pattern):
+                        continue
+                    dest = _safe_target(m.name)
+                    if m.isdir():
+                        dest.mkdir(parents=True, exist_ok=True)
+                    elif m.isfile():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        src_f = tf.extractfile(m)
+                        if src_f is not None:
+                            with src_f, dest.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                            extracted.append(str(dest))
+        else:
+            raise ValueError("不支持的压缩包格式")
+        return {"output_dir": str(out_root), "count": len(extracted), "extracted": extracted[:200]}
+
+    @classmethod
+    def fix_zip_encoding(cls, src_zip: Path, dst_zip: Path, source_encoding: str = "gbk") -> dict[str, Any]:
+        """将旧版 Windows GBK 编码 ZIP 重写为标准 UTF-8 ZIP 解决乱码。"""
+        src = Path(src_zip).expanduser().resolve()
+        dst = Path(dst_zip).expanduser().resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        fixed = 0
+        total = 0
+        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for info in zin.infolist():
+                total += 1
+                new_name, changed = cls._decode_zip_filename(info, source_encoding)
+                if changed:
+                    fixed += 1
+                new_info = zipfile.ZipInfo(new_name, date_time=info.date_time)
+                new_info.compress_type = zipfile.ZIP_DEFLATED
+                new_info.external_attr = info.external_attr
+                new_info.flag_bits |= 0x800  # UTF-8 flag
+                zout.writestr(new_info, zin.read(info.filename))
+        return {"output_path": str(dst), "total_entries": total, "fixed_entries": fixed}
+
+    # ==================== 2. 目录对比与单向增量同步 ====================
+
+    @staticmethod
+    def _file_sha256(path: Path) -> str:
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for chunk in iter(lambda: f.read(65536), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    @classmethod
+    def compare_directories(cls, src_dir: Path, dst_dir: Path, use_hash: bool = False) -> dict[str, Any]:
+        """对比两个目录的文件差异（新增/缺失/修改/一致）。"""
+        s_root = Path(src_dir).expanduser().resolve()
+        d_root = Path(dst_dir).expanduser().resolve()
+        if not s_root.is_dir():
+            raise ValueError(f"源目录不存在: {s_root}")
+        if not d_root.is_dir():
+            raise ValueError(f"目标目录不存在: {d_root}")
+
+        src_files = {str(p.relative_to(s_root)): p for p in s_root.rglob("*") if p.is_file()}
+        dst_files = {str(p.relative_to(d_root)): p for p in d_root.rglob("*") if p.is_file()}
+
+        only_in_src = sorted(set(src_files) - set(dst_files))
+        only_in_dst = sorted(set(dst_files) - set(src_files))
+        modified: list[str] = []
+        same_count = 0
+
+        for rel in sorted(set(src_files) & set(dst_files)):
+            sp, dp = src_files[rel], dst_files[rel]
+            s_stat, d_stat = sp.stat(), dp.stat()
+            if s_stat.st_size != d_stat.st_size:
+                modified.append(rel)
+            elif use_hash:
+                if cls._file_sha256(sp) != cls._file_sha256(dp):
+                    modified.append(rel)
+                else:
+                    same_count += 1
+            else:
+                if abs(s_stat.st_mtime - d_stat.st_mtime) > 2.0:
+                    modified.append(rel)
+                else:
+                    same_count += 1
+
+        return {
+            "src_dir": str(s_root),
+            "dst_dir": str(d_root),
+            "only_in_src": only_in_src,
+            "only_in_dst": only_in_dst,
+            "modified": modified,
+            "same_count": same_count,
+        }
+
+    @classmethod
+    def sync_directories(
+        cls,
+        src_dir: Path,
+        dst_dir: Path,
+        dry_run: bool = True,
+        delete_extra: bool = False,
+        use_hash: bool = False,
+    ) -> dict[str, Any]:
+        """单向增量同步 src_dir -> dst_dir，默认 dry_run 仅预览。"""
+        diff = cls.compare_directories(src_dir, dst_dir, use_hash=use_hash)
+        s_root = Path(diff["src_dir"])
+        d_root = Path(diff["dst_dir"])
+        to_copy = diff["only_in_src"] + diff["modified"]
+        to_delete = diff["only_in_dst"] if delete_extra else []
+
+        copied = 0
+        deleted = 0
+        if not dry_run:
+            for rel in to_copy:
+                src_p = s_root / rel
+                dst_p = d_root / rel
+                dst_p.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(src_p, dst_p)
+                copied += 1
+            for rel in to_delete:
+                dst_p = d_root / rel
+                if dst_p.exists():
+                    dst_p.unlink()
+                    deleted += 1
+
+        return {
+            "dry_run": dry_run,
+            "planned_copy": len(to_copy),
+            "planned_delete": len(to_delete),
+            "copied": copied,
+            "deleted": deleted,
+            "diff": diff,
+        }
+
+    # ==================== 3. 磁盘空间占用分析 ====================
+
+    @classmethod
+    def analyze_disk_usage(cls, root_dir: Path, top_n: int = 20) -> dict[str, Any]:
+        """扫描目录体积分布：子目录 Top 排行、扩展名占比、最大文件与空目录列表。"""
+        root = Path(root_dir).expanduser().resolve()
+        if not root.is_dir():
+            raise ValueError(f"目录不存在: {root}")
+
+        subdir_sizes: dict[str, int] = {}
+        ext_stats: dict[str, dict[str, int]] = {}
+        largest: list[tuple[int, str]] = []
+        empty_dirs: list[str] = []
+        total_bytes = 0
+        total_files = 0
+        total_dirs = 0
+
+        for cur_str, dirnames, filenames in os.walk(root):
+            cur = Path(cur_str)
+            total_dirs += 1
+            if not dirnames and not filenames and cur != root:
+                empty_dirs.append(str(cur.relative_to(root)))
+
+            rel_parts = cur.relative_to(root).parts
+            top_bucket = rel_parts[0] if rel_parts else "(根目录文件)"
+
+            for fn in filenames:
+                fp = cur / fn
+                try:
+                    sz = fp.stat().st_size
+                except OSError:
+                    continue
+                total_bytes += sz
+                total_files += 1
+                subdir_sizes[top_bucket] = subdir_sizes.get(top_bucket, 0) + sz
+                ext = fp.suffix.lower() or "(无扩展名)"
+                eb = ext_stats.setdefault(ext, {"count": 0, "bytes": 0})
+                eb["count"] += 1
+                eb["bytes"] += sz
+                largest.append((sz, str(fp.relative_to(root))))
+
+        n = max(5, min(int(top_n), 100))
+        top_subdirs = [
+            {"name": k, "bytes": v, "mb": round(v / (1024 * 1024), 2)}
+            for k, v in sorted(subdir_sizes.items(), key=lambda kv: -kv[1])[:n]
+        ]
+        by_ext = [
+            {"ext": k, "count": v["count"], "bytes": v["bytes"], "mb": round(v["bytes"] / (1024 * 1024), 2)}
+            for k, v in sorted(ext_stats.items(), key=lambda kv: -kv[1]["bytes"])[:n]
+        ]
+        largest_files = [
+            {"path": p, "bytes": sz, "mb": round(sz / (1024 * 1024), 2)}
+            for sz, p in sorted(largest, reverse=True)[:n]
+        ]
+        return {
+            "root": str(root),
+            "total_bytes": total_bytes,
+            "total_mb": round(total_bytes / (1024 * 1024), 2),
+            "total_files": total_files,
+            "total_dirs": total_dirs,
+            "top_subdirs": top_subdirs,
+            "by_extension": by_ext,
+            "largest_files": largest_files,
+            "empty_dirs": empty_dirs[:100],
+        }
+
+    # ==================== 4. 文件口令加密保险箱（AES-256-GCM） ====================
+
+    _VAULT_MAGIC = b"MTENC1"
+
+    @classmethod
+    def _derive_vault_key(cls, password: str, salt: bytes) -> bytes:
+        if not password:
+            raise ValueError("加密/解密口令不能为空")
+        kdf = PBKDF2HMAC(algorithm=hashes.SHA256(), length=32, salt=salt, iterations=200_000)
+        return kdf.derive(password.encode("utf-8"))
+
+    @classmethod
+    def encrypt_file(cls, input_path: Path, output_path: Path, password: str) -> dict[str, Any]:
+        """使用 PBKDF2-SHA256 + AES-256-GCM 认证加密文件（防篡改）。"""
+        src = Path(input_path).expanduser().resolve()
+        dst = Path(output_path).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"输入文件不存在: {src}")
+        dst.parent.mkdir(parents=True, exist_ok=True)
+
+        salt = secrets.token_bytes(16)
+        nonce = secrets.token_bytes(12)
+        key = cls._derive_vault_key(password, salt)
+        aesgcm = AESGCM(key)
+        plaintext = src.read_bytes()
+        ciphertext = aesgcm.encrypt(nonce, plaintext, cls._VAULT_MAGIC)
+        dst.write_bytes(cls._VAULT_MAGIC + salt + nonce + ciphertext)
+        return {"output_path": str(dst), "original_bytes": len(plaintext), "encrypted_bytes": dst.stat().st_size}
+
+    @classmethod
+    def decrypt_file(cls, input_path: Path, output_path: Path, password: str) -> dict[str, Any]:
+        """解密由 encrypt_file 生成的 .mtenc 文件并校验完整性标签。"""
+        src = Path(input_path).expanduser().resolve()
+        dst = Path(output_path).expanduser().resolve()
+        if not src.is_file():
+            raise FileNotFoundError(f"加密文件不存在: {src}")
+        blob = src.read_bytes()
+        if len(blob) < 6 + 16 + 12 + 16 or blob[:6] != cls._VAULT_MAGIC:
+            raise ValueError("文件头不匹配，非有效的 MTools AES-GCM 加密文件")
+        salt = blob[6:22]
+        nonce = blob[22:34]
+        ciphertext = blob[34:]
+        key = cls._derive_vault_key(password, salt)
+        try:
+            plaintext = AESGCM(key).decrypt(nonce, ciphertext, cls._VAULT_MAGIC)
+        except Exception as exc:
+            raise ValueError("口令错误或加密文件已损坏/被篡改") from exc
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(plaintext)
+        return {"output_path": str(dst), "decrypted_bytes": len(plaintext)}
+
+    # ==================== 5. 敏感信息一键脱敏（PII Redactor） ====================
+
+    # 使用 ASCII 字符边界（而非 \b），避免中文标签紧贴邮箱/身份证/密钥/IP 时漏检（如 "邮箱a@b.cn"）
+    _PII_PATTERNS: list[tuple[str, re.Pattern[str], str]] = [
+        ("jwt", re.compile(r"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])"), "[JWT]"),
+        ("api_key", re.compile(r"(?<![A-Za-z0-9_-])(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{30,}|AKIA[0-9A-Z]{16})(?![A-Za-z0-9_-])"), "[API_KEY]"),
+        ("url_secret", re.compile(r"(https?|postgres(?:ql)?|mysql|redis|mongodb)://([^:\s/@]+):([^@\s/]+)@"), "[URL_CRED]"),
+        ("email", re.compile(r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}(?![A-Za-z0-9.-])"), "[EMAIL]"),
+        ("id_card_cn", re.compile(r"(?<!\d)[1-9]\d{5}(?:19|20)\d{2}(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])\d{3}[\dXx](?![\dXx])"), "[ID_CARD]"),
+        ("phone_cn", re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "[PHONE]"),
+        ("bank_card", re.compile(r"(?<!\d)(?:62|4\d|5[1-5])\d{14,17}(?!\d)"), "[BANK_CARD]"),
+        ("ipv4", re.compile(r"(?<!\d)(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?!\d)"), "[IPV4]"),
+    ]
+
+    @classmethod
+    def redact_pii(
+        cls,
+        text: str,
+        rules: Optional[list[str]] = None,
+        mode: str = "mask",
+    ) -> dict[str, Any]:
+        """识别并打码/占位替换文本中的手机号、身份证、银行卡、邮箱、IP、JWT、API Key 等隐私信息。"""
+        active = set(r.strip().lower() for r in rules) if rules else None
+        out = text or ""
+        counts: dict[str, int] = {}
+
+        for name, pat, placeholder in cls._PII_PATTERNS:
+            if active is not None and name not in active:
+                continue
+
+            def _repl(m: re.Match[str], _name: str = name, _ph: str = placeholder) -> str:
+                counts[_name] = counts.get(_name, 0) + 1
+                if mode == "placeholder":
+                    if _name == "url_secret":
+                        return f"{m.group(1)}://{m.group(2)}:***@"
+                    return _ph
+                raw = m.group(0)
+                if _name == "url_secret":
+                    return f"{m.group(1)}://{m.group(2)}:****@"
+                if _name == "phone_cn":
+                    return f"{raw[:3]}****{raw[-4:]}"
+                if _name == "id_card_cn":
+                    return f"{raw[:4]}**********{raw[-4:]}"
+                if _name == "email":
+                    u, dom = raw.split("@", 1)
+                    return f"{u[:2]}***@{dom}"
+                if _name == "ipv4":
+                    parts = raw.split(".")
+                    return f"{parts[0]}.{parts[1]}.*.*"
+                if len(raw) <= 8:
+                    return "****"
+                return f"{raw[:4]}****{raw[-4:]}"
+
+            out = pat.sub(_repl, out)
+
+        return {
+            "redacted": out,
+            "counts": counts,
+            "total_redacted": sum(counts.values()),
+        }
+
+    # ==================== 6. 全能单位换算与安全数学表达式求值 ====================
+
+    UNIT_FACTORS: dict[str, dict[str, float]] = {
+        "length": {"mm": 0.001, "cm": 0.01, "m": 1.0, "km": 1000.0, "in": 0.0254, "ft": 0.3048, "yd": 0.9144, "mi": 1609.344},
+        "weight": {"mg": 1e-6, "g": 0.001, "kg": 1.0, "t": 1000.0, "oz": 0.0283495, "lb": 0.45359237},
+        "area": {"mm2": 1e-6, "cm2": 1e-4, "m2": 1.0, "ha": 10000.0, "km2": 1e6, "ft2": 0.092903, "acre": 4046.8564},
+        "volume": {"ml": 0.001, "l": 1.0, "m3": 1000.0, "gal_us": 3.785411784, "cup": 0.236588},
+        "speed": {"m/s": 1.0, "km/h": 1 / 3.6, "mph": 0.44704, "knot": 0.514444},
+        "time": {"ms": 0.001, "s": 1.0, "min": 60.0, "h": 3600.0, "day": 86400.0, "week": 604800.0},
+        "pressure": {"Pa": 1.0, "kPa": 1000.0, "MPa": 1e6, "bar": 1e5, "atm": 101325.0, "psi": 6894.757},
+        "angle": {"deg": 1.0, "rad": 180.0 / math.pi, "grad": 0.9, "turn": 360.0},
+    }
+
+    @classmethod
+    def convert_unit(
+        cls,
+        value: float,
+        category: str,
+        from_unit: str,
+        to_unit: str = "",
+        root_px: float = 16.0,
+        viewport_w: float = 1920.0,
+        viewport_h: float = 1080.0,
+    ) -> dict[str, Any]:
+        """支持物理单位、温度与 CSS (px/rem/em/vw/vh/pt) 双向换算。"""
+        cat = (category or "length").strip().lower()
+        val = float(value)
+
+        if cat == "temperature":
+            fu = from_unit.upper()
+            if fu == "C":
+                c = val
+            elif fu == "F":
+                c = (val - 32.0) * 5.0 / 9.0
+            elif fu == "K":
+                c = val - 273.15
+            else:
+                raise ValueError(f"不支持的温度单位: {from_unit}")
+            all_vals = {"C": round(c, 4), "F": round(c * 9.0 / 5.0 + 32.0, 4), "K": round(c + 273.15, 4)}
+            return {"category": cat, "from": from_unit, "value": val, "result": all_vals.get(to_unit.upper()) if to_unit else all_vals, "all": all_vals}
+
+        if cat == "css":
+            rpx = max(1.0, float(root_px))
+            vw = max(1.0, float(viewport_w))
+            vh = max(1.0, float(viewport_h))
+            to_px = {"px": 1.0, "rem": rpx, "em": rpx, "pt": 96.0 / 72.0, "vw": vw / 100.0, "vh": vh / 100.0}
+            if from_unit not in to_px:
+                raise ValueError(f"不支持的 CSS 单位: {from_unit}")
+            px_val = val * to_px[from_unit]
+            all_vals = {u: round(px_val / f, 6) for u, f in to_px.items()}
+            return {"category": cat, "from": from_unit, "value": val, "result": all_vals.get(to_unit) if to_unit else all_vals, "all": all_vals}
+
+        table = cls.UNIT_FACTORS.get(cat)
+        if not table or from_unit not in table:
+            raise ValueError(f"不支持的单位换算: {category}/{from_unit}")
+        base_val = val * table[from_unit]
+        all_vals = {u: round(base_val / factor, 6) for u, factor in table.items()}
+        return {"category": cat, "from": from_unit, "value": val, "result": all_vals.get(to_unit) if to_unit else all_vals, "all": all_vals}
+
+    _SAFE_FUNCS: dict[str, Any] = {
+        "abs": abs, "round": round, "min": min, "max": max, "sum": sum, "pow": pow,
+        "sqrt": math.sqrt, "sin": math.sin, "cos": math.cos, "tan": math.tan,
+        "asin": math.asin, "acos": math.acos, "atan": math.atan,
+        "log": math.log, "log10": math.log10, "log2": math.log2, "exp": math.exp,
+        "ceil": math.ceil, "floor": math.floor, "factorial": math.factorial,
+        "gcd": math.gcd, "lcm": math.lcm, "degrees": math.degrees, "radians": math.radians,
+        "mean": lambda *xs: statistics.mean(xs),
+        "median": lambda *xs: statistics.median(xs),
+        "stdev": lambda *xs: statistics.stdev(xs),
+    }
+    _SAFE_CONSTS: dict[str, float] = {"pi": math.pi, "e": math.e, "tau": math.tau}
+    _BIN_OPS: dict[type, Any] = {
+        ast.Add: operator.add, ast.Sub: operator.sub, ast.Mult: operator.mul,
+        ast.Div: operator.truediv, ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod, ast.Pow: operator.pow,
+    }
+    _UNARY_OPS: dict[type, Any] = {ast.UAdd: operator.pos, ast.USub: operator.neg}
+
+    @classmethod
+    def eval_math_expression(
+        cls,
+        expression: str,
+        variables: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        """基于 AST 白名单的安全数学表达式计算器（支持会话变量赋值与 ans 引用，禁止任意代码执行）。"""
+        raw_expr = (expression or "").strip()
+        if not raw_expr:
+            raise ValueError("表达式不能为空")
+        expr = raw_expr.replace("^", "**")
+        env_vars = dict(variables) if variables is not None else {}
+        assigned_var: Optional[str] = None
+
+        stmt_tree = ast.parse(expr, mode="exec")
+        if len(stmt_tree.body) != 1:
+            raise ValueError("单次仅支持一条数学表达式或变量赋值")
+        stmt = stmt_tree.body[0]
+        if isinstance(stmt, ast.Assign):
+            if len(stmt.targets) != 1 or not isinstance(stmt.targets[0], ast.Name):
+                raise ValueError("仅支持单个变量名赋值，如 price = 199 * 0.85")
+            var_name = stmt.targets[0].id
+            if var_name in cls._SAFE_FUNCS or var_name in cls._SAFE_CONSTS:
+                raise ValueError(f"不能覆盖内置常量或函数名: {var_name}")
+            assigned_var = var_name
+            eval_root = stmt.value
+        elif isinstance(stmt, ast.Expr):
+            eval_root = stmt.value
+        else:
+            raise ValueError(f"不支持的语句类型: {type(stmt).__name__}")
+
+        def _eval(node: ast.AST) -> Any:
+            if isinstance(node, ast.Expression):
+                return _eval(node.body)
+            if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+                return node.value
+            if isinstance(node, ast.Name):
+                if node.id in env_vars:
+                    return env_vars[node.id]
+                if node.id in cls._SAFE_CONSTS:
+                    return cls._SAFE_CONSTS[node.id]
+                raise ValueError(f"未定义的变量: {node.id}")
+            if isinstance(node, ast.BinOp) and type(node.op) in cls._BIN_OPS:
+                left = _eval(node.left)
+                right = _eval(node.right)
+                if isinstance(node.op, ast.Pow) and abs(float(right)) > 1000:
+                    raise ValueError("指数过大（上限 1000）")
+                return cls._BIN_OPS[type(node.op)](left, right)
+            if isinstance(node, ast.UnaryOp) and type(node.op) in cls._UNARY_OPS:
+                return cls._UNARY_OPS[type(node.op)](_eval(node.operand))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in cls._SAFE_FUNCS:
+                args = [_eval(a) for a in node.args]
+                return cls._SAFE_FUNCS[node.func.id](*args)
+            if isinstance(node, (ast.List, ast.Tuple)):
+                return [_eval(el) for el in node.elts]
+            raise ValueError(f"不支持或不允许的表达式节点: {type(node).__name__}")
+
+        result = _eval(eval_root)
+        if isinstance(result, float) and result.is_integer() and abs(result) < 1e15:
+            result = int(result)
+        elif isinstance(result, float):
+            result = round(result, 10)
+
+        if variables is not None:
+            if assigned_var:
+                variables[assigned_var] = result
+            variables["ans"] = result
+
+        out: dict[str, Any] = {"expression": raw_expr, "result": result}
+        if assigned_var:
+            out["assigned"] = assigned_var
+        return out

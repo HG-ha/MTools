@@ -70,10 +70,12 @@ class CronToolView(ft.Container):
                 workspace_text_field(
                     ref=self.cron_input,
                     key="cron_input",
-                    label="Cron 表达式",
+                    label="Cron 表达式（输入或选模板实时解析）",
                     hint_text="* * * * *",
-                    width=250,
+                    width=270,
                     text_style=ft.TextStyle(font_family="Consolas,Monospace"),
+                    on_change=lambda _: self._parse(None, quiet=True),
+                    on_submit=self._parse,
                 ),
                 workspace_dropdown(
                     ref=self.template_dropdown,
@@ -157,18 +159,23 @@ class CronToolView(ft.Container):
         )
     
     def _on_template_select(self, e):
-        """选择模板时自动填充表达式。"""
+        """选择模板时自动填充并立即解析表达式。"""
         template_name = self.template_dropdown.current.value
         if template_name and template_name in self.TEMPLATES:
             self.cron_input.current.value = self.TEMPLATES[template_name]
             self.cron_input.current.update()
-    
-    def _parse(self, e):
+            self._parse(None, quiet=True)
+
+    def _parse(self, e, quiet: bool = False):
         """解析Cron表达式。"""
-        cron_expr = self.cron_input.current.value
-        
+        cron_expr = (self.cron_input.current.value or "").strip()
+
         if not cron_expr:
-            self._show_snack("请输入 Cron 表达式", error=True)
+            if quiet:
+                self.output_text.current.value = ""
+                self.output_text.current.update()
+            else:
+                self._show_snack("请输入 Cron 表达式", error=True)
             return
         
         try:
@@ -205,10 +212,13 @@ class CronToolView(ft.Container):
             
             self.output_text.current.value = result
             self.output_text.current.update()
-            self._show_snack("解析成功")
-            
+            if not quiet:
+                self._show_snack("解析成功")
+
         except Exception as e:
-            error_msg = f"❌ 解析失败\n\n"
+            if quiet and len(cron_expr.split()) < 5:
+                return
+            error_msg = "❌ 解析失败\n\n"
             error_msg += f"Cron 表达式: {cron_expr}\n"
             error_msg += f"错误信息: {str(e)}\n\n"
             error_msg += "提示：\n"
@@ -216,10 +226,11 @@ class CronToolView(ft.Container):
             error_msg += "- 每个字段用空格分隔\n"
             error_msg += "- 支持: * , - / 等符号\n"
             error_msg += "- 示例: 0 9 * * 1-5 (工作日早上9点)\n"
-            
+
             self.output_text.current.value = error_msg
             self.output_text.current.update()
-            self._show_snack(f"错误: {str(e)}", error=True)
+            if not quiet:
+                self._show_snack(f"错误: {str(e)}", error=True)
     
     def _generate_description(self, cron_expr: str) -> str:
         """生成Cron表达式的人类可读描述。"""

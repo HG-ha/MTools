@@ -13,7 +13,7 @@ import flet as ft
 from components.surface import SurfaceContainer
 from PIL import Image, ImageOps
 
-from components.workspace_ui import image_picker_prompt, tool_header
+from components.workspace_ui import ResizableSplitRow, image_picker_prompt, tool_header
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -161,8 +161,12 @@ class ImageInfoView(ft.Container):
             info_container,
         ], expand=True, spacing=8), expand=3, visible=False)
         self.content = ft.Column([
-            header, ft.Row([self.preview_pane, self.metadata_pane], expand=True, spacing=12,
-                           vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            header, ResizableSplitRow(
+                        self.preview_pane,
+                        self.metadata_pane,
+                        page=self._page,
+                        initial_ratio=0.48,
+                    ),
         ], spacing=10, expand=True)
 
     def _get_theme_primary_color(self) -> str:
@@ -757,7 +761,7 @@ class ImageInfoView(ft.Container):
             icon=ft.Icons.CONTENT_COPY,
             tooltip="复制路径",
             icon_color=ft.Colors.ON_SURFACE_VARIANT,
-            on_click=lambda e, value=filepath: self._copy_to_clipboard(value),
+            on_click=lambda e, value=filepath: self._page.run_task(self._copy_to_clipboard, value),
         )
 
         header_row = ft.Row(
@@ -867,7 +871,7 @@ class ImageInfoView(ft.Container):
                     icon=ft.Icons.COPY,
                     icon_size=16,
                     tooltip="复制",
-                    on_click=lambda e, v=value_str: self._copy_to_clipboard(v),
+                    on_click=lambda e, v=value_str: self._page.run_task(self._copy_to_clipboard, v),
                 )
             )
         

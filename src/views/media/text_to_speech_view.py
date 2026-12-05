@@ -11,7 +11,7 @@ from typing import Callable, Optional
 
 import flet as ft
 from components.model_controls import ModelToolView, attach_model_management, model_action
-from components.workspace_ui import workspace_dropdown, workspace_text_field
+from components.workspace_ui import ResizableSplitRow, workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel, _simplify_option_groups
 
@@ -24,6 +24,12 @@ from constants import (
     TTS_MODELS,
 )
 from services import ConfigService, FFmpegService
+from services.edge_tts_service import (
+    EdgeTTSService,
+    format_edge_voice_label,
+    format_signed_unit,
+    speed_to_edge_rate,
+)
 from services.tts_service import TTSService
 from utils import logger, get_unique_path
 from utils.file_utils import get_directory_path
@@ -75,6 +81,9 @@ class TextToSpeechView(ModelToolView):
             model_dir=model_dir,
             ffmpeg_service=ffmpeg_service,
         )
+        self.edge_tts_service = EdgeTTSService()
+        saved_engine = self.config_service.get_config_value("tts_engine", "local")
+        self.tts_engine: str = saved_engine if saved_engine in ("local", "edge") else "local"
 
         self._last_generated_file: Optional[Path] = None
 
@@ -131,7 +140,18 @@ class TextToSpeechView(ModelToolView):
             spacing=PADDING_SMALL,
         )
 
-        # ── Left: Model & Voice settings ──
+        # ── Left: Engine, Model & Voice settings ──
+        self.engine_selector = workspace_dropdown(
+            options=[
+                ft.dropdown.Option(key="local", text="本地离线模型 (sherpa-onnx)"),
+                ft.dropdown.Option(key="edge", text="Edge TTS（微软在线神经网络）"),
+            ],
+            value=self.tts_engine,
+            label="合成引擎",
+            dense=True,
+            on_select=self._on_engine_select,
+        )
+
         saved_model = self.config_service.get_config_value("tts_model_key", DEFAULT_TTS_MODEL_KEY)
         model_options = [
             ft.dropdown.Option(key=k, text=info.display_name)
@@ -165,6 +185,97 @@ class TextToSpeechView(ModelToolView):
 
         self._update_model_info()
         self._update_model_status()
+
+        self.local_model_container = ft.Container(
+            content=ft.Column(
+                controls=[
+                    self.model_dropdown,
+                    self.model_info_text,
+                ],
+                spacing=4,
+            ),
+            visible=self.tts_engine == "local",
+        )
+
+        # Edge TTS settings
+        saved_edge_locale = self.config_service.get_config_value("tts_edge_locale", "zh")
+        self.edge_locale_dropdown = workspace_dropdown(
+            options=[
+                ft.dropdown.Option(key="", text="全部语言"),
+                ft.dropdown.Option(key="zh", text="中文（普通话/粤语/台湾）"),
+                ft.dropdown.Option(key="en", text="英语 (English)"),
+                ft.dropdown.Option(key="ja", text="日语 (日本語)"),
+                ft.dropdown.Option(key="ko", text="韩语 (한국어)"),
+                ft.dropdown.Option(key="fr", text="法语 (Français)"),
+                ft.dropdown.Option(key="de", text="德语 (Deutsch)"),
+                ft.dropdown.Option(key="es", text="西班牙语 (Español)"),
+            ],
+            value=saved_edge_locale,
+            label="语言筛选",
+            dense=True,
+            on_select=self._on_edge_locale_change,
+        )
+        self.edge_voice_dropdown = workspace_dropdown(
+            options=[],
+            label="Edge 音色",
+            dense=True,
+            expand=True,
+            on_select=self._on_edge_voice_change,
+        )
+        self.edge_refresh_btn = ft.IconButton(
+            icon=ft.Icons.REFRESH,
+            tooltip="拉取微软全部在线音色",
+            on_click=self._on_refresh_edge_voices,
+        )
+        self.edge_pitch_slider = ft.Slider(
+            min=-20, max=20, divisions=40, value=0,
+            label="{value}Hz",
+            on_change=self._on_edge_pitch_change,
+            expand=True,
+        )
+        self.edge_pitch_label = ft.Text("音调: +0Hz", size=13, width=88, no_wrap=True)
+        self.edge_volume_slider = ft.Slider(
+            min=-50, max=50, divisions=20, value=0,
+            label="{value}%",
+            on_change=self._on_edge_volume_change,
+            expand=True,
+        )
+        self.edge_volume_label = ft.Text("音量: +0%", size=13, width=88, no_wrap=True)
+        self.edge_export_srt_checkbox = ft.Checkbox(
+            label="同时导出 SRT 字幕文件",
+            value=False,
+        )
+        self.edge_settings_container = ft.Container(
+            content=ft.Column(
+                controls=[
+                    self.edge_locale_dropdown,
+                    ft.Row(
+                        controls=[self.edge_voice_dropdown, self.edge_refresh_btn],
+                        spacing=4,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        controls=[self.edge_pitch_label, self.edge_pitch_slider],
+                        spacing=0,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Row(
+                        controls=[self.edge_volume_label, self.edge_volume_slider],
+                        spacing=0,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self.edge_export_srt_checkbox,
+                    ft.Text(
+                        "微软 Edge 在线神经网络语音，无需下载本地模型（需联网）",
+                        size=11,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                ],
+                spacing=6,
+            ),
+            visible=self.tts_engine == "edge",
+        )
+        self._populate_edge_voices(self.edge_tts_service.get_popular_voices(saved_edge_locale))
 
         # Speaker - named dropdown (for models with speaker_names)
         self.speaker_dropdown = workspace_dropdown(
@@ -236,12 +347,13 @@ class TextToSpeechView(ModelToolView):
                 controls=[
                     ft.Text("模型设置", size=14, weight=ft.FontWeight.W_500),
                     ft.Container(height=PADDING_SMALL),
-                    self.model_dropdown,
-                    self.model_info_text,
+                    self.engine_selector,
+                    self.local_model_container,
 
                     ft.Divider(),
                     ft.Text("语音设置", size=14, weight=ft.FontWeight.W_500),
                     self.speaker_container,
+                    self.edge_settings_container,
                     ft.Row(
                         controls=[self.speed_label, self.speed_slider],
                         spacing=0,
@@ -370,15 +482,18 @@ class TextToSpeechView(ModelToolView):
         )
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 text_input_area,
                 workspace_panel(ft.Column([model_settings_section, output_section], spacing=16,
                                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH), scroll=ft.ScrollMode.AUTO, width=400),
-            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.56,
+            ),
             self.progress_container,
             ft.Row([self.generate_button], alignment=ft.MainAxisAlignment.END),
         ], expand=True, spacing=10)
 
+        self._apply_engine_visibility()
         self._refresh_button_states()
         self._update_output_controls()
 
@@ -457,6 +572,81 @@ class TextToSpeechView(ModelToolView):
             self.speaker_container.visible = True
         else:
             self.speaker_container.visible = False
+
+    def _apply_engine_visibility(self) -> None:
+        is_edge = self.tts_engine == "edge"
+        self.local_model_container.visible = not is_edge
+        self.edge_settings_container.visible = is_edge
+        if is_edge:
+            self.speaker_container.visible = False
+        else:
+            self._set_voice_choices()
+
+    def _populate_edge_voices(self, voices: list[dict]) -> None:
+        if not voices:
+            voices = self.edge_tts_service.get_popular_voices("")
+        options = [
+            ft.dropdown.Option(
+                key=str(v.get("ShortName", "")),
+                text=format_edge_voice_label(v),
+            )
+            for v in voices
+            if v.get("ShortName")
+        ]
+        self.edge_voice_dropdown.options = options
+        saved_voice = self.config_service.get_config_value("tts_edge_voice", "zh-CN-XiaoxiaoNeural")
+        keys = {opt.key for opt in options}
+        if saved_voice in keys:
+            self.edge_voice_dropdown.value = saved_voice
+        elif options:
+            self.edge_voice_dropdown.value = options[0].key
+            self.config_service.set_config_value("tts_edge_voice", options[0].key)
+
+    def _on_engine_select(self, e) -> None:
+        engine = self.engine_selector.value or "local"
+        self.tts_engine = engine if engine in ("local", "edge") else "local"
+        self.config_service.set_config_value("tts_engine", self.tts_engine)
+        self._apply_engine_visibility()
+        self._refresh_button_states()
+        self._page.update()
+
+    def _on_edge_locale_change(self, e) -> None:
+        locale = self.edge_locale_dropdown.value or ""
+        self.config_service.set_config_value("tts_edge_locale", locale)
+        if self.edge_tts_service._voices_cache:
+            voices = self.edge_tts_service._filter_voices(self.edge_tts_service._voices_cache, locale)
+        else:
+            voices = self.edge_tts_service.get_popular_voices(locale)
+        self._populate_edge_voices(voices)
+        self._page.update()
+
+    def _on_edge_voice_change(self, e) -> None:
+        if self.edge_voice_dropdown.value:
+            self.config_service.set_config_value("tts_edge_voice", self.edge_voice_dropdown.value)
+
+    async def _on_refresh_edge_voices(self, e) -> None:
+        self.edge_refresh_btn.disabled = True
+        self._page.update()
+        try:
+            locale = self.edge_locale_dropdown.value or ""
+            voices = await self.edge_tts_service.list_voices(locale_prefix=locale, force_refresh=True)
+            self._populate_edge_voices(voices)
+            self._show_snackbar(f"已加载 {len(voices)} 个 Edge 在线音色", ft.Colors.GREEN)
+        except Exception as ex:
+            self._show_snackbar(f"刷新音色失败: {ex}", ft.Colors.ERROR)
+        finally:
+            self.edge_refresh_btn.disabled = False
+            self._page.update()
+
+    def _on_edge_pitch_change(self, e) -> None:
+        val = int(round(self.edge_pitch_slider.value))
+        self.edge_pitch_label.value = f"音调: {format_signed_unit(val, 'Hz')}"
+        self._page.update()
+
+    def _on_edge_volume_change(self, e) -> None:
+        val = int(round(self.edge_volume_slider.value))
+        self.edge_volume_label.value = f"音量: {format_signed_unit(val, '%')}"
+        self._page.update()
 
     def _on_model_select(self, e) -> None:
         key = self.model_dropdown.value
@@ -552,7 +742,7 @@ class TextToSpeechView(ModelToolView):
     @model_action
     async def _on_generate_click(self, e) -> None:
         text = (self.text_input.value or "").strip()
-        if not text or not self.tts_service.is_loaded():
+        if not text:
             return
 
         fmt = self.format_dropdown.value or "wav"
@@ -561,7 +751,66 @@ class TextToSpeechView(ModelToolView):
 
         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
         output_path = get_unique_path(output_dir / f"tts_output.{fmt}", add_sequence=add_sequence)
+
+        if self.tts_engine == "edge":
+            await self._do_generate_edge(text, output_path, fmt)
+            return
+
+        if not self.tts_service.is_loaded():
+            return
         await self._do_generate(text, output_path, fmt)
+
+    async def _do_generate_edge(self, text: str, output_path: Path, fmt: str) -> None:
+        if self.is_processing:
+            return
+        self.is_processing = True
+        self.generate_button.disabled = True
+        self.progress_container.visible = True
+        self.progress_bar.value = None
+        self.progress_text.value = "正在使用 Edge TTS 合成..."
+        self._page.update()
+
+        try:
+            voice = self.edge_voice_dropdown.value or "zh-CN-XiaoxiaoNeural"
+            rate = speed_to_edge_rate(round(self.speed_slider.value, 1))
+            pitch = format_signed_unit(self.edge_pitch_slider.value, "Hz")
+            volume = format_signed_unit(self.edge_volume_slider.value, "%")
+            srt_path = output_path.with_suffix(".srt") if self.edge_export_srt_checkbox.value else None
+
+            def on_progress(pct: float, msg: str):
+                self.progress_bar.value = pct
+                self.progress_text.value = msg
+                self._page.update()
+
+            await self.edge_tts_service.synthesize_to_file(
+                text,
+                output_path,
+                voice=voice,
+                rate=rate,
+                volume=volume,
+                pitch=pitch,
+                output_format=fmt,
+                ffmpeg_service=self.ffmpeg_service,
+                subtitle_path=srt_path,
+                progress_callback=on_progress,
+            )
+
+            self._last_generated_file = output_path
+            self.progress_bar.value = 1.0
+            saved_msg = f"已保存: {output_path}"
+            if srt_path and srt_path.exists():
+                saved_msg += f"（含字幕 {srt_path.name}）"
+            self.progress_text.value = saved_msg
+            self._show_snackbar(f"已保存: {output_path.name}", ft.Colors.GREEN)
+        except Exception as ex:
+            logger.error(f"Edge TTS 生成失败: {ex}")
+            self.progress_bar.value = 0
+            self.progress_text.value = f"生成失败: {str(ex)[:60]}"
+            self._show_snackbar(f"Edge TTS 生成失败: {ex}", ft.Colors.ERROR)
+        finally:
+            self.is_processing = False
+            self._refresh_button_states()
+            self._page.update()
 
     async def _do_generate(self, text: str, output_path: Path, fmt: str) -> None:
         if self.is_processing:
@@ -624,6 +873,7 @@ class TextToSpeechView(ModelToolView):
     def _refresh_button_states(self) -> None:
         has_text = bool((self.text_input.value or "").strip())
 
+        self.engine_selector.disabled = self.is_downloading or self.is_processing
         self.model_dropdown.disabled = self.is_downloading or self.is_processing
         self.generate_button.disabled = not has_text or self.is_processing
 
@@ -643,6 +893,8 @@ class TextToSpeechView(ModelToolView):
         self.tts_service.unload_model()
 
     async def prepare_models(self):
+        if self.tts_engine == "edge":
+            return
         key = self.model_dropdown.value
         if not self.tts_service.is_loaded() or self.tts_service.current_model != key:
             await asyncio.to_thread(self.tts_service.load_model, key, TTS_MODELS[key], None, 4)

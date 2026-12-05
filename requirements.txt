@@ -46,4 +46,11 @@ psutil==6.1.1  # 系统和进程工具（用于自动更新）
 pywin32>=311 ; sys_platform == 'win32'  # Windows 专用（全局热键、COM等）
 cryptography>=44.0.0  # 配置加密存储（flet.security 依赖）
 flet-gpt-markdown  # Markdown LaTeX 渲染扩展（本地扩展包，uv 通过 [tool.uv.sources] 解析路径）
+pypdf>=5.0.0,<7  # 纯 Python PDF 处理
+mammoth>=1.8.0,<2  # 纯 Python DOCX 转 HTML/Markdown
+edge-tts>=7.0.0  # Microsoft Edge 在线神经网络语音合成
+pymysql>=1.1.1,<2  # 纯 Python MySQL / MariaDB 驱动
+pg8000>=1.31.0,<2  # 纯 Python PostgreSQL 驱动
+redis>=5.0.0,<6  # Redis 客户端
+openpyxl>=3.1.5,<4  # 纯 Python Excel (.xlsx) 读写
 # windnd 已移除 - 使用内置的窗口子类化方式实现拖放

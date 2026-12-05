@@ -16,7 +16,7 @@ from services import ConfigService
 from utils import logger
 
 
-from components.workspace_ui import tool_header, workspace_text_field
+from components.workspace_ui import ResizableSplitRow, tool_header, workspace_text_field
 
 
 class JsonTreeNode(ft.Container):
@@ -978,7 +978,7 @@ class JsonViewerView(ft.Container):
                             hint_text='粘贴或输入 JSON 数据...\n\n✅ 支持标准 JSON: {"name": "value"}\n✅ 支持单引号: {\'name\': \'value\'}\n✅ 支持 Python 字典格式',
                             text_size=13,
                             expand=True,
-                            border=ft.InputBorder.NONE,
+                            border=ft.NoInputBorder(),
                         ),
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                         border_radius=8,
@@ -991,35 +991,9 @@ class JsonViewerView(ft.Container):
             ),
             padding=PADDING_MEDIUM,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            border_radius=8,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=12,
             expand=self.left_flex,
-        )
-        
-        # 可拖动的分隔条
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=40, bottom=6),
-            ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
         )
         
         # 右侧：树形视图区域
@@ -1062,7 +1036,7 @@ class JsonViewerView(ft.Container):
                                         alignment=ft.MainAxisAlignment.CENTER,
                                         spacing=PADDING_SMALL,
                                     ),
-                                    expand=True,
+                                    padding=ft.Padding.symmetric(vertical=64),
                                     alignment=ft.Alignment.CENTER,
                                 ),
                             ],
@@ -1081,16 +1055,17 @@ class JsonViewerView(ft.Container):
             ),
             padding=PADDING_MEDIUM,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-            border_radius=8,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=12,
             expand=self.right_flex,
         )
         
-        # 主内容区域（左右分栏，中间加分隔条）
-        content_area = ft.Row(
-            controls=[left_panel, divider, right_panel],
-            spacing=0,
-            expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        # 主内容区域（左右分栏，中间加现代可拖拽分隔条）
+        content_area = ResizableSplitRow(
+            left_panel,
+            right_panel,
+            page=self._page,
+            initial_ratio=0.5,
         )
         
         # 主内容列

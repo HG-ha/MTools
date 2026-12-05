@@ -82,7 +82,15 @@ class PortScannerView(ft.Container):
         # 输出和进度
         self.progress_bar = ft.Ref[ft.ProgressBar]()
         self.log_output = ft.Ref[ft.TextField]()
-        
+        self._cancel_requested = False
+        self.stop_btn = ft.OutlinedButton(
+            content="停止",
+            icon=ft.Icons.STOP_CIRCLE_OUTLINED,
+            visible=False,
+            on_click=self._on_stop_scan,
+        )
+        self.open_port_pills = ft.Row(spacing=6, run_spacing=6, wrap=True, visible=False)
+
         self._build_ui()
     
     def _build_ui(self):
@@ -104,12 +112,13 @@ class PortScannerView(ft.Container):
                             workspace_text_field(
                                 ref=self.host_input,
                                 label="主机地址",
-                                hint_text="example.com 或 192.168.1.1",
+                                hint_text="example.com 或 192.168.1.1（按回车开始扫描）",
                                 expand=True,
                                 prefix_icon=ft.Icons.DNS,
                                 height=45,
                                 text_size=14,
                                 content_padding=10,
+                                on_submit=lambda _: self._page.run_task(self._handle_scan),
                             ),
                             workspace_dropdown(
                                 ref=self.mode_selector,
@@ -137,6 +146,7 @@ class PortScannerView(ft.Container):
                                 on_click=lambda _: self._page.run_task(self._handle_scan),
                                 height=45,
                             ),
+                            self.stop_btn,
                         ],
                         spacing=PADDING_MEDIUM,
                     ),
@@ -273,6 +283,7 @@ class PortScannerView(ft.Container):
                 header,
                 ft.Divider(height=1),
                 control_panel,
+                self.open_port_pills,
                 ft.Container(height=PADDING_SMALL),
                 output_area,
             ],
@@ -296,14 +307,53 @@ class PortScannerView(ft.Container):
             self.log_output.current.value = ""
             self.update()
 
+    def _on_stop_scan(self, e=None) -> None:
+        self._cancel_requested = True
+
+    def _render_open_port_handoffs(self, host: str, open_ports: list) -> None:
+        from utils.tool_handoff import send_to_tool
+
+        if not open_ports:
+            self.open_port_pills.visible = False
+            return
+        pills: list[ft.Control] = [ft.Text("开放端口一键直达:", size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+        for item in open_ports[:12]:
+            port = item[0] if isinstance(item, tuple) else int(item)
+            if port in (80, 443, 8080, 8443, 3000, 5000, 8000):
+                scheme = "https" if port in (443, 8443) else "http"
+                target_id, lbl, payload = "dev.http_probe", f":{port} → HTTP探测", f"{scheme}://{host}:{port}"
+            elif port == 6379:
+                target_id, lbl, payload = "dev.redis_manager", f":{port} → Redis", host
+            elif port in (1883, 8883):
+                target_id, lbl, payload = "dev.mqtt_client", f":{port} → MQTT", host
+            elif port == 22:
+                target_id, lbl, payload = "dev.remote_manager", f":{port} → SSH", host
+            else:
+                target_id, lbl, payload = "dev.mtr_tool", f":{port} → MTR测速", host
+            pills.append(
+                ft.Container(
+                    content=ft.Text(lbl, size=11, color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_500),
+                    bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.PRIMARY),
+                    border_radius=12,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+                    ink=True,
+                    on_click=lambda _, tid=target_id, pl=payload: send_to_tool(self._page, tid, text=pl),
+                )
+            )
+        self.open_port_pills.controls = pills
+        self.open_port_pills.visible = True
+
     async def _handle_scan(self):
         """处理扫描按钮点击。"""
         mode = self.mode_selector.current.value
-        
+        self._cancel_requested = False
+        self.open_port_pills.visible = False
+
         # 禁用按钮防止重复点击
         self.scan_btn.current.disabled = True
+        self.stop_btn.visible = True
         self.update()
-        
+
         try:
             if mode == "single":
                 await self._check_single_port()
@@ -314,10 +364,10 @@ class PortScannerView(ft.Container):
             elif mode == "common":
                 await self._scan_common_ports()
         finally:
-            # 恢复按钮
             if self.scan_btn.current:
                 self.scan_btn.current.disabled = False
-                self.update()
+            self.stop_btn.visible = False
+            self.update()
 
     async def _check_port(self, host: str, port: int, timeout: float = 3) -> Tuple[bool, float]:
         """检测单个端口。
@@ -441,6 +491,8 @@ class PortScannerView(ft.Container):
         closed_ports = []
         
         for i, port in enumerate(port_numbers, 1):
+            if self._cancel_requested:
+                break
             is_open, response_time = await self._check_port(host, port, timeout=2)
             
             # 获取服务名
@@ -485,6 +537,7 @@ class PortScannerView(ft.Container):
         result_lines.append("\n" + "="*50)
         result_lines.append(f"\n📊 统计: 开放 {len(open_ports)} / 关闭 {len(closed_ports)} / 总计 {len(port_numbers)}")
         
+        self._render_open_port_handoffs(host.strip(), open_ports)
         self.log_output.current.value = '\n'.join(result_lines)
         self.update()
         self._show_snack(f"扫描完成: 发现 {len(open_ports)} 个开放端口")
@@ -509,6 +562,8 @@ class PortScannerView(ft.Container):
         current_count = 0
         
         for port, service in sorted(self.COMMON_PORTS.items()):
+            if self._cancel_requested:
+                break
             is_open, response_time = await self._check_port(host, port, timeout=2)
             
             current_count += 1
@@ -546,6 +601,7 @@ class PortScannerView(ft.Container):
         result_lines.append("\n" + "="*50)
         result_lines.append(f"\n📊 统计: 开放 {len(open_ports)} / 关闭 {len(closed_ports)} / 总计 {total_ports}")
         
+        self._render_open_port_handoffs(host.strip(), open_ports)
         self.log_output.current.value = '\n'.join(result_lines)
         self.update()
         self._show_snack(f"扫描完成: 发现 {len(open_ports)} 个开放端口")
@@ -636,6 +692,7 @@ class PortScannerView(ft.Container):
         result_lines.append(f"\n📊 扫描范围: {start_port}-{end_port} ({total_ports} 个端口)")
         result_lines.append(f"📊 开放端口: {len(open_ports)} 个")
         
+        self._render_open_port_handoffs(host.strip(), open_ports)
         self.log_output.current.value = '\n'.join(result_lines)
         self.update()
         self._show_snack(f"扫描完成: 发现 {len(open_ports)} 个开放端口")

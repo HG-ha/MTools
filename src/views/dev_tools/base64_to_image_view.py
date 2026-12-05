@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import image_canvas
+from components.workspace_ui import ResizableSplitRow, image_canvas
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel
@@ -201,7 +201,7 @@ class Base64ToImageView(ft.Container):
         self.format_dropdown.width = 130
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([input_section.content, decode_button], expand=True, spacing=12), expand=True),
                 workspace_panel(ft.Column([
                     ft.Stack([
@@ -210,7 +210,9 @@ class Base64ToImageView(ft.Container):
                         preview_section,
                     ], fit=ft.StackFit.EXPAND, expand=True), save_section,
                 ], spacing=12, expand=True), expand=True),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.50,
+            ),
         ], expand=True, spacing=10)
 
         self.padding = ft.Padding.only(

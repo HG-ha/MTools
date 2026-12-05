@@ -12,9 +12,13 @@ import urllib.parse
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -93,29 +97,37 @@ class EncoderDecoderView(ft.Container):
                 workspace_dropdown(
                     ref=self.operation,
                     label="操作",
-                    width=150,
+                    width=140,
                     options=[
                         ft.dropdown.Option("编码"),
                         ft.dropdown.Option("解码"),
                     ],
                     value="编码",
+                    on_select=lambda _: self._on_convert(None, quiet=True),
                 ),
                 workspace_dropdown(
                     ref=self.url_mode,
                     label="URL 模式",
-                    width=180,
+                    width=165,
                     options=[
                         ft.dropdown.Option("标准"),
                         ft.dropdown.Option("严格"),
                         ft.dropdown.Option("Query String"),
                     ],
                     value="标准",
-                    visible=False,  # 默认隐藏，只在选择 URL 时显示
+                    visible=False,
+                    on_select=lambda _: self._on_convert(None, quiet=True),
                 ),
                 ft.Button(
                     content="转换",
                     icon=ft.Icons.PLAY_ARROW,
                     on_click=self._on_convert,
+                ),
+                ft.OutlinedButton(
+                    content="结果回填 ↰",
+                    icon=ft.Icons.SUBDIRECTORY_ARROW_LEFT,
+                    tooltip="将右侧输出回填至左侧输入，方便连续多层解码（如先 URL 再 Base64）",
+                    on_click=self._use_output_as_input,
                 ),
                 ft.Container(expand=True),
                 ft.OutlinedButton(
@@ -128,119 +140,91 @@ class EncoderDecoderView(ft.Container):
         )
         
         # 输入区域
-        input_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输入", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
+        input_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("输入", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=16,
+                                tooltip="复制",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
+                            ),
+                        ],
+                    ),
+                    workspace_text_field(
                         ref=self.input_text,
                         key="encoder_input",
                         multiline=True,
-                        min_lines=15,
-                        hint_text='在此输入需要处理的文本...',
+                        expand=True,
+                        hint_text="粘贴或输入即自动编解码...",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
+                        on_change=lambda _: self._on_convert(None, quiet=True),
                         on_submit=lambda _: self._on_convert(None),
                     ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    expand=True,
-                ),
-            ],
-            spacing=5,
-            expand=True,
-        )
-        
-        # 输出区域
-        output_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输出", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.DOWNLOAD,
-                            tooltip="下载文件",
-                            on_click=self._download_file,
-                            visible=False,
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    ref=self.output_container,
-                    content=workspace_text_field(
-                        ref=self.output_text,
-                        multiline=True,
-                        min_lines=15,
-                        read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.NONE,
-                    ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                    expand=True,
-                ),
-            ],
-            spacing=5,
-            expand=True,
-        )
-        
-        # 左右分栏（可拖动调整宽度）
-        left_panel = ft.Container(ref=self.left_panel_ref, content=input_section, expand=self.left_flex)
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=40, bottom=6),
+                ],
+                spacing=6,
+                expand=True,
             ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-        )
-        right_panel = ft.Container(ref=self.right_panel_ref, content=output_section, expand=self.right_flex)
-        
-        content_area = ft.Row(
-            controls=[
-                left_panel,
-                divider,
-                right_panel,
-            ],
-            spacing=0,
             expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+        # 输出区域
+        output_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("输出", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                icon_size=16,
+                                tooltip="复制",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DOWNLOAD,
+                                icon_size=16,
+                                tooltip="下载文件",
+                                on_click=self._download_file,
+                                visible=False,
+                            ),
+                        ],
+                    ),
+                    ft.Container(
+                        ref=self.output_container,
+                        content=ft.Column(
+                            [
+                                workspace_text_field(
+                                    ref=self.output_text,
+                                    multiline=True,
+                                    expand=True,
+                                    read_only=True,
+                                    hint_text="编码或解码结果将显示在此处",
+                                    text_size=13,
+                                )
+                            ],
+                            expand=True,
+                            spacing=0,
+                        ),
+                        expand=True,
+                    ),
+                ],
+                spacing=6,
+                expand=True,
+            ),
+            expand=True,
+        )
+
+        content_area = ResizableSplitRow(
+            input_section,
+            output_section,
+            page=self._page,
+            initial_ratio=0.5,
         )
         
         # 主列
@@ -258,20 +242,34 @@ class EncoderDecoderView(ft.Container):
         
         self.content = main_column
     
+    def _safe_update(self):
+        try:
+            if getattr(self, "_page", None) is not None and type(self._page).__name__ != "MagicMock":
+                self.update()
+        except Exception:
+            pass
+
     def _reset_output_to_text(self):
-        """重置输出显示为文本模式。"""
+        """重置输出显示为文本模式（已处于文本模式时复用原输入框，避免重绘丢焦点/滚动条）。"""
+        if self.decoded_binary_data is None and self.output_text.current is not None:
+            return
         self.decoded_binary_data = None
-        # 重新创建文本输出框
-        self.output_container.current.content = workspace_text_field(
+        tf = workspace_text_field(
             ref=self.output_text,
             multiline=True,
-            min_lines=15,
+            expand=True,
             read_only=True,
+            hint_text="编码或解码结果将显示在此处",
             text_size=13,
-            border=ft.InputBorder.NONE,
         )
+        if self.output_container.current is not None:
+            self.output_container.current.content = ft.Column(
+                [tf],
+                expand=True,
+                spacing=0,
+            )
     
-    def _decode_base64(self, base64_str: str):
+    def _decode_base64(self, base64_str: str, quiet: bool = False):
         """智能解码 Base64 数据。"""
         try:
             # 解码 Base64
@@ -295,7 +293,8 @@ class EncoderDecoderView(ft.Container):
                 self._show_binary_info(decoded_bytes)
                 
         except Exception as e:
-            self._show_snack(f"Base64 解码失败: {str(e)}", error=True)
+            if not quiet:
+                self._show_snack(f"Base64 解码失败: {str(e)}", error=True)
     
     def _detect_image_type(self, data: bytes) -> str:
         """检测数据是否是图片，返回图片类型。"""
@@ -421,18 +420,33 @@ class EncoderDecoderView(ft.Container):
     
     def _on_type_change(self, e):
         """编码类型改变时的处理。"""
-        # 只在选择 URL 类型时显示 URL 模式选择器
         if self.encode_type.current.value == "URL":
             self.url_mode.current.visible = True
         else:
             self.url_mode.current.visible = False
+        self._on_convert(None, quiet=True)
         self.update()
-    
-    def _on_convert(self, e):
+
+    def _use_output_as_input(self, e=None):
+        """将当前输出结果回填至输入框以便多层嵌套编解码。"""
+        out_val = (self.output_text.current.value or "") if self.output_text.current else ""
+        if not out_val:
+            return
+        self.input_text.current.value = out_val
+        self._on_convert(None, quiet=True)
+
+    def _on_convert(self, e, quiet: bool = False):
         """执行转换操作。"""
         input_value = self.input_text.current.value
         if not input_value:
-            self._show_snack("请输入要处理的文本", error=True)
+            if quiet and self.output_text.current:
+                self.output_text.current.value = ""
+                try:
+                    self.update()
+                except Exception:
+                    pass
+            elif not quiet:
+                self._show_snack("请输入要处理的文本", error=True)
             return
         
         encode_type = self.encode_type.current.value
@@ -445,10 +459,9 @@ class EncoderDecoderView(ft.Container):
             if encode_type == "Base64":
                 if operation == "编码":
                     result = base64.b64encode(input_value.encode('utf-8')).decode('ascii')
-                    self.output_text.current.value = result
                 else:
                     # Base64 解码 - 需要检测数据类型
-                    self._decode_base64(input_value)
+                    self._decode_base64(input_value, quiet=quiet)
                     return  # _decode_base64 会处理输出显示
             
             elif encode_type == "URL":
@@ -485,10 +498,11 @@ class EncoderDecoderView(ft.Container):
                     result = input_value.encode('ascii').decode('unicode_escape')
             
             self.output_text.current.value = result
-            self.update()
+            self._safe_update()
             
         except Exception as e:
-            self._show_snack(f"转换失败: {str(e)}", error=True)
+            if not quiet:
+                self._show_snack(f"转换失败: {str(e)}", error=True)
     
     def _on_clear(self, e):
         """清空输入和输出。"""

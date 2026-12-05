@@ -36,6 +36,9 @@ def _mtools_image_impl():
             "compress", "format", "resize", "crop", "rotate", "background", "watermark",
             "watermark_remove", "info", "exif", "qrcode", "to_base64", "gif", "enhance",
             "puzzle_merge", "puzzle_split", "search", "ocr", "color_space", "border", "depth",
+            "face_blur", "qrcode_decode", "doc_scan", "app_icon", "screenshot_beautify", "dedup",
+            "diff", "palette", "filter", "blind_watermark", "social_ascii",
+            "subtitle_long", "sprite_sheet", "exif_gps", "wcag_wallpaper",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -78,6 +81,53 @@ def _mtools_image_impl():
         sharpen_strength: int = 0,
         remove_mode: Literal["simple", "ai"] = "simple",
         grayscale: bool = True,
+        blur_style: Literal["gaussian", "mosaic", "emoji", "solid"] = "gaussian",
+        blur_strength: int = 25,
+        boxes_json: str = "",
+        auto_crop: bool = True,
+        enhance_mode: Literal["shadow_remove", "bw_scan", "gray_clahe", "original"] = "shadow_remove",
+        icon_targets: str = "ico,icns,png_pack",
+        corner_radius_ratio: float = 0.18,
+        padding_ratio: float = 0.05,
+        gradient: str = "sunset",
+        padding: int = 64,
+        shadow_blur: int = 28,
+        window_controls: bool = True,
+        aspect_ratio: str = "auto",
+        max_distance: int = 6,
+        secondary_path: str = "",
+        diff_mode: Literal["highlight", "heatmap", "side_by_side"] = "highlight",
+        threshold: int = 15,
+        num_colors: int = 6,
+        filter_preset: str = "vintage",
+        brightness: float = 1.0,
+        contrast: float = 1.0,
+        saturation: float = 1.0,
+        blur_radius: float = 0.0,
+        vignette: float = 0.0,
+        wm_op: Literal["embed", "extract"] = "embed",
+        strength: float = 28.0,
+        social_op: Literal["social", "barcode", "ascii"] = "barcode",
+        social_preset: str = "xiaohongshu_3_4",
+        fit_mode: Literal["cover", "contain"] = "cover",
+        symbology: Literal["code128", "code39"] = "code128",
+        long_op: Literal["stitch", "slice"] = "stitch",
+        subtitle_ratio: float = 0.18,
+        slice_height: int = 1600,
+        sprite_op: Literal["pack", "unpack"] = "pack",
+        sprite_padding: int = 4,
+        prefix: str = "",
+        exif_op: Literal["extract_gps", "convert_coords", "shift_time"] = "extract_gps",
+        offset_seconds: float = 0.0,
+        author: str = "",
+        lat: float = 39.9042,
+        lon: float = 116.4074,
+        from_crs: Literal["wgs84", "gcj02", "bd09"] = "wgs84",
+        to_crs: Literal["wgs84", "gcj02", "bd09"] = "gcj02",
+        wcag_op: Literal["wcag", "wallpaper"] = "wcag",
+        bg_color: str = "#438EDB",
+        wallpaper_style: Literal["mesh", "aurora", "lowpoly", "grain"] = "mesh",
+        seed: int = 0,
     ) -> str:
         """图片处理全能力：压缩/格式/裁剪/旋转/水印/抠图/增强/OCR/拼图/搜图/GIF/边框等。"""
         try:
@@ -96,6 +146,13 @@ def _mtools_image_impl():
                 out.parent.mkdir(parents=True, exist_ok=True)
                 image_ops.generate_qrcode(text, out, level=qrcode_level)
                 return ok({"output_path": str(out)})
+            if action == "dedup":
+                from services.image_extra_service import ImageExtraService
+                raw_paths = [p.strip() for p in (input_paths or input_path).split(",") if p.strip()]
+                if not raw_paths:
+                    return fail("dedup 需要 input_paths（逗号分隔）")
+                groups = ImageExtraService().find_similar_images([resolve_input(p) for p in raw_paths], max_distance=max_distance)
+                return ok({"groups": groups, "group_count": len(groups)})
 
             src = resolve_input(input_path) if input_path else None
 
@@ -249,6 +306,133 @@ def _mtools_image_impl():
                 text_out = "\n".join(t for t, _ in lines)
                 ocr.unload_model()
                 return ok({"text": text_out, "lines": [{"text": t, "score": s} for t, s in lines]})
+            if action == "qrcode_decode":
+                from services.image_extra_service import ImageExtraService
+                codes = ImageExtraService().decode_qrcodes(src)
+                return ok({"codes": codes, "count": len(codes)})
+            if action == "doc_scan":
+                from services.image_extra_service import ImageExtraService
+                out = resolve_output(src, output_path or None, suffix="_scan.png")
+                return ok(ImageExtraService().scan_document(src, out, auto_crop=auto_crop, enhance_mode=enhance_mode))
+            if action == "app_icon":
+                from services.image_extra_service import ImageExtraService
+                out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}_icons"
+                targets = tuple(t.strip() for t in icon_targets.split(",") if t.strip()) or ("ico", "icns", "png_pack")
+                files = ImageExtraService().generate_app_icons(
+                    src, out_dir, targets=targets, corner_radius_ratio=corner_radius_ratio, padding_ratio=padding_ratio,
+                )
+                return ok({"output_dir": str(out_dir), "files": [str(f) for f in files]})
+            if action == "screenshot_beautify":
+                from services.image_extra_service import ImageExtraService
+                out = resolve_output(src, output_path or None, suffix="_beautified.png")
+                res = ImageExtraService().beautify_screenshot(
+                    src, out, gradient=gradient, padding=padding, corner_radius=corner_radius,
+                    shadow_blur=shadow_blur, window_controls=window_controls, aspect_ratio=aspect_ratio,
+                )
+                return ok({"output_path": str(res)})
+            if action == "face_blur":
+                import json
+                from services.image_extra_service import ImageExtraService
+                out = resolve_output(src, output_path or None, suffix=f"_blur{src.suffix}")
+                extra = ImageExtraService()
+                if boxes_json.strip():
+                    raw_boxes = json.loads(boxes_json)
+                    boxes = [tuple(int(v) for v in b[:4]) for b in raw_boxes]
+                    extra.blur_regions(src, out, boxes, style=blur_style, strength=blur_strength)
+                    return ok({"output_path": str(out), "faces_found": len(boxes)})
+                from constants.model_config import DEFAULT_FACE_DETECTION_MODEL_KEY, FACE_DETECTION_MODELS
+                from services.face_detection_service import FaceDetector
+                from services.model_store import get_model_store
+                key = model_key or DEFAULT_FACE_DETECTION_MODEL_KEY
+                info = FACE_DETECTION_MODELS[key]
+                spec = get_model_store(cfg).catalog.get(f"face:{key}")
+                mp = (spec.resources[0].existing() or spec.resources[0].path) if spec else (
+                    cfg.get_data_dir() / "models" / "face_detection" / info.version / info.filename
+                )
+                if not mp.exists():
+                    return fail(f"人脸检测模型未下载: {info.display_name}")
+                detector = FaceDetector(mp, cfg, confidence_threshold=0.5)
+                return ok(extra.detect_and_blur_faces(src, out, detector, style=blur_style, strength=blur_strength))
+            if action == "diff":
+                from services.image_pro_service import ImageProService
+                src_b = resolve_input(secondary_path)
+                out = resolve_output(src, output_path or None, suffix="_diff.png")
+                return ok(ImageProService.compare_images(src, src_b, out, mode=diff_mode, threshold=int(threshold)))
+            if action == "palette":
+                from services.image_pro_service import ImageProService
+                poster_out = Path(output_path).expanduser().resolve() if output_path else None
+                return ok(ImageProService.extract_palette(src, num_colors=int(num_colors), poster_output=poster_out))
+            if action == "filter":
+                from services.image_pro_service import ImageProService
+                out = resolve_output(src, output_path or None, suffix=f"_{filter_preset}.png")
+                res_p = ImageProService.apply_filter(
+                    src, out, preset=filter_preset, brightness=brightness, contrast=contrast,
+                    saturation=saturation, blur_radius=blur_radius, vignette=vignette,
+                )
+                return ok({"output_path": str(res_p)})
+            if action == "blind_watermark":
+                from services.image_pro_service import ImageProService
+                if wm_op == "extract":
+                    return ok(ImageProService.extract_blind_watermark(src))
+                out = resolve_output(src, output_path or None, suffix="_blind_wm.png")
+                return ok(ImageProService.embed_blind_watermark(src, out, text, strength=float(strength)))
+            if action == "social_ascii":
+                from services.image_pro_service import ImageProService
+                if social_op == "barcode":
+                    out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"barcode_{symbology}.png"
+                    ImageProService.generate_barcode(text, out, symbology=symbology)
+                    return ok({"output_path": str(out)})
+                if social_op == "ascii":
+                    return ok({"ascii": ImageProService.image_to_ascii(src, width=width or 72)})
+                out = resolve_output(src, output_path or None, suffix=f"_{social_preset}.png")
+                return ok(ImageProService.social_crop(src, out, preset=social_preset, fit_mode=fit_mode))
+            if action == "subtitle_long":
+                from services.image_creative_service import ImageCreativeService
+                if long_op == "slice":
+                    if src is None:
+                        return fail("slice 模式需要 input_path")
+                    out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}_slices"
+                    fmt = (target_format or "png").lower().lstrip(".")
+                    return ok(ImageCreativeService.slice_long_image(src, out_dir, slice_height=int(slice_height), fmt=fmt))
+                raw_paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                if not raw_paths:
+                    return fail("stitch 模式需要 input_paths（逗号分隔）")
+                out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / "subtitle_long.png"
+                return ok(ImageCreativeService.stitch_subtitle_long_image(raw_paths, out, subtitle_ratio=float(subtitle_ratio)))
+            if action == "sprite_sheet":
+                from services.image_creative_service import ImageCreativeService
+                if sprite_op == "unpack":
+                    if src is None:
+                        return fail("unpack 模式需要 input_path")
+                    out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}_sprites"
+                    return ok(ImageCreativeService.unpack_sprite_sheet(src, out_dir))
+                raw_paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                if not raw_paths:
+                    return fail("pack 模式需要 input_paths（逗号分隔）")
+                out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / "sprite_sheet.png"
+                return ok(ImageCreativeService.pack_sprite_sheet(raw_paths, out, padding=int(sprite_padding), css_prefix=prefix or "icon"))
+            if action == "exif_gps":
+                from services.image_creative_service import ImageCreativeService
+                if exif_op == "convert_coords":
+                    return ok(ImageCreativeService.convert_coordinates(float(lat), float(lon), from_crs=from_crs, to_crs=to_crs))
+                if exif_op == "shift_time":
+                    raw_paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                    if not raw_paths:
+                        return fail("shift_time 需要 input_path 或 input_paths")
+                    out_dir = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / "exif_shifted"
+                    return ok(ImageCreativeService.shift_exif_datetime(raw_paths, offset_seconds=int(offset_seconds), output_dir=out_dir, artist=author))
+                if src is None:
+                    return fail("extract_gps 需要 input_path")
+                return ok(ImageCreativeService.extract_gps_info(src))
+            if action == "wcag_wallpaper":
+                from services.image_creative_service import ImageCreativeService
+                if wcag_op == "wallpaper":
+                    out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"wallpaper_{wallpaper_style}.png"
+                    w = int(width) if width > 0 else 1920
+                    h = int(height) if height > 0 else 1080
+                    s = int(seed) if seed > 0 else 42
+                    return ok(ImageCreativeService.generate_wallpaper(out, style=wallpaper_style, width=w, height=h, seed=s))
+                return ok(ImageCreativeService.check_wcag_contrast(color or "#FFFFFF", bg_color or "#2563EB"))
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

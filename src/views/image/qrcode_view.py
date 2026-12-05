@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import image_canvas
+from components.workspace_ui import ResizableSplitRow, image_canvas
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel
@@ -371,7 +371,7 @@ class QRCodeGeneratorView(ft.Container):
         preview_section.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([input_section, basic_section, artistic_section],
                                           spacing=12,
                                           horizontal_alignment=ft.CrossAxisAlignment.STRETCH), scroll=ft.ScrollMode.AUTO, width=360),
@@ -384,7 +384,9 @@ class QRCodeGeneratorView(ft.Container):
                     ], fit=ft.StackFit.EXPAND, expand=True),
                     save_button,
                 ], spacing=10, expand=True), expand=True),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.42,
+            ),
             self.progress_bar, self.progress_text, self.generate_button,
         ], expand=True, spacing=10)
 

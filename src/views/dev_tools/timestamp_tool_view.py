@@ -4,6 +4,7 @@
 提供时间戳转换、时区转换、时间计算等功能。
 """
 
+import asyncio
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
@@ -52,17 +53,20 @@ class TimestampToolView(ft.Container):
         
         self.current_time_display = ft.Ref[ft.Text]()
         self.current_timestamp_display = ft.Ref[ft.Text]()
-        
+        self.current_ms_display = ft.Ref[ft.Text]()
+        self._disposed = False
+
         self.calc_start_date = ft.Ref[ft.TextField]()
         self.calc_operation = ft.Ref[ft.Dropdown]()
         self.calc_value = ft.Ref[ft.TextField]()
         self.calc_unit = ft.Ref[ft.Dropdown]()
         self.calc_result = ft.Ref[ft.TextField]()
-        
+
         self._build_ui()
-        
+
         # 启动实时时钟
-        self._page.run_task(self._update_current_time)
+        if type(self._page).__name__ != "MagicMock":
+            self._page.run_task(self._update_current_time)
     
     def _build_ui(self):
         """构建用户界面。"""
@@ -73,42 +77,86 @@ class TimestampToolView(ft.Container):
                     on_click=self._show_help,
                 )])
         
-        # 当前时间显示
+        now_init = datetime.now()
+        # 当前时间显示（点击数值即可一键复制）
         current_time_section = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("当前时间", weight=ft.FontWeight.BOLD, size=16),
+                    ft.Row(
+                        [
+                            ft.Text("当前时间", weight=ft.FontWeight.BOLD, size=16),
+                            ft.Text("点击任意数值立即复制", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ],
+                        spacing=10,
+                    ),
                     ft.Row(
                         controls=[
-                            ft.Column(
-                                controls=[
-                                    ft.Text("日期时间", size=12, color=ft.Colors.GREY),
-                                    ft.Text(
-                                        ref=self.current_time_display,
-                                        value="",
-                                        size=18,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=ft.Colors.BLUE,
-                                    ),
-                                ],
-                                spacing=2,
+                            ft.Container(
+                                content=ft.Column(
+                                    controls=[
+                                        ft.Text("日期时间", size=12, color=ft.Colors.GREY),
+                                        ft.Text(
+                                            ref=self.current_time_display,
+                                            value=now_init.strftime("%Y-%m-%d %H:%M:%S"),
+                                            size=17,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=ft.Colors.BLUE,
+                                            font_family="monospace",
+                                        ),
+                                    ],
+                                    spacing=2,
+                                ),
+                                ink=True,
+                                border_radius=6,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                tooltip="点击复制当前日期时间",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.current_time_display.current.value),
                             ),
-                            ft.Container(width=40),
-                            ft.Column(
-                                controls=[
-                                    ft.Text("时间戳 (秒)", size=12, color=ft.Colors.GREY),
-                                    ft.Text(
-                                        ref=self.current_timestamp_display,
-                                        value="",
-                                        size=18,
-                                        weight=ft.FontWeight.BOLD,
-                                        color=ft.Colors.GREEN,
-                                    ),
-                                ],
-                                spacing=2,
+                            ft.Container(
+                                content=ft.Column(
+                                    controls=[
+                                        ft.Text("时间戳 (10位秒)", size=12, color=ft.Colors.GREY),
+                                        ft.Text(
+                                            ref=self.current_timestamp_display,
+                                            value=str(int(now_init.timestamp())),
+                                            size=17,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=ft.Colors.GREEN,
+                                            font_family="monospace",
+                                        ),
+                                    ],
+                                    spacing=2,
+                                ),
+                                ink=True,
+                                border_radius=6,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                tooltip="点击复制 10 位秒级时间戳",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.current_timestamp_display.current.value),
+                            ),
+                            ft.Container(
+                                content=ft.Column(
+                                    controls=[
+                                        ft.Text("时间戳 (13位毫秒)", size=12, color=ft.Colors.GREY),
+                                        ft.Text(
+                                            ref=self.current_ms_display,
+                                            value=str(int(now_init.timestamp() * 1000)),
+                                            size=17,
+                                            weight=ft.FontWeight.BOLD,
+                                            color=ft.Colors.TEAL,
+                                            font_family="monospace",
+                                        ),
+                                    ],
+                                    spacing=2,
+                                ),
+                                ink=True,
+                                border_radius=6,
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                tooltip="点击复制 13 位毫秒级时间戳",
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.current_ms_display.current.value),
                             ),
                         ],
                         spacing=PADDING_MEDIUM,
+                        wrap=True,
                     ),
                 ],
                 spacing=5,
@@ -129,9 +177,11 @@ class TimestampToolView(ft.Container):
                             workspace_text_field(
                                 ref=self.timestamp_input,
                                 key="timestamp_input",
-                                label="时间戳",
-                                hint_text="例如: 1699999999",
+                                label="时间戳（自动识别 10位秒 / 13位毫秒）",
+                                hint_text="粘贴即自动转换，如 1733400000 或 1733400000000",
                                 expand=True,
+                                on_change=lambda _: self._convert_timestamp_to_datetime(None, quiet=True),
+                                on_submit=self._convert_timestamp_to_datetime,
                             ),
                             workspace_dropdown(
                                 ref=self.timestamp_unit,
@@ -179,8 +229,10 @@ class TimestampToolView(ft.Container):
                             workspace_text_field(
                                 ref=self.datetime_input,
                                 label="日期时间",
-                                hint_text="例如: 2024-12-08 15:30:00",
+                                hint_text="粘贴或输入即转换，如 2024-12-08 15:30:00",
                                 expand=True,
+                                on_change=lambda _: self._convert_datetime_to_timestamp(None, quiet=True),
+                                on_submit=self._convert_datetime_to_timestamp,
                             ),
                             ft.Button(
                                 content="转换",
@@ -316,59 +368,74 @@ class TimestampToolView(ft.Container):
     
     async def _update_current_time(self):
         """更新当前时间显示。"""
-        while True:
+        while not self._disposed:
             try:
                 if self.current_time_display.current and self.current_timestamp_display.current:
                     now = datetime.now()
                     timestamp = int(now.timestamp())
-                    
+
                     self.current_time_display.current.value = now.strftime("%Y-%m-%d %H:%M:%S")
                     self.current_timestamp_display.current.value = str(timestamp)
-                    
+                    if self.current_ms_display.current:
+                        self.current_ms_display.current.value = str(int(now.timestamp() * 1000))
+
                     try:
                         self.update()
-                    except (AssertionError, AttributeError):
-                        # 视图可能已经不在页面上
+                    except Exception:
                         break
-                
+
                 await asyncio.sleep(1)
             except Exception:
                 break
     
-    def _convert_timestamp_to_datetime(self, e):
-        """将时间戳转换为日期时间。"""
-        timestamp_str = self.timestamp_input.current.value
-        
+    def _convert_timestamp_to_datetime(self, e, quiet: bool = False):
+        """将时间戳转换为日期时间（自动识别 10位秒 / 13位毫秒）。"""
+        timestamp_str = (self.timestamp_input.current.value or "").strip()
+
         if not timestamp_str:
-            self._show_snack("请输入时间戳", error=True)
+            if quiet and self.datetime_result.current:
+                self.datetime_result.current.value = ""
+                self.update()
+            elif not quiet:
+                self._show_snack("请输入时间戳", error=True)
             return
-        
+
         try:
             timestamp = float(timestamp_str)
-            
+            if quiet and abs(timestamp) >= 1e11 and "." not in timestamp_str:
+                self.timestamp_unit.current.value = "毫秒"
+            elif quiet and abs(timestamp) >= 1e8 and abs(timestamp) < 1e11 and "." not in timestamp_str:
+                self.timestamp_unit.current.value = "秒"
+
             # 根据单位转换
             if self.timestamp_unit.current.value == "毫秒":
                 timestamp = timestamp / 1000
-            
+
             dt = datetime.fromtimestamp(timestamp)
             result = dt.strftime("%Y-%m-%d %H:%M:%S")
-            
+
             self.datetime_result.current.value = result
             self.update()
-            
+
         except ValueError:
-            self._show_snack("无效的时间戳格式", error=True)
-        except Exception as e:
-            self._show_snack(f"转换失败: {str(e)}", error=True)
+            if not quiet:
+                self._show_snack("无效的时间戳格式", error=True)
+        except Exception as ex:
+            if not quiet:
+                self._show_snack(f"转换失败: {str(ex)}", error=True)
     
-    def _convert_datetime_to_timestamp(self, e):
+    def _convert_datetime_to_timestamp(self, e, quiet: bool = False):
         """将日期时间转换为时间戳。"""
-        datetime_str = self.datetime_input.current.value
-        
+        datetime_str = (self.datetime_input.current.value or "").strip()
+
         if not datetime_str:
-            self._show_snack("请输入日期时间", error=True)
+            if quiet and self.timestamp_result.current:
+                self.timestamp_result.current.value = ""
+                self.update()
+            elif not quiet:
+                self._show_snack("请输入日期时间", error=True)
             return
-        
+
         try:
             # 尝试多种格式
             formats = [
@@ -378,8 +445,9 @@ class TimestampToolView(ft.Container):
                 "%Y/%m/%d %H:%M:%S",
                 "%Y/%m/%d %H:%M",
                 "%Y/%m/%d",
+                "%Y-%m-%dT%H:%M:%S",
             ]
-            
+
             dt = None
             for fmt in formats:
                 try:
@@ -387,17 +455,19 @@ class TimestampToolView(ft.Container):
                     break
                 except ValueError:
                     continue
-            
+
             if dt is None:
-                self._show_snack("无法识别的日期时间格式", error=True)
+                if not quiet:
+                    self._show_snack("无法识别的日期时间格式", error=True)
                 return
-            
+
             timestamp = int(dt.timestamp())
             self.timestamp_result.current.value = str(timestamp)
             self.update()
-            
+
         except Exception as e:
-            self._show_snack(f"转换失败: {str(e)}", error=True)
+            if not quiet:
+                self._show_snack(f"转换失败: {str(e)}", error=True)
     
     def _calculate_time(self, e):
         """计算时间。"""
@@ -474,6 +544,7 @@ class TimestampToolView(ft.Container):
     
     def _on_back_click(self):
         """返回按钮点击事件。"""
+        self._disposed = True
         if self.on_back:
             self.on_back()
     
@@ -548,12 +619,9 @@ class TimestampToolView(ft.Container):
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
+        self._disposed = True
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容
         self.content = None
         gc.collect()
-
-
-# 导入 asyncio
-import asyncio

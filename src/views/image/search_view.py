@@ -11,7 +11,7 @@
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import tool_header, workspace_panel, workspace_text_field
+from components.workspace_ui import ResizableSplitRow, tool_header, workspace_panel, workspace_text_field
 import os
 import asyncio
 from pathlib import Path
@@ -119,8 +119,12 @@ class ImageSearchView(ft.Container):
         self.results_panel.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
         self.content = ft.Column([
             tool_header("图片搜索", "", self._handle_back),
-            ft.Row([self.query_panel, self.results_panel], spacing=12, expand=True,
-                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            ResizableSplitRow(
+                self.query_panel,
+                self.results_panel,
+                page=self._page,
+                initial_ratio=0.38,
+            ),
         ], expand=True, spacing=10)
         self._init_empty_results()
 

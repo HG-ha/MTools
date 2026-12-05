@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
-from components.workspace_ui import image_picker_prompt
+from components.workspace_ui import ResizableSplitRow, image_picker_prompt
 from components.workspace_ui import image_canvas, compact_choices
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
@@ -398,10 +398,12 @@ class ImageRotateView(ft.Container):
         ])
         self.custom_angle_section.content.controls[2].spacing = 8
         preview_section.content = ft.Column([
-            ft.Row([
+            ResizableSplitRow(
                 ft.Column([ft.Text('原图', size=12), image_canvas(self.original_image)], expand=True),
                 ft.Column([ft.Text('效果', size=12), image_canvas(self.preview_image)], expand=True),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.50,
+            ),
             self.preview_status_text,
         ], expand=True, spacing=8)
         preview_section.expand = True
@@ -412,10 +414,12 @@ class ImageRotateView(ft.Container):
         self.picker.expand = True
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([self.picker, file_section, preview_section], expand=True, spacing=10), expand=True),
                 workspace_panel(ft.Column([operation_section, output_section], spacing=12), scroll=ft.ScrollMode.AUTO, width=320),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.64,
+            ),
             self.progress_text, self.progress_bar, self.process_button,
         ], expand=True, spacing=10)
 

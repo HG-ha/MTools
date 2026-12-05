@@ -76,7 +76,7 @@ class FeatureCard(SurfaceContainer):
         self._build_card()
     
     def _build_card(self) -> None:
-        """构建紧凑的工具入口，保留拖放与置顶行为。"""
+        """构建紧凑的工具入口，保留拖放与置顶行为（精简控件层级以加速大网格渲染）。"""
         icon_color = ft.Colors.PRIMARY
         icon = ft.Container(
             content=ft.Icon(self.icon_name, size=22, color=icon_color),
@@ -84,25 +84,34 @@ class FeatureCard(SurfaceContainer):
             bgcolor=ft.Colors.with_opacity(0.13, icon_color),
             alignment=ft.Alignment.CENTER,
         )
-        self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14,
-                                color=ft.Colors.PRIMARY, visible=self.is_pinned)
-        details = ft.Column(controls=[
-            ft.Row(controls=[
-                ft.Text(self.card_title, size=15, weight=ft.FontWeight.W_600,
-                        max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
-                self.pin_icon,
-            ], spacing=4),
+        self.title_text = ft.Text(
+            self.card_title, size=15, weight=ft.FontWeight.W_600,
+            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
+            expand=self.is_pinned,
+        )
+        self.pin_icon: Optional[ft.Icon] = (
+            ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+            if self.is_pinned else None
+        )
+        header_control: ft.Control = (
+            ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
+            if self.is_pinned else self.title_text
+        )
+        self._details_col = ft.Column(controls=[
+            header_control,
             ft.Text(self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
                     max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
         ], spacing=5, expand=True)
-        padded_content = ft.Container(
-            content=ft.Row(controls=[icon, details], spacing=12,
-                           vertical_alignment=ft.CrossAxisAlignment.START),
-            padding=16,
+        row_content = ft.Row(
+            controls=[icon, self._details_col],
+            spacing=12,
+            vertical_alignment=ft.CrossAxisAlignment.START,
         )
-        self.content = (ft.GestureDetector(content=padded_content,
-                                           on_secondary_tap_up=self._on_right_click)
-                        if self.tool_id else padded_content)
+        self.padding = 16
+        self.content = (
+            ft.GestureDetector(content=row_content, on_secondary_tap_up=self._on_right_click)
+            if self.tool_id else row_content
+        )
         self.width = 280
         self.height = 96
         self.border_radius = 12
@@ -225,12 +234,27 @@ class FeatureCard(SurfaceContainer):
             return
         
         self.is_pinned = not self.is_pinned
-        self.pin_icon.visible = self.is_pinned
+        self.title_text.expand = self.is_pinned
+        if self.is_pinned:
+            if self.pin_icon is None:
+                self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+            else:
+                self.pin_icon.visible = True
+            self._details_col.controls[0] = ft.Row(
+                controls=[self.title_text, self.pin_icon], spacing=4
+            )
+        else:
+            if self.pin_icon is not None:
+                self.pin_icon.visible = False
+            self._details_col.controls[0] = self.title_text
         
         # 调用回调通知父组件
         if self.on_pin_change:
             self.on_pin_change(self.tool_id, self.is_pinned)
         
         if self.page:
-            self.page.update()
+            try:
+                self.update()
+            except Exception:
+                self.page.update()
 

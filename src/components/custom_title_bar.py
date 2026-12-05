@@ -379,7 +379,7 @@ class CustomTitleBar(ft.Container):
             title_controls.append(ft.Container(width=PADDING_SMALL))
         self.title_text = ft.Text(
             APP_TITLE,
-            size=14,
+            size=13,
             weight=ft.FontWeight.W_500,
             color=ft.Colors.ON_SURFACE,
         )
@@ -503,7 +503,7 @@ class CustomTitleBar(ft.Container):
         
         # ── 配置容器属性 ──
         self.content = title_bar_content
-        self.height = 34 if is_mac else 42
+        self.height = 30 if is_mac else 36
         if is_mac:
             from utils.file_utils import is_packaged_app
             # flet build 产物的 NSWindow 交通灯位置比 flet run 偏高，
@@ -658,9 +658,26 @@ class CustomTitleBar(ft.Container):
         main = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
         return getattr(main, "mcp_server_service", None)
 
+    def _open_clipboard_from_tray(self, icon=None, item=None) -> None:
+        """从系统托盘/菜单栏呼出剪贴板历史浮窗。"""
+        try:
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            gh = getattr(main_view, "global_hotkey_service", None) if main_view is not None else None
+            if gh is not None and hasattr(gh, "trigger_clipboard_popup"):
+                gh.trigger_clipboard_popup()
+                return
+            self._show_window_from_tray()
+            if main_view is not None and hasattr(main_view, "open_clipboard_quick_picker"):
+                async def _open_picker():
+                    main_view.open_clipboard_quick_picker()
+                self._page.run_task(_open_picker)
+        except Exception:
+            pass
+
     def _tray_entries(self):
         from components.tray_menu import TrayAction
-        return [TrayAction("show", "显示窗口", self._show_window_from_tray), None,
+        return [TrayAction("show", "显示窗口", self._show_window_from_tray),
+                TrayAction("clipboard", "剪贴板历史", self._open_clipboard_from_tray), None,
                 *self._tray_controller.entries(), None,
                 TrayAction("quit", "退出应用", self._exit_app_from_tray)]
 
@@ -907,10 +924,17 @@ class CustomTitleBar(ft.Container):
             return
         self._closing_started = True
         
-        # 保存窗口状态
+        # 保存窗口状态并停止后台剪贴板监听
         try:
             if self.config_service:
                 save_window_state(page.window, self.config_service)
+            clip_svc = getattr(page, "_clipboard_history_service", None)
+            if clip_svc is not None and hasattr(clip_svc, "stop_monitoring"):
+                clip_svc.stop_monitoring()
+            from services.remote_manager_service import RemoteManagerService
+            from utils.lifecycle import AppLifecycleRegistry
+            RemoteManagerService.stop_all_tunnels()
+            AppLifecycleRegistry.shutdown_all()
         except Exception:
             pass
         

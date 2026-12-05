@@ -436,6 +436,19 @@ class SettingsView(ft.Container):
             "ctrl": True, "shift": True, "alt": False, "key": "C"
         })
         screen_record_hotkey_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
+
+        ocr_translate_hotkey = self.config_service.get_config_value("ocr_translate_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "T"
+        })
+        ocr_translate_hotkey_enabled = self.config_service.get_config_value("ocr_translate_hotkey_enabled", True)
+        ocr_translate_target = self.config_service.get_config_value("ocr_translate_target_lang", "zh-Hans")
+
+        clipboard_hotkey = self.config_service.get_config_value("clipboard_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "V"
+        })
+        clipboard_hotkey_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
+        clipboard_monitor_enabled = self.config_service.get_config_value("clipboard_monitor_enabled", True)
+        clipboard_auto_paste = self.config_service.get_config_value("clipboard_auto_paste", True)
         
         # OCR 快捷键开关
         self.ocr_hotkey_switch = ft.Switch(
@@ -490,6 +503,90 @@ class SettingsView(ft.Container):
             disabled=not is_hotkey_supported or not screen_record_hotkey_enabled,
         )
 
+        # OCR 截图翻译快捷键开关与配置
+        self.ocr_tr_hotkey_switch = ft.Switch(
+            value=ocr_translate_hotkey_enabled and is_hotkey_supported,
+            on_change=lambda e: self._on_hotkey_enabled_change("ocr_translate", e),
+            disabled=not is_hotkey_supported,
+        )
+        self.ocr_tr_ctrl_cb = ft.Checkbox(
+            label=_ctrl_label, value=ocr_translate_hotkey.get("ctrl", True),
+            on_change=lambda e: self._on_hotkey_change("ocr_translate"),
+            disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
+        )
+        self.ocr_tr_alt_cb = ft.Checkbox(
+            label=_alt_label, value=ocr_translate_hotkey.get("alt", False),
+            on_change=lambda e: self._on_hotkey_change("ocr_translate"),
+            disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
+        )
+        self.ocr_tr_shift_cb = ft.Checkbox(
+            label=_shift_label, value=ocr_translate_hotkey.get("shift", True),
+            on_change=lambda e: self._on_hotkey_change("ocr_translate"),
+            disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
+        )
+        self.ocr_tr_key_dropdown = workspace_dropdown(
+            value=ocr_translate_hotkey.get("key", "T"),
+            options=[ft.dropdown.Option(k) for k in self.AVAILABLE_KEYS],
+            on_select=lambda e: self._on_hotkey_change("ocr_translate"),
+            width=80,
+            dense=True,
+            disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
+        )
+        self.ocr_tr_lang_dropdown = workspace_dropdown(
+            value=ocr_translate_target,
+            options=[
+                ft.dropdown.Option("zh-Hans", "简体中文"),
+                ft.dropdown.Option("zh-Hant", "繁体中文"),
+                ft.dropdown.Option("en", "英语"),
+                ft.dropdown.Option("ja", "日语"),
+                ft.dropdown.Option("ko", "韩语"),
+            ],
+            on_select=lambda e: self._on_ocr_translate_lang_change(e),
+            width=140,
+            dense=True,
+            disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
+        )
+
+        # 剪贴板历史全局呼出快捷键开关与配置（类 Win+V 浮窗）
+        self.clipboard_hotkey_switch = ft.Switch(
+            value=clipboard_hotkey_enabled and is_hotkey_supported,
+            on_change=lambda e: self._on_hotkey_enabled_change("clipboard", e),
+            disabled=not is_hotkey_supported,
+        )
+        self.clipboard_ctrl_cb = ft.Checkbox(
+            label=_ctrl_label, value=clipboard_hotkey.get("ctrl", True),
+            on_change=lambda e: self._on_hotkey_change("clipboard"),
+            disabled=not is_hotkey_supported or not clipboard_hotkey_enabled,
+        )
+        self.clipboard_alt_cb = ft.Checkbox(
+            label=_alt_label, value=clipboard_hotkey.get("alt", False),
+            on_change=lambda e: self._on_hotkey_change("clipboard"),
+            disabled=not is_hotkey_supported or not clipboard_hotkey_enabled,
+        )
+        self.clipboard_shift_cb = ft.Checkbox(
+            label=_shift_label, value=clipboard_hotkey.get("shift", True),
+            on_change=lambda e: self._on_hotkey_change("clipboard"),
+            disabled=not is_hotkey_supported or not clipboard_hotkey_enabled,
+        )
+        self.clipboard_key_dropdown = workspace_dropdown(
+            value=clipboard_hotkey.get("key", "V"),
+            options=[ft.dropdown.Option(k) for k in self.AVAILABLE_KEYS],
+            on_select=lambda e: self._on_hotkey_change("clipboard"),
+            width=80,
+            dense=True,
+            disabled=not is_hotkey_supported or not clipboard_hotkey_enabled,
+        )
+        self.clipboard_monitor_cb = ft.Checkbox(
+            label="后台自动记录",
+            value=bool(clipboard_monitor_enabled),
+            on_change=self._on_clipboard_monitor_change,
+        )
+        self.clipboard_auto_paste_cb = ft.Checkbox(
+            label="选中自动粘贴",
+            value=bool(clipboard_auto_paste),
+            on_change=self._on_clipboard_auto_paste_change,
+        )
+
         def shortcut_row(switch, name, shortcut, fields):
             switch.label = name
             summary = ft.Text(self._get_hotkey_display(shortcut), size=12,
@@ -512,12 +609,46 @@ class SettingsView(ft.Container):
             self.record_hotkey_switch, "屏幕录制", screen_record_hotkey,
             [self.record_ctrl_cb, self.record_alt_cb, self.record_shift_cb, self.record_key_dropdown],
         )
+        ocr_tr, self.ocr_tr_hotkey_label, self.ocr_tr_config_row = shortcut_row(
+            self.ocr_tr_hotkey_switch, "OCR 截图翻译", ocr_translate_hotkey,
+            [self.ocr_tr_ctrl_cb, self.ocr_tr_alt_cb, self.ocr_tr_shift_cb,
+             self.ocr_tr_key_dropdown, self.ocr_tr_lang_dropdown],
+        )
+        clipboard_row, self.clipboard_hotkey_label, self.clipboard_config_row = shortcut_row(
+            self.clipboard_hotkey_switch, "剪贴板历史浮窗", clipboard_hotkey,
+            [self.clipboard_ctrl_cb, self.clipboard_alt_cb, self.clipboard_shift_cb,
+             self.clipboard_key_dropdown, self.clipboard_monitor_cb, self.clipboard_auto_paste_cb],
+        )
         return ft.Container(ft.Column([
             ft.Text("全局快捷键", size=16, weight=ft.FontWeight.W_600),
             ft.Text("全局快捷键仅支持 Windows 和 macOS。", size=12,
                     color=ft.Colors.ON_SURFACE_VARIANT, visible=not is_hotkey_supported),
-            ocr, record,
+            ocr, record, ocr_tr, clipboard_row,
         ], spacing=4))
+
+    def _on_ocr_translate_lang_change(self, e) -> None:
+        if hasattr(self, "ocr_tr_lang_dropdown") and self.ocr_tr_lang_dropdown.value:
+            self.config_service.set_config_value("ocr_translate_target_lang", self.ocr_tr_lang_dropdown.value)
+            self.config_service.save_config()
+
+    def _on_clipboard_monitor_change(self, e) -> None:
+        enabled = bool(e.control.value)
+        self.config_service.set_config_value("clipboard_monitor_enabled", enabled)
+        self.config_service.save_config()
+        try:
+            svc = getattr(self._page, "_clipboard_history_service", None)
+            if svc is not None:
+                if enabled:
+                    svc.start_monitoring()
+                else:
+                    svc.stop_monitoring()
+        except Exception as ex:
+            logger.warning(f"切换后台剪贴板监听失败: {ex}")
+
+    def _on_clipboard_auto_paste_change(self, e) -> None:
+        enabled = bool(e.control.value)
+        self.config_service.set_config_value("clipboard_auto_paste", enabled)
+        self.config_service.save_config()
 
     def _on_hotkey_change(self, hotkey_type: str) -> None:
         """处理快捷键变化。"""
@@ -541,6 +672,26 @@ class SettingsView(ft.Container):
             self.config_service.set_config_value("screen_record_hotkey", config)
             if hasattr(self, 'record_hotkey_label'):
                 self.record_hotkey_label.value = self._get_hotkey_display(config)
+        elif hotkey_type == "ocr_translate":
+            config = {
+                "ctrl": self.ocr_tr_ctrl_cb.value,
+                "alt": self.ocr_tr_alt_cb.value,
+                "shift": self.ocr_tr_shift_cb.value,
+                "key": self.ocr_tr_key_dropdown.value,
+            }
+            self.config_service.set_config_value("ocr_translate_hotkey", config)
+            if hasattr(self, 'ocr_tr_hotkey_label'):
+                self.ocr_tr_hotkey_label.value = self._get_hotkey_display(config)
+        elif hotkey_type == "clipboard":
+            config = {
+                "ctrl": self.clipboard_ctrl_cb.value,
+                "alt": self.clipboard_alt_cb.value,
+                "shift": self.clipboard_shift_cb.value,
+                "key": self.clipboard_key_dropdown.value,
+            }
+            self.config_service.set_config_value("clipboard_hotkey", config)
+            if hasattr(self, 'clipboard_hotkey_label'):
+                self.clipboard_hotkey_label.value = self._get_hotkey_display(config)
         
         self.config_service.save_config()
         
@@ -564,8 +715,10 @@ class SettingsView(ft.Container):
                         # 检查是否有任一功能启用
                         ocr_enabled = self.config_service.get_config_value("ocr_hotkey_enabled", True)
                         record_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
+                        ocr_tr_enabled = self.config_service.get_config_value("ocr_translate_hotkey_enabled", True)
+                        clipboard_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
                         
-                        if ocr_enabled or record_enabled:
+                        if ocr_enabled or record_enabled or ocr_tr_enabled or clipboard_enabled:
                             service.restart()
                             logger.info("全局热键服务已重启")
                         else:
@@ -608,6 +761,27 @@ class SettingsView(ft.Container):
                 self.record_config_row.visible = enabled
             if hasattr(self, 'record_hotkey_label'):
                 self.record_hotkey_label.color = ft.Colors.PRIMARY if enabled else ft.Colors.ON_SURFACE_VARIANT
+        elif func_type == "ocr_translate":
+            if hasattr(self, 'ocr_tr_ctrl_cb'):
+                self.ocr_tr_ctrl_cb.disabled = not enabled
+                self.ocr_tr_alt_cb.disabled = not enabled
+                self.ocr_tr_shift_cb.disabled = not enabled
+                self.ocr_tr_key_dropdown.disabled = not enabled
+                self.ocr_tr_lang_dropdown.disabled = not enabled
+            if hasattr(self, 'ocr_tr_config_row'):
+                self.ocr_tr_config_row.visible = enabled
+            if hasattr(self, 'ocr_tr_hotkey_label'):
+                self.ocr_tr_hotkey_label.color = ft.Colors.PRIMARY if enabled else ft.Colors.ON_SURFACE_VARIANT
+        elif func_type == "clipboard":
+            if hasattr(self, 'clipboard_ctrl_cb'):
+                self.clipboard_ctrl_cb.disabled = not enabled
+                self.clipboard_alt_cb.disabled = not enabled
+                self.clipboard_shift_cb.disabled = not enabled
+                self.clipboard_key_dropdown.disabled = not enabled
+            if hasattr(self, 'clipboard_config_row'):
+                self.clipboard_config_row.visible = enabled
+            if hasattr(self, 'clipboard_hotkey_label'):
+                self.clipboard_hotkey_label.color = ft.Colors.PRIMARY if enabled else ft.Colors.ON_SURFACE_VARIANT
         
         # 重启热键服务
         self._restart_global_hotkey_service()
@@ -1077,6 +1251,9 @@ class SettingsView(ft.Container):
 
     def _save_appearance_changes(self, event=None) -> None:
         self.config_service.save_config()
+        main_view = getattr(self._saved_page, "_main_view", None)
+        if main_view is not None and hasattr(main_view, "refresh_category_surfaces"):
+            main_view.refresh_category_surfaces()
         self._saved_page.update()
 
     def _reset_component_opacity(self, _=None) -> None:

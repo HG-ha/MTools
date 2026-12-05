@@ -781,8 +781,10 @@ class ImageCropView(ft.Container):
 
         return int(img_width * scale), int(img_height * scale)
 
-    def _on_back_click(self, e: ft.ControlEvent) -> None:
-        """返回。"""
+    def _on_back_click(self, e: ft.ControlEvent = None) -> None:
+        """返回并恢复全局键盘监听。"""
+        if self._page:
+            self._page.on_keyboard_event = getattr(self._page, "_global_keyboard_handler", None)
         if self.on_back:
             self.on_back()
 
@@ -2217,6 +2219,8 @@ class ImageCropView(ft.Container):
         """清理视图资源，释放内存。"""
         import gc
 
+        if self._page:
+            self._page.on_keyboard_event = getattr(self._page, "_global_keyboard_handler", None)
         if hasattr(self, "selected_file"):
             self.selected_file = None
         if hasattr(self, "original_image"):

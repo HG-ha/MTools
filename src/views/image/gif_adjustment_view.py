@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import image_picker_prompt
+from components.workspace_ui import ResizableSplitRow, image_picker_prompt
 from components.surface import SurfaceContainer
 from components.workspace_ui import workspace_text_field
 
@@ -220,8 +220,12 @@ class GifAdjustmentView(ft.Container):
                                                            on_click=self._on_process, disabled=True))
         self.content = ft.Column([
             header,
-            ft.Row([self.preview_canvas, self.options_panel], expand=True, spacing=12,
-                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            ResizableSplitRow(
+                self.preview_canvas,
+                self.options_panel,
+                page=self._page,
+                initial_ratio=0.58,
+            ),
             self.progress_bar,
             ft.Row([self.progress_text, self.process_button], alignment=ft.MainAxisAlignment.END, spacing=12),
         ], spacing=10, expand=True)

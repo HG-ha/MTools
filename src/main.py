@@ -11,6 +11,7 @@
 from utils import patch  # noqa: F401
 import sys
 import threading
+from typing import Optional
 import flet as ft
 
 from constants import (
@@ -106,10 +107,15 @@ def main(page: ft.Page) -> None:
     page.update()
 
     from views.main_view import MainView
-    from services import GlobalHotkeyService, McpServerService
+    from services import ClipboardHistoryService, GlobalHotkeyService, McpServerService
+
+    # 创建共享剪贴板历史服务（后台轻量级自动监听 + 全局浮窗共享）
+    clipboard_history_service = ClipboardHistoryService(config_service)
+    page._clipboard_history_service = clipboard_history_service
 
     # 创建主视图实例（但不直接添加到页面）
     main_view: MainView = MainView(page, config_service)
+    main_view.clipboard_history_service = clipboard_history_service
     
     # 保存主视图引用到page，供路由处理器使用
     page._main_view_instance = main_view
@@ -133,20 +139,12 @@ def main(page: ft.Page) -> None:
     
     page.on_route_change = route_change
     
-    # 启动全局热键服务
-    global_hotkey_service = GlobalHotkeyService(config_service, page)
+    # 创建后台服务实例（不阻塞首屏渲染与点击交互；在窗口就绪后异步启动）
+    global_hotkey_service = GlobalHotkeyService(config_service, page, clipboard_service=clipboard_history_service)
     main_view.global_hotkey_service = global_hotkey_service  # 保存引用
-    global_hotkey_service.start()
 
-    # 启动内置 MCP 服务（若已在设置中启用）
     mcp_server_service = McpServerService(config_service)
     main_view.mcp_server_service = mcp_server_service
-    if config_service.get_config_value("mcp_enabled", False):
-        ok, msg = mcp_server_service.start()
-        if ok:
-            logger.info(msg)
-        else:
-            logger.warning("MCP 服务启动失败: %s", msg)
     
     # 导航到初始路由（根据配置决定显示推荐页还是图片处理页）
     show_recommendations = config_service.get_config_value("show_recommendations_page", True)
@@ -165,6 +163,21 @@ def main(page: ft.Page) -> None:
         _check_desktop_shortcut(page, config_service)
         _check_macos_applications(page, config_service)
 
+    _win_save_timer: list[Optional[threading.Timer]] = [None]
+
+    def _schedule_window_state_save(immediate: bool = False) -> None:
+        prev = _win_save_timer[0]
+        if prev is not None:
+            prev.cancel()
+            _win_save_timer[0] = None
+        if immediate:
+            save_window_state(page.window, config_service)
+            return
+        t = threading.Timer(0.35, lambda: save_window_state(page.window, config_service))
+        t.daemon = True
+        _win_save_timer[0] = t
+        t.start()
+
     def on_window_event(e):
         if _is_macos:
             main_view.title_bar.handle_mac_window_event(e.type)
@@ -172,10 +185,11 @@ def main(page: ft.Page) -> None:
                         ft.WindowEventType.ENTER_FULL_SCREEN, ft.WindowEventType.LEAVE_FULL_SCREEN):
             # Refresh hit testing after native maximize/fullscreen transitions.
             main_view.title_bar.update()
-        if e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED,
-                      ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
+        if e.type in (ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
                       ft.WindowEventType.CLOSE):
-            save_window_state(page.window, config_service)
+            _schedule_window_state_save(immediate=True)
+        elif e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED):
+            _schedule_window_state_save(immediate=False)
 
         if e.type in (ft.WindowEventType.FOCUS, ft.WindowEventType.BLUR):
             try:
@@ -198,6 +212,40 @@ def main(page: ft.Page) -> None:
             page.window.on_event = on_window_event
             page.update()
         await page.push_route(initial_route)
+
+        # 窗口完全就绪且可交互后，再在后台线程启动耗时服务（避免 MCP/热键阻塞首屏点击）
+        def _start_background_services() -> None:
+            try:
+                if config_service.get_config_value("clipboard_monitor_enabled", True):
+                    clipboard_history_service.start_monitoring()
+            except Exception as exc:
+                logger.warning("剪贴板后台监听启动失败: %s", exc)
+            try:
+                global_hotkey_service.start()
+            except Exception as exc:
+                logger.warning("全局热键服务启动失败: %s", exc)
+            try:
+                # 后台静默预热 FFmpeg 与 GPU 编码器探测，避免首次打开视频工具卡顿
+                from services.ffmpeg_service import FFmpegService
+                FFmpegService(config_service).prewarm_probes_async()
+            except Exception:
+                pass
+            try:
+                if config_service.get_config_value("mcp_enabled", False):
+                    # 错开首屏交互窗口，避免 144 个 MCP Schema 加载期间争抢 GIL 导致首次点击发卡
+                    import time as _time
+                    _time.sleep(1.2)
+                    if main_view._is_closing:
+                        return
+                    ok, msg = mcp_server_service.start()
+                    if ok:
+                        logger.info(msg)
+                    else:
+                        logger.warning("MCP 服务启动失败: %s", msg)
+            except Exception as exc:
+                logger.warning("MCP 服务启动异常: %s", exc)
+
+        threading.Thread(target=_start_background_services, name="MToolsStartupServices", daemon=True).start()
 
     page.run_task(open_initial_view)
     

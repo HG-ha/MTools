@@ -75,21 +75,21 @@ GRADIENT_START: Final[str] = "#667EEA"       # 渐变起始色
 GRADIENT_END: Final[str] = "#764BA2"         # 渐变结束色
 
 # 导航配置
-NAVIGATION_RAIL_WIDTH: Final[int] = 100
-NAVIGATION_RAIL_EXTENDED_WIDTH: Final[int] = 200
+NAVIGATION_RAIL_WIDTH: Final[int] = 74
+NAVIGATION_RAIL_EXTENDED_WIDTH: Final[int] = 176
 NAVIGATION_BG_COLOR: Final[str] = "#FFFFFF"
 
 # 间距配置
-PADDING_SMALL: Final[int] = 8
-PADDING_MEDIUM: Final[int] = 16
-PADDING_LARGE: Final[int] = 24
-PADDING_XLARGE: Final[int] = 32
+PADDING_SMALL: Final[int] = 6
+PADDING_MEDIUM: Final[int] = 10
+PADDING_LARGE: Final[int] = 16
+PADDING_XLARGE: Final[int] = 24
 
 # 圆角配置
-BORDER_RADIUS_SMALL: Final[int] = 8
-BORDER_RADIUS_MEDIUM: Final[int] = 12
-BORDER_RADIUS_LARGE: Final[int] = 16
-BORDER_RADIUS_XLARGE: Final[int] = 20
+BORDER_RADIUS_SMALL: Final[int] = 6
+BORDER_RADIUS_MEDIUM: Final[int] = 9
+BORDER_RADIUS_LARGE: Final[int] = 12
+BORDER_RADIUS_XLARGE: Final[int] = 16
 
 # 阴影配置
 CARD_ELEVATION: Final[int] = 2

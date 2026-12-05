@@ -9,9 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional, Dict, List
 
 import flet as ft
-from components.workspace_ui import workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import ResizableSplitRow, tool_header, workspace_text_field
 from flet_gpt_markdown import FletGptMarkdown
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -270,7 +268,7 @@ class MarkdownViewerView(ft.Container):
                             spacing=4,
                         ),
                         alignment=ft.Alignment.CENTER,
-                        expand=True,
+                        padding=ft.Padding.symmetric(vertical=48),
                     ),
                 ],
                 spacing=0,
@@ -361,7 +359,7 @@ class MarkdownViewerView(ft.Container):
                         ),
                         on_click=self._save_current_file,
                     ),
-                    ft.Container(expand=True),
+                    ft.Container(width=8),
                     # 格式化工具按钮组 - 文本样式
                     ft.Container(
                         content=ft.Row(
@@ -675,34 +673,6 @@ class MarkdownViewerView(ft.Container):
             expand=self.left_flex,
         )
         
-        # 分隔条
-        divider = ft.GestureDetector(
-            ref=self.divider_ref,
-            content=ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=6, bottom=6),
-            ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-            visible=False,  # 默认隐藏
-        )
-        
         # 预览区工具栏
         preview_toolbar = ft.Container(
             content=ft.Row(
@@ -780,9 +750,7 @@ class MarkdownViewerView(ft.Container):
                                             ref=self.markdown_preview,
                                             value="# Hello Markdown\n\n在左侧输入 Markdown 内容，这里会实时显示预览。",
                                             selectable=True,
-                                            expand=True,
                                         ),
-                                        expand=True,
                                         padding=ft.Padding.all(20),
                                         bgcolor=ft.Colors.with_opacity(0.02, ft.Colors.ON_SURFACE),
                                         border_radius=8,
@@ -817,23 +785,26 @@ class MarkdownViewerView(ft.Container):
             visible=False,  # 默认隐藏
         )
         
-        # 主内容区域（编辑器 + 预览）
-        editor_preview_area = ft.Row(
-            ref=self.content_area_ref,
-            controls=[left_panel, divider, right_panel],
-            spacing=8,
-            expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        # 主内容区域（编辑器 + 预览，支持左右拖拽与双击恢复比例）
+        editor_preview_area = ResizableSplitRow(
+            left_panel,
+            right_panel,
+            page=self._page,
+            initial_ratio=0.5,
+            min_ratio=0.24,
+            max_ratio=0.76,
         )
-        
-        # 主工作区（侧边栏 + 编辑器/预览区）
-        workspace_area = ft.Row(
-            controls=[sidebar, editor_preview_area],
-            spacing=0,
-            expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+
+        # 主工作区（侧边栏 + 编辑器/预览区，侧边栏展开时同样支持自由拖拽）
+        workspace_area = ResizableSplitRow(
+            sidebar,
+            editor_preview_area,
+            page=self._page,
+            initial_ratio=0.23,
+            min_ratio=0.15,
+            max_ratio=0.45,
         )
-        
+
         # 主列
         main_column = ft.Column(
             controls=[
@@ -844,18 +815,18 @@ class MarkdownViewerView(ft.Container):
             spacing=0,
             expand=True,
         )
-        
+
         self.content = main_column
-    
+
     # ========== 工作区相关方法 ==========
-    
+
     def _toggle_sidebar(self, e):
         """切换侧边栏显示/隐藏。"""
         self._sidebar_visible = not self._sidebar_visible
         if self.sidebar_ref.current:
             self.sidebar_ref.current.visible = self._sidebar_visible
             try:
-                self.sidebar_ref.current.update()
+                self.update()
             except (AssertionError, AttributeError, RuntimeError):
                 pass
     
@@ -2417,36 +2388,46 @@ print("Hello")
     # ========== 键盘快捷键相关方法 ==========
     
     def _setup_keyboard_shortcuts(self):
-        """设置键盘快捷键。"""
+        """设置键盘快捷键（保留全局快捷键委托）。"""
         self._keyboard_handler = self._on_keyboard_event
         self._page.on_keyboard_event = self._keyboard_handler
-    
+
     def _remove_keyboard_shortcuts(self):
-        """移除键盘快捷键。"""
+        """移除局部快捷键并恢复全局快捷键处理器。"""
         if hasattr(self, '_keyboard_handler') and self._page:
-            self._page.on_keyboard_event = None
-    
+            self._page.on_keyboard_event = getattr(self._page, "_global_keyboard_handler", None)
+
     def _on_keyboard_event(self, e: ft.KeyboardEvent):
         """处理键盘事件。"""
-        # Ctrl+S: 保存文件
-        if e.ctrl and e.key == "S":
+        # macOS ⌘K 优先留给全局搜索，Ctrl+K 在非 mac 或显式 Ctrl 时切换预览
+        if e.meta and (e.key or "").upper() == "K" and not e.ctrl:
+            global_kb = getattr(self._page, "_global_keyboard_handler", None)
+            if callable(global_kb):
+                global_kb(e)
+            return
+        # Ctrl+S / ⌘S: 保存文件
+        if (e.ctrl or e.meta) and e.key == "S":
             self._save_current_file(None)
             return
-        
-        # Ctrl+O: 打开文件
-        if e.ctrl and e.key == "O":
+
+        # Ctrl+O / ⌘O: 打开文件
+        if (e.ctrl or e.meta) and e.key == "O":
             self._open_file_dialog(None)
             return
-        
+
         # Ctrl+K: 切换预览
         if e.ctrl and e.key == "K":
             self._toggle_preview(None)
             return
-        
-        # Ctrl+B: 切换侧边栏
-        if e.ctrl and e.key == "B":
+
+        # Ctrl+B / ⌘B: 切换侧边栏
+        if (e.ctrl or e.meta) and e.key == "B":
             self._toggle_sidebar(None)
             return
+
+        global_kb = getattr(self._page, "_global_keyboard_handler", None)
+        if callable(global_kb):
+            global_kb(e)
         
         # Ctrl+N: 新建未命名标签页
         if e.ctrl and e.key == "N":

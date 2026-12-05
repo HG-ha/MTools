@@ -83,12 +83,49 @@ class FileWorkspaceColumn(ft.Column):
     This also handles placeholders recreated by clear/remove actions.
     """
 
-    def __init__(self, *args, on_empty_click=None, **kwargs):
-        super().__init__(*args, **kwargs)
+    def __init__(
+        self,
+        *args,
+        on_empty_click=None,
+        empty_title: str = "",
+        empty_hint: str = "点击此处选择，或直接拖入文件",
+        empty_icon=ft.Icons.UPLOAD_FILE_OUTLINED,
+        **kwargs,
+    ):
         self._empty_click = on_empty_click
+        self._empty_title = empty_title
+        self._empty_hint = empty_hint
+        self._empty_icon = empty_icon
+        if empty_title and not kwargs.get("controls"):
+            kwargs["scroll"] = None
+            kwargs["controls"] = [self._build_empty_placeholder()]
+        super().__init__(*args, **kwargs)
+
+    def _build_empty_placeholder(self) -> ft.Container:
+        return empty_state_box(
+            self._empty_icon,
+            self._empty_title or "未选择文件",
+            self._empty_hint,
+            on_click=self._empty_click,
+            data="__empty_placeholder__",
+        )
+
+    def set_items(self, controls: list[ft.Control]) -> None:
+        """Replace file rows or restore the centered empty drop/click placeholder."""
+        if controls:
+            self.scroll = ft.ScrollMode.AUTO
+            self.controls = controls
+        elif self._empty_title:
+            self.scroll = None
+            self.controls = [self._build_empty_placeholder()]
+        else:
+            self.scroll = ft.ScrollMode.AUTO
+            self.controls = []
 
     def empty_placeholder(self):
         placeholder = self.controls[0] if len(self.controls) == 1 else None
+        if isinstance(placeholder, ft.Container) and getattr(placeholder, "data", None) == "__empty_placeholder__":
+            return placeholder
         content = placeholder.content if isinstance(placeholder, ft.Container) else None
         if isinstance(content, (ft.Column, ft.Row)) and any(
             isinstance(child, ft.Text) and child.value in {
@@ -182,30 +219,35 @@ def _dock_file_actions(file_area):
         host.content = _FileQueuePanel(host.content, toolbar)
 
 
-def tool_header(title: str, description: str, on_back, actions=None) -> ft.Row:
-    """A compact title with a predictable back action and optional tools."""
-    title_items = [ft.Text(title, size=20, weight=ft.FontWeight.W_600)]
-    if description:
-        title_items.append(ft.Text(description, size=12, color=ft.Colors.ON_SURFACE_VARIANT))
+def tool_header(title: str, description: str = "", on_back=None, actions=None) -> ft.Row:
+    """A compact single-line title with a predictable back action and optional tools."""
+    _ = description  # 卡片入口已展示简介，工具内页顶部统一保持简洁单行标题
     controls = [
         ft.IconButton(
-            icon=ft.Icons.ARROW_BACK, icon_size=18, tooltip="返回", on_click=on_back,
+            icon=ft.Icons.ARROW_BACK,
+            icon_size=16,
+            width=30,
+            height=30,
+            padding=0,
+            tooltip="返回 (⌘[ / Alt+←)",
+            on_click=on_back,
             style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=8),
+                shape=ft.RoundedRectangleBorder(radius=7),
                 bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
                 color=ft.Colors.ON_SURFACE,
+                padding=0,
             ),
         ),
-        ft.Column(controls=title_items, spacing=2, expand=True),
+        ft.Text(title, size=16, weight=ft.FontWeight.W_600, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
     ]
     controls.extend(actions or [])
-    return ft.Row(controls=controls, spacing=8,
+    return ft.Row(controls=controls, spacing=6,
                   vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
 
 def workspace_panel(content: ft.Control, *, scroll: ft.ScrollMode | None = None, **kwargs) -> ft.Container:
     """A quiet surface shared by file, canvas and editor workspaces."""
-    inset = 12
+    inset = kwargs.pop("padding", 9)
     if scroll is not None:
         # Keep the inset inside the viewport so outlined fields can paint their
         # floating labels above their own bounds at the start of the form.
@@ -217,7 +259,7 @@ def workspace_panel(content: ft.Control, *, scroll: ft.ScrollMode | None = None,
         content=content,
         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-        border_radius=12,
+        border_radius=9,
         padding=inset if scroll is None else 0,
         **kwargs,
     )
@@ -246,13 +288,13 @@ def input_borders() -> dict:
     """Subtle fields gain a clear accent outline when focused."""
     return {
         ft.ControlState.DEFAULT: ft.OutlineInputBorder(
-            side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT), border_radius=8,
+            side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT), border_radius=7,
         ),
         ft.ControlState.FOCUSED: ft.OutlineInputBorder(
-            side=ft.BorderSide(2, ft.Colors.PRIMARY), border_radius=8,
+            side=ft.BorderSide(2, ft.Colors.PRIMARY), border_radius=7,
         ),
         ft.ControlState.ERROR: ft.OutlineInputBorder(
-            side=ft.BorderSide(2, ft.Colors.ERROR), border_radius=8,
+            side=ft.BorderSide(2, ft.Colors.ERROR), border_radius=7,
         ),
         ft.ControlState.DISABLED: ft.OutlineInputBorder(
             side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT), border_radius=8,
@@ -328,6 +370,438 @@ def compact_scroll_sections(content: ft.Column) -> None:
             section.padding = ft.Padding.symmetric(vertical=4)
 
 
+def _numeric_dim(val, fallback: float) -> float:
+    return float(val) if isinstance(val, (int, float)) and val > 0 else fallback
+
+
+def _try_get_page(ctrl: ft.Control | None) -> ft.Page | None:
+    if ctrl is None:
+        return None
+    try:
+        return ctrl.page
+    except Exception:
+        return None
+
+
+def _control_has_visible_content(ctrl: ft.Control) -> bool:
+    if not bool(getattr(ctrl, "visible", True)):
+        return False
+    if isinstance(ctrl, (ResizableSplitRow, ResizableSplitColumn)):
+        return ctrl.has_any_visible()
+    return True
+
+
+def _is_descendant_of(target: ft.Control, root: ft.Control) -> bool:
+    cur = target
+    while cur is not None:
+        if cur is root:
+            return True
+        cur = getattr(cur, "parent", None)
+    return False
+
+
+class ResizableSplitRow(ft.Row):
+    """Draggable left-right split workspace with hover highlight, 1:1 cursor tracking, and double-click reset."""
+
+    def __init__(
+        self,
+        left: ft.Control,
+        right: ft.Control,
+        *,
+        page: ft.Page | None = None,
+        initial_ratio: float = 0.5,
+        min_ratio: float = 0.18,
+        max_ratio: float = 0.82,
+        min_left_px: float | None = None,
+        min_right_px: float | None = None,
+        divider_size: int = 12,
+        top_margin: int = 0,
+        bottom_margin: int = 0,
+        chrome_width: float = 132.0,
+        expand: bool | int = True,
+        vertical_alignment: ft.CrossAxisAlignment = ft.CrossAxisAlignment.STRETCH,
+        on_ratio_change=None,
+    ) -> None:
+        self._explicit_page = page
+        self.left_control = left
+        self.right_control = right
+        if min_left_px is not None:
+            min_ratio = max(min_ratio, min(0.45, float(min_left_px) / 960.0))
+        if min_right_px is not None:
+            max_ratio = min(max_ratio, max(0.55, 1.0 - float(min_right_px) / 960.0))
+        self.min_ratio = max(0.10, min(0.85, float(min_ratio)))
+        self.max_ratio = max(self.min_ratio + 0.05, min(0.90, float(max_ratio)))
+        self.initial_ratio = max(self.min_ratio, min(self.max_ratio, float(initial_ratio)))
+        self.ratio = self.initial_ratio
+        self._divider_size = max(8, int(divider_size))
+        self._chrome_width = float(chrome_width)
+        self._on_ratio_change = on_ratio_change
+        self._is_dragging = False
+        self._is_hovered = False
+        self._drag_start_x = 0.0
+        self._drag_start_ratio = self.ratio
+
+        self.left_control.width = None
+        self.right_control.width = None
+
+        self._pill = ft.Container(
+            width=4,
+            height=32,
+            border_radius=2,
+            bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE),
+            animate=ft.Animation(140, ft.AnimationCurve.EASE_OUT),
+        )
+        self._track = ft.Container(
+            content=self._pill,
+            width=self._divider_size,
+            bgcolor=ft.Colors.TRANSPARENT,
+            border_radius=6,
+            alignment=ft.Alignment.CENTER,
+            margin=ft.Margin.only(top=top_margin, bottom=bottom_margin) if (top_margin or bottom_margin) else None,
+            tooltip="左右拖动调整宽度 · 双击恢复默认比例",
+            animate=ft.Animation(140, ft.AnimationCurve.EASE_OUT),
+        )
+        self._handle = ft.GestureDetector(
+            content=self._track,
+            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
+            drag_interval=8,
+            on_enter=self._on_enter,
+            on_exit=self._on_exit,
+            on_double_tap=self._on_double_tap,
+            on_horizontal_drag_start=self._on_drag_start,
+            on_horizontal_drag_update=self._on_drag_update,
+            on_horizontal_drag_end=self._on_drag_end,
+            on_horizontal_drag_cancel=self._on_drag_cancel,
+        )
+        self._apply_flex()
+        self._sync_handle_visibility()
+        super().__init__(
+            controls=[self.left_control, self._handle, self.right_control],
+            spacing=0,
+            expand=expand,
+            vertical_alignment=vertical_alignment,
+        )
+
+    def has_any_visible(self) -> bool:
+        return _control_has_visible_content(self.left_control) or _control_has_visible_content(self.right_control)
+
+    def _sync_handle_visibility(self) -> None:
+        self._handle.visible = (
+            _control_has_visible_content(self.left_control)
+            and _control_has_visible_content(self.right_control)
+        )
+
+    def before_update(self) -> None:
+        super().before_update()
+        self._sync_handle_visibility()
+
+    def _apply_flex(self) -> None:
+        left_flex = max(1, int(round(self.ratio * 1000)))
+        right_flex = max(1, 1000 - left_flex)
+        self.left_control.expand = left_flex
+        self.right_control.expand = right_flex
+
+    def _refresh_handle_style(self) -> None:
+        if self._is_dragging:
+            self._track.bgcolor = ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)
+            self._pill.height = 72
+            self._pill.bgcolor = ft.Colors.PRIMARY
+        elif self._is_hovered:
+            self._track.bgcolor = ft.Colors.with_opacity(0.07, ft.Colors.PRIMARY)
+            self._pill.height = 52
+            self._pill.bgcolor = ft.Colors.with_opacity(0.72, ft.Colors.PRIMARY)
+        else:
+            self._track.bgcolor = ft.Colors.TRANSPARENT
+            self._pill.height = 32
+            self._pill.bgcolor = ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE)
+
+    def _resolve_page(self, e=None) -> ft.Page | None:
+        if self._explicit_page is not None:
+            return self._explicit_page
+        pg = _try_get_page(self)
+        if pg is not None:
+            return pg
+        ctrl = getattr(e, "control", None) if e is not None else None
+        return _try_get_page(ctrl)
+
+    def _usable_width(self, pg: ft.Page | None) -> float:
+        raw_w = getattr(pg, "width", None) if pg is not None else None
+        if not isinstance(raw_w, (int, float)) or raw_w <= 0:
+            win = getattr(pg, "window", None) if pg is not None else None
+            raw_w = getattr(win, "width", None) if win is not None else None
+        page_w = _numeric_dim(raw_w, 1070.0)
+        avail = max(280.0, page_w - self._chrome_width)
+
+        ancestors: list[tuple[ResizableSplitRow, bool]] = []
+        cur: ft.Control | None = self
+        parent = getattr(cur, "parent", None)
+        while parent is not None:
+            if isinstance(parent, ResizableSplitRow):
+                if _control_has_visible_content(parent.left_control) and _control_has_visible_content(parent.right_control):
+                    in_left = _is_descendant_of(self, parent.left_control)
+                    ancestors.append((parent, in_left))
+            cur = parent
+            parent = getattr(cur, "parent", None)
+
+        for anc, in_left in reversed(ancestors):
+            frac = anc.ratio if in_left else (1.0 - anc.ratio)
+            avail = max(180.0, (avail - anc._divider_size) * frac)
+
+        return max(180.0, avail - self._divider_size)
+
+    def _safe_update(self, ctrl: ft.Control) -> None:
+        if _try_get_page(ctrl) is not None:
+            try:
+                ctrl.update()
+            except Exception:
+                pass
+
+    def set_ratio(self, new_ratio: float, *, notify: bool = True) -> None:
+        clamped = max(self.min_ratio, min(self.max_ratio, float(new_ratio)))
+        if abs(clamped - self.ratio) < 0.001:
+            return
+        self.ratio = clamped
+        self._apply_flex()
+        if notify and self._on_ratio_change is not None:
+            self._on_ratio_change(self.ratio)
+        self._safe_update(self)
+
+    def reset_ratio(self) -> None:
+        self.ratio = self.initial_ratio
+        self._apply_flex()
+        if self._on_ratio_change is not None:
+            self._on_ratio_change(self.ratio)
+        self._safe_update(self)
+
+    def _on_enter(self, e) -> None:
+        self._is_hovered = True
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_exit(self, e) -> None:
+        self._is_hovered = False
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_double_tap(self, e=None) -> None:
+        self.reset_ratio()
+
+    def _on_drag_start(self, e: ft.DragStartEvent) -> None:
+        self._is_dragging = True
+        self._drag_start_x = float(e.global_position.x)
+        self._drag_start_ratio = self.ratio
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_drag_update(self, e: ft.DragUpdateEvent) -> None:
+        if not self._is_dragging:
+            return
+        usable = self._usable_width(self._resolve_page(e))
+        dx = float(e.global_position.x) - self._drag_start_x
+        self.set_ratio(self._drag_start_ratio + dx / usable)
+
+    def _on_drag_end(self, e=None) -> None:
+        self._is_dragging = False
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_drag_cancel(self, e=None) -> None:
+        self._on_drag_end(e)
+
+
+class ResizableSplitColumn(ft.Column):
+    """Draggable top-bottom split workspace with hover highlight, 1:1 cursor tracking, and double-click reset."""
+
+    def __init__(
+        self,
+        top: ft.Control,
+        bottom: ft.Control,
+        *,
+        page: ft.Page | None = None,
+        initial_ratio: float = 0.42,
+        min_ratio: float = 0.18,
+        max_ratio: float = 0.82,
+        min_top_px: float | None = None,
+        min_bottom_px: float | None = None,
+        divider_size: int = 12,
+        left_margin: int = 0,
+        right_margin: int = 0,
+        chrome_height: float = 176.0,
+        expand: bool | int = True,
+        horizontal_alignment: ft.CrossAxisAlignment = ft.CrossAxisAlignment.STRETCH,
+        on_ratio_change=None,
+    ) -> None:
+        self._explicit_page = page
+        self.top_control = top
+        self.bottom_control = bottom
+        if min_top_px is not None:
+            min_ratio = max(min_ratio, min(0.45, float(min_top_px) / 620.0))
+        if min_bottom_px is not None:
+            max_ratio = min(max_ratio, max(0.55, 1.0 - float(min_bottom_px) / 620.0))
+        self.min_ratio = max(0.12, min(0.85, float(min_ratio)))
+        self.max_ratio = max(self.min_ratio + 0.05, min(0.88, float(max_ratio)))
+        self.initial_ratio = max(self.min_ratio, min(self.max_ratio, float(initial_ratio)))
+        self.ratio = self.initial_ratio
+        self._divider_size = max(8, int(divider_size))
+        self._chrome_height = float(chrome_height)
+        self._on_ratio_change = on_ratio_change
+        self._is_dragging = False
+        self._is_hovered = False
+        self._drag_start_y = 0.0
+        self._drag_start_ratio = self.ratio
+
+        self.top_control.height = None
+        self.bottom_control.height = None
+
+        self._pill = ft.Container(
+            width=36,
+            height=4,
+            border_radius=2,
+            bgcolor=ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE),
+            animate=ft.Animation(140, ft.AnimationCurve.EASE_OUT),
+        )
+        self._track = ft.Container(
+            content=self._pill,
+            height=self._divider_size,
+            bgcolor=ft.Colors.TRANSPARENT,
+            border_radius=6,
+            alignment=ft.Alignment.CENTER,
+            margin=ft.Margin.only(left=left_margin, right=right_margin) if (left_margin or right_margin) else None,
+            tooltip="上下拖动调整高度 · 双击恢复默认比例",
+            animate=ft.Animation(140, ft.AnimationCurve.EASE_OUT),
+        )
+        self._handle = ft.GestureDetector(
+            content=self._track,
+            mouse_cursor=ft.MouseCursor.RESIZE_UP_DOWN,
+            drag_interval=8,
+            on_enter=self._on_enter,
+            on_exit=self._on_exit,
+            on_double_tap=self._on_double_tap,
+            on_vertical_drag_start=self._on_drag_start,
+            on_vertical_drag_update=self._on_drag_update,
+            on_vertical_drag_end=self._on_drag_end,
+            on_vertical_drag_cancel=self._on_drag_cancel,
+        )
+        self._apply_flex()
+        self._sync_handle_visibility()
+        super().__init__(
+            controls=[self.top_control, self._handle, self.bottom_control],
+            spacing=0,
+            expand=expand,
+            horizontal_alignment=horizontal_alignment,
+        )
+
+    def has_any_visible(self) -> bool:
+        return _control_has_visible_content(self.top_control) or _control_has_visible_content(self.bottom_control)
+
+    def _sync_handle_visibility(self) -> None:
+        self._handle.visible = (
+            _control_has_visible_content(self.top_control)
+            and _control_has_visible_content(self.bottom_control)
+        )
+
+    def before_update(self) -> None:
+        super().before_update()
+        self._sync_handle_visibility()
+
+    def _apply_flex(self) -> None:
+        top_flex = max(1, int(round(self.ratio * 1000)))
+        bottom_flex = max(1, 1000 - top_flex)
+        self.top_control.expand = top_flex
+        self.bottom_control.expand = bottom_flex
+
+    def _refresh_handle_style(self) -> None:
+        if self._is_dragging:
+            self._track.bgcolor = ft.Colors.with_opacity(0.14, ft.Colors.PRIMARY)
+            self._pill.width = 76
+            self._pill.bgcolor = ft.Colors.PRIMARY
+        elif self._is_hovered:
+            self._track.bgcolor = ft.Colors.with_opacity(0.07, ft.Colors.PRIMARY)
+            self._pill.width = 56
+            self._pill.bgcolor = ft.Colors.with_opacity(0.72, ft.Colors.PRIMARY)
+        else:
+            self._track.bgcolor = ft.Colors.TRANSPARENT
+            self._pill.width = 36
+            self._pill.bgcolor = ft.Colors.with_opacity(0.18, ft.Colors.ON_SURFACE)
+
+    def _resolve_page(self, e=None) -> ft.Page | None:
+        if self._explicit_page is not None:
+            return self._explicit_page
+        pg = _try_get_page(self)
+        if pg is not None:
+            return pg
+        ctrl = getattr(e, "control", None) if e is not None else None
+        return _try_get_page(ctrl)
+
+    def _usable_height(self, pg: ft.Page | None) -> float:
+        raw_h = getattr(pg, "height", None) if pg is not None else None
+        if not isinstance(raw_h, (int, float)) or raw_h <= 0:
+            win = getattr(pg, "window", None) if pg is not None else None
+            raw_h = getattr(win, "height", None) if win is not None else None
+        page_h = _numeric_dim(raw_h, 700.0)
+        avail = max(220.0, page_h - self._chrome_height)
+        return max(160.0, avail - self._divider_size)
+
+    def _safe_update(self, ctrl: ft.Control) -> None:
+        if _try_get_page(ctrl) is not None:
+            try:
+                ctrl.update()
+            except Exception:
+                pass
+
+    def set_ratio(self, new_ratio: float, *, notify: bool = True) -> None:
+        clamped = max(self.min_ratio, min(self.max_ratio, float(new_ratio)))
+        if abs(clamped - self.ratio) < 0.001:
+            return
+        self.ratio = clamped
+        self._apply_flex()
+        if notify and self._on_ratio_change is not None:
+            self._on_ratio_change(self.ratio)
+        self._safe_update(self)
+
+    def reset_ratio(self) -> None:
+        self.ratio = self.initial_ratio
+        self._apply_flex()
+        if self._on_ratio_change is not None:
+            self._on_ratio_change(self.ratio)
+        self._safe_update(self)
+
+    def _on_enter(self, e) -> None:
+        self._is_hovered = True
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_exit(self, e) -> None:
+        self._is_hovered = False
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_double_tap(self, e=None) -> None:
+        self.reset_ratio()
+
+    def _on_drag_start(self, e: ft.DragStartEvent) -> None:
+        self._is_dragging = True
+        self._drag_start_y = float(e.global_position.y)
+        self._drag_start_ratio = self.ratio
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_drag_update(self, e: ft.DragUpdateEvent) -> None:
+        if not self._is_dragging:
+            return
+        usable = self._usable_height(self._resolve_page(e))
+        dy = float(e.global_position.y) - self._drag_start_y
+        self.set_ratio(self._drag_start_ratio + dy / usable)
+
+    def _on_drag_end(self, e=None) -> None:
+        self._is_dragging = False
+        self._refresh_handle_style()
+        self._safe_update(self._track)
+
+    def _on_drag_cancel(self, e=None) -> None:
+        self._on_drag_end(e)
+
+
 def file_workspace(header, file_area, options, action, progress_bar, progress_text,
                    notices=None, options_width=360) -> ft.Column:
     """Shared layout for batch tools: files, options, progress and primary action."""
@@ -354,12 +828,18 @@ def file_workspace(header, file_area, options, action, progress_bar, progress_te
                   horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
         scroll=ft.ScrollMode.AUTO, width=min(options_width, 420),
     )
+    opt_ratio = max(0.26, min(0.50, min(options_width, 420) / 940.0))
     progress_text.expand = True
     action.alignment = ft.Alignment.CENTER_RIGHT
     return ft.Column(controls=[
         header,
-        ft.Row(controls=[file_panel, options_panel], expand=True, spacing=12,
-               vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+        ResizableSplitRow(
+            file_panel,
+            options_panel,
+            initial_ratio=round(1.0 - opt_ratio, 3),
+            min_ratio=0.36,
+            max_ratio=0.76,
+        ),
         progress_bar,
         ft.Row(controls=[progress_text, action], spacing=12,
                vertical_alignment=ft.CrossAxisAlignment.CENTER),
@@ -413,6 +893,7 @@ def batch_file_workspace(header, file_area, file_list, options, action, status=N
                   horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
         scroll=ft.ScrollMode.AUTO, width=min(options_width, 420),
     )
+    opt_ratio = max(0.28, min(0.50, min(options_width, 420) / 940.0))
     if isinstance(action, ft.Container):
         action.alignment = ft.Alignment.CENTER_RIGHT
         action.margin = 0
@@ -433,8 +914,16 @@ def batch_file_workspace(header, file_area, file_list, options, action, status=N
                 for item in button.content.controls:
                     if isinstance(item, ft.Icon): item.size = 18
                     if isinstance(item, ft.Text): item.size = 14
-    controls = [header, ft.Row(controls=[file_area, options_panel], spacing=12, expand=True,
-                               vertical_alignment=ft.CrossAxisAlignment.STRETCH)]
+    controls = [
+        header,
+        ResizableSplitRow(
+            file_area,
+            options_panel,
+            initial_ratio=round(1.0 - opt_ratio, 3),
+            min_ratio=0.36,
+            max_ratio=0.76,
+        ),
+    ]
     if status is not None:
         controls.append(status)
     controls.append(ft.Row(controls=[action], alignment=ft.MainAxisAlignment.END))
@@ -450,19 +939,23 @@ def workspace_text_field(*args, **kwargs) -> ft.TextField:
         kwargs.setdefault("align_label_with_hint", True)
         if kwargs.get("expand"):
             kwargs.setdefault("fit_parent_size", True)
+        if kwargs.get("fit_parent_size"):
+            # Flutter TextField requires minLines/maxLines to be unset when expands=True.
+            kwargs.pop("min_lines", None)
+            kwargs.pop("max_lines", None)
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
         kwargs.setdefault("fill_color", ft.Colors.SURFACE_CONTAINER_HIGH)
         kwargs.setdefault("hover_color", ft.Colors.SURFACE_CONTAINER_HIGHEST)
-        kwargs.setdefault("text_size", 14)
+        kwargs.setdefault("text_size", 13)
         if kwargs.get("height") is None and not kwargs.get("multiline", False):
             kwargs.setdefault("dense", True)
             if kwargs.get("label"):
-                kwargs.setdefault("label_style", ft.TextStyle(size=12, color=ft.Colors.ON_SURFACE_VARIANT))
-                kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=12, top=20, bottom=8))
+                kwargs.setdefault("label_style", ft.TextStyle(size=11, color=ft.Colors.ON_SURFACE_VARIANT))
+                kwargs.setdefault("content_padding", ft.Padding.only(left=10, right=10, top=13, bottom=6))
             else:
-                kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=12, vertical=10))
+                kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=10, vertical=7))
     return SurfaceTextField(*args, **kwargs)
 
 
@@ -472,20 +965,420 @@ def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
         kwargs.setdefault("fill_color", ft.Colors.SURFACE_CONTAINER_HIGH)
-        kwargs.setdefault("text_size", 14)
+        kwargs.setdefault("text_size", 13)
         kwargs.setdefault("dense", True)
         if kwargs.get("label") and kwargs.get("height") is None:
-            kwargs.setdefault("label_style", ft.TextStyle(size=12, color=ft.Colors.ON_SURFACE_VARIANT))
-            kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=12, top=20, bottom=8))
+            kwargs.setdefault("label_style", ft.TextStyle(size=11, color=ft.Colors.ON_SURFACE_VARIANT))
+            kwargs.setdefault("content_padding", ft.Padding.only(left=10, right=10, top=13, bottom=6))
         else:
-            kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=12, vertical=10))
+            kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=10, vertical=7))
         kwargs.setdefault("trailing_icon", ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED)
         kwargs.setdefault("selected_trailing_icon", ft.Icons.KEYBOARD_ARROW_UP_ROUNDED)
         kwargs.setdefault("menu_style", ft.MenuStyle(
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            shape=ft.RoundedRectangleBorder(radius=10),
+            shape=ft.RoundedRectangleBorder(radius=8),
             side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
             elevation=4,
-            padding=ft.Padding.symmetric(vertical=4),
+            padding=ft.Padding.symmetric(vertical=3),
         ))
     return SurfaceDropdown(*args, **kwargs)
+
+
+def empty_state_box(
+    icon,
+    title: str,
+    hint: str = "",
+    *,
+    on_click=None,
+    button_label: str = "",
+    button_icon=None,
+    data=None,
+    expand: bool = True,
+) -> ft.Container:
+    """Centered empty-state placeholder matching MTools native workspace style."""
+    items: list[ft.Control] = [
+        ft.Container(
+            content=ft.Icon(icon, size=30, color=ft.Colors.ON_SURFACE_VARIANT),
+            width=56,
+            height=56,
+            border_radius=28,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            alignment=ft.Alignment.CENTER,
+        ),
+        ft.Text(
+            title,
+            size=14,
+            weight=ft.FontWeight.W_500,
+            color=ft.Colors.ON_SURFACE,
+            text_align=ft.TextAlign.CENTER,
+        ),
+    ]
+    if hint:
+        items.append(
+            ft.Text(
+                hint,
+                size=12,
+                color=ft.Colors.ON_SURFACE_VARIANT,
+                text_align=ft.TextAlign.CENTER,
+            )
+        )
+    if button_label and on_click is not None:
+        items.append(
+            ft.FilledTonalButton(
+                button_label,
+                icon=button_icon or ft.Icons.ADD,
+                on_click=on_click,
+            )
+        )
+    return ft.Container(
+        content=ft.Column(
+            items,
+            alignment=ft.MainAxisAlignment.CENTER,
+            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            spacing=8,
+        ),
+        expand=expand,
+        width=float("inf") if expand else None,
+        alignment=ft.Alignment.CENTER,
+        padding=16,
+        border_radius=8,
+        on_click=on_click if not button_label else None,
+        ink=bool(on_click and not button_label),
+        data=data,
+    )
+
+
+class WorkspacePreviewPanel(ft.Container):
+    """Consistent preview surface with header, centered empty placeholder, and responsive image canvas."""
+
+    def __init__(
+        self,
+        title: str,
+        *,
+        empty_icon=ft.Icons.IMAGE_OUTLINED,
+        empty_title: str = "暂无预览",
+        empty_hint: str = "处理完成后将在此显示预览图",
+        expand: int | bool = 1,
+        width: int | None = None,
+        visible: bool = True,
+    ) -> None:
+        self._title_text = ft.Text(title, size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._meta_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, visible=False)
+        self._canvas = image_canvas(self.preview_image)
+        self._canvas.visible = False
+        self._empty = empty_state_box(empty_icon, empty_title, empty_hint, expand=True)
+        super().__init__(
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        [self._title_text, ft.Container(expand=True), self._meta_text],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self._empty,
+                    self._canvas,
+                ],
+                expand=True,
+                spacing=6,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=9,
+            padding=9,
+            expand=expand,
+            width=width,
+            visible=visible,
+        )
+
+    def set_image(self, src, meta: str = "") -> None:
+        self.preview_image.src = src
+        self.preview_image.visible = True
+        self._canvas.visible = True
+        self._empty.visible = False
+        self._meta_text.value = meta
+
+    def clear(self, meta: str = "") -> None:
+        self.preview_image.visible = False
+        self._canvas.visible = False
+        self._empty.visible = True
+        self._meta_text.value = meta
+
+
+def metric_card(
+    label: str,
+    value: str,
+    subtitle: str = "",
+    *,
+    accent_color=None,
+    min_width: int = 116,
+) -> ft.Container:
+    """Compact KPI metric tile for structured tool outputs."""
+    cols: list[ft.Control] = [
+        ft.Text(label, size=10, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+        ft.Text(
+            str(value),
+            size=15,
+            weight=ft.FontWeight.W_600,
+            color=accent_color or ft.Colors.ON_SURFACE,
+            selectable=True,
+            no_wrap=True,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        ),
+    ]
+    if subtitle:
+        cols.append(ft.Text(subtitle, size=10, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS))
+    return ft.Container(
+        content=ft.Column(cols, spacing=1, tight=True),
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        border_radius=8,
+        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+        width=min_width,
+    )
+
+
+def status_pill(text: str, *, tone: str = "neutral") -> ft.Container:
+    """Small status pill badge (ok / success / warn / error / info / neutral)."""
+    palette = {
+        "ok": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN),
+        "success": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN),
+        "warn": (ft.Colors.with_opacity(0.16, ft.Colors.AMBER), ft.Colors.AMBER),
+        "error": (ft.Colors.with_opacity(0.16, ft.Colors.ERROR), ft.Colors.ERROR),
+        "info": (ft.Colors.PRIMARY_CONTAINER, ft.Colors.ON_PRIMARY_CONTAINER),
+        "neutral": (ft.Colors.SURFACE_CONTAINER_HIGH, ft.Colors.ON_SURFACE_VARIANT),
+    }
+    bg, fg = palette.get(tone, palette["neutral"])
+    return ft.Container(
+        content=ft.Text(text, size=11, weight=ft.FontWeight.W_600, color=fg, no_wrap=True),
+        bgcolor=bg,
+        border_radius=10,
+        padding=ft.Padding.symmetric(horizontal=8, vertical=2),
+    )
+
+
+def kv_row(
+    label: str,
+    value: str,
+    *,
+    label_width: int = 112,
+    mono: bool = True,
+    on_copy=None,
+) -> ft.Container:
+    """Clean single key-value row with optional copy button."""
+    row_items: list[ft.Control] = [
+        ft.Container(
+            ft.Text(label, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+            width=label_width,
+        ),
+        ft.Text(
+            str(value),
+            size=12,
+            font_family="Menlo,Consolas,monospace" if mono else None,
+            selectable=True,
+            expand=True,
+        ),
+    ]
+    if on_copy is not None:
+        row_items.append(
+            ft.IconButton(
+                icon=ft.Icons.COPY,
+                icon_size=14,
+                width=26,
+                height=26,
+                padding=0,
+                tooltip=f"复制 {label}",
+                on_click=on_copy,
+            )
+        )
+    return ft.Container(
+        content=ft.Row(row_items, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+        border=ft.Border.only(bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE))),
+    )
+
+
+def progress_bar_row(
+    label: str,
+    value_text: str,
+    ratio: float,
+    *,
+    subtitle: str = "",
+    color=None,
+) -> ft.Container:
+    """Labeled horizontal progress bar row for disk/code/latency breakdown."""
+    pct = max(0.0, min(1.0, float(ratio)))
+    return ft.Container(
+        content=ft.Column(
+            [
+                ft.Row(
+                    [
+                        ft.Text(label, size=12, weight=ft.FontWeight.W_500, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+                        ft.Text(value_text, size=12, font_family="Menlo,Consolas,monospace", color=ft.Colors.ON_SURFACE_VARIANT),
+                    ],
+                    spacing=8,
+                ),
+                ft.ProgressBar(value=pct, height=6, border_radius=3, color=color or ft.Colors.PRIMARY, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST),
+                *([ft.Text(subtitle, size=10, color=ft.Colors.ON_SURFACE_VARIANT)] if subtitle else []),
+            ],
+            spacing=3,
+            tight=True,
+        ),
+        padding=ft.Padding.symmetric(horizontal=4, vertical=4),
+    )
+
+
+class StructuredResultPanel(ft.Container):
+    """Structured Material 3 output panel (KPI cards + badges + bars + KV rows + copyable raw text)."""
+
+    def __init__(
+        self,
+        title: str = "分析结果",
+        *,
+        empty_icon=ft.Icons.ANALYTICS_OUTLINED,
+        empty_title: str = "暂无结果",
+        empty_hint: str = "配置参数并执行后将在此展示结构化结果",
+        expand: int | bool = 1,
+        width: int | None = None,
+        visible: bool = True,
+    ) -> None:
+        self._title_text = ft.Text(title, size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._subtitle_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._body_col = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self._empty = empty_state_box(empty_icon, empty_title, empty_hint, expand=True)
+        self._empty.visible = True
+        self._body_col.visible = False
+        self.raw_text: str = ""
+        super().__init__(
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        [self._title_text, ft.Container(expand=True), self._subtitle_text],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self._empty,
+                    self._body_col,
+                ],
+                expand=True,
+                spacing=6,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            ),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=9,
+            padding=9,
+            expand=expand,
+            width=width,
+            visible=visible,
+        )
+
+    def set_empty(self, subtitle: str = "") -> None:
+        self.raw_text = ""
+        self._subtitle_text.value = subtitle
+        self._body_col.controls.clear()
+        self._body_col.visible = False
+        self._empty.visible = True
+
+    def set_message(self, message: str, *, tone: str = "info") -> None:
+        self.raw_text = message
+        self._subtitle_text.value = ""
+        self._body_col.controls = [
+            ft.Container(
+                content=ft.Row(
+                    [
+                        ft.Icon(
+                            ft.Icons.ERROR_OUTLINE if tone == "error" else ft.Icons.INFO_OUTLINE,
+                            size=18,
+                            color=ft.Colors.ERROR if tone == "error" else ft.Colors.PRIMARY,
+                        ),
+                        ft.Text(message, size=13, expand=True, selectable=True),
+                    ],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR if tone == "error" else ft.Colors.PRIMARY),
+                border_radius=8,
+                padding=10,
+            )
+        ]
+        self._empty.visible = False
+        self._body_col.visible = True
+
+    def set_sections(self, controls: list[ft.Control], *, raw_text: str = "", subtitle: str = "") -> None:
+        self.raw_text = raw_text
+        self._subtitle_text.value = subtitle
+        self._body_col.controls = controls
+        self._empty.visible = False
+        self._body_col.visible = True
+
+
+def segmented_tabs(
+    items: list[tuple[str, str, object]],
+    active_key: str,
+    on_change,
+) -> tuple[ft.Container, callable]:
+    """Compact pill-style segmented tab bar; returns (container, set_active_fn)."""
+    buttons: dict[str, ft.Container] = {}
+
+    def _style(key: str, is_active: bool) -> None:
+        btn = buttons[key]
+        btn.bgcolor = ft.Colors.PRIMARY_CONTAINER if is_active else ft.Colors.TRANSPARENT
+        row = btn.content
+        for ch in row.controls:
+            if isinstance(ch, ft.Icon):
+                ch.color = ft.Colors.ON_PRIMARY_CONTAINER if is_active else ft.Colors.ON_SURFACE_VARIANT
+            elif isinstance(ch, ft.Text):
+                ch.color = ft.Colors.ON_PRIMARY_CONTAINER if is_active else ft.Colors.ON_SURFACE_VARIANT
+                ch.weight = ft.FontWeight.W_600 if is_active else ft.FontWeight.W_400
+
+    def set_active(key: str) -> None:
+        for k in buttons:
+            _style(k, k == key)
+
+    row_controls: list[ft.Control] = []
+    for key, label, icon in items:
+        is_act = key == active_key
+        btn = ft.Container(
+            content=ft.Row(
+                [
+                    *([ft.Icon(icon, size=14)] if icon else []),
+                    ft.Text(label, size=12),
+                ],
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
+            border_radius=6,
+            ink=True,
+            on_click=lambda e, k=key: (set_active(k), on_change(k)),
+        )
+        buttons[key] = btn
+        _style(key, is_act)
+        row_controls.append(btn)
+
+    bar = ft.Container(
+        content=ft.Row(row_controls, spacing=3, tight=True),
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        border_radius=8,
+        padding=2,
+    )
+    return bar, set_active
+
+
+def pinned_action_bar(status_control: ft.Control, actions: list[ft.Control], progress_bar: ft.Control | None = None) -> ft.Column:
+    """Fixed bottom footer with progress bar, status text, and right-aligned primary action buttons."""
+    items: list[ft.Control] = []
+    if progress_bar is not None:
+        items.append(progress_bar)
+    if hasattr(status_control, "expand"):
+        status_control.expand = True
+    items.append(
+        ft.Row(
+            controls=[status_control, *actions],
+            spacing=10,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+    )
+    return ft.Column(items, spacing=6, tight=True)

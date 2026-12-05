@@ -46,6 +46,13 @@ dependencies = [
   "cryptography>=44.0.0", # 配置加密存储（flet.security 依赖）
   "flet-gpt-markdown",
   "mcp>=2.3.0,<3",
+  "pypdf>=5.0.0,<7",
+  "mammoth>=1.8.0,<2",
+  "edge-tts>=7.0.0",
+  "pymysql>=1.1.1,<2",
+  "pg8000>=1.31.0,<2",
+  "redis>=5.0.0,<6",
+  "openpyxl>=3.1.5,<4",
 ]
 
 [tool.uv.sources]

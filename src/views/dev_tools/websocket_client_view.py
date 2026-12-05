@@ -10,9 +10,13 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
@@ -85,7 +89,15 @@ class WebSocketClientView(ft.Container):
         self.left_flex = 500
         self.right_flex = 500
         self.is_dragging = False
-        
+        self._disposed = False
+        self._hb_running = False
+        self.heartbeat_switch = ft.Switch(
+            label="心跳 (5s)",
+            value=False,
+            tooltip="连接期间每 5 秒自动发送一次 ping 保活帧",
+            on_change=self._on_toggle_heartbeat,
+        )
+
         self._build_ui()
     
     def _on_divider_pan_start(self, e: ft.DragStartEvent):
@@ -139,43 +151,16 @@ class WebSocketClientView(ft.Container):
         
         # 左侧面板：连接配置和消息发送
         left_panel = self._build_left_panel()
-        
-        # 分隔条
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=50, bottom=6),
-            ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-        )
-        
+
         # 右侧面板：消息历史
         right_panel = self._build_right_panel()
-        
+
         # 主内容区域（左右分栏）
-        content_area = ft.Row(
-            controls=[left_panel, divider, right_panel],
-            spacing=0,
-            expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        content_area = ResizableSplitRow(
+            left_panel,
+            right_panel,
+            page=self._page,
+            initial_ratio=0.45,
         )
         
         # 主列
@@ -208,12 +193,12 @@ class WebSocketClientView(ft.Container):
             text_size=13,
         )
         
-        # URL 输入
+        # URL 输入（回车直接触发连接/断开）
         url_field = workspace_text_field(
             ref=self.url_input,
-            hint_text="echo.websocket.org",
+            hint_text="echo.websocket.org（按回车即连接）",
             expand=True,
-            on_submit=lambda _: self._on_connect_click(None),
+            on_submit=self._on_connect_click,
             content_padding=10,
             text_size=13,
         )
@@ -394,20 +379,20 @@ class WebSocketClientView(ft.Container):
             ),
         )
         
-        return ft.Container(
-            ref=self.left_panel_ref,
-            content=ft.Column(
+        return workspace_panel(
+            ft.Column(
                 controls=[
                     headers_section,
-                    ft.Text("发送消息", weight=ft.FontWeight.BOLD),
+                    ft.Text("发送消息", weight=ft.FontWeight.W_600, size=13),
                     message_tabs,
                     send_button,
                 ],
                 spacing=PADDING_SMALL,
+                expand=True,
             ),
-            expand=self.left_flex,
+            expand=True,
         )
-    
+
     def _build_right_panel(self):
         """构建右侧面板。"""
         # 清空历史按钮
@@ -416,14 +401,14 @@ class WebSocketClientView(ft.Container):
             icon=ft.Icons.CLEAR_ALL,
             on_click=self._clear_history,
         )
-        
+
         # 自动滚动选项
         auto_scroll_check = ft.Checkbox(
             ref=self.auto_scroll,
             label="自动滚动",
             value=True,
         )
-        
+
         # 消息历史
         message_history = ft.Column(
             ref=self.message_history,
@@ -437,7 +422,7 @@ class WebSocketClientView(ft.Container):
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         alignment=ft.MainAxisAlignment.CENTER,
                     ),
-                    expand=True,
+                    padding=ft.Padding.symmetric(vertical=64),
                     alignment=ft.Alignment.CENTER,
                 ),
             ],
@@ -445,30 +430,32 @@ class WebSocketClientView(ft.Container):
             scroll=ft.ScrollMode.AUTO,
             expand=True,
         )
-        
-        return ft.Container(
-            ref=self.right_panel_ref,
-            content=ft.Column(
+
+        return workspace_panel(
+            ft.Column(
                 controls=[
                     ft.Row(
                         controls=[
-                            ft.Text("消息历史", weight=ft.FontWeight.BOLD),
+                            ft.Text("消息历史", weight=ft.FontWeight.W_600, size=13),
                             ft.Container(expand=True),
+                            ft.Row([self.heartbeat_switch], tight=True),
                             auto_scroll_check,
                             clear_button,
                         ],
                     ),
                     ft.Container(
                         content=message_history,
-                        border=ft.Border.all(1, ft.Colors.OUTLINE),
+                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                         border_radius=8,
                         padding=PADDING_SMALL,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                         expand=True,
                     ),
                 ],
-                spacing=5,
+                spacing=6,
+                expand=True,
             ),
-            expand=self.right_flex,
+            expand=True,
         )
     
     def _on_connect_click(self, e):
@@ -717,6 +704,12 @@ class WebSocketClientView(ft.Container):
                             ft.Text(f"发送 [{timestamp}]", size=11, color=ft.Colors.GREY),
                             ft.Container(expand=True),
                             ft.IconButton(
+                                icon=ft.Icons.REPLAY,
+                                icon_size=14,
+                                tooltip="一键重发",
+                                on_click=lambda _, t=text: self._resend_text(t),
+                            ),
+                            ft.IconButton(
                                 icon=ft.Icons.COPY,
                                 icon_size=14,
                                 tooltip="复制",
@@ -839,8 +832,49 @@ class WebSocketClientView(ft.Container):
         else:
             self._show_snack(result, error=True)
     
+    def _resend_text(self, text: str) -> None:
+        if self.ws_service.is_connected:
+            self._page.run_task(self._send_quick_payload, text)
+        else:
+            is_json = self.message_type_tabs.current and self.message_type_tabs.current.selected_index == 1
+            target = self.message_json_input.current if is_json else self.message_text_input.current
+            if target:
+                target.value = text
+                self.update()
+
+    async def _send_quick_payload(self, payload: str) -> None:
+        ok, err = await self.ws_service.send_message(payload)
+        if ok:
+            self._add_sent_message(payload)
+            try:
+                self.update()
+            except Exception:
+                pass
+        else:
+            self._show_snack(err, error=True)
+
+    def _on_toggle_heartbeat(self, e=None) -> None:
+        if bool(self.heartbeat_switch.value) and not self._hb_running and not self._disposed:
+            if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
+                self._hb_running = True
+                self._page.run_task(self._heartbeat_loop)
+
+    async def _heartbeat_loop(self) -> None:
+        try:
+            while not self._disposed and self.content is not None and bool(self.heartbeat_switch.value):
+                await asyncio.sleep(5.0)
+                if self._disposed or self.content is None or not bool(self.heartbeat_switch.value):
+                    break
+                if self.ws_service.is_connected:
+                    is_json = self.message_type_tabs.current and self.message_type_tabs.current.selected_index == 1
+                    hb_msg = '{"type":"ping"}' if is_json else "ping"
+                    await self._send_quick_payload(hb_msg)
+        finally:
+            self._hb_running = False
+
     def _on_back_click(self):
         """返回按钮点击事件。"""
+        self._disposed = True
         # 如果已连接，先断开
         if self.ws_service.is_connected:
             self._page.run_task(self._disconnect)

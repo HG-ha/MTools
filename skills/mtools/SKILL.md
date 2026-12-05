@@ -20,7 +20,7 @@ metadata:
 
 # MTools MCP
 
-MTools is a local desktop toolbox. Its **built-in MCP server** exposes ~65 tools
+MTools is a local desktop toolbox. Its **built-in MCP server** exposes 157 tools
 (plus helpers). This skill teaches when and how to call them.
 
 ## Prerequisites
@@ -59,7 +59,99 @@ If MCP is offline: tell the user to open MTools and enable MCP. Do not invent pa
 | 视频生成字幕 | `mtools_video_subtitle`（可 `target_lang`/`bilingual`/`burn_in`） |
 | TS 分片合并 | `mtools_video_ts_merge` |
 | 音频转文字 | `mtools_audio_to_text` |
-| 文字转语音 | `mtools_audio_text_to_speech` |
+| 文字转语音 | `mtools_audio_text_to_speech`（支持 `tts_engine="edge"` 微软在线语音） |
+| 音频剪辑/响度 | `mtools_audio_edit` |
+| 静音切除 | `mtools_video_silence_remove` |
+| 视频裁剪/合并 | `mtools_video_trim_merge` |
+| 视频转动图/抽帧 | `mtools_video_to_gif` |
+| 媒体信息探测 | `mtools_video_media_info` |
+| 人脸打码 | `mtools_image_face_blur` |
+| 二维码识别 | `mtools_image_qrcode_decode` |
+| 文档扫描矫正 | `mtools_image_doc_scan` |
+| App 图标生成 | `mtools_image_app_icon` |
+| 截图美化 | `mtools_image_screenshot_beautify` |
+| 相似图片查重 | `mtools_image_dedup` |
+| PDF 工具箱 | `mtools_others_pdf_tool` |
+| Word 文档工具 | `mtools_others_docx_tool` |
+| 批量文件重命名 | `mtools_others_batch_rename` |
+| 文件哈希与查重 | `mtools_others_file_hash` |
+| 工具流水线 | `mtools_others_workflow` |
+| SSL/TLS 证书 | `mtools_dev_ssl_cert` |
+| IP/CIDR 子网 | `mtools_dev_subnet_calc` |
+| JSON 转代码 | `mtools_dev_json_to_code` |
+| cURL 转代码 | `mtools_dev_curl_convert` |
+| JSON 查询/对比/Schema | `mtools_dev_json_query_diff` |
+| CSV/表格转换 | `mtools_dev_csv_tool` |
+| URL 解析与构造 | `mtools_dev_url_parser` |
+| 进制/位运算/字节 | `mtools_dev_radix_calc` |
+| SSH/RSA 密钥/签名 | `mtools_dev_keygen` |
+| 文本批处理/命名转换 | `mtools_dev_text_process` |
+| .env/Properties 工具 | `mtools_dev_env_tool` |
+| Mock 数据生成 | `mtools_dev_mock_data` |
+| chmod/HTTP/MIME/正则速查 | `mtools_dev_chmod_cheatsheet` |
+| 本机端口占用与进程 | `mtools_dev_port_process` |
+| 目录树与代码统计 | `mtools_others_project_stats` |
+| SVG 压缩与 Data URI | `mtools_others_svg_tool` |
+| 数据库管理 (MySQL/PostgreSQL/SQLite) | `mtools_dev_sqlite_viewer` |
+| Redis 管理 (SCAN/键值/监控) | `mtools_dev_redis_manager` |
+| 局域网静态服务器 | `mtools_dev_local_server` |
+| Webhook 抓包器 | `mtools_dev_webhook_inspector` |
+| HTTP 并发压测 | `mtools_dev_http_bench` |
+| 2FA / TOTP 验证码 | `mtools_dev_totp_tool` |
+| Docker Run ↔ Compose | `mtools_dev_docker_convert` |
+| Nginx/.gitignore 生成 | `mtools_dev_config_gen` |
+| ID 生成与反解 | `mtools_dev_id_inspector` |
+| Unicode/隐形字符清理 | `mtools_dev_unicode_inspector` |
+| 日志分析与过滤 | `mtools_dev_log_analyzer` |
+| HTML/CSS/JS 与 CSS 生成 | `mtools_dev_web_css_tool` |
+| 图片差异对比 | `mtools_image_diff` |
+| 主色调与色卡 | `mtools_image_palette` |
+| 图片滤镜调色 | `mtools_image_filter` |
+| 频域隐形盲水印 | `mtools_image_blind_watermark` |
+| 社媒裁剪/条形码/字符画 | `mtools_image_social_ascii` |
+| 音频降噪/声道/波形图 | `mtools_audio_effects` |
+| 字幕偏移/双语/清洗 | `mtools_video_subtitle_tool` |
+| 视频去黑边/旋转/翻转 | `mtools_video_transform` |
+| 视频 BGM 混音 | `mtools_video_bgm_mix` |
+| 压缩包预览/乱码修复 | `mtools_others_archive_tool` |
+| 目录对比与同步 | `mtools_others_dir_sync` |
+| 磁盘空间占用分析 | `mtools_others_disk_analyzer` |
+| 文件 AES-GCM 加密 | `mtools_others_file_encrypt` |
+| 敏感信息脱敏 | `mtools_others_pii_redact` |
+| 代码片段收藏夹 | `mtools_others_snippet_vault` |
+| 单位换算与数学计算 | `mtools_others_unit_calc` |
+| LLM Token/RAG/Prompt | `mtools_dev_llm_token` |
+| 本地反向代理抓包 | `mtools_dev_reverse_proxy` |
+| OpenAPI 解析/Mock/代码生成 | `mtools_dev_openapi_mock` |
+| HTTP 耗时瀑布/安全头/死链巡检 | `mtools_dev_http_probe` |
+| Hex 查看/Magic Bytes/结构解码 | `mtools_dev_hex_inspector` |
+| Git 提交统计/Changelog/Patch | `mtools_dev_git_changelog` |
+| Mermaid 图表/万能表格/HTML 转 MD | `mtools_dev_mermaid_table` |
+| 远程连接管理 (SSH/RDP/VNC/隧道) | `mtools_dev_remote_manager` |
+| 多云 DNS 管理 (CF/阿里/腾讯/华为/Porkbun) | `mtools_dev_cloud_dns` |
+| 电影台词长图拼接/长图切分 | `mtools_image_subtitle_long` |
+| CSS 雪碧图合图与切分 | `mtools_image_sprite_sheet` |
+| EXIF 时间批改与 GPS 坐标转换 | `mtools_image_exif_gps` |
+| WCAG 对比度与 4K 渐变壁纸 | `mtools_image_wcag_wallpaper` |
+| 音频定长/CUE/静音分段 | `mtools_audio_split_track` |
+| 视频缩略图预览卡 | `mtools_video_contact_sheet` |
+| 视频分屏/画中画/绿幕抠像 | `mtools_video_compose_fx` |
+| 剪贴板历史与智能路由 | `mtools_others_clipboard_history` |
+| 文件夹监控自动流水线 | `mtools_others_folder_watcher` |
+| 本地全文搜索与批量替换(含PDF/Word) | `mtools_others_fulltext_search` |
+| 表格聚合与离线 PNG 图表 | `mtools_others_data_chart` |
+| Shamir 密钥分片与密码审计 | `mtools_others_shamir_secret` |
+| Hosts 校验/世界会议时区/工作日 | `mtools_others_hosts_timezone` |
+| 局域网双向快传与共享剪贴板 | `mtools_others_lan_transfer` |
+| Excel (.xlsx) 多表预览/互转/合并拆分 | `mtools_others_excel_tool` |
+| MTR 路由追踪与丢包诊断 | `mtools_dev_mtr_tool` |
+| GitHub 加速与本地代理 | `mtools_dev_github_accel` |
+| Docker 容器/镜像/日志管控 | `mtools_dev_docker_panel` |
+| 端口与进程实时清理 | `mtools_dev_port_process` |
+| MQTT 实时调试客户端 | `mtools_dev_mqtt_client` |
+| MCP 服务调试器 | `mtools_dev_mcp_inspector` |
+| 系统硬件与进程监控 | `mtools_others_system_monitor` |
+| PPTX 生成解析与 EPUB 阅读提取 | `mtools_others_pptx_epub` |
 | 人声分离 | `mtools_audio_vocal_extraction` / `mtools_video_vocal_separation` |
 | 字幕格式互转 | `mtools_subtitle_convert` |
 | AI 润色字幕 | `mtools_ai_subtitle_fix` |

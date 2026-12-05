@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 import flet as ft
 from components.surface import SurfaceContainer
 from components.model_controls import ModelToolView, attach_model_management, model_action
-from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import ResizableSplitRow, FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel
@@ -163,8 +163,12 @@ class ImageDepthView(ModelToolView):
             self.output_directory_row,
             ft.Text("支持图片、动态图与视频。默认灰度显示，输出文件添加 _depth 后缀。", size=12,
                     color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Row([file_panel, self.preview_panel], expand=True, spacing=12,
-                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            ResizableSplitRow(
+                file_panel,
+                self.preview_panel,
+                page=self._page,
+                initial_ratio=0.52,
+            ),
             self.progress_bar,
             ft.Row([self.progress_text, self.cancel_button, self.process_button],
                    alignment=ft.MainAxisAlignment.END, spacing=8),

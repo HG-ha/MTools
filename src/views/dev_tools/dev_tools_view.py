@@ -8,10 +8,11 @@ from typing import Optional
 
 import flet as ft
 from components.workspace_ui import tool_grid, tool_grid_index
-import flet_dropzone as ftd  # type: ignore[import-untyped]
+from utils.file_utils import wrap_dropzone
 
 from components import FeatureCard
 from constants import (
+    NAVIGATION_RAIL_WIDTH,
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_XLARGE,
@@ -28,6 +29,11 @@ class DevToolsView(ft.Container):
     - 代码格式化
     - Base64转图片
     """
+
+    _keep_mounted: bool = True
+
+    def is_isolated(self) -> bool:
+        return True
 
     def __init__(
         self,
@@ -77,6 +83,47 @@ class DevToolsView(ft.Container):
         self.crypto_tool_view: Optional[ft.Container] = None
         self.sql_formatter_view: Optional[ft.Container] = None
         self.cron_tool_view: Optional[ft.Container] = None
+        self.ssl_cert_view: Optional[ft.Container] = None
+        self.subnet_calc_view: Optional[ft.Container] = None
+        self.json_to_code_view: Optional[ft.Container] = None
+        self.curl_convert_view: Optional[ft.Container] = None
+        self.json_query_diff_view: Optional[ft.Container] = None
+        self.csv_tool_view: Optional[ft.Container] = None
+        self.url_parser_view: Optional[ft.Container] = None
+        self.radix_calc_view: Optional[ft.Container] = None
+        self.keygen_view: Optional[ft.Container] = None
+        self.text_process_view: Optional[ft.Container] = None
+        self.env_tool_view: Optional[ft.Container] = None
+        self.mock_data_view: Optional[ft.Container] = None
+        self.chmod_cheatsheet_view: Optional[ft.Container] = None
+        self.port_process_view: Optional[ft.Container] = None
+        self.sqlite_viewer_view: Optional[ft.Container] = None
+        self.local_server_view: Optional[ft.Container] = None
+        self.webhook_inspector_view: Optional[ft.Container] = None
+        self.http_bench_view: Optional[ft.Container] = None
+        self.totp_tool_view: Optional[ft.Container] = None
+        self.docker_convert_view: Optional[ft.Container] = None
+        self.config_gen_view: Optional[ft.Container] = None
+        self.id_inspector_view: Optional[ft.Container] = None
+        self.unicode_inspector_view: Optional[ft.Container] = None
+        self.log_analyzer_view: Optional[ft.Container] = None
+        self.web_css_tool_view: Optional[ft.Container] = None
+        self.llm_token_view: Optional[ft.Container] = None
+        self.reverse_proxy_view: Optional[ft.Container] = None
+        self.openapi_mock_view: Optional[ft.Container] = None
+        self.http_probe_view: Optional[ft.Container] = None
+        self.hex_inspector_view: Optional[ft.Container] = None
+        self.git_changelog_view: Optional[ft.Container] = None
+        self.mermaid_table_view: Optional[ft.Container] = None
+        self.remote_manager_view: Optional[ft.Container] = None
+        self.cloud_dns_view: Optional[ft.Container] = None
+        self.redis_manager_view: Optional[ft.Container] = None
+        self.mcp_inspector_view: Optional[ft.Container] = None
+        self.docker_panel_view: Optional[ft.Container] = None
+        self.har_analyzer_view: Optional[ft.Container] = None
+        self.mqtt_client_view: Optional[ft.Container] = None
+        self.mtr_tool_view: Optional[ft.Container] = None
+        self.github_accel_view: Optional[ft.Container] = None
         
         # 记录当前显示的视图（用于状态恢复）
         self.current_sub_view: Optional[ft.Container] = None
@@ -93,14 +140,14 @@ class DevToolsView(ft.Container):
             page.update()
     
     def _hide_search_button(self) -> None:
-        """隐藏主视图的搜索按钮。"""
+        """隐藏主视图的搜索按钮（随随后的界面更新一起提交，避免重复整页 diff）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.hide_search_button()
+            self._page._main_view.hide_search_button(update=False)
     
     def _show_search_button(self) -> None:
-        """显示主视图的搜索按钮。"""
+        """显示主视图的搜索按钮（随随后的界面更新一起提交，避免重复整页 diff）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.show_search_button()
+            self._page._main_view.show_search_button(update=False)
     
     def _on_pin_change(self, tool_id: str, is_pinned: bool) -> None:
         """处理置顶状态变化。"""
@@ -132,8 +179,8 @@ class DevToolsView(ft.Container):
             is_pinned=self.config_service.is_tool_pinned(tool_id),
             on_pin_change=self._on_pin_change,
         )
-        return ftd.Dropzone(
-            content=card,
+        return wrap_dropzone(
+            card,
             on_dropped=lambda e, oc=on_click: self._on_card_drop(e, oc),
         )
 
@@ -332,6 +379,375 @@ class DevToolsView(ft.Container):
                     on_click=self._open_cron_tool,
                     tool_id="dev.cron_tool",
                 ),
+                # SSL/TLS 证书解析
+                self._create_card(
+                    icon=ft.Icons.VERIFIED_USER,
+                    title="SSL 证书",
+                    description="在线域名证书检测与本地 PEM/CRT 解析",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_ssl_cert,
+                    tool_id="dev.ssl_cert",
+                ),
+                # IP / CIDR 子网计算器
+                self._create_card(
+                    icon=ft.Icons.LAN,
+                    title="子网计算",
+                    description="网段计算、子网划分与 IP 归属检测",
+                    gradient_colors=("#3A7BD5", "#00D2FF"),
+                    on_click=self._open_subnet_calc,
+                    tool_id="dev.subnet_calc",
+                ),
+                # JSON 转代码模型
+                self._create_card(
+                    icon=ft.Icons.INTEGRATION_INSTRUCTIONS,
+                    title="JSON 转代码",
+                    description="生成 TypeScript / Python / Go / Java 模型",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=self._open_json_to_code,
+                    tool_id="dev.json_to_code",
+                ),
+                # cURL 转代码
+                self._create_card(
+                    icon=ft.Icons.TERMINAL,
+                    title="cURL 转代码",
+                    description="cURL 命令转为 httpx / requests / fetch / Go",
+                    gradient_colors=("#F093FB", "#F5576C"),
+                    on_click=self._open_curl_convert,
+                    tool_id="dev.curl_convert",
+                ),
+                # JSON 查询 / 对比 / Schema
+                self._create_card(
+                    icon=ft.Icons.MANAGE_SEARCH,
+                    title="JSON 对比",
+                    description="JSONPath 查询、结构语义对比、扁平化与 Schema 生成",
+                    gradient_colors=("#4FACFE", "#00F2FE"),
+                    on_click=self._open_json_query_diff,
+                    tool_id="dev.json_query_diff",
+                ),
+                # CSV / 表格数据转换
+                self._create_card(
+                    icon=ft.Icons.TABLE_CHART,
+                    title="CSV 表格",
+                    description="CSV/TSV/JSON/Markdown/SQL 互转、去重与排序",
+                    gradient_colors=("#43E97B", "#38F9D7"),
+                    on_click=self._open_csv_tool,
+                    tool_id="dev.csv_tool",
+                ),
+                # URL 解析与构造器
+                self._create_card(
+                    icon=ft.Icons.LINK,
+                    title="URL 解析",
+                    description="拆解 URL 组件与可视化编辑 Query 参数重组",
+                    gradient_colors=("#FA709A", "#FEE140"),
+                    on_click=self._open_url_parser,
+                    tool_id="dev.url_parser",
+                ),
+                # 进制转换与位运算
+                self._create_card(
+                    icon=ft.Icons.CALCULATE,
+                    title="进制转换",
+                    description="2/8/10/16/Base32/58/62、位运算、IEEE-754与存储换算",
+                    gradient_colors=("#30CFD0", "#330867"),
+                    on_click=self._open_radix_calc,
+                    tool_id="dev.radix_calc",
+                ),
+                # SSH / RSA 密钥与签名
+                self._create_card(
+                    icon=ft.Icons.VPN_KEY,
+                    title="密钥生成",
+                    description="生成 Ed25519/RSA/ECDSA 密钥、指纹、HMAC 与自签证书",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=self._open_keygen,
+                    tool_id="dev.keygen",
+                ),
+                # 文本处理与命名转换
+                self._create_card(
+                    icon=ft.Icons.TEXT_FIELDS,
+                    title="文本处理",
+                    description="行去重排序/合并统计及 camelCase/snake_case 批量转换",
+                    gradient_colors=("#FF9A9E", "#FAD0C4"),
+                    on_click=self._open_text_process,
+                    tool_id="dev.text_process",
+                ),
+                # .env / Properties 工具
+                self._create_card(
+                    icon=ft.Icons.TUNE,
+                    title=".env 工具",
+                    description=".env/Properties/JSON/YAML 互转、对比与敏感值脱敏",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_env_tool,
+                    tool_id="dev.env_tool",
+                ),
+                # Mock 测试数据生成
+                self._create_card(
+                    icon=ft.Icons.AUTO_AWESOME,
+                    title="Mock 数据",
+                    description="按规则批量生成测试用户/订单/日志数据 (JSON/CSV/SQL)",
+                    gradient_colors=("#A770EF", "#CF8BF3"),
+                    on_click=self._open_mock_data,
+                    tool_id="dev.mock_data",
+                ),
+                # Linux 权限与开发速查
+                self._create_card(
+                    icon=ft.Icons.ADMIN_PANEL_SETTINGS,
+                    title="权限速查",
+                    description="chmod 权限计算与 HTTP 状态码 / MIME / 正则速查表",
+                    gradient_colors=("#F7971E", "#FFD200"),
+                    on_click=self._open_chmod_cheatsheet,
+                    tool_id="dev.chmod_cheatsheet",
+                ),
+                # 本机端口占用与进程
+                self._create_card(
+                    icon=ft.Icons.MEMORY,
+                    title="端口进程",
+                    description="查看本机 TCP/UDP 端口占用 PID、命令行与资源快照",
+                    gradient_colors=("#FC466B", "#3F5EFB"),
+                    on_click=self._open_port_process,
+                    tool_id="dev.port_process",
+                ),
+                # 统一数据库管理 (MySQL / PostgreSQL / SQLite)
+                self._create_card(
+                    icon=ft.Icons.STORAGE,
+                    title="数据库管理",
+                    description="连接 MySQL / PostgreSQL / SQLite 看表、查数与结构 DDL",
+                    gradient_colors=("#2193b0", "#6dd5ed"),
+                    on_click=self._open_sqlite_viewer,
+                    tool_id="dev.sqlite_viewer",
+                ),
+                # 局域网静态文件服务器
+                self._create_card(
+                    icon=ft.Icons.WIFI_TETHERING,
+                    title="静态服务器",
+                    description="一键启动本地 HTTP 共享目录，支持 CORS 与扫码访问",
+                    gradient_colors=("#43cea2", "#185a9d"),
+                    on_click=self._open_local_server,
+                    tool_id="dev.local_server",
+                ),
+                # 本地 Webhook 抓包器
+                self._create_card(
+                    icon=ft.Icons.CELL_TOWER,
+                    title="Webhook 抓包",
+                    description="本地 RequestBin，实时抓取 HTTP 回调并自定义 Mock 响应",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=self._open_webhook_inspector,
+                    tool_id="dev.webhook_inspector",
+                ),
+                # HTTP 接口压测器
+                self._create_card(
+                    icon=ft.Icons.SPEED,
+                    title="HTTP 压测",
+                    description="并发基准压测，输出 QPS 与 P50/P90/P95/P99 延迟",
+                    gradient_colors=("#F093FB", "#F5576C"),
+                    on_click=self._open_http_bench,
+                    tool_id="dev.http_bench",
+                ),
+                # 2FA / TOTP 验证码工具
+                self._create_card(
+                    icon=ft.Icons.PHONELINK_LOCK,
+                    title="TOTP 验证码",
+                    description="实时生成动态验证码、解析 otpauth:// 与生成绑定二维码",
+                    gradient_colors=("#00C9FF", "#92FE9D"),
+                    on_click=self._open_totp_tool,
+                    tool_id="dev.totp_tool",
+                ),
+                # Docker Run <-> Compose 互转
+                self._create_card(
+                    icon=ft.Icons.VIEW_IN_AR,
+                    title="Docker 转换",
+                    description="docker run 命令与 docker-compose.yml 双向互转",
+                    gradient_colors=("#3A7BD5", "#00D2FF"),
+                    on_click=self._open_docker_convert,
+                    tool_id="dev.docker_convert",
+                ),
+                # Nginx / .gitignore 配置生成
+                self._create_card(
+                    icon=ft.Icons.SETTINGS_APPLICATIONS,
+                    title="配置生成",
+                    description="可视化生成 Nginx 反代/HTTPS、.gitignore、.editorconfig",
+                    gradient_colors=("#56ab2f", "#a8e063"),
+                    on_click=self._open_config_gen,
+                    tool_id="dev.config_gen",
+                ),
+                # ID 生成与反解器
+                self._create_card(
+                    icon=ft.Icons.BADGE,
+                    title="ID 工具",
+                    description="UUID v7 / ULID / Snowflake / ObjectId 生成与时间戳反解",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=self._open_id_inspector,
+                    tool_id="dev.id_inspector",
+                ),
+                # Unicode 与隐形字符检测
+                self._create_card(
+                    icon=ft.Icons.FIND_IN_PAGE,
+                    title="Unicode 检测",
+                    description="逐字符查看码点与字节，清除零宽字符与全角标点问题",
+                    gradient_colors=("#FF7E5F", "#FEB47B"),
+                    on_click=self._open_unicode_inspector,
+                    tool_id="dev.unicode_inspector",
+                ),
+                # 日志分析与过滤工具
+                self._create_card(
+                    icon=ft.Icons.ARTICLE,
+                    title="日志分析",
+                    description=".log/.jsonl 级别统计、正则过滤、报错聚合与字段展开",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=self._open_log_analyzer,
+                    tool_id="dev.log_analyzer",
+                ),
+                # HTML/CSS/JS 压缩与 CSS 生成
+                self._create_card(
+                    icon=ft.Icons.STYLE,
+                    title="前端工具",
+                    description="前端代码压缩格式化、HTML 提纯及毛玻璃/渐变/阴影生成",
+                    gradient_colors=("#A770EF", "#CF8BF3"),
+                    on_click=self._open_web_css_tool,
+                    tool_id="dev.web_css_tool",
+                ),
+                # LLM Token 计数与 RAG 工坊
+                self._create_card(
+                    icon=ft.Icons.AUTO_AWESOME,
+                    title="Token 工具",
+                    description="离线估算多模型 Token 与费用、RAG 切片、Prompt 模板与对比",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=self._open_llm_token,
+                    tool_id="dev.llm_token",
+                ),
+                # HTTP 反向代理与抓包重放
+                self._create_card(
+                    icon=ft.Icons.SWAP_HORIZ,
+                    title="HTTP 代理",
+                    description="本地代理转发上游 API，实时抓取请求响应并重放导出 cURL",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_reverse_proxy,
+                    tool_id="dev.reverse_proxy",
+                ),
+                # OpenAPI 阅读与 Mock 服务
+                self._create_card(
+                    icon=ft.Icons.API,
+                    title="OpenAPI Mock",
+                    description="解析 OpenAPI/Swagger 生成 TS/Python 客户端并起本地 Mock 服务",
+                    gradient_colors=("#4FACFE", "#00F2FE"),
+                    on_click=self._open_openapi_mock,
+                    tool_id="dev.openapi_mock",
+                ),
+                # HTTP 链路耗时与安全头审计
+                self._create_card(
+                    icon=ft.Icons.NETWORK_CHECK,
+                    title="HTTP 诊断",
+                    description="DNS/TCP/TLS/TTFB 瀑布耗时剖析、安全响应头评级与批量巡检",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=self._open_http_probe,
+                    tool_id="dev.http_probe",
+                ),
+                # Hex 十六进制与文件魔数剖析
+                self._create_card(
+                    icon=ft.Icons.MEMORY,
+                    title="Hex 查看器",
+                    description="Offset/Hex/ASCII 视图、文件头魔数识别、字节搜索与数值解码",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=self._open_hex_inspector,
+                    tool_id="dev.hex_inspector",
+                ),
+                # Git 仓库分析与 Changelog
+                self._create_card(
+                    icon=ft.Icons.ACCOUNT_TREE,
+                    title="Git 日志",
+                    description="按规范提交生成 CHANGELOG.md、贡献者统计与 Patch 补丁剖析",
+                    gradient_colors=("#F093FB", "#F5576C"),
+                    on_click=self._open_git_changelog,
+                    tool_id="dev.git_changelog",
+                ),
+                # Mermaid 图表与表格工坊
+                self._create_card(
+                    icon=ft.Icons.SCHEMA,
+                    title="Mermaid 表格",
+                    description="SQL DDL/JSON 生成 Mermaid ER/类图，多格式表格与 HTML→MD",
+                    gradient_colors=("#56AB2F", "#A8E063"),
+                    on_click=self._open_mermaid_table,
+                    tool_id="dev.mermaid_table",
+                ),
+                # 远程连接管理 (SSH / RDP / VNC)
+                self._create_card(
+                    icon=ft.Icons.SETTINGS_REMOTE,
+                    title="远程连接",
+                    description="统一管理 SSH / RDP / VNC 主机、探活、SSH 隧道与一键拉起",
+                    gradient_colors=("#2B5876", "#4E4376"),
+                    on_click=self._open_remote_manager,
+                    tool_id="dev.remote_manager",
+                ),
+                # 多云 DNS 解析管理
+                self._create_card(
+                    icon=ft.Icons.DNS,
+                    title="多云 DNS",
+                    description="统一管理 Cloudflare/阿里云/腾讯云/华为云/Porkbun DNS 与 DDNS",
+                    gradient_colors=("#00B4DB", "#0083B0"),
+                    on_click=self._open_cloud_dns,
+                    tool_id="dev.cloud_dns",
+                ),
+                # Redis 可视化管理
+                self._create_card(
+                    icon=ft.Icons.MEMORY,
+                    title="Redis 管理",
+                    description="SCAN 浏览 Key 前缀树与 TTL，可视化读写五大数据结构",
+                    gradient_colors=("#DC2424", "#4A569D"),
+                    on_click=self._open_redis_manager,
+                    tool_id="dev.redis_manager",
+                ),
+                # MCP 调试台
+                self._create_card(
+                    icon=ft.Icons.HUB_OUTLINED,
+                    title="MCP 调试台",
+                    description="探测 HTTP/Stdio/SSE MCP 服务，动态表单调用 Tool 与追踪报文",
+                    gradient_colors=("#7F00FF", "#E100FF"),
+                    on_click=self._open_mcp_inspector,
+                    tool_id="dev.mcp_inspector",
+                ),
+                # Docker 面板
+                self._create_card(
+                    icon=ft.Icons.VIEW_IN_AR_OUTLINED,
+                    title="Docker 面板",
+                    description="自动探测本机 Docker/OrbStack，容器启停、状态与实时日志流",
+                    gradient_colors=("#0072FF", "#00C6FF"),
+                    on_click=self._open_docker_panel,
+                    tool_id="dev.docker_panel",
+                ),
+                # HAR 抓包分析器
+                self._create_card(
+                    icon=ft.Icons.WATERFALL_CHART,
+                    title="HAR 分析",
+                    description="解析浏览器 .har 瀑布流、慢请求耗时拆解、cURL 还原与脱敏导出",
+                    gradient_colors=("#F7971E", "#FFD200"),
+                    on_click=self._open_har_analyzer,
+                    tool_id="dev.har_analyzer",
+                ),
+                # MQTT 实时客户端
+                self._create_card(
+                    icon=ft.Icons.SENSORS,
+                    title="MQTT 客户端",
+                    description="MQTT 3.1.1 实时双向调试，支持通配符订阅、QoS 发布与循环模拟",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_mqtt_client,
+                    tool_id="dev.mqtt_client",
+                ),
+                # MTR 路由追踪与丢包诊断
+                self._create_card(
+                    icon=ft.Icons.ALT_ROUTE,
+                    title="MTR 路由追踪",
+                    description="逐跳路由追踪 + 持续并发 Ping/TCP 统计，定位真实丢包与抖动跳点",
+                    gradient_colors=("#3A7BD5", "#00D2FF"),
+                    on_click=self._open_mtr_tool,
+                    tool_id="dev.mtr_tool",
+                ),
+                # GitHub 智能加速
+                self._create_card(
+                    icon=ft.Icons.ROCKET_LAUNCH_OUTLINED,
+                    title="GitHub 加速",
+                    description="免装根证书本地 DoH+TLS 直连代理、全域名优选 Hosts 与一键 Git 加速",
+                    gradient_colors=("#24292E", "#0366D6"),
+                    on_click=self._open_github_accel,
+                    tool_id="dev.github_accel",
+                ),
             ],
             wrap=True,
             spacing=PADDING_LARGE,
@@ -385,6 +801,47 @@ class DevToolsView(ft.Container):
             ("加解密工具", set(), None, None, False),
             ("SQL 格式化", _sql_exts, self._open_sql_formatter, "sql_formatter_view", False),
             ("Cron 表达式", set(), None, None, False),
+            ("SSL/TLS 证书解析", {'.pem', '.crt', '.cer'}, self._open_ssl_cert, "ssl_cert_view", False),
+            ("IP / CIDR 子网计算", set(), None, None, False),
+            ("JSON 转代码模型", _json_exts, self._open_json_to_code, "json_to_code_view", False),
+            ("cURL 转代码", set(), None, None, False),
+            ("JSON 查询 / 对比 / Schema", _json_exts, self._open_json_query_diff, "json_query_diff_view", False),
+            ("CSV / 表格数据转换", {'.csv', '.tsv', '.json', '.md'}, self._open_csv_tool, "csv_tool_view", False),
+            ("URL 解析与构造器", set(), None, None, False),
+            ("进制转换与位运算", set(), None, None, False),
+            ("SSH / RSA 密钥与签名", {'.pem', '.pub', '.key', '.crt'}, self._open_keygen, "keygen_view", False),
+            ("文本处理与命名转换", _text_exts | _json_exts | _md_exts | {'.csv', '.py', '.ts', '.js'}, self._open_text_process, "text_process_view", False),
+            (".env / Properties 工具", {'.env', '.properties', '.json', '.yaml', '.yml', '.ini', '.txt'}, self._open_env_tool, "env_tool_view", False),
+            ("Mock 测试数据生成", set(), None, None, False),
+            ("Linux 权限与开发速查", set(), None, None, False),
+            ("本机端口占用与进程", set(), None, None, False),
+            ("数据库管理", {'.db', '.sqlite', '.sqlite3'}, self._open_sqlite_viewer, "sqlite_viewer_view", False),
+            ("局域网静态文件服务器", _any_file, self._open_local_server, "local_server_view", True),
+            ("本地 Webhook 抓包器", set(), None, None, False),
+            ("HTTP 接口压测器", set(), None, None, False),
+            ("2FA / TOTP 验证码", set(), None, None, False),
+            ("Docker Run ↔ Compose", {'.yml', '.yaml', '.sh', '.txt'}, self._open_docker_convert, "docker_convert_view", False),
+            ("Nginx / .gitignore 生成", set(), None, None, False),
+            ("ID 生成与反解器", set(), None, None, False),
+            ("Unicode 与隐形字符检测", set(), None, None, False),
+            ("日志分析与过滤工具", {'.log', '.txt', '.jsonl', '.ndjson'}, self._open_log_analyzer, "log_analyzer_view", False),
+            ("HTML/CSS/JS 与 CSS 生成", {'.html', '.htm', '.css', '.js'}, self._open_web_css_tool, "web_css_tool_view", False),
+            ("LLM Token 与 RAG 工坊", _text_exts | _md_exts | _json_exts | {'.py'}, self._open_llm_token, "llm_token_view", False),
+            ("HTTP 反向代理与抓包重放", set(), None, None, False),
+            ("OpenAPI 阅读与 Mock 服务", {'.yaml', '.yml', '.json'}, self._open_openapi_mock, "openapi_mock_view", False),
+            ("HTTP 链路耗时与安全头审计", set(), None, None, False),
+            ("Hex 十六进制与魔数剖析", _any_file, self._open_hex_inspector, "hex_inspector_view", True),
+            ("Git 仓库分析与 Changelog", _any_file, self._open_git_changelog, "git_changelog_view", True),
+            ("Mermaid 图表与表格工坊", _sql_exts | _json_exts | _md_exts | {'.html', '.csv', '.tsv'}, self._open_mermaid_table, "mermaid_table_view", False),
+            ("远程连接管理", {'.rdp'}, self._open_remote_manager, "remote_manager_view", False),
+            ("多云 DNS 解析管理", {'.zone', '.txt'}, self._open_cloud_dns, "cloud_dns_view", False),
+            ("Redis 管理", set(), None, None, False),
+            ("MCP 调试台", set(), None, None, False),
+            ("Docker 面板", set(), None, None, False),
+            ("HAR 分析", {'.har', '.json'}, self._open_har_analyzer, "har_analyzer_view", False),
+            ("MQTT 客户端", set(), None, None, False),
+            ("MTR 路由追踪", set(), None, None, False),
+            ("GitHub 加速", set(), None, None, False),
         ]
         
         # 卡片布局参数
@@ -734,12 +1191,460 @@ class DevToolsView(ft.Container):
             self.current_sub_view_type = "cron_tool"
             self.parent_container.content = self.cron_tool_view
         self._safe_page_update()
+
+    def _open_ssl_cert(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.ssl_cert_view is None:
+            from views.dev_tools.ssl_cert_view import SslCertView
+            self.ssl_cert_view = SslCertView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.ssl_cert_view
+            self.current_sub_view_type = "ssl_cert"
+            self.parent_container.content = self.ssl_cert_view
+        self._safe_page_update()
+
+    def _open_subnet_calc(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.subnet_calc_view is None:
+            from views.dev_tools.subnet_calc_view import SubnetCalcView
+            self.subnet_calc_view = SubnetCalcView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.subnet_calc_view
+            self.current_sub_view_type = "subnet_calc"
+            self.parent_container.content = self.subnet_calc_view
+        self._safe_page_update()
+
+    def _open_json_to_code(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.json_to_code_view is None:
+            from views.dev_tools.json_to_code_view import JsonToCodeView
+            self.json_to_code_view = JsonToCodeView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.json_to_code_view
+            self.current_sub_view_type = "json_to_code"
+            self.parent_container.content = self.json_to_code_view
+        self._safe_page_update()
+
+    def _open_curl_convert(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.curl_convert_view is None:
+            from views.dev_tools.curl_convert_view import CurlConvertView
+            self.curl_convert_view = CurlConvertView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.curl_convert_view
+            self.current_sub_view_type = "curl_convert"
+            self.parent_container.content = self.curl_convert_view
+        self._safe_page_update()
+
+    def _open_json_query_diff(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.json_query_diff_view is None:
+            from views.dev_tools.json_query_diff_view import JsonQueryDiffView
+            self.json_query_diff_view = JsonQueryDiffView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.json_query_diff_view
+            self.current_sub_view_type = "json_query_diff"
+            self.parent_container.content = self.json_query_diff_view
+        self._safe_page_update()
+
+    def _open_csv_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.csv_tool_view is None:
+            from views.dev_tools.csv_tool_view import CsvToolView
+            self.csv_tool_view = CsvToolView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.csv_tool_view
+            self.current_sub_view_type = "csv_tool"
+            self.parent_container.content = self.csv_tool_view
+        self._safe_page_update()
+
+    def _open_url_parser(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.url_parser_view is None:
+            from views.dev_tools.url_parser_view import UrlParserView
+            self.url_parser_view = UrlParserView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.url_parser_view
+            self.current_sub_view_type = "url_parser"
+            self.parent_container.content = self.url_parser_view
+        self._safe_page_update()
+
+    def _open_radix_calc(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.radix_calc_view is None:
+            from views.dev_tools.radix_calc_view import RadixCalcView
+            self.radix_calc_view = RadixCalcView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.radix_calc_view
+            self.current_sub_view_type = "radix_calc"
+            self.parent_container.content = self.radix_calc_view
+        self._safe_page_update()
+
+    def _open_keygen(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.keygen_view is None:
+            from views.dev_tools.keygen_view import KeygenView
+            self.keygen_view = KeygenView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.keygen_view
+            self.current_sub_view_type = "keygen"
+            self.parent_container.content = self.keygen_view
+        self._safe_page_update()
+
+    def _open_text_process(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.text_process_view is None:
+            from views.dev_tools.text_process_view import TextProcessView
+            self.text_process_view = TextProcessView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.text_process_view
+            self.current_sub_view_type = "text_process"
+            self.parent_container.content = self.text_process_view
+        self._safe_page_update()
+
+    def _open_env_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.env_tool_view is None:
+            from views.dev_tools.env_tool_view import EnvToolView
+            self.env_tool_view = EnvToolView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.env_tool_view
+            self.current_sub_view_type = "env_tool"
+            self.parent_container.content = self.env_tool_view
+        self._safe_page_update()
+
+    def _open_mock_data(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.mock_data_view is None:
+            from views.dev_tools.mock_data_view import MockDataView
+            self.mock_data_view = MockDataView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.mock_data_view
+            self.current_sub_view_type = "mock_data"
+            self.parent_container.content = self.mock_data_view
+        self._safe_page_update()
+
+    def _open_chmod_cheatsheet(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.chmod_cheatsheet_view is None:
+            from views.dev_tools.chmod_cheatsheet_view import ChmodCheatsheetView
+            self.chmod_cheatsheet_view = ChmodCheatsheetView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.chmod_cheatsheet_view
+            self.current_sub_view_type = "chmod_cheatsheet"
+            self.parent_container.content = self.chmod_cheatsheet_view
+        self._safe_page_update()
+
+    def _open_port_process(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.port_process_view is None:
+            from views.dev_tools.port_process_view import PortProcessView
+            self.port_process_view = PortProcessView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.port_process_view
+            self.current_sub_view_type = "port_process"
+            self.parent_container.content = self.port_process_view
+        self._safe_page_update()
+
+    def _open_sqlite_viewer(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.sqlite_viewer_view is None:
+            from views.dev_tools.sqlite_viewer_view import SqliteViewerView
+            self.sqlite_viewer_view = SqliteViewerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.sqlite_viewer_view
+            self.current_sub_view_type = "sqlite_viewer"
+            self.parent_container.content = self.sqlite_viewer_view
+        self._safe_page_update()
+
+    def _open_local_server(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.local_server_view is None:
+            from views.dev_tools.local_server_view import LocalServerView
+            self.local_server_view = LocalServerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.local_server_view
+            self.current_sub_view_type = "local_server"
+            self.parent_container.content = self.local_server_view
+        self._safe_page_update()
+
+    def _open_webhook_inspector(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.webhook_inspector_view is None:
+            from views.dev_tools.webhook_inspector_view import WebhookInspectorView
+            self.webhook_inspector_view = WebhookInspectorView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.webhook_inspector_view
+            self.current_sub_view_type = "webhook_inspector"
+            self.parent_container.content = self.webhook_inspector_view
+        self._safe_page_update()
+
+    def _open_http_bench(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.http_bench_view is None:
+            from views.dev_tools.http_bench_view import HttpBenchView
+            self.http_bench_view = HttpBenchView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.http_bench_view
+            self.current_sub_view_type = "http_bench"
+            self.parent_container.content = self.http_bench_view
+        self._safe_page_update()
+
+    def _open_totp_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.totp_tool_view is None:
+            from views.dev_tools.totp_tool_view import TotpToolView
+            self.totp_tool_view = TotpToolView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.totp_tool_view
+            self.current_sub_view_type = "totp_tool"
+            self.parent_container.content = self.totp_tool_view
+        self._safe_page_update()
+
+    def _open_docker_convert(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.docker_convert_view is None:
+            from views.dev_tools.docker_convert_view import DockerConvertView
+            self.docker_convert_view = DockerConvertView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.docker_convert_view
+            self.current_sub_view_type = "docker_convert"
+            self.parent_container.content = self.docker_convert_view
+        self._safe_page_update()
+
+    def _open_config_gen(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.config_gen_view is None:
+            from views.dev_tools.config_gen_view import ConfigGenView
+            self.config_gen_view = ConfigGenView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.config_gen_view
+            self.current_sub_view_type = "config_gen"
+            self.parent_container.content = self.config_gen_view
+        self._safe_page_update()
+
+    def _open_id_inspector(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.id_inspector_view is None:
+            from views.dev_tools.id_inspector_view import IdInspectorView
+            self.id_inspector_view = IdInspectorView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.id_inspector_view
+            self.current_sub_view_type = "id_inspector"
+            self.parent_container.content = self.id_inspector_view
+        self._safe_page_update()
+
+    def _open_unicode_inspector(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.unicode_inspector_view is None:
+            from views.dev_tools.unicode_inspector_view import UnicodeInspectorView
+            self.unicode_inspector_view = UnicodeInspectorView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.unicode_inspector_view
+            self.current_sub_view_type = "unicode_inspector"
+            self.parent_container.content = self.unicode_inspector_view
+        self._safe_page_update()
+
+    def _open_log_analyzer(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.log_analyzer_view is None:
+            from views.dev_tools.log_analyzer_view import LogAnalyzerView
+            self.log_analyzer_view = LogAnalyzerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.log_analyzer_view
+            self.current_sub_view_type = "log_analyzer"
+            self.parent_container.content = self.log_analyzer_view
+        self._safe_page_update()
+
+    def _open_web_css_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.web_css_tool_view is None:
+            from views.dev_tools.web_css_tool_view import WebCssToolView
+            self.web_css_tool_view = WebCssToolView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.web_css_tool_view
+            self.current_sub_view_type = "web_css_tool"
+            self.parent_container.content = self.web_css_tool_view
+        self._safe_page_update()
+
+    def _open_llm_token(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.llm_token_view is None:
+            from views.dev_tools.llm_token_view import LlmTokenView
+            self.llm_token_view = LlmTokenView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.llm_token_view
+            self.current_sub_view_type = "llm_token"
+            self.parent_container.content = self.llm_token_view
+        self._safe_page_update()
+
+    def _open_reverse_proxy(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.reverse_proxy_view is None:
+            from views.dev_tools.reverse_proxy_view import ReverseProxyView
+            self.reverse_proxy_view = ReverseProxyView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.reverse_proxy_view
+            self.current_sub_view_type = "reverse_proxy"
+            self.parent_container.content = self.reverse_proxy_view
+        self._safe_page_update()
+
+    def _open_openapi_mock(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.openapi_mock_view is None:
+            from views.dev_tools.openapi_mock_view import OpenApiMockView
+            self.openapi_mock_view = OpenApiMockView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.openapi_mock_view
+            self.current_sub_view_type = "openapi_mock"
+            self.parent_container.content = self.openapi_mock_view
+        self._safe_page_update()
+
+    def _open_http_probe(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.http_probe_view is None:
+            from views.dev_tools.http_probe_view import HttpProbeView
+            self.http_probe_view = HttpProbeView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.http_probe_view
+            self.current_sub_view_type = "http_probe"
+            self.parent_container.content = self.http_probe_view
+        self._safe_page_update()
+
+    def _open_hex_inspector(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.hex_inspector_view is None:
+            from views.dev_tools.hex_inspector_view import HexInspectorView
+            self.hex_inspector_view = HexInspectorView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.hex_inspector_view
+            self.current_sub_view_type = "hex_inspector"
+            self.parent_container.content = self.hex_inspector_view
+        self._safe_page_update()
+
+    def _open_git_changelog(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.git_changelog_view is None:
+            from views.dev_tools.git_changelog_view import GitChangelogView
+            self.git_changelog_view = GitChangelogView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.git_changelog_view
+            self.current_sub_view_type = "git_changelog"
+            self.parent_container.content = self.git_changelog_view
+        self._safe_page_update()
+
+    def _open_mermaid_table(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.mermaid_table_view is None:
+            from views.dev_tools.mermaid_table_view import MermaidTableView
+            self.mermaid_table_view = MermaidTableView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.mermaid_table_view
+            self.current_sub_view_type = "mermaid_table"
+            self.parent_container.content = self.mermaid_table_view
+        self._safe_page_update()
+
+    def _open_remote_manager(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.remote_manager_view is None:
+            from views.dev_tools.remote_manager_view import RemoteManagerView
+            self.remote_manager_view = RemoteManagerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.remote_manager_view
+            self.current_sub_view_type = "remote_manager"
+            self.parent_container.content = self.remote_manager_view
+        self._safe_page_update()
+
+    def _open_cloud_dns(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.cloud_dns_view is None:
+            from views.dev_tools.cloud_dns_view import CloudDnsView
+            self.cloud_dns_view = CloudDnsView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.cloud_dns_view
+            self.current_sub_view_type = "cloud_dns"
+            self.parent_container.content = self.cloud_dns_view
+        self._safe_page_update()
+
+    def _open_redis_manager(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.redis_manager_view is None:
+            from views.dev_tools.redis_manager_view import RedisManagerView
+            self.redis_manager_view = RedisManagerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.redis_manager_view
+            self.current_sub_view_type = "redis_manager"
+            self.parent_container.content = self.redis_manager_view
+        self._safe_page_update()
+
+    def _open_mcp_inspector(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.mcp_inspector_view is None:
+            from views.dev_tools.mcp_inspector_view import McpInspectorView
+            self.mcp_inspector_view = McpInspectorView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.mcp_inspector_view
+            self.current_sub_view_type = "mcp_inspector"
+            self.parent_container.content = self.mcp_inspector_view
+        self._safe_page_update()
+
+    def _open_docker_panel(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.docker_panel_view is None:
+            from views.dev_tools.docker_panel_view import DockerPanelView
+            self.docker_panel_view = DockerPanelView(self._saved_page, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.docker_panel_view
+            self.current_sub_view_type = "docker_panel"
+            self.parent_container.content = self.docker_panel_view
+        self._safe_page_update()
+
+    def _open_har_analyzer(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.har_analyzer_view is None:
+            from views.dev_tools.har_analyzer_view import HarAnalyzerView
+            self.har_analyzer_view = HarAnalyzerView(self._saved_page, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.har_analyzer_view
+            self.current_sub_view_type = "har_analyzer"
+            self.parent_container.content = self.har_analyzer_view
+        self._safe_page_update()
+
+    def _open_mqtt_client(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.mqtt_client_view is None:
+            from views.dev_tools.mqtt_client_view import MqttClientView
+            self.mqtt_client_view = MqttClientView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.mqtt_client_view
+            self.current_sub_view_type = "mqtt_client"
+            self.parent_container.content = self.mqtt_client_view
+        self._safe_page_update()
+
+    def _open_mtr_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.mtr_tool_view is None:
+            from views.dev_tools.mtr_tool_view import MtrToolView
+            self.mtr_tool_view = MtrToolView(self._saved_page, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.mtr_tool_view
+            self.current_sub_view_type = "mtr_tool"
+            self.parent_container.content = self.mtr_tool_view
+        self._safe_page_update()
+
+    def _open_github_accel(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.github_accel_view is None:
+            from views.dev_tools.github_accel_view import GithubAccelView
+            self.github_accel_view = GithubAccelView(self._saved_page, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.github_accel_view
+            self.current_sub_view_type = "github_accel"
+            self.parent_container.content = self.github_accel_view
+        self._safe_page_update()
     
-    def _back_to_main(self) -> None:
-        """返回主界面（使用路由导航）。"""
-        import gc
-        
-        # 销毁当前子视图（而不是保留）
+    def _dispose_current_sub_view(self) -> None:
+        """销毁当前活跃子视图并释放其内存与后台协程/监听句柄。"""
         if self.current_sub_view_type:
             view_map = {
                 "encoding_convert": "encoding_convert_view",
@@ -760,26 +1665,70 @@ class DevToolsView(ft.Container):
                 "crypto_tool": "crypto_tool_view",
                 "sql_formatter": "sql_formatter_view",
                 "cron_tool": "cron_tool_view",
+                "ssl_cert": "ssl_cert_view",
+                "subnet_calc": "subnet_calc_view",
+                "json_to_code": "json_to_code_view",
+                "curl_convert": "curl_convert_view",
+                "json_query_diff": "json_query_diff_view",
+                "csv_tool": "csv_tool_view",
+                "url_parser": "url_parser_view",
+                "radix_calc": "radix_calc_view",
+                "keygen": "keygen_view",
+                "text_process": "text_process_view",
+                "env_tool": "env_tool_view",
+                "mock_data": "mock_data_view",
+                "chmod_cheatsheet": "chmod_cheatsheet_view",
+                "port_process": "port_process_view",
+                "sqlite_viewer": "sqlite_viewer_view",
+                "local_server": "local_server_view",
+                "webhook_inspector": "webhook_inspector_view",
+                "http_bench": "http_bench_view",
+                "totp_tool": "totp_tool_view",
+                "docker_convert": "docker_convert_view",
+                "config_gen": "config_gen_view",
+                "id_inspector": "id_inspector_view",
+                "unicode_inspector": "unicode_inspector_view",
+                "log_analyzer": "log_analyzer_view",
+                "web_css_tool": "web_css_tool_view",
+                "llm_token": "llm_token_view",
+                "reverse_proxy": "reverse_proxy_view",
+                "openapi_mock": "openapi_mock_view",
+                "http_probe": "http_probe_view",
+                "hex_inspector": "hex_inspector_view",
+                "git_changelog": "git_changelog_view",
+                "mermaid_table": "mermaid_table_view",
+                "remote_manager": "remote_manager_view",
+                "cloud_dns": "cloud_dns_view",
+                "redis_manager": "redis_manager_view",
+                "mcp_inspector": "mcp_inspector_view",
+                "docker_panel": "docker_panel_view",
+                "har_analyzer": "har_analyzer_view",
+                "mqtt_client": "mqtt_client_view",
+                "mtr_tool": "mtr_tool_view",
+                "github_accel": "github_accel_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
             if view_attr:
-                # 在销毁前调用 cleanup 方法（如果存在）
                 view_instance = getattr(self, view_attr, None)
-                if view_instance and hasattr(view_instance, 'cleanup'):
+                if view_instance and hasattr(view_instance, "cleanup"):
                     try:
                         view_instance.cleanup()
                     except Exception:
                         pass
                 setattr(self, view_attr, None)
-        
-        # 清除子视图状态
+        elif self.current_sub_view is not None and hasattr(self.current_sub_view, "cleanup"):
+            try:
+                self.current_sub_view.cleanup()
+            except Exception:
+                pass
         self.current_sub_view = None
         self.current_sub_view_type = None
-        
-        # 强制垃圾回收释放内存
-        gc.collect()
-        
-        # 直接恢复主界面（不依赖路由，因为打开工具时也是直接切换内容的）
+
+    def _back_to_main(self) -> None:
+        """返回主界面（使用路由导航）。"""
+        self._dispose_current_sub_view()
+
+        # 先立即恢复主界面（配合常驻隔离槽位可在几毫秒内完成切换），再延迟释放内存
         if self.parent_container:
             self.parent_container.content = self
             self._show_search_button()
@@ -816,6 +1765,10 @@ class DevToolsView(ft.Container):
                 self.parent_container.content = self.current_sub_view
                 self._safe_page_update()
             return
+
+        # 跨子工具直跳（如 ⌘K / 智能路由）时，先清理上一个子视图防止内存与协程泄漏
+        if self.current_sub_view is not None:
+            self._dispose_current_sub_view()
         
         # 记录工具使用次数
         from utils import get_tool
@@ -845,6 +1798,47 @@ class DevToolsView(ft.Container):
             "crypto_tool": self._open_crypto_tool,
             "sql_formatter": self._open_sql_formatter,
             "cron_tool": self._open_cron_tool,
+            "ssl_cert": self._open_ssl_cert,
+            "subnet_calc": self._open_subnet_calc,
+            "json_to_code": self._open_json_to_code,
+            "curl_convert": self._open_curl_convert,
+            "json_query_diff": self._open_json_query_diff,
+            "csv_tool": self._open_csv_tool,
+            "url_parser": self._open_url_parser,
+            "radix_calc": self._open_radix_calc,
+            "keygen": self._open_keygen,
+            "text_process": self._open_text_process,
+            "env_tool": self._open_env_tool,
+            "mock_data": self._open_mock_data,
+            "chmod_cheatsheet": self._open_chmod_cheatsheet,
+            "port_process": self._open_port_process,
+            "sqlite_viewer": self._open_sqlite_viewer,
+            "local_server": self._open_local_server,
+            "webhook_inspector": self._open_webhook_inspector,
+            "http_bench": self._open_http_bench,
+            "totp_tool": self._open_totp_tool,
+            "docker_convert": self._open_docker_convert,
+            "config_gen": self._open_config_gen,
+            "id_inspector": self._open_id_inspector,
+            "unicode_inspector": self._open_unicode_inspector,
+            "log_analyzer": self._open_log_analyzer,
+            "web_css_tool": self._open_web_css_tool,
+            "llm_token": self._open_llm_token,
+            "reverse_proxy": self._open_reverse_proxy,
+            "openapi_mock": self._open_openapi_mock,
+            "http_probe": self._open_http_probe,
+            "hex_inspector": self._open_hex_inspector,
+            "git_changelog": self._open_git_changelog,
+            "mermaid_table": self._open_mermaid_table,
+            "remote_manager": self._open_remote_manager,
+            "cloud_dns": self._open_cloud_dns,
+            "redis_manager": self._open_redis_manager,
+            "mcp_inspector": self._open_mcp_inspector,
+            "docker_panel": self._open_docker_panel,
+            "har_analyzer": self._open_har_analyzer,
+            "mqtt_client": self._open_mqtt_client,
+            "mtr_tool": self._open_mtr_tool,
+            "github_accel": self._open_github_accel,
         }
         
         # 查找并调用对应的方法
@@ -887,7 +1881,7 @@ class DevToolsView(ft.Container):
             return
         
         # 计算点击的是哪个工具卡片
-        nav_width = 100  # 导航栏宽度
+        nav_width = NAVIGATION_RAIL_WIDTH  # 导航栏宽度
         title_height = 32  # 系统标题栏高度
         category_header_height = 0  # 分类标题区域高度
         

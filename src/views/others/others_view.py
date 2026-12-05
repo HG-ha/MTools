@@ -8,10 +8,11 @@ from typing import Optional
 
 import flet as ft
 from components.workspace_ui import tool_grid, tool_grid_index
-import flet_dropzone as ftd  # type: ignore[import-untyped]
+from utils.file_utils import wrap_dropzone
 
 from components import FeatureCard
 from constants import (
+    NAVIGATION_RAIL_WIDTH,
     PADDING_LARGE,
     PADDING_MEDIUM,
 )
@@ -23,6 +24,11 @@ class OthersView(ft.Container):
     
     提供其他工具相关功能的用户界面。
     """
+
+    _keep_mounted: bool = True
+
+    def is_isolated(self) -> bool:
+        return True
 
     def __init__(
         self,
@@ -73,6 +79,30 @@ class OthersView(ft.Container):
             ("ICP备案查询", None, None, None),
             ("AI证件照", {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif', '.heic', '.heif'}, self._open_id_photo_view, "id_photo"),
             ("文本翻译", {'.txt', '.md', '.markdown', '.json', '.xml', '.html', '.htm', '.csv', '.log', '.ini', '.cfg', '.conf', '.yaml', '.yml', '.srt', '.vtt', '.ass', '.lrc', '.py', '.js', '.ts', '.java', '.c', '.cpp', '.h', '.cs', '.css', '.sql', '.sh', '.bat', '.ps1'}, self._open_translate_view, "translate"),
+            ("PDF 工具箱", {'.pdf', '.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.tif'}, self._open_pdf_tool_view, "pdf_tool"),
+            ("Word 文档工具", {'.docx'}, self._open_docx_tool_view, "docx_tool"),
+            ("批量文件重命名", True, self._open_batch_rename_view, "batch_rename"),
+            ("文件哈希与查重", True, self._open_file_hash_view, "file_hash"),
+            ("工具流水线", True, self._open_workflow_view, "workflow"),
+            ("目录树与代码统计", True, self._open_project_stats_view, "project_stats"),
+            ("SVG 压缩与 Data URI", {'.svg'}, self._open_svg_tool_view, "svg_tool"),
+            ("压缩包工具箱", True, self._open_archive_tool_view, "archive_tool"),
+            ("目录对比与增量同步", True, self._open_dir_sync_view, "dir_sync"),
+            ("磁盘空间占用分析", True, self._open_disk_analyzer_view, "disk_analyzer"),
+            ("文件口令加密保险箱", True, self._open_file_encrypt_view, "file_encrypt"),
+            ("敏感信息一键脱敏", True, self._open_pii_redact_view, "pii_redact"),
+            ("代码片段与命令收藏夹", None, None, None),
+            ("单位换算与表达式计算", None, None, None),
+            ("剪贴板历史与智能路由", None, None, None),
+            ("目录监控自动流水线", None, None, None),
+            ("本地全文检索与批量替换", True, self._open_fulltext_search_view, "fulltext_search"),
+            ("CSV/JSON 聚合与图表生成", {'.csv', '.tsv', '.json'}, self._open_data_chart_view, "data_chart"),
+            ("Shamir 密钥分片与口令体检", None, None, None),
+            ("Hosts 方案与跨时区对齐", None, None, None),
+            ("局域网快传", True, self._open_lan_transfer_view, "lan_transfer"),
+            ("Excel 工具", {'.xlsx', '.xlsm', '.csv', '.tsv', '.json'}, self._open_excel_tool_view, "excel_tool"),
+            ("系统监控", None, None, None),
+            ("PPT 与电子书", {'.pptx', '.epub'}, self._open_pptx_epub_view, "pptx_epub_tool"),
         ]
         
         # 创建UI组件
@@ -85,14 +115,14 @@ class OthersView(ft.Container):
             page.update()
     
     def _hide_search_button(self) -> None:
-        """隐藏主视图的搜索按钮。"""
+        """隐藏主视图的搜索按钮（随界面更新一起提交）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.hide_search_button()
+            self._page._main_view.hide_search_button(update=False)
     
     def _show_search_button(self) -> None:
-        """显示主视图的搜索按钮。"""
+        """显示主视图的搜索按钮（随界面更新一起提交）。"""
         if hasattr(self._page, '_main_view'):
-            self._page._main_view.show_search_button()
+            self._page._main_view.show_search_button(update=False)
     
     def _on_pin_change(self, tool_id: str, is_pinned: bool) -> None:
         """处理置顶状态变化。"""
@@ -124,8 +154,8 @@ class OthersView(ft.Container):
             is_pinned=self.config_service.is_tool_pinned(tool_id),
             on_pin_change=self._on_pin_change,
         )
-        return ftd.Dropzone(
-            content=card,
+        return wrap_dropzone(
+            card,
             on_dropped=lambda e, oc=on_click: self._on_card_drop(e, oc),
         )
 
@@ -200,6 +230,198 @@ class OthersView(ft.Container):
                     gradient_colors=("#00C9FF", "#92FE9D"),
                     on_click=lambda _: self._open_translate_view(),
                     tool_id="others.translate",
+                ),
+                self._create_card(
+                    icon=ft.Icons.PICTURE_AS_PDF,
+                    title="PDF 工具",
+                    description="合并、拆分、删页、旋转、加密、水印与图片互转",
+                    gradient_colors=("#FF416C", "#FF4B2B"),
+                    on_click=lambda _: self._open_pdf_tool_view(),
+                    tool_id="others.pdf_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ARTICLE,
+                    title="Word 工具",
+                    description="DOCX 转 Markdown/HTML/文本、提原图与隐私清理",
+                    gradient_colors=("#2193b0", "#6dd5ed"),
+                    on_click=lambda _: self._open_docx_tool_view(),
+                    tool_id="others.docx_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.DRIVE_FILE_RENAME_OUTLINE,
+                    title="批量重命名",
+                    description="正则替换、递增编号、EXIF/修改日期命名与撤销",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=lambda _: self._open_batch_rename_view(),
+                    tool_id="others.batch_rename",
+                ),
+                self._create_card(
+                    icon=ft.Icons.TAG,
+                    title="文件哈希",
+                    description="MD5/SHA256 校验比对与目录重复文件清理",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=lambda _: self._open_file_hash_view(),
+                    tool_id="others.file_hash",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ACCOUNT_TREE,
+                    title="工具流水线",
+                    description="串联多个工具预设一键批处理，支持 MCP 调用",
+                    gradient_colors=("#F7971E", "#FFD200"),
+                    on_click=lambda _: self._open_workflow_view(),
+                    tool_id="others.workflow",
+                ),
+                self._create_card(
+                    icon=ft.Icons.FOLDER_SPECIAL,
+                    title="代码统计",
+                    description="生成项目目录结构树并统计各语言代码/注释/空行数",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=lambda _: self._open_project_stats_view(),
+                    tool_id="others.project_stats",
+                ),
+                self._create_card(
+                    icon=ft.Icons.POLYLINE,
+                    title="SVG 压缩",
+                    description="SVG 清理元数据与压缩优化，生成 Data URI / CSS / JSX",
+                    gradient_colors=("#FC466B", "#3F5EFB"),
+                    on_click=lambda _: self._open_svg_tool_view(),
+                    tool_id="others.svg_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.FOLDER_ZIP,
+                    title="压缩包工具",
+                    description="免解压预览 ZIP/TAR、批量打包与 ZIP 中文乱码一键修复",
+                    gradient_colors=("#3A7BD5", "#00D2FF"),
+                    on_click=lambda _: self._open_archive_tool_view(),
+                    tool_id="others.archive_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.SYNC,
+                    title="目录同步",
+                    description="双目录差异比对、Dry-Run 预览与单向增量同步",
+                    gradient_colors=("#43cea2", "#185a9d"),
+                    on_click=lambda _: self._open_dir_sync_view(),
+                    tool_id="others.dir_sync",
+                ),
+                self._create_card(
+                    icon=ft.Icons.PIE_CHART,
+                    title="磁盘分析",
+                    description="扫描目录体积排行、扩展名占比、大文件与空目录定位",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=lambda _: self._open_disk_analyzer_view(),
+                    tool_id="others.disk_analyzer",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ENHANCED_ENCRYPTION,
+                    title="文件加密",
+                    description="PBKDF2 + AES-256-GCM 认证加密任意文件，防篡改",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=lambda _: self._open_file_encrypt_view(),
+                    tool_id="others.file_encrypt",
+                ),
+                self._create_card(
+                    icon=ft.Icons.PRIVACY_TIP,
+                    title="信息脱敏",
+                    description="自动打码手机号/身份证/邮箱/IP/API Key/JWT 方便分享",
+                    gradient_colors=("#FF7E5F", "#FEB47B"),
+                    on_click=lambda _: self._open_pii_redact_view(),
+                    tool_id="others.pii_redact",
+                ),
+                self._create_card(
+                    icon=ft.Icons.BOOKMARKS,
+                    title="代码片段",
+                    description="本地持久化管理常用命令、SQL、Prompt 与代码片段",
+                    gradient_colors=("#A770EF", "#CF8BF3"),
+                    on_click=lambda _: self._open_snippet_vault_view(),
+                    tool_id="others.snippet_vault",
+                ),
+                self._create_card(
+                    icon=ft.Icons.STRAIGHTEN,
+                    title="单位换算",
+                    description="CSS (px/rem/vw)、物理单位换算与安全科学公式计算器",
+                    gradient_colors=("#00C9FF", "#92FE9D"),
+                    on_click=lambda _: self._open_unit_calc_view(),
+                    tool_id="others.unit_calc",
+                ),
+                self._create_card(
+                    icon=ft.Icons.CONTENT_PASTE_SEARCH,
+                    title="剪贴板历史",
+                    description="本地剪贴板历史搜索置顶，自动识别内容一键发送到对应工具",
+                    gradient_colors=("#667EEA", "#764BA2"),
+                    on_click=lambda _: self._open_clipboard_history_view(),
+                    tool_id="others.clipboard_history",
+                ),
+                self._create_card(
+                    icon=ft.Icons.RADAR,
+                    title="目录监控",
+                    description="监听指定文件夹新文件落盘，自动执行预设批处理工作流",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=lambda _: self._open_folder_watcher_view(),
+                    tool_id="others.folder_watcher",
+                ),
+                self._create_card(
+                    icon=ft.Icons.MANAGE_SEARCH,
+                    title="全文检索",
+                    description="高速检索代码/文本/PDF/DOCX 内容，支持 Dry-Run 批量替换",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=lambda _: self._open_fulltext_search_view(),
+                    tool_id="others.fulltext_search",
+                ),
+                self._create_card(
+                    icon=ft.Icons.BAR_CHART,
+                    title="数据图表",
+                    description="分组统计 SUM/AVG/COUNT，离线渲染高清柱状/折线/饼图 PNG",
+                    gradient_colors=("#4FACFE", "#00F2FE"),
+                    on_click=lambda _: self._open_data_chart_view(),
+                    tool_id="others.data_chart",
+                ),
+                self._create_card(
+                    icon=ft.Icons.SECURITY,
+                    title="密钥分片",
+                    description="M-of-N 门限密钥分片与二维码恢复卡，本地口令熵值体检",
+                    gradient_colors=("#2C3E50", "#4CA1AF"),
+                    on_click=lambda _: self._open_shamir_secret_view(),
+                    tool_id="others.shamir_secret",
+                ),
+                self._create_card(
+                    icon=ft.Icons.PUBLIC,
+                    title="Hosts 与时区",
+                    description="多套 Hosts 环境管理校验，全球会议黄金时段对齐与工作日差",
+                    gradient_colors=("#F093FB", "#F5576C"),
+                    on_click=lambda _: self._open_hosts_timezone_view(),
+                    tool_id="others.hosts_timezone",
+                ),
+                self._create_card(
+                    icon=ft.Icons.WIFI_TETHERING,
+                    title="局域网快传",
+                    description="手机扫码双向互传大文件/相册照片与共享剪贴板",
+                    gradient_colors=("#00C6FF", "#0072FF"),
+                    on_click=lambda _: self._open_lan_transfer_view(),
+                    tool_id="others.lan_transfer",
+                ),
+                self._create_card(
+                    icon=ft.Icons.TABLE_VIEW,
+                    title="Excel 工具",
+                    description="免装 Office 预览多表 .xlsx，支持转 CSV/JSON/SQL 及合并拆分",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=lambda _: self._open_excel_tool_view(),
+                    tool_id="others.excel_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.MONITOR_HEART_OUTLINED,
+                    title="系统监控",
+                    description="实时监控 CPU 分核热力、内存、上下行网速、网卡 IP 与 Top 进程",
+                    gradient_colors=("#FF416C", "#FF4B2B"),
+                    on_click=lambda _: self._open_system_monitor_view(),
+                    tool_id="others.system_monitor",
+                ),
+                self._create_card(
+                    icon=ft.Icons.SLIDESHOW_OUTLINED,
+                    title="PPT 与电子书",
+                    description="提取 .pptx/.epub 正文备注转 Markdown、导出原图及 MD 生成 PPTX",
+                    gradient_colors=("#EB3349", "#F45C43"),
+                    on_click=lambda _: self._open_pptx_epub_view(),
+                    tool_id="others.pptx_epub_tool",
                 ),
             ],
             wrap=True,
@@ -415,6 +637,366 @@ class OthersView(ft.Container):
         # 切换到子视图
         self.parent_container.content = translate_view
         self._safe_page_update()
+
+    def _open_pdf_tool_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.pdf_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.pdf_tool_view import PdfToolView
+        view = PdfToolView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "pdf_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_docx_tool_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.docx_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.docx_tool_view import DocxToolView
+        view = DocxToolView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "docx_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_batch_rename_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.batch_rename")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.batch_rename_view import BatchRenameView
+        view = BatchRenameView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "batch_rename"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_file_hash_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.file_hash")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.file_hash_view import FileHashView
+        view = FileHashView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "file_hash"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_workflow_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.workflow")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.workflow_view import WorkflowView
+        view = WorkflowView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "workflow"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_project_stats_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.project_stats")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.project_stats_view import ProjectStatsView
+        view = ProjectStatsView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "project_stats"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_svg_tool_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.svg_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.svg_tool_view import SvgToolView
+        view = SvgToolView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "svg_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_archive_tool_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.archive_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.archive_tool_view import ArchiveToolView
+        view = ArchiveToolView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "archive_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_dir_sync_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.dir_sync")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.dir_sync_view import DirSyncView
+        view = DirSyncView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "dir_sync"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_disk_analyzer_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.disk_analyzer")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.disk_analyzer_view import DiskAnalyzerView
+        view = DiskAnalyzerView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "disk_analyzer"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_file_encrypt_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.file_encrypt")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.file_encrypt_view import FileEncryptView
+        view = FileEncryptView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "file_encrypt"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_pii_redact_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.pii_redact")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.pii_redact_view import PiiRedactView
+        view = PiiRedactView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "pii_redact"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_snippet_vault_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.snippet_vault")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.snippet_vault_view import SnippetVaultView
+        view = SnippetVaultView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "snippet_vault"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_unit_calc_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.unit_calc")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.unit_calc_view import UnitCalcView
+        view = UnitCalcView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "unit_calc"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_clipboard_history_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.clipboard_history")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.clipboard_history_view import ClipboardHistoryView
+        view = ClipboardHistoryView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "clipboard_history"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_folder_watcher_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.folder_watcher")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.folder_watcher_view import FolderWatcherView
+        view = FolderWatcherView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "folder_watcher"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_fulltext_search_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.fulltext_search")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.fulltext_search_view import FulltextSearchView
+        view = FulltextSearchView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "fulltext_search"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_data_chart_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.data_chart")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.data_chart_view import DataChartView
+        view = DataChartView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "data_chart"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_shamir_secret_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.shamir_secret")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.shamir_secret_view import ShamirSecretView
+        view = ShamirSecretView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "shamir_secret"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_hosts_timezone_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.hosts_timezone")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.hosts_timezone_view import HostsTimezoneView
+        view = HostsTimezoneView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "hosts_timezone"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_lan_transfer_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.lan_transfer")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.lan_transfer_view import LanTransferView
+        view = LanTransferView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "lan_transfer"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_excel_tool_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.excel_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.excel_tool_view import ExcelToolView
+        view = ExcelToolView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "excel_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_system_monitor_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.system_monitor")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.system_monitor_view import SystemMonitorView
+        view = SystemMonitorView(page=self._saved_page, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "system_monitor"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_pptx_epub_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.pptx_epub_tool")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.pptx_epub_view import PptxEpubView
+        view = PptxEpubView(page=self._saved_page, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "pptx_epub_tool"
+        self.parent_container.content = view
+        self._safe_page_update()
     
     def open_tool(self, tool_name: str) -> None:
         """根据工具名称打开对应的工具。
@@ -429,6 +1011,10 @@ class OthersView(ft.Container):
                 self.parent_container.content = self.current_sub_view
                 self._safe_page_update()
             return
+
+        # 跨工具直跳（如 ⌘K）时先回收旧子视图，防止后台轮询或监听泄漏
+        if self.current_sub_view is not None:
+            self._dispose_current_sub_view()
         
         # 工具名称到方法的映射
         tool_map = {
@@ -438,35 +1024,53 @@ class OthersView(ft.Container):
             "icp_query": self._open_icp_query_view,
             "id_photo": self._open_id_photo_view,
             "translate": self._open_translate_view,
+            "pdf_tool": self._open_pdf_tool_view,
+            "docx_tool": self._open_docx_tool_view,
+            "batch_rename": self._open_batch_rename_view,
+            "file_hash": self._open_file_hash_view,
+            "workflow": self._open_workflow_view,
+            "project_stats": self._open_project_stats_view,
+            "svg_tool": self._open_svg_tool_view,
+            "archive_tool": self._open_archive_tool_view,
+            "dir_sync": self._open_dir_sync_view,
+            "disk_analyzer": self._open_disk_analyzer_view,
+            "file_encrypt": self._open_file_encrypt_view,
+            "pii_redact": self._open_pii_redact_view,
+            "snippet_vault": self._open_snippet_vault_view,
+            "unit_calc": self._open_unit_calc_view,
+            "clipboard_history": self._open_clipboard_history_view,
+            "folder_watcher": self._open_folder_watcher_view,
+            "fulltext_search": self._open_fulltext_search_view,
+            "data_chart": self._open_data_chart_view,
+            "shamir_secret": self._open_shamir_secret_view,
+            "hosts_timezone": self._open_hosts_timezone_view,
+            "lan_transfer": self._open_lan_transfer_view,
+            "excel_tool": self._open_excel_tool_view,
+            "system_monitor": self._open_system_monitor_view,
+            "pptx_epub_tool": self._open_pptx_epub_view,
         }
         
         # 查找并调用对应的方法
         if tool_name in tool_map:
             tool_map[tool_name]()
     
-    def _restore_main_view(self) -> None:
-        """恢复到主视图（使用路由导航）。"""
-        import gc
-        
-        # 销毁当前子视图并清理资源
-        if self.current_sub_view:
+    def _dispose_current_sub_view(self) -> None:
+        """销毁当前活跃子视图并清理其后台资源。"""
+        if self.current_sub_view is not None:
             view_instance = self.current_sub_view
-            
-            # 统一调用 cleanup 方法（每个视图自己负责清理资源和卸载模型）
-            if hasattr(view_instance, 'cleanup'):
+            if hasattr(view_instance, "cleanup"):
                 try:
                     view_instance.cleanup()
                 except Exception:
                     pass
-        
-        # 清除子视图状态
         self.current_sub_view = None
         self.current_sub_view_type = None
-        
-        # 强制垃圾回收释放内存
-        gc.collect()
-        
-        # 直接恢复主界面（不依赖路由，因为打开工具时也是直接切换内容的）
+
+    def _restore_main_view(self) -> None:
+        """恢复到主视图（使用路由导航）。"""
+        self._dispose_current_sub_view()
+
+        # 直接恢复主界面（配合常驻隔离槽位毫秒级返回）
         if self.parent_container:
             self.parent_container.content = self
             self._show_search_button()
@@ -513,7 +1117,7 @@ class OthersView(ft.Container):
             return
         
         # 计算点击的是哪个工具卡片
-        nav_width = 100  # 导航栏宽度
+        nav_width = NAVIGATION_RAIL_WIDTH  # 导航栏宽度
         title_height = 32  # 系统标题栏高度
         
         # 调整坐标（减去导航栏、标题栏，加上滚动偏移量）
@@ -554,7 +1158,9 @@ class OthersView(ft.Container):
             return
         
         # 检查文件类型
-        if supported_exts is True:
+        if view_attr in ("project_stats", "dir_sync", "disk_analyzer"):
+            valid_files = files
+        elif supported_exts is True:
             # 接受任何文件
             valid_files = all_files
         else:

@@ -7,6 +7,7 @@
 import os
 import platform
 import subprocess
+import threading
 import zipfile
 from pathlib import Path
 from typing import Callable, Optional, Tuple, Dict
@@ -74,6 +75,12 @@ class FFmpegService:
         "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz",
     ]
     
+    # 进程级探测缓存：避免每次打开媒体工具都反复拉起 ffmpeg -version / -encoders / 试编码子进程
+    _PROBE_CACHE_LOCK = threading.RLock()
+    _AVAILABILITY_CACHE: Dict[Tuple[str, bool], Tuple[bool, str]] = {}
+    _GPU_ENCODERS_CACHE: Dict[str, dict] = {}
+    _ENCODER_USABLE_GLOBAL_CACHE: Dict[Tuple[str, str], bool] = {}
+
     def __init__(self, config_service=None) -> None:
         """初始化FFmpeg服务。
         
@@ -87,6 +94,25 @@ class FFmpegService:
     
         # 编码器可用性验证缓存（避免每次构建 UI 都跑一次 ffmpeg）
         self._encoder_usable_cache: Dict[str, bool] = {}
+
+    @classmethod
+    def invalidate_probe_cache(cls) -> None:
+        """清空 FFmpeg 可用性与编码器探测缓存（在下载/安装后调用）。"""
+        with cls._PROBE_CACHE_LOCK:
+            cls._AVAILABILITY_CACHE.clear()
+            cls._GPU_ENCODERS_CACHE.clear()
+            cls._ENCODER_USABLE_GLOBAL_CACHE.clear()
+
+    def prewarm_probes_async(self) -> None:
+        """后台预热 FFmpeg 可用性与 GPU 编码器探测，避免首次打开视频工具卡顿。"""
+        def _warm() -> None:
+            try:
+                ok, _ = self.is_ffmpeg_available()
+                if ok:
+                    self.detect_gpu_encoders()
+            except Exception:
+                pass
+        threading.Thread(target=_warm, name="FFmpegProbePrewarm", daemon=True).start()
     
     @property
     def ffmpeg_dir(self) -> Path:
@@ -156,17 +182,28 @@ class FFmpegService:
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir
     
-    def is_ffmpeg_available(self) -> Tuple[bool, str]:
-        """检查FFmpeg是否可用。
+    def is_ffmpeg_available(self, *, force_refresh: bool = False) -> Tuple[bool, str]:
+        """检查FFmpeg是否可用（带进程级探测缓存）。
         
         Returns:
             (是否可用, ffmpeg路径或错误信息)
         """
+        local_exe = self.ffmpeg_exe
+        local_exists = local_exe.exists()
+        cache_key = (str(local_exe), local_exists)
+        if not force_refresh:
+            with self._PROBE_CACHE_LOCK:
+                cached = self._AVAILABILITY_CACHE.get(cache_key)
+                if cached is not None:
+                    return cached
+
+        result_pair: Tuple[bool, str] = (False, "未安装")
+
         # 首先检查本地ffmpeg
-        if self.ffmpeg_exe.exists():
+        if local_exists:
             try:
                 result = subprocess.run(
-                    [str(self.ffmpeg_exe), "-version"],
+                    [str(local_exe), "-version"],
                     capture_output=True,
                     encoding='utf-8',
                     errors='replace',
@@ -174,12 +211,12 @@ class FFmpegService:
                     creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
                 )
                 if result.returncode == 0:
-                    return True, str(self.ffmpeg_exe)
+                    result_pair = (True, str(local_exe))
             except PermissionError:
                 # 文件存在但没有执行权限 - 尝试修复权限
                 try:
                     import stat
-                    self.ffmpeg_exe.chmod(self.ffmpeg_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+                    local_exe.chmod(local_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     if self.ffprobe_exe.exists():
                         self.ffprobe_exe.chmod(self.ffprobe_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
                     # macOS: 清除 quarantine 属性
@@ -187,12 +224,12 @@ class FFmpegService:
                         subprocess.run(["xattr", "-cr", str(self.ffmpeg_bin)], capture_output=True, timeout=5)
                     # 重试执行
                     result = subprocess.run(
-                        [str(self.ffmpeg_exe), "-version"],
+                        [str(local_exe), "-version"],
                         capture_output=True, encoding='utf-8', errors='replace', timeout=5,
                         creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
                     )
                     if result.returncode == 0:
-                        return True, str(self.ffmpeg_exe)
+                        result_pair = (True, str(local_exe))
                 except Exception:
                     pass
             except OSError as e:
@@ -211,21 +248,24 @@ class FFmpegService:
                 pass
         
         # 检查系统环境变量中的ffmpeg
-        try:
-            result = subprocess.run(
-                ["ffmpeg", "-version"],
-                capture_output=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-            )
-            if result.returncode == 0:
-                return True, "系统ffmpeg"
-        except Exception:
-            pass
-        
-        return False, "未安装"
+        if not result_pair[0]:
+            try:
+                result = subprocess.run(
+                    ["ffmpeg", "-version"],
+                    capture_output=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
+                )
+                if result.returncode == 0:
+                    result_pair = (True, "系统ffmpeg")
+            except Exception:
+                pass
+
+        with self._PROBE_CACHE_LOCK:
+            self._AVAILABILITY_CACHE[(str(local_exe), local_exe.exists())] = result_pair
+        return result_pair
     
     def get_ffmpeg_path(self) -> Optional[str]:
         """获取可用的ffmpeg路径。
@@ -618,6 +658,7 @@ class FFmpegService:
             except Exception as e:
                 return False, f"FFmpeg 已下载但执行验证失败: {str(e)}"
             
+            self.invalidate_probe_cache()
             if progress_callback:
                 progress_callback(1.0, "安装完成!")
             
@@ -990,8 +1031,8 @@ class FFmpegService:
         except Exception as e:
             return False, f"压缩失败: {e}"
 
-    def detect_gpu_encoders(self) -> dict:
-        """检测可用的GPU编码器。
+    def detect_gpu_encoders(self, *, force_refresh: bool = False) -> dict:
+        """检测可用的GPU编码器（带进程级缓存）。
         
         Returns:
             包含可用GPU编码器信息的字典
@@ -999,6 +1040,12 @@ class FFmpegService:
         ffmpeg_path = self.get_ffmpeg_path()
         if not ffmpeg_path:
             return {"available": False, "encoders": []}
+
+        if not force_refresh:
+            with self._PROBE_CACHE_LOCK:
+                cached = self._GPU_ENCODERS_CACHE.get(ffmpeg_path)
+                if cached is not None:
+                    return dict(cached)
         
         try:
             # 获取FFmpeg支持的编码器列表
@@ -1046,12 +1093,15 @@ class FFmpegService:
             # 关键：仅“列出”不代表可用（NVENC 很常见：encoders 有但驱动/硬件不可用，启动会直接失败）
             available_encoders = [e for e in listed_encoders if self.is_encoder_usable(e)]
             
-            return {
+            info = {
                 "available": len(available_encoders) > 0,
                 "encoders": available_encoders,
                 "preferred": available_encoders[0] if available_encoders else None,
                 "listed_encoders": listed_encoders,
             }
+            with self._PROBE_CACHE_LOCK:
+                self._GPU_ENCODERS_CACHE[ffmpeg_path] = info
+            return dict(info)
         except Exception:
             return {"available": False, "encoders": []}
 
@@ -1077,6 +1127,13 @@ class FFmpegService:
         if not ffmpeg_path:
             self._encoder_usable_cache[encoder] = False
             return False
+
+        global_key = (ffmpeg_path, encoder)
+        with self._PROBE_CACHE_LOCK:
+            cached_usable = self._ENCODER_USABLE_GLOBAL_CACHE.get(global_key)
+            if cached_usable is not None:
+                self._encoder_usable_cache[encoder] = cached_usable
+                return cached_usable
 
         # 1 帧试编码（黑色视频），输出到 null
         # 注意：NVENC 等硬件编码器有最小分辨率限制（通常 128x128 或更高）
@@ -1116,6 +1173,8 @@ class FFmpegService:
                     import logging
                     logging.getLogger(__name__).info(f"编码器 {encoder} 验证失败: {stderr[:150]}")
             self._encoder_usable_cache[encoder] = ok
+            with self._PROBE_CACHE_LOCK:
+                self._ENCODER_USABLE_GLOBAL_CACHE[global_key] = ok
             return ok
         except subprocess.TimeoutExpired:
             import logging

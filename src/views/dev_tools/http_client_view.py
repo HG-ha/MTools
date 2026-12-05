@@ -8,9 +8,13 @@ import json
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
@@ -88,7 +92,9 @@ class HttpClientView(ft.Container):
         self.left_flex = 500
         self.right_flex = 500
         self.is_dragging = False
-        
+        self._req_history: list[dict] = []
+        self.history_row = ft.Row(spacing=5, run_spacing=4, wrap=True, visible=False)
+
         self._build_ui()
     
     def _on_divider_pan_start(self, e: ft.DragStartEvent):
@@ -137,11 +143,19 @@ class HttpClientView(ft.Container):
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = tool_header('HTTP 客户端', "", lambda _: self.on_back() if self.on_back else None, actions=[ft.IconButton(
-                    icon=ft.Icons.HELP_OUTLINE,
-                    tooltip="使用说明",
-                    on_click=self._show_help,
-                )])
+        header = tool_header('HTTP 客户端', "", lambda _: self.on_back() if self.on_back else None, actions=[
+            ft.TextButton(
+                content="导入 cURL",
+                icon=ft.Icons.INPUT,
+                tooltip="从 cURL 命令导入请求参数",
+                on_click=self._show_import_curl_dialog,
+            ),
+            ft.IconButton(
+                icon=ft.Icons.HELP_OUTLINE,
+                tooltip="使用说明",
+                on_click=self._show_help,
+            ),
+        ])
         
         # 顶部请求栏
         method_selector = workspace_dropdown(
@@ -261,7 +275,7 @@ class HttpClientView(ft.Container):
                                     min_lines=15,
                                     hint_text='Query Params\npage=1\nlimit=10',
                                     text_size=13,
-                                    border=ft.InputBorder.NONE,
+                                    border=ft.NoInputBorder(),
                                     expand=True,
                                 ),
                                 padding=PADDING_SMALL,
@@ -276,7 +290,7 @@ class HttpClientView(ft.Container):
                                     min_lines=15,
                                     hint_text='Headers\nContent-Type: application/json\nAuthorization: Bearer token',
                                     text_size=13,
-                                    border=ft.InputBorder.NONE,
+                                    border=ft.NoInputBorder(),
                                     expand=True,
                                 ),
                                 padding=PADDING_SMALL,
@@ -291,60 +305,32 @@ class HttpClientView(ft.Container):
             ),
         )
         
-        left_panel = ft.Container(
-            ref=self.left_panel_ref,
-            content=ft.Column(
+        left_panel = workspace_panel(
+            ft.Column(
                 controls=[
-                    ft.Text("请求", weight=ft.FontWeight.BOLD),
+                    ft.Text("请求", weight=ft.FontWeight.W_600, size=13),
                     request_tabs,
                 ],
-                spacing=5,
+                spacing=6,
+                expand=True,
             ),
-            expand=self.left_flex,
+            expand=True,
         )
-        
-        # 分隔条
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=80, bottom=6),
-            ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-        )
-        
+
         # 右侧：响应显示
         response_section = self._build_response_section()
-        
-        right_panel = ft.Container(
-            ref=self.right_panel_ref,
-            content=response_section,
-            expand=self.right_flex,
-        )
-        
-        # 主内容区域（左右分栏）
-        content_area = ft.Row(
-            controls=[left_panel, divider, right_panel],
-            spacing=0,
+
+        right_panel = workspace_panel(
+            response_section,
             expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+
+        # 主内容区域（左右分栏）
+        content_area = ResizableSplitRow(
+            left_panel,
+            right_panel,
+            page=self._page,
+            initial_ratio=0.5,
         )
         
         # 主列
@@ -353,6 +339,7 @@ class HttpClientView(ft.Container):
                 header,
                 ft.Divider(),
                 request_bar,
+                self.history_row,
                 ft.Container(height=PADDING_SMALL),
                 content_area,
             ],
@@ -362,6 +349,67 @@ class HttpClientView(ft.Container):
         
         self.content = main_column
     
+    def _record_request_history(self, **entry) -> None:
+        key = (entry["method"], entry["url"], entry["raw_body"], entry["json_body"])
+        self._req_history = [x for x in self._req_history if (x["method"], x["url"], x["raw_body"], x["json_body"]) != key]
+        self._req_history.append(entry)
+        if len(self._req_history) > 12:
+            self._req_history = self._req_history[-12:]
+        self._render_request_history()
+
+    def _render_request_history(self) -> None:
+        self.history_row.controls.clear()
+        if not self._req_history:
+            self.history_row.visible = False
+            return
+        self.history_row.visible = True
+        self.history_row.controls.append(ft.Text("最近请求:", size=11, color=ft.Colors.ON_SURFACE_VARIANT))
+        for item in reversed(self._req_history[-6:]):
+            short_url = item["url"].replace("https://", "").replace("http://", "")
+            if len(short_url) > 28:
+                short_url = short_url[:26] + "…"
+            sc = int(item.get("status_code") or 0)
+            sc_color = ft.Colors.GREEN if 200 <= sc < 300 else (ft.Colors.AMBER if 300 <= sc < 500 else ft.Colors.ERROR)
+            self.history_row.controls.append(
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=3),
+                    border_radius=10,
+                    ink=True,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                    tooltip=f"{item['method']} {item['url']} ({sc} · {item['time_ms']}ms) · 点击回填",
+                    on_click=lambda _, ent=item: self._restore_request_history(ent),
+                    content=ft.Row(
+                        [
+                            ft.Text(item["method"], size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
+                            ft.Text(str(sc), size=10, weight=ft.FontWeight.W_600, color=sc_color),
+                            ft.Text(short_url, size=10, font_family="Menlo,Consolas,monospace"),
+                        ],
+                        spacing=4,
+                        tight=True,
+                    ),
+                )
+            )
+
+    def _restore_request_history(self, item: dict) -> None:
+        if self.method_dropdown.current:
+            self.method_dropdown.current.value = item["method"]
+        if self.url_input.current:
+            self.url_input.current.value = item["url"]
+        if self.params_input.current:
+            self.params_input.current.value = item["params_text"]
+        if self.headers_input.current:
+            self.headers_input.current.value = item["headers_text"]
+        if self.body_type_tabs.current:
+            self.body_type_tabs.current.selected_index = item["body_idx"]
+        if self.body_raw_input.current:
+            self.body_raw_input.current.value = item["raw_body"]
+        if self.body_json_input.current:
+            self.body_json_input.current.value = item["json_body"]
+        if self.body_form_input.current:
+            self.body_form_input.current.value = item["form_body"]
+        self.update()
+
     async def _add_multipart_file(self, e):
         """添加文件字段对话框。"""
         field_name_ref = ft.Ref[ft.TextField]()
@@ -475,7 +523,7 @@ class HttpClientView(ft.Container):
                                     min_lines=12,
                                     hint_text='请求体内容... (Text, XML, etc.)',
                                     text_size=13,
-                                    border=ft.InputBorder.NONE,
+                                    border=ft.NoInputBorder(),
                                     expand=True,
                                 ),
                                 padding=PADDING_SMALL,
@@ -507,7 +555,7 @@ class HttpClientView(ft.Container):
                                             min_lines=12,
                                             hint_text='{"key": "value"}',
                                             text_size=13,
-                                            border=ft.InputBorder.NONE,
+                                            border=ft.NoInputBorder(),
                                             expand=True,
                                         ),
                                     ],
@@ -523,7 +571,7 @@ class HttpClientView(ft.Container):
                                     min_lines=12,
                                     hint_text='username=admin\npassword=123',
                                     text_size=13,
-                                    border=ft.InputBorder.NONE,
+                                    border=ft.NoInputBorder(),
                                     expand=True,
                                 ),
                                 padding=PADDING_SMALL,
@@ -641,7 +689,7 @@ class HttpClientView(ft.Container):
                                             read_only=True,
                                             min_lines=15,
                                             text_size=13,
-                                            border=ft.InputBorder.NONE,
+                                            border=ft.NoInputBorder(),
                                             expand=True,
                                         ),
                                     ],
@@ -659,7 +707,7 @@ class HttpClientView(ft.Container):
                                     read_only=True,
                                     min_lines=15,
                                     text_size=13,
-                                    border=ft.InputBorder.NONE,
+                                    border=ft.NoInputBorder(),
                                     expand=True,
                                 ),
                                 padding=PADDING_SMALL,
@@ -688,7 +736,7 @@ class HttpClientView(ft.Container):
                                             read_only=True,
                                             min_lines=15,
                                             text_size=13,
-                                            border=ft.InputBorder.NONE,
+                                            border=ft.NoInputBorder(),
                                             expand=True,
                                         ),
                                     ],
@@ -806,6 +854,18 @@ class HttpClientView(ft.Container):
             self.response_status.current.value = f"{status_code} {status_text}"
             self.response_status.current.color = status_color
             self.response_time.current.value = f"{time_ms} ms"
+            self._record_request_history(
+                method=method,
+                url=url.strip(),
+                params_text=params_text or "",
+                headers_text=headers_text or "",
+                body_idx=self.body_type_tabs.current.selected_index if self.body_type_tabs.current else 0,
+                raw_body=self.body_raw_input.current.value or "" if self.body_raw_input.current else "",
+                json_body=self.body_json_input.current.value or "" if self.body_json_input.current else "",
+                form_body=self.body_form_input.current.value or "" if self.body_form_input.current else "",
+                status_code=status_code,
+                time_ms=time_ms,
+            )
             
             # 格式化大小
             if size_bytes < 1024:
@@ -898,6 +958,63 @@ class HttpClientView(ft.Container):
             await ft.Clipboard().set(curl)
             self._show_snack("cURL 命令已复制")
     
+    def import_curl_command(self, curl_command: str) -> None:
+        """解析 cURL 命令并填充当前 HTTP 请求表单。"""
+        from services.dev_extra_service import DevExtraService
+
+        parsed = DevExtraService.parse_curl(curl_command)
+        method = parsed.get("method", "GET").upper()
+        if self.method_dropdown.current:
+            self.method_dropdown.current.value = method
+        if self.url_input.current:
+            self.url_input.current.value = parsed.get("url", "")
+        if self.headers_input.current:
+            headers = parsed.get("headers") or {}
+            self.headers_input.current.value = "\n".join(f"{k}: {v}" for k, v in headers.items())
+
+        body = parsed.get("body", "")
+        json_body = parsed.get("json_body")
+        if json_body is not None:
+            if self.body_json_input.current:
+                self.body_json_input.current.value = json.dumps(json_body, ensure_ascii=False, indent=2)
+            if self.body_type_tabs.current:
+                self.body_type_tabs.current.selected_index = 1
+        elif body:
+            if self.body_raw_input.current:
+                self.body_raw_input.current.value = body
+            if self.body_type_tabs.current:
+                self.body_type_tabs.current.selected_index = 0
+
+    def _show_import_curl_dialog(self, e=None) -> None:
+        """弹出导入 cURL 对话框。"""
+        curl_field = workspace_text_field(
+            label="粘贴 cURL 命令",
+            hint_text='curl -X POST "https://api.example.com" -H "Content-Type: application/json" -d \'{"a":1}\'',
+            multiline=True,
+            min_lines=6,
+            max_lines=10,
+        )
+
+        def _do_import(_):
+            try:
+                self.import_curl_command(curl_field.value or "")
+                self._page.pop_dialog()
+                self._show_snack("cURL 导入成功")
+                self._page.update()
+            except Exception as exc:
+                self._show_snack(f"导入失败: {exc}", error=True)
+
+        dialog = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("导入 cURL 命令"),
+            content=ft.Container(content=curl_field, width=520),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("导入", on_click=_do_import),
+            ],
+        )
+        self._page.show_dialog(dialog)
+
     def _show_help(self, e):
         """显示使用说明。"""
         help_text = """
@@ -973,6 +1090,46 @@ http://user:pass@proxy.com:8080
         )
         self._page.show_dialog(snackbar)
     
+    def apply_handoff_text(self, text: str) -> None:
+        """接收来自 HAR 分析器 / Webhook / 反向代理的请求一键重放载荷。"""
+        raw = (text or "").strip()
+        if not raw:
+            return
+        if raw.startswith("{"):
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict) and obj.get("url"):
+                    if self.method_dropdown.current and obj.get("method"):
+                        self.method_dropdown.current.value = str(obj["method"]).upper()
+                    if self.url_input.current:
+                        self.url_input.current.value = str(obj["url"])
+                    hdrs = obj.get("headers")
+                    if self.headers_input.current and isinstance(hdrs, dict):
+                        self.headers_input.current.value = "\n".join(f"{k}: {v}" for k, v in hdrs.items())
+                    body = str(obj.get("body") or "")
+                    if body:
+                        if body.lstrip().startswith(("{", "[")) and self.body_json_input.current:
+                            self.body_json_input.current.value = body
+                            if self.body_type_tabs.current:
+                                self.body_type_tabs.current.selected_index = 2
+                        elif self.body_raw_input.current:
+                            self.body_raw_input.current.value = body
+                            if self.body_type_tabs.current:
+                                self.body_type_tabs.current.selected_index = 1
+                    try:
+                        self.update()
+                    except Exception:
+                        pass
+                    return
+            except Exception:
+                pass
+        if self.url_input.current:
+            self.url_input.current.value = raw
+            try:
+                self.update()
+            except Exception:
+                pass
+
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_text_field
+from components.workspace_ui import ResizableSplitRow, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel
 
@@ -212,11 +212,13 @@ class ImageToBase64View(ft.Container):
         result_section.content.expand = True
         self.content = ft.Column([
             header,
-            ft.Row([
+            ResizableSplitRow(
                 workspace_panel(ft.Column([file_section, format_section, convert_button],
                                           spacing=16), scroll=ft.ScrollMode.AUTO, width=360),
                 workspace_panel(result_section.content, expand=True),
-            ], expand=True, spacing=12, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+                page=self._page,
+                initial_ratio=0.40,
+            ),
         ], expand=True, spacing=10)
         
         self.padding = ft.Padding.only(

@@ -17,9 +17,13 @@ except Exception as ex:  # pragma: no cover - 平台/打包差异导致
     DNS_IMPORT_ERROR = str(ex)
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -163,6 +167,7 @@ class DnsLookupView(ft.Container):
                                                 hint_text="留空使用系统默认",
                                                 width=200,
                                                 dense=True,
+                                                on_submit=lambda _: self._page.run_task(self._on_query),
                                             ),
                                             ft.PopupMenuButton(
                                                 icon=ft.Icons.ARROW_DROP_DOWN,
@@ -206,14 +211,13 @@ class DnsLookupView(ft.Container):
         )
         
         # 输入区域
-        input_section = ft.Container(
-            padding=ft.Padding.only(right=PADDING_SMALL),
-            content=ft.Column(
+        input_section = workspace_panel(
+            ft.Column(
                 controls=[
                     ft.Row(
                         controls=[
-                            ft.Icon(ft.Icons.INPUT, size=16, color=ft.Colors.OUTLINE),
-                            ft.Text("输入列表 (每行一个)", weight=ft.FontWeight.BOLD),
+                            ft.Icon(ft.Icons.INPUT, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("输入列表 (每行一个)", weight=ft.FontWeight.W_600, size=13),
                             ft.Container(expand=True),
                             ft.IconButton(
                                 icon=ft.Icons.COPY,
@@ -226,31 +230,28 @@ class DnsLookupView(ft.Container):
                     workspace_text_field(
                         ref=self.input_text,
                         multiline=True,
-                        min_lines=20,
+                        expand=True,
                         hint_text="请输入域名 (例如: google.com)\n支持批量输入，每行一个",
                         text_size=13,
-                        border=ft.InputBorder.OUTLINE,
-                        expand=True,
                         keyboard_type=ft.KeyboardType.MULTILINE,
                     ),
                 ],
-                spacing=5,
+                spacing=6,
                 expand=True,
             ),
-            expand=1,
+            expand=True,
         )
-        
+
         # 输出区域
-        output_section = ft.Container(
-            padding=ft.Padding.only(left=PADDING_SMALL),
-            content=ft.Column(
+        output_section = workspace_panel(
+            ft.Column(
                 controls=[
                     ft.Row(
                         controls=[
-                            ft.Icon(ft.Icons.OUTPUT, size=16, color=ft.Colors.OUTLINE),
-                            ft.Text("查询结果", weight=ft.FontWeight.BOLD),
+                            ft.Icon(ft.Icons.OUTPUT, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("查询结果", weight=ft.FontWeight.W_600, size=13),
                             ft.Container(expand=True),
-                            ft.Text(ref=self.status_text, size=12, color=ft.Colors.OUTLINE),
+                            ft.Text(ref=self.status_text, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.IconButton(
                                 icon=ft.Icons.COPY,
                                 icon_size=16,
@@ -268,59 +269,24 @@ class DnsLookupView(ft.Container):
                     workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
-                        min_lines=20,
-                        read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.OUTLINE,
                         expand=True,
-                        bgcolor=ft.Colors.with_opacity(0.04, ft.Colors.ON_SURFACE),
-                        text_style=ft.TextStyle(font_family="Consolas,Monospace"),
+                        read_only=True,
+                        hint_text="DNS 查询结果将显示在此处",
+                        text_size=13,
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
                 ],
-                spacing=5,
+                spacing=6,
                 expand=True,
             ),
-            expand=1,
-        )
-        
-        # 内容区域（可拖动调整宽度）
-        left_panel = ft.Container(ref=self.left_panel_ref, content=input_section, expand=self.left_flex)
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=40, bottom=6),
-            ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-        )
-        right_panel = ft.Container(ref=self.right_panel_ref, content=output_section, expand=self.right_flex)
-        
-        content_area = ft.Row(
-            controls=[
-                left_panel,
-                divider,
-                right_panel,
-            ],
             expand=True,
-            spacing=0,
-            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+        content_area = ResizableSplitRow(
+            input_section,
+            output_section,
+            page=self._page,
+            initial_ratio=0.45,
         )
         
         # 主布局

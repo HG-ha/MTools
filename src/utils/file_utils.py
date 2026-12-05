@@ -60,6 +60,36 @@ def dropped_file_paths(event: Any) -> List[Path]:
     return paths
 
 
+def is_dropzone_supported() -> bool:
+    """判断当前运行环境是否内置了 flet_dropzone Flutter 原生扩展。
+
+    可通过环境变量 ``MTOOLS_ENABLE_DROPZONE`` 显式开关（1/true/yes 或 0/false/no）；
+    默认仅在使用 ``flet build`` 打包的应用中启用，避免源码运行标准 flet-desktop 时出现
+    ``Unknown control: flet_dropzone`` 红色报错框。
+    """
+    override = os.environ.get("MTOOLS_ENABLE_DROPZONE", "").strip().lower()
+    if override in ("1", "true", "yes", "on"):
+        return True
+    if override in ("0", "false", "no", "off"):
+        return False
+    return is_packaged_app()
+
+
+def wrap_dropzone(content: Any, on_dropped: Any, *, expand: bool = False) -> Any:
+    """在支持的环境中包裹 ``flet_dropzone.Dropzone``，否则优雅降级为普通容器或原控件。"""
+    if is_dropzone_supported():
+        import flet_dropzone as ftd  # type: ignore[import-untyped]
+        kwargs: Dict[str, Any] = {"content": content, "on_dropped": on_dropped}
+        if expand:
+            kwargs["expand"] = True
+        return ftd.Dropzone(**kwargs)
+
+    if expand:
+        import flet as ft_mod
+        return ft_mod.Container(content=content, expand=True)
+    return content
+
+
 def get_app_root() -> Path:
     """获取应用程序根目录。
     
@@ -818,3 +848,32 @@ async def save_file(
         initial_directory=initial_directory,
         allowed_extensions=allowed_extensions,
     )
+
+
+def reveal_in_file_manager(path: str | Path) -> bool:
+    """在系统访达 (Finder) 或资源管理器 (Explorer) 中定位文件或打开目录。"""
+    p = Path(path).expanduser()
+    if not p.exists():
+        if p.parent.exists():
+            p = p.parent
+        else:
+            return False
+    try:
+        if sys.platform == "darwin":
+            if p.is_file():
+                subprocess.Popen(["open", "-R", str(p)])
+            else:
+                subprocess.Popen(["open", str(p)])
+            return True
+        if sys.platform == "win32":
+            if p.is_file():
+                subprocess.Popen(["explorer", f"/select,{p}"])
+            else:
+                subprocess.Popen(["explorer", str(p)])
+            return True
+        target_dir = p if p.is_dir() else p.parent
+        subprocess.Popen(["xdg-open", str(target_dir)])
+        return True
+    except Exception:
+        return False
+

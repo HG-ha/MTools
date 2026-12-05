@@ -9,10 +9,14 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
-from components.workspace_ui import compact_choices
-from components.workspace_ui import workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitColumn,
+    ResizableSplitRow,
+    compact_choices,
+    tool_header,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL, PADDING_LARGE
 from utils.file_utils import pick_files, save_file
@@ -119,57 +123,41 @@ class TextDiffView(ft.Container):
             compact_choices(action_bar.controls[6:]),
         ], spacing=4)
 
-        # 输入区域
-        input_area = ft.Column(
-            controls=[
-                # 标题栏行
-                ft.Row(
-                    controls=[
-                        ft.Container(
-                            content=self._build_panel_header("左侧文本", "left"),
-                            expand=True,
-                        ),
-                        ft.Container(width=PADDING_LARGE), # 与下方分割线宽度一致
-                        ft.Container(
-                            content=self._build_panel_header("右侧文本", "right"),
-                            expand=True,
-                        ),
-                    ],
-                    spacing=0,
-                ),
-                # 输入框行
-                ft.Row(
-                    controls=[
-                        ft.Column(
-                            controls=[self._build_text_field("左侧文本", "left")],
-                            expand=True,
-                            spacing=0,
-                        ),
-                        ft.VerticalDivider(
-                            width=PADDING_LARGE,
-                            thickness=1,
-                            color=ft.Colors.OUTLINE_VARIANT
-                        ),
-                        ft.Column(
-                            controls=[self._build_text_field("右侧文本", "right")],
-                            expand=True,
-                            spacing=0,
-                        ),
-                    ],
-                    spacing=0,
-                    expand=True,
-                    vertical_alignment=ft.CrossAxisAlignment.STRETCH,
-                ),
-            ],
-            spacing=PADDING_SMALL,
+        # 输入区域（左右可拖拽分栏）
+        left_input_panel = workspace_panel(
+            ft.Column(
+                controls=[
+                    self._build_panel_header("左侧文本", "left"),
+                    self._build_text_field("左侧文本", "left"),
+                ],
+                spacing=6,
+                expand=True,
+            ),
             expand=True,
+        )
+        right_input_panel = workspace_panel(
+            ft.Column(
+                controls=[
+                    self._build_panel_header("右侧文本", "right"),
+                    self._build_text_field("右侧文本", "right"),
+                ],
+                spacing=6,
+                expand=True,
+            ),
+            expand=True,
+        )
+        input_area = ResizableSplitRow(
+            left_input_panel,
+            right_input_panel,
+            page=self._page,
+            initial_ratio=0.5,
         )
 
         # 对比结果区域
         result_header = ft.Row(
             controls=[
-                ft.Icon(ft.Icons.DIFFERENCE, size=20),
-                ft.Text("对比结果", size=16, weight=ft.FontWeight.BOLD),
+                ft.Icon(ft.Icons.DIFFERENCE, size=18),
+                ft.Text("对比结果", size=13, weight=ft.FontWeight.W_600),
                 ft.Container(expand=True),
                 ft.Text(
                     "等待对比...",
@@ -188,10 +176,10 @@ class TextDiffView(ft.Container):
                     ft.Container(
                         content=ft.Column(
                             controls=[
-                                ft.Icon(ft.Icons.COMPARE_ARROWS, size=64, color=ft.Colors.ON_SURFACE_VARIANT),
+                                ft.Icon(ft.Icons.COMPARE_ARROWS, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
                                 ft.Text(
                                     "在上方输入文本后点击「开始对比」",
-                                    size=14,
+                                    size=13,
                                     color=ft.Colors.ON_SURFACE_VARIANT,
                                 ),
                             ],
@@ -199,33 +187,38 @@ class TextDiffView(ft.Container):
                             spacing=PADDING_SMALL,
                         ),
                         alignment=ft.Alignment.CENTER,
-                        expand=True,
+                        padding=ft.Padding.symmetric(vertical=48),
                     )
                 ],
                 scroll=ft.ScrollMode.AUTO,
                 expand=True,
             ),
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
             padding=PADDING_SMALL,
             expand=True,
         )
 
-        # 主布局 - 让对比结果占更大空间
+        result_panel = workspace_panel(
+            ft.Column([result_header, result_area], spacing=6, expand=True),
+            expand=True,
+        )
+
+        # 主布局（上下同样支持拖拽调整输入区与对比结果区高度比例）
         self.content = ft.Column(
             controls=[
                 header,
                 ft.Divider(height=1),
                 action_bar,
-                ft.Container(
-                    content=input_area,
-                    height=200,  # 固定输入区高度，给结果区更多空间
-                ),
-                ft.Container(height=PADDING_MEDIUM),
-                result_header,
-                ft.Container(
-                    content=result_area,
-                    expand=True,  # 对比结果占据剩余所有空间
+                ResizableSplitColumn(
+                    input_area,
+                    result_panel,
+                    page=self._page,
+                    initial_ratio=0.40,
+                    min_ratio=0.20,
+                    max_ratio=0.76,
+                    chrome_height=210.0,
                 ),
             ],
             spacing=PADDING_SMALL,
@@ -270,33 +263,26 @@ class TextDiffView(ft.Container):
             ),
         )
 
-    def _build_text_field(self, title: str, side: str) -> ft.Container:
+    def _build_text_field(self, title: str, side: str) -> ft.Control:
         """构建文本输入框。
-        
+
         Args:
             title: 面板标题
             side: 'left' 或 'right'
         """
         ref = self.left_input if side == "left" else self.right_input
-        
-        return ft.Container(
-            content=workspace_text_field(
-                ref=ref,
-                key="diff_left" if side == "left" else "diff_right",
-                multiline=True,
-                min_lines=1,
-                hint_text=f"在此输入内容或从文件导入",
-                border=ft.InputBorder.NONE,
-                text_style=ft.TextStyle(
-                    font_family="Consolas,Monaco,Courier New,monospace",
-                    size=13,
-                ),
-                expand=True,
-                on_change=lambda _, s=side: self._update_stats(s),
-            ),
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=4,
+
+        return workspace_text_field(
+            ref=ref,
+            key="diff_left" if side == "left" else "diff_right",
+            multiline=True,
             expand=True,
+            hint_text="在此输入内容或从文件导入",
+            text_style=ft.TextStyle(
+                font_family="Menlo,Consolas,Courier New,monospace",
+                size=13,
+            ),
+            on_change=lambda _, s=side: self._update_stats(s),
         )
 
     # ==================== 对比逻辑 ==================== #

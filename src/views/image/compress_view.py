@@ -9,7 +9,7 @@ from typing import List, Optional, Dict
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import ResizableSplitRow, FileWorkspaceColumn
 
 from constants import (
     BORDER_RADIUS_MEDIUM,
@@ -153,8 +153,12 @@ class ImageCompressView(ft.Container):
         self.content = ft.Column(controls=[
             header,
             ft.Container(height=8),
-            ft.Row(controls=[file_panel, self.compress_options], spacing=12, expand=True,
-                   vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            ResizableSplitRow(
+                file_panel,
+                self.compress_options,
+                page=self._page,
+                initial_ratio=0.60,
+            ),
             self.progress_bar,
             ft.Row(controls=[self.progress_text, self.compress_button], alignment=ft.MainAxisAlignment.END),
         ], spacing=8, expand=True)

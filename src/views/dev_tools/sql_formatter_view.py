@@ -7,9 +7,13 @@
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    ResizableSplitRow,
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 import sqlparse
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -102,116 +106,75 @@ class SqlFormatterView(ft.Container):
         )
         
         # 输入区域
-        input_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输入", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            icon_size=16,
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
+        # 输入区域
+        input_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("输入 SQL", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                tooltip="复制",
+                                icon_size=16,
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.input_text.current.value),
+                            ),
+                        ],
+                    ),
+                    workspace_text_field(
                         ref=self.input_text,
                         key="sql_input",
                         multiline=True,
-                        min_lines=20,
+                        expand=True,
                         hint_text="输入 SQL 语句...",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
-                        text_style=ft.TextStyle(font_family="Consolas,Monospace"),
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    expand=True,
-                ),
-            ],
-            spacing=5,
+                ],
+                spacing=6,
+                expand=True,
+            ),
             expand=True,
         )
-        
+
         # 输出区域
-        output_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("输出", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            icon_size=16,
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
+        output_section = workspace_panel(
+            ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Text("格式化结果", weight=ft.FontWeight.W_600, size=13),
+                            ft.Container(expand=True),
+                            ft.IconButton(
+                                icon=ft.Icons.COPY,
+                                tooltip="复制",
+                                icon_size=16,
+                                on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
+                            ),
+                        ],
+                    ),
+                    workspace_text_field(
                         ref=self.output_text,
                         multiline=True,
-                        min_lines=20,
+                        expand=True,
                         read_only=True,
+                        hint_text="格式化或压缩后的 SQL 将显示在此处",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
-                        text_style=ft.TextStyle(font_family="Consolas,Monospace"),
-                        bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                    expand=True,
-                ),
-            ],
-            spacing=5,
-            expand=True,
-        )
-        
-        # 左右分栏
-        left_panel = ft.Container(ref=self.left_panel_ref, content=input_section, expand=self.left_flex)
-        divider = ft.GestureDetector(
-            content=ft.Container(
-                ref=self.divider_ref,
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                        ft.Icon(ft.Icons.CIRCLE, size=4, color=ft.Colors.GREY_500),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    spacing=3,
-                ),
-                width=12,
-                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.ON_SURFACE),
-                border_radius=6,
-                alignment=ft.Alignment.CENTER,
-                margin=ft.Margin.only(top=40, bottom=6),
+                ],
+                spacing=6,
+                expand=True,
             ),
-            mouse_cursor=ft.MouseCursor.RESIZE_LEFT_RIGHT,
-            on_pan_start=self._on_divider_pan_start,
-            on_pan_update=self._on_divider_pan_update,
-            on_pan_end=self._on_divider_pan_end,
-            drag_interval=10,
-        )
-        right_panel = ft.Container(ref=self.right_panel_ref, content=output_section, expand=self.right_flex)
-        
-        content_area = ft.Row(
-            controls=[
-                left_panel,
-                divider,
-                right_panel,
-            ],
-            spacing=0,
             expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.START,
+        )
+
+        content_area = ResizableSplitRow(
+            input_section,
+            output_section,
+            page=self._page,
+            initial_ratio=0.5,
         )
         
         self.content = ft.Column(

@@ -5,15 +5,21 @@
 配置以加密形式存储（Fernet / AES-128），密钥基于机器特征自动派生。
 """
 
+import base64
 import getpass
 import hashlib
 import json
 import math
+import os
 import platform
 import re
+import threading
 from pathlib import Path
 from typing import Any, Dict, Optional
 
+from cryptography.fernet import Fernet
+from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 from flet.security import encrypt, decrypt
 
 from constants import PRIMARY_COLOR
@@ -32,10 +38,18 @@ class ConfigService:
 
     _CONFIG_FILENAME = "config.dat"
     _LEGACY_FILENAME = "config.json"
+    # 缓存 PBKDF2 派生后的 Fernet 实例，避免每次读写 config.dat 都重复执行 60 万次 PBKDF2（每次阻塞 ~1.1s）。
+    # 仍与 flet.security.encrypt / decrypt 的 base64url(salt + fernet_token) 格式 100% 兼容，
+    # 且 Fernet 每次加密都会生成全新随机 IV。
+    _CACHE_LOCK = threading.RLock()
+    _FERNET_CACHE: Dict[tuple[str, bytes], Fernet] = {}
+    _DEFAULT_SALT_CACHE: Dict[str, bytes] = {}
     
     def __init__(self) -> None:
         """初始化配置服务。"""
+        self._io_lock = threading.RLock()
         self._secret_key: str = self._derive_secret_key()
+        self._cached_salt: Optional[bytes] = None
         self._config_dir: Path = self._get_config_dir()
         self._config_dir.mkdir(parents=True, exist_ok=True)
         self.config_file: Path = self._config_dir / self._CONFIG_FILENAME
@@ -83,14 +97,51 @@ class ConfigService:
             return Path.home() / ".config" / app_name
 
     # ------------------------------------------------------------------
-    # 加密读写
+    # 加密读写（兼容 flet.security 格式，并缓存 PBKDF2 派生密钥）
     # ------------------------------------------------------------------
 
+    @classmethod
+    def _get_fernet(cls, secret_key: str, salt: bytes) -> Fernet:
+        """获取或派生 (secret_key, salt) 对应的 Fernet 实例。"""
+        cache_key = (secret_key, salt)
+        with cls._CACHE_LOCK:
+            cached = cls._FERNET_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+        kdf = PBKDF2HMAC(
+            algorithm=hashes.SHA256(),
+            length=32,
+            salt=salt,
+            iterations=600000,
+        )
+        key = base64.urlsafe_b64encode(kdf.derive(secret_key.encode("utf-8")))
+        fernet = Fernet(key)
+        with cls._CACHE_LOCK:
+            cls._FERNET_CACHE[cache_key] = fernet
+        return fernet
+
+    def _get_write_salt(self) -> bytes:
+        if self._cached_salt is not None:
+            return self._cached_salt
+        with self._CACHE_LOCK:
+            salt = self._DEFAULT_SALT_CACHE.get(self._secret_key)
+            if salt is None:
+                salt = os.urandom(16)
+                self._DEFAULT_SALT_CACHE[self._secret_key] = salt
+        self._cached_salt = salt
+        return salt
+
     def _encrypt_and_write(self, data: Dict[str, Any], path: Path) -> None:
-        """将配置字典加密后写入文件。"""
+        """将配置字典加密后原子写入文件。"""
         json_str = json.dumps(data, ensure_ascii=False, indent=2)
-        encrypted = encrypt(json_str, self._secret_key)
-        path.write_text(encrypted, encoding="utf-8")
+        salt = self._get_write_salt()
+        fernet = self._get_fernet(self._secret_key, salt)
+        token = fernet.encrypt(json_str.encode("utf-8"))
+        encrypted = base64.urlsafe_b64encode(salt + token).decode()
+        with self._io_lock:
+            tmp_path = path.with_name(f"{path.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            tmp_path.write_text(encrypted, encoding="utf-8")
+            os.replace(tmp_path, path)
 
     def _read_and_decrypt(self, path: Path) -> Dict[str, Any]:
         """从加密文件读取并解密为配置字典。
@@ -99,6 +150,15 @@ class ConfigService:
             Exception: 解密或 JSON 解析失败
         """
         encrypted = path.read_text(encoding="utf-8").strip()
+        raw = base64.urlsafe_b64decode(encrypted)
+        if len(raw) > 16:
+            salt, token = raw[:16], raw[16:]
+            fernet = self._get_fernet(self._secret_key, salt)
+            json_str = fernet.decrypt(token).decode("utf-8")
+            self._cached_salt = salt
+            with self._CACHE_LOCK:
+                self._DEFAULT_SALT_CACHE.setdefault(self._secret_key, salt)
+            return json.loads(json_str)
         json_str = decrypt(encrypted, self._secret_key)
         return json.loads(json_str)
 

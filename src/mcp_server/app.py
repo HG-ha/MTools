@@ -16,6 +16,8 @@ from mcp_server import (
     register_websocket,
 )
 
+from mcp_server.tool_ids import TOOL_ID_MAP
+
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
 STREAMABLE_HTTP_PATH = "/mcp"
@@ -27,7 +29,7 @@ _bind_port = DEFAULT_PORT
 mcp = MCPServer(
     "MTools",
     instructions=(
-        "MTools MCP — 桌面版 65 项工具能力（不含 Markdown 查看器）。\n\n"
+        f"MTools MCP — 桌面版 {len(TOOL_ID_MAP)} 项工具能力（不含 Markdown 查看器）。\n\n"
         "【AI 调用规范 — 请严格遵守】\n"
         "1. 优先使用原子工具（mtools_image_compress、mtools_video_convert 等），"
         "每个工具只有该场景需要的参数，JSON Schema 含 description。\n"

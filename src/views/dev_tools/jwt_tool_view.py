@@ -5,13 +5,14 @@
 """
 
 import base64
+import hashlib
+import hmac
 import json
+from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import ResizableSplitRow, status_pill, tool_header, workspace_panel, workspace_text_field
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -46,42 +47,68 @@ class JwtToolView(ft.Container):
         self.header_output = ft.Ref[ft.TextField]()
         self.payload_output = ft.Ref[ft.TextField]()
         self.signature_output = ft.Ref[ft.TextField]()
-        
+        self.secret_input = ft.Ref[ft.TextField]()
+        self.exp_pill = status_pill("等待粘贴 Token", tone="neutral")
+        self.sig_pill = status_pill("未验签", tone="neutral")
+
         self._build_ui()
-    
+
     def _build_ui(self):
         """构建用户界面。"""
         # 标题栏
-        header = tool_header('JWT 工具', "", lambda _: self._on_back_click(), actions=[ft.IconButton(
+        header = tool_header(
+            "JWT 工具",
+            "",
+            lambda _: self._on_back_click(),
+            actions=[
+                self.exp_pill,
+                self.sig_pill,
+                ft.IconButton(
                     icon=ft.Icons.HELP_OUTLINE,
                     tooltip="使用说明",
                     on_click=self._show_help,
-                )])
-        
-        # JWT 输入区
+                ),
+            ],
+        )
+
+        # JWT 输入区（粘贴即自动解码，支持 HMAC 验签与重签）
         jwt_input_section = ft.Column(
             controls=[
-                ft.Text("JWT Token", weight=ft.FontWeight.BOLD, size=16),
+                ft.Text("JWT Token（粘贴即自动解析）", weight=ft.FontWeight.BOLD, size=14),
                 ft.Container(
                     content=workspace_text_field(
                         ref=self.jwt_input,
                         key="jwt_input",
                         multiline=True,
                         min_lines=4,
-                        hint_text="粘贴完整的 JWT Token…",
+                        hint_text="粘贴完整的 eyJ... JWT Token 即时解析 Header / Payload / 过期状态…",
                         text_size=13,
-                        border=ft.InputBorder.NONE,
+                        on_change=lambda _: self._parse_jwt(None, quiet=True),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
                     padding=PADDING_SMALL,
                 ),
+                workspace_text_field(
+                    ref=self.secret_input,
+                    label="HMAC 密钥 Secret（可选，用于 HS256/384/512 验签或重签）",
+                    hint_text="输入密钥即时校验签名真伪，或修改右侧 JSON 后重新签发",
+                    password=True,
+                    can_reveal_password=True,
+                    on_change=lambda _: self._parse_jwt(None, quiet=True),
+                ),
                 ft.Row(
                     controls=[
                         ft.Button(
-                            content="解析 JWT",
+                            content="解析",
                             icon=ft.Icons.LOCK_OPEN,
                             on_click=self._parse_jwt,
+                        ),
+                        ft.OutlinedButton(
+                            content="重新签发",
+                            icon=ft.Icons.EDIT_NOTE,
+                            tooltip="根据右侧编辑后的 Header / Payload 与上方 Secret 生成新 Token",
+                            on_click=self._resign_jwt,
                         ),
                         ft.OutlinedButton(
                             content="清空",
@@ -90,21 +117,23 @@ class JwtToolView(ft.Container):
                         ),
                     ],
                     spacing=PADDING_SMALL,
+                    wrap=True,
                 ),
             ],
-            spacing=5,
+            spacing=6,
         )
-        
-        # Header 显示
+
+        # Header 显示（支持直接编辑后重新签发）
         header_section = ft.Column(
             controls=[
                 ft.Row(
                     controls=[
-                        ft.Text("Header (头部)", weight=ft.FontWeight.BOLD, size=15),
+                        ft.Text("Header (可编辑重签)", weight=ft.FontWeight.BOLD, size=14),
                         ft.Container(expand=True),
                         ft.IconButton(
                             icon=ft.Icons.COPY,
-                            tooltip="复制",
+                            icon_size=16,
+                            tooltip="复制 Header",
                             on_click=lambda _: self._page.run_task(self._copy_text, self.header_output.current.value),
                         ),
                     ],
@@ -113,10 +142,9 @@ class JwtToolView(ft.Container):
                     content=workspace_text_field(
                         ref=self.header_output,
                         multiline=True,
-                        min_lines=6,
-                        read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.NONE,
+                        min_lines=4,
+                        text_size=12,
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
@@ -124,19 +152,20 @@ class JwtToolView(ft.Container):
                     bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                 ),
             ],
-            spacing=5,
+            spacing=4,
         )
-        
-        # Payload 显示
+
+        # Payload 显示（支持直接编辑后重新签发）
         payload_section = ft.Column(
             controls=[
                 ft.Row(
                     controls=[
-                        ft.Text("Payload (载荷)", weight=ft.FontWeight.BOLD, size=15),
+                        ft.Text("Payload (载荷与时间注释)", weight=ft.FontWeight.BOLD, size=14),
                         ft.Container(expand=True),
                         ft.IconButton(
                             icon=ft.Icons.COPY,
-                            tooltip="复制",
+                            icon_size=16,
+                            tooltip="复制 Payload",
                             on_click=lambda _: self._page.run_task(self._copy_text, self.payload_output.current.value),
                         ),
                     ],
@@ -146,9 +175,8 @@ class JwtToolView(ft.Container):
                         ref=self.payload_output,
                         multiline=True,
                         min_lines=8,
-                        read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.NONE,
+                        text_size=12,
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
@@ -156,19 +184,20 @@ class JwtToolView(ft.Container):
                     bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                 ),
             ],
-            spacing=5,
+            spacing=4,
         )
-        
+
         # Signature 显示
         signature_section = ft.Column(
             controls=[
                 ft.Row(
                     controls=[
-                        ft.Text("Signature (签名)", weight=ft.FontWeight.BOLD, size=15),
+                        ft.Text("Signature (签名)", weight=ft.FontWeight.BOLD, size=14),
                         ft.Container(expand=True),
                         ft.IconButton(
                             icon=ft.Icons.COPY,
-                            tooltip="复制",
+                            icon_size=16,
+                            tooltip="复制签名",
                             on_click=lambda _: self._page.run_task(self._copy_text, self.signature_output.current.value),
                         ),
                     ],
@@ -177,10 +206,10 @@ class JwtToolView(ft.Container):
                     content=workspace_text_field(
                         ref=self.signature_output,
                         multiline=True,
-                        min_lines=3,
+                        min_lines=2,
                         read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.NONE,
+                        text_size=12,
+                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
@@ -188,7 +217,7 @@ class JwtToolView(ft.Container):
                     bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                 ),
             ],
-            spacing=5,
+            spacing=4,
         )
         
         jwt_input_section.expand = True
@@ -197,6 +226,7 @@ class JwtToolView(ft.Container):
         token_field = self.jwt_input.current
         token_field.expand = True
         token_field.fit_parent_size = True
+        token_field.min_lines = token_field.max_lines = None
         for section in (header_section, payload_section, signature_section):
             section.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
         for section, weight in [(header_section, 1), (payload_section, 2), (signature_section, 1)]:
@@ -208,50 +238,130 @@ class JwtToolView(ft.Container):
             editor.content.min_lines = editor.content.max_lines = None
         self.content = ft.Column([
             header,
-            ft.Row([
-                jwt_input_section,
-                ft.Column([header_section, payload_section, signature_section],
-                          expand=True, spacing=8,
-                          horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
-            ], expand=True, spacing=16, vertical_alignment=ft.CrossAxisAlignment.STRETCH),
+            ResizableSplitRow(
+                workspace_panel(jwt_input_section, expand=True),
+                workspace_panel(
+                    ft.Column(
+                        [header_section, payload_section, signature_section],
+                        expand=True,
+                        spacing=8,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                    ),
+                    expand=True,
+                ),
+                page=self._page,
+                initial_ratio=0.45,
+            ),
         ], expand=True, spacing=10)
 
-    def _parse_jwt(self, e):
-        """解析 JWT Token。"""
-        jwt_token = self.jwt_input.current.value
-        if not jwt_token or not jwt_token.strip():
+    def apply_handoff_text(self, text: str) -> None:
+        if self.jwt_input.current and text:
+            self.jwt_input.current.value = text.strip()
+            self._parse_jwt(None, quiet=True)
+
+    @staticmethod
+    def _encode_base64url(raw: bytes) -> str:
+        return base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
+
+    def _set_pill(self, target: ft.Container, text: str, tone: str) -> None:
+        p = status_pill(text, tone=tone)
+        target.bgcolor = p.bgcolor
+        target.content = p.content
+
+    def _parse_jwt(self, e, quiet: bool = False):
+        """解析 JWT Token 并实时校验过期时间与 HMAC 签名。"""
+        jwt_token = (self.jwt_input.current.value or "").strip()
+        if not jwt_token:
+            if quiet:
+                self._set_pill(self.exp_pill, "等待粘贴 Token", "neutral")
+                self._set_pill(self.sig_pill, "未验签", "neutral")
+                return
             self._show_snack("请输入 JWT Token", error=True)
             return
-        
+
         try:
-            # JWT 由三部分组成，用点分隔
-            parts = jwt_token.strip().split('.')
+            parts = jwt_token.split(".")
             if len(parts) != 3:
-                self._show_snack("无效的 JWT 格式（应该有三部分）", error=True)
+                if not quiet:
+                    self._show_snack("无效的 JWT 格式（应该有三部分）", error=True)
                 return
-            
-            # 解析 Header
+
             header_decoded = self._decode_base64url(parts[0])
             header_json = json.loads(header_decoded)
-            header_formatted = json.dumps(header_json, indent=2, ensure_ascii=False)
-            self.header_output.current.value = header_formatted
-            
-            # 解析 Payload
+            self.header_output.current.value = json.dumps(header_json, indent=2, ensure_ascii=False)
+
             payload_decoded = self._decode_base64url(parts[1])
             payload_json = json.loads(payload_decoded)
-            
-            # 格式化 Payload，并解析时间戳
-            payload_formatted = self._format_payload(payload_json)
-            self.payload_output.current.value = payload_formatted
-            
-            # 显示 Signature（Base64 编码）
+            self.payload_output.current.value = self._format_payload(payload_json)
             self.signature_output.current.value = parts[2]
-            
-            self.update()
-            self._show_snack("JWT 解析成功")
-            
-        except Exception as e:
-            self._show_snack(f"解析失败: {str(e)}", error=True)
+
+            # 更新顶部过期状态徽章
+            if "exp" in payload_json:
+                try:
+                    exp_dt = datetime.fromtimestamp(int(payload_json["exp"]))
+                    diff_sec = (exp_dt - datetime.now()).total_seconds()
+                    if diff_sec < 0:
+                        hrs = abs(diff_sec) / 3600
+                        self._set_pill(self.exp_pill, f"已过期 {hrs:.1f}h" if hrs < 48 else f"已过期 {hrs/24:.0f}天", "error")
+                    else:
+                        mins = diff_sec / 60
+                        self._set_pill(self.exp_pill, f"有效 · 剩 {mins:.0f}分" if mins < 120 else f"有效 · 剩 {mins/60:.1f}h", "success")
+                except Exception:
+                    self._set_pill(self.exp_pill, "exp 格式异常", "warning")
+            else:
+                self._set_pill(self.exp_pill, "长期有效 (无 exp)", "info")
+
+            # 可选 HMAC 验签
+            secret = (self.secret_input.current.value or "") if self.secret_input.current else ""
+            alg = str(header_json.get("alg") or "").upper()
+            hmac_map = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
+            if secret and alg in hmac_map:
+                signing_input = f"{parts[0]}.{parts[1]}".encode("ascii")
+                expected_sig = self._encode_base64url(hmac.new(secret.encode("utf-8"), signing_input, hmac_map[alg]).digest())
+                if hmac.compare_digest(expected_sig, parts[2]):
+                    self._set_pill(self.sig_pill, f"✓ {alg} 验签通过", "success")
+                else:
+                    self._set_pill(self.sig_pill, f"✗ {alg} 签名不匹配", "error")
+            elif secret:
+                self._set_pill(self.sig_pill, f"仅支持 HS* 验签 ({alg})", "warning")
+            else:
+                self._set_pill(self.sig_pill, f"算法 {alg or '-'}", "neutral")
+
+            try:
+                self.update()
+            except Exception:
+                pass
+            if not quiet:
+                self._show_snack("JWT 解析成功")
+        except Exception as ex:
+            if not quiet:
+                self._show_snack(f"解析失败: {str(ex)}", error=True)
+
+    def _resign_jwt(self, e=None) -> None:
+        """根据右侧编辑后的 Header / Payload JSON 与 Secret 重新签发 JWT。"""
+        secret = (self.secret_input.current.value or "") if self.secret_input.current else ""
+        if not secret:
+            self._show_snack("请先输入 HMAC Secret 密钥再执行重新签发", error=True)
+            return
+        try:
+            hdr_raw = (self.header_output.current.value or "").strip() or '{"alg": "HS256", "typ": "JWT"}'
+            pay_raw = (self.payload_output.current.value or "").split("\n==================================================")[0].strip() or "{}"
+            hdr_obj = json.loads(hdr_raw)
+            pay_obj = json.loads(pay_raw)
+            alg = str(hdr_obj.get("alg") or "HS256").upper()
+            hmac_map = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
+            if alg not in hmac_map:
+                hdr_obj["alg"] = "HS256"
+                alg = "HS256"
+            b_hdr = self._encode_base64url(json.dumps(hdr_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            b_pay = self._encode_base64url(json.dumps(pay_obj, separators=(",", ":"), ensure_ascii=False).encode("utf-8"))
+            sig = self._encode_base64url(hmac.new(secret.encode("utf-8"), f"{b_hdr}.{b_pay}".encode("ascii"), hmac_map[alg]).digest())
+            new_token = f"{b_hdr}.{b_pay}.{sig}"
+            self.jwt_input.current.value = new_token
+            self._parse_jwt(None, quiet=True)
+            self._page.run_task(self._copy_text, new_token)
+        except Exception as exc:
+            self._show_snack(f"重新签发失败: {exc}", error=True)
     
     def _decode_base64url(self, data: str) -> str:
         """解码 Base64URL 编码的数据。"""

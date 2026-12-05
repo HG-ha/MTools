@@ -58,16 +58,20 @@ class GlobalHotkeyService:
     # 热键 ID
     HOTKEY_OCR = 1001
     HOTKEY_SCREEN_RECORD = 1002
+    HOTKEY_OCR_TRANSLATE = 1003
+    HOTKEY_CLIPBOARD = 1004
     
-    def __init__(self, config_service, page=None):
+    def __init__(self, config_service, page=None, clipboard_service=None):
         """初始化全局热键服务。
         
         Args:
             config_service: 配置服务实例
             page: Flet 页面对象（用于 UI 回调）
+            clipboard_service: 共享的剪贴板历史服务实例（可选）
         """
         self.config_service = config_service
         self._page = page
+        self.clipboard_service = clipboard_service
         
         self._hotkey_thread: Optional[threading.Thread] = None
         self._hotkey_stop_event: Optional[threading.Event] = None
@@ -76,8 +80,9 @@ class GlobalHotkeyService:
         # 回调函数
         self._callbacks: Dict[int, Callable] = {}
         
-        # OCR 区域选择锁，防止同时运行多个
+        # OCR 区域选择锁与剪贴板浮窗锁，防止同时运行多个
         self._ocr_lock = threading.Lock()
+        self._clipboard_popup_lock = threading.Lock()
     
     def set_page(self, page) -> None:
         """设置页面对象。"""
@@ -166,8 +171,10 @@ class GlobalHotkeyService:
         # 检查是否有任何功能启用
         ocr_enabled = self.config_service.get_config_value("ocr_hotkey_enabled", True)
         record_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
+        ocr_translate_enabled = self.config_service.get_config_value("ocr_translate_hotkey_enabled", True)
+        clipboard_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
         
-        if not ocr_enabled and not record_enabled:
+        if not ocr_enabled and not record_enabled and not ocr_translate_enabled and not clipboard_enabled:
             logger.info("所有全局热键功能已禁用")
             return False
         
@@ -181,16 +188,40 @@ class GlobalHotkeyService:
         record_config = self.config_service.get_config_value("screen_record_hotkey", {
             "ctrl": True, "shift": True, "alt": False, "key": "C"
         })
+        ocr_translate_config = self.config_service.get_config_value("ocr_translate_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "T"
+        })
+        clipboard_config = self.config_service.get_config_value("clipboard_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "V"
+        })
         
         self._hotkey_stop_event = threading.Event()
         
         if sys.platform == 'darwin':
-            return self._start_macos(ocr_enabled, record_enabled, ocr_config, record_config)
+            return self._start_macos(
+                ocr_enabled, record_enabled, ocr_config, record_config,
+                ocr_translate_enabled, ocr_translate_config,
+                clipboard_enabled, clipboard_config,
+            )
         else:
-            return self._start_win32(ocr_enabled, record_enabled, ocr_config, record_config)
+            return self._start_win32(
+                ocr_enabled, record_enabled, ocr_config, record_config,
+                ocr_translate_enabled, ocr_translate_config,
+                clipboard_enabled, clipboard_config,
+            )
     
     # ── Windows 热键启动（原有逻辑） ─────────────────────────────
-    def _start_win32(self, ocr_enabled, record_enabled, ocr_config, record_config) -> bool:
+    def _start_win32(
+        self,
+        ocr_enabled,
+        record_enabled,
+        ocr_config,
+        record_config,
+        ocr_translate_enabled=False,
+        ocr_translate_config=None,
+        clipboard_enabled=False,
+        clipboard_config=None,
+    ) -> bool:
         """Windows 平台热键启动。"""
         def hotkey_loop():
             user32 = ctypes.windll.user32
@@ -245,6 +276,36 @@ class GlobalHotkeyService:
                     logger.info(f"全局热键已注册: 屏幕录制 ({self._get_hotkey_display(record_config)})")
                 else:
                     logger.warning(f"全局热键注册失败: 屏幕录制 ({self._get_hotkey_display(record_config)})")
+
+            if ocr_translate_enabled and ocr_translate_config:
+                tr_mods = MOD_NOREPEAT
+                if ocr_translate_config.get("ctrl"):
+                    tr_mods |= MOD_CTRL
+                if ocr_translate_config.get("alt"):
+                    tr_mods |= MOD_ALT
+                if ocr_translate_config.get("shift"):
+                    tr_mods |= MOD_SHIFT
+                tr_vk = self.VK_CODES.get(ocr_translate_config.get("key", "T"), 0x54)
+                if user32.RegisterHotKey(None, self.HOTKEY_OCR_TRANSLATE, tr_mods, tr_vk):
+                    registered.append(self.HOTKEY_OCR_TRANSLATE)
+                    logger.info(f"全局热键已注册: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
+                else:
+                    logger.warning(f"全局热键注册失败: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
+
+            if clipboard_enabled and clipboard_config:
+                cb_mods = MOD_NOREPEAT
+                if clipboard_config.get("ctrl"):
+                    cb_mods |= MOD_CTRL
+                if clipboard_config.get("alt"):
+                    cb_mods |= MOD_ALT
+                if clipboard_config.get("shift"):
+                    cb_mods |= MOD_SHIFT
+                cb_vk = self.VK_CODES.get(clipboard_config.get("key", "V"), 0x56)
+                if user32.RegisterHotKey(None, self.HOTKEY_CLIPBOARD, cb_mods, cb_vk):
+                    registered.append(self.HOTKEY_CLIPBOARD)
+                    logger.info(f"全局热键已注册: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
+                else:
+                    logger.warning(f"全局热键注册失败: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
             
             if not registered:
                 self._hotkey_thread_id = None
@@ -282,7 +343,17 @@ class GlobalHotkeyService:
         return True
     
     # ── macOS 热键启动（NSEvent） ─────────────────────────────────
-    def _start_macos(self, ocr_enabled, record_enabled, ocr_config, record_config) -> bool:
+    def _start_macos(
+        self,
+        ocr_enabled,
+        record_enabled,
+        ocr_config,
+        record_config,
+        ocr_translate_enabled=False,
+        ocr_translate_config=None,
+        clipboard_enabled=False,
+        clipboard_config=None,
+    ) -> bool:
         """macOS 平台使用 NSEvent 全局监听器监听热键。
         
         替代 pynput（CGEventTap）以避免在 Flutter 打包应用中崩溃。
@@ -291,9 +362,16 @@ class GlobalHotkeyService:
         if not self._check_accessibility_permission():
             logger.warning("macOS 辅助功能权限未授予，全局热键不可用。"
                            "请在 系统设置 > 隐私与安全性 > 辅助功能 中授权本应用，然后重启。")
-            self._prompt_accessibility_settings()
+            # 仅首次提示时自动打开系统设置，避免每次启动都抢走 MTools 窗口焦点
+            if not self.config_service.get_config_value("macos_accessibility_prompted", False):
+                self.config_service.set_config_value("macos_accessibility_prompted", True)
+                try:
+                    self.config_service.save_config()
+                except Exception:
+                    pass
+                self._prompt_accessibility_settings()
             self._show_notification(
-                "需要辅助功能权限才能使用全局热键，请在系统设置中授权后重启应用"
+                "全局热键需要 macOS 辅助功能权限（应用内快捷键仍可正常使用）"
             )
             return False
 
@@ -326,6 +404,22 @@ class GlobalHotkeyService:
                          bool(record_config.get("alt")), bool(record_config.get("shift")))
                 hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_SCREEN_RECORD)
                 logger.info(f"全局热键已注册: 屏幕录制 ({self._get_hotkey_display(record_config)})")
+
+        if ocr_translate_enabled and ocr_translate_config:
+            kc = self._MAC_KEY_CODES.get(ocr_translate_config.get("key", "T").upper())
+            if kc is not None:
+                entry = (kc, bool(ocr_translate_config.get("ctrl")),
+                         bool(ocr_translate_config.get("alt")), bool(ocr_translate_config.get("shift")))
+                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_OCR_TRANSLATE)
+                logger.info(f"全局热键已注册: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
+
+        if clipboard_enabled and clipboard_config:
+            kc = self._MAC_KEY_CODES.get(clipboard_config.get("key", "V").upper())
+            if kc is not None:
+                entry = (kc, bool(clipboard_config.get("ctrl")),
+                         bool(clipboard_config.get("alt")), bool(clipboard_config.get("shift")))
+                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_CLIPBOARD)
+                logger.info(f"全局热键已注册: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
 
         if not hotkey_map:
             logger.warning("没有可注册的 macOS 热键")
@@ -440,8 +534,245 @@ class GlobalHotkeyService:
         elif hotkey_id == self.HOTKEY_SCREEN_RECORD:
             logger.info("触发屏幕录制功能")
             self._trigger_screen_record()
+        elif hotkey_id == self.HOTKEY_OCR_TRANSLATE:
+            logger.info("触发 OCR 截图翻译功能")
+            self._trigger_ocr_translate()
+        elif hotkey_id == self.HOTKEY_CLIPBOARD:
+            logger.info("触发全局剪贴板历史浮窗")
+            self.trigger_clipboard_popup()
         else:
             logger.warning(f"未知热键 ID: {hotkey_id}")
+
+    def trigger_clipboard_popup(self) -> None:
+        """弹出 Win+V 风格全局剪贴板历史快捷选择浮窗（可在任意应用中呼出并一键粘贴）。"""
+        if not self._clipboard_popup_lock.acquire(blocking=False):
+            logger.debug("剪贴板浮窗已在显示中，忽略重复触发")
+            return
+
+        def _run():
+            try:
+                from services.platform_productivity_service import ClipboardHistoryService
+                from utils.clipboard_popup import show_clipboard_popup
+
+                svc = self.clipboard_service
+                if svc is None:
+                    svc = ClipboardHistoryService(self.config_service)
+                    self.clipboard_service = svc
+
+                # 呼出前顺手同步一次系统剪贴板，避免刚复制的内容还没来得及被后台轮询到
+                try:
+                    cur = svc.read_system_clipboard()
+                    if cur and cur.strip() and cur != svc._last_seen_text:
+                        svc._last_seen_text = cur
+                        svc.add_entry(cur)
+                except Exception:
+                    pass
+
+                items = svc.list_entries()
+                cfg = self.config_service.get_config_value(
+                    "clipboard_hotkey", {"ctrl": True, "shift": True, "alt": False, "key": "V"}
+                )
+                hint = self._get_hotkey_display(cfg)
+                auto_paste = bool(self.config_service.get_config_value("clipboard_auto_paste", True))
+
+                if sys.platform in ("darwin", "win32"):
+                    res = show_clipboard_popup(
+                        items,
+                        title="剪贴板历史",
+                        hotkey_hint=hint,
+                        auto_paste=auto_paste,
+                    )
+                else:
+                    res = {"action": "open_in_app_picker"}
+
+                if not res:
+                    return
+
+                act = res.get("action")
+                if act == "select":
+                    item = res.get("item") or {}
+                    text = item.get("content") or ""
+                    if text:
+                        svc.copy_and_mark(text)
+                        if auto_paste:
+                            # 等待原前台应用恢复焦点后自动发送 Ctrl+V / ⌘+V
+                            time.sleep(0.09)
+                            ClipboardHistoryService.simulate_paste()
+                elif act == "open_full":
+                    self._open_clipboard_full_view()
+                elif act == "open_in_app_picker":
+                    self._open_clipboard_in_app_picker()
+            except Exception as ex:
+                logger.error(f"剪贴板历史浮窗执行异常: {ex}", exc_info=True)
+            finally:
+                self._clipboard_popup_lock.release()
+
+        try:
+            threading.Thread(target=_run, name="MToolsClipboardPopup", daemon=True).start()
+        except RuntimeError:
+            self._clipboard_popup_lock.release()
+            raise
+
+    def _run_on_ui(self, fn: Callable[[], None]) -> None:
+        """线程安全地把 UI 操作调度回 Flet 1.0 事件循环（兼容无 call_from_thread 的版本）。"""
+        page = self._page
+        if not page:
+            return
+        if hasattr(page, "run_task"):
+            async def _task():
+                try:
+                    fn()
+                except Exception as exc:
+                    logger.debug(f"UI 调度回调失败: {exc}")
+            try:
+                page.run_task(_task)
+                return
+            except Exception:
+                pass
+        try:
+            fn()
+        except Exception as exc:
+            logger.debug(f"UI 回调执行失败: {exc}")
+
+    def _open_clipboard_full_view(self) -> None:
+        """唤起 MTools 主窗口并直达「剪贴板历史与智能路由」完整界面。"""
+        if not self._page:
+            return
+        try:
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            if main_view is not None and hasattr(main_view, "title_bar") and main_view.title_bar:
+                main_view.title_bar._show_window_from_tray()
+            if main_view is not None and hasattr(main_view, "_open_tool_by_id"):
+                self._run_on_ui(lambda: main_view._open_tool_by_id("others.clipboard_history"))
+        except Exception as ex:
+            logger.debug(f"打开剪贴板完整管理页失败: {ex}")
+
+    def _open_clipboard_in_app_picker(self) -> None:
+        """非原生浮窗平台降级：在 MTools 内打开快速剪贴板选择弹窗。"""
+        if not self._page:
+            return
+        try:
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            if main_view is not None and hasattr(main_view, "open_clipboard_quick_picker"):
+                self._run_on_ui(main_view.open_clipboard_quick_picker)
+        except Exception as ex:
+            logger.debug(f"打开应用内剪贴板快选窗失败: {ex}")
+
+    def _capture_and_ocr_text(self) -> tuple[str, int]:
+        """框选屏幕区域并执行本地 OCR，返回 (识别文本, 行数)。"""
+        selected = None
+        img_array = None
+        img_bgr = None
+        ocr_service = None
+        try:
+            from utils.screen_selector import select_screen_region
+            region = select_screen_region(
+                hint_main="🔤 点击选择窗口  |  拖拽框选区域",
+                hint_sub="按 F 识别当前屏幕  |  ESC 取消",
+            )
+            if region is None:
+                return "", 0
+            x, y, w, h = region
+            if w < 10 or h < 10:
+                self._show_notification("选择区域太小")
+                return "", 0
+
+            if sys.platform == 'darwin':
+                try:
+                    from AppKit import NSScreen
+                    scale = NSScreen.mainScreen().backingScaleFactor()
+                except Exception:
+                    scale = 1.0
+                grab_bbox = (int(x / scale), int(y / scale), int((x + w) / scale), int((y + h) / scale))
+            else:
+                grab_bbox = (x, y, x + w, y + h)
+
+            selected = ImageGrab.grab(bbox=grab_bbox, all_screens=True)
+            img_array = np.array(selected)
+            img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
+            del selected
+            selected = None
+            del img_array
+            img_array = None
+
+            from services import OCRService
+            from constants import DEFAULT_OCR_MODEL_KEY
+            ocr_service = OCRService(self.config_service)
+            model_key = self.config_service.get_config_value("ocr_model_key", DEFAULT_OCR_MODEL_KEY)
+            success, message = ocr_service.load_model(model_key)
+            if not success:
+                self._show_notification(f"OCR 模型加载失败: {message}")
+                return "", 0
+
+            success, results = ocr_service.ocr_image(img_bgr)
+            del img_bgr
+            img_bgr = None
+
+            if not (success and results):
+                self._show_notification("未识别到文字")
+                return "", 0
+
+            sorted_results = sorted(
+                results,
+                key=lambda item: (min(pt[1] for pt in item[0]), min(pt[0] for pt in item[0])),
+            )
+            text_lines = [text for _, text, _ in sorted_results]
+            return "\n".join(text_lines), len(text_lines)
+        finally:
+            try:
+                if selected is not None:
+                    del selected
+                if img_array is not None:
+                    del img_array
+                if img_bgr is not None:
+                    del img_bgr
+            except Exception:
+                pass
+            if ocr_service is not None:
+                ocr_service.unload_model()
+            try:
+                gc.collect()
+            except Exception:
+                pass
+
+    def _trigger_ocr_translate(self) -> None:
+        """触发截图 → OCR → 翻译并复制译文到剪贴板。"""
+        if not self._ocr_lock.acquire(blocking=False):
+            logger.warning("截图识别正在进行中，忽略此次触发")
+            return
+
+        def do_ocr_translate():
+            try:
+                full_text, line_count = self._capture_and_ocr_text()
+                if not full_text:
+                    return
+                import asyncio
+                from services.translate_service import TranslateService
+
+                target_lang = self.config_service.get_config_value("ocr_translate_target_lang", "zh-Hans")
+                res = asyncio.run(TranslateService().translate(full_text, target_lang=target_lang))
+                translated = (res.get("data") or {}).get("text", "")
+                if res.get("code") == 200 and translated:
+                    copied = self._copy_to_clipboard(translated)
+                    preview = translated.replace("\n", " ")[:48]
+                    if copied:
+                        self._show_notification(f"已翻译 {line_count} 行并复制: {preview}")
+                    else:
+                        self._show_notification(f"翻译完成: {preview}")
+                else:
+                    self._copy_to_clipboard(full_text)
+                    self._show_notification(f"翻译失败({res.get('message', '')})，已复制原文")
+            except Exception as ex:
+                logger.error(f"OCR 截图翻译失败: {ex}", exc_info=True)
+                self._show_notification(f"截图翻译失败: {ex}")
+            finally:
+                self._ocr_lock.release()
+
+        try:
+            threading.Thread(target=do_ocr_translate, daemon=True).start()
+        except RuntimeError:
+            self._ocr_lock.release()
+            raise
     
     def _trigger_ocr(self) -> None:
         """触发 OCR 截图识别。"""
@@ -979,14 +1310,14 @@ class GlobalHotkeyService:
                     try:
                         import flet as ft
                         snack = ft.SnackBar(content=ft.Text(message), duration=3000)
-                        self._page.open(snack)
+                        if hasattr(self._page, "show_dialog"):
+                            self._page.show_dialog(snack)
+                        else:
+                            self._page.open(snack)
                     except Exception as e:
                         logger.debug(f"显示通知失败: {e}")
 
-                if hasattr(self._page, "call_from_thread"):
-                    self._page.call_from_thread(show)
-                else:
-                    show()
+                self._run_on_ui(show)
             except Exception:
                 pass
 
