@@ -79,6 +79,7 @@ def _mtools_image_impl():
         gif_reverse: bool = False,
         denoise_strength: int = 0,
         sharpen_strength: int = 0,
+        enhance_scale: float = 0,
         remove_mode: Literal["simple", "ai"] = "simple",
         grayscale: bool = True,
         blur_style: Literal["gaussian", "mosaic", "emoji", "solid"] = "gaussian",
@@ -244,30 +245,79 @@ def _mtools_image_impl():
                 remover.unload_model()
                 return ok({"output_path": str(out)})
             if action == "enhance":
-                from constants.model_config import IMAGE_ENHANCE_MODELS
+                from constants.model_config import DEFAULT_ENHANCE_MODEL_KEY, IMAGE_ENHANCE_MODELS
                 from PIL import Image
                 import numpy as np
-                key = model_key or cfg.get_config_value("enhance_model_key", "realesrgan_x4plus")
-                if key not in IMAGE_ENHANCE_MODELS:
-                    return fail(f"未知增强模型: {key}")
-                model = IMAGE_ENHANCE_MODELS[key]
-                mp = cfg.get_data_dir() / "models" / "image_enhance" / model.version / model.filename
-                enhancer = make_image_enhancer(cfg, mp, model)
-                with Image.open(src) as img:
-                    result = enhancer.enhance_image(img)
-                from PIL import Image as PILImage
-                if denoise_strength > 0:
-                    arr = np.array(result.convert("RGB"))
-                    arr = ImageService.apply_denoise(arr, denoise_strength)
-                    result = PILImage.fromarray(arr)
-                if sharpen_strength > 0:
-                    arr = np.array(result.convert("RGB"))
-                    arr = ImageService.apply_sharpen(arr, sharpen_strength)
-                    result = PILImage.fromarray(arr)
-                out = resolve_output(src, output_path or None, suffix=".png")
-                result.save(out)
-                enhancer.unload_model()
-                return ok({"output_path": str(out)})
+
+                raw_key = (model_key or cfg.get_config_value("enhance_model_key", DEFAULT_ENHANCE_MODEL_KEY)).strip()
+                if raw_key.lower() == "anime4k_fast":
+                    from services.anime4k_service import Anime4KEnhancer
+                    key = "anime4k_fast"
+                    target_scale = min(max(float(enhance_scale), 1.0), 4.0) if enhance_scale > 0 else 2.0
+                    enhancer = Anime4KEnhancer(scale=target_scale)
+                    extra_ratio = 1.0
+                else:
+                    key_lookup = {k.lower(): k for k in IMAGE_ENHANCE_MODELS}
+                    key = key_lookup.get(raw_key.lower(), raw_key)
+                    if key not in IMAGE_ENHANCE_MODELS:
+                        return fail(f"未知增强模型: {raw_key}（可选: anime4k_fast, {', '.join(IMAGE_ENHANCE_MODELS.keys())}）")
+                    model = IMAGE_ENHANCE_MODELS[key]
+                    mp = cfg.get_data_dir() / "models" / "image_enhance" / model.version / model.filename
+                    if not mp.exists() and not model_key:
+                        for cand_key, cand_model in IMAGE_ENHANCE_MODELS.items():
+                            cand_mp = cfg.get_data_dir() / "models" / "image_enhance" / cand_model.version / cand_model.filename
+                            if cand_mp.exists():
+                                key, model, mp = cand_key, cand_model, cand_mp
+                                break
+                    if not mp.exists():
+                        return fail(f"增强模型未下载: {model.display_name}（可传 model_key='anime4k_fast' 免下载实时超分）")
+                    enhancer = make_image_enhancer(cfg, mp, model)
+                    if enhance_scale > 0:
+                        clamped = min(max(float(enhance_scale), model.min_scale), model.max_scale)
+                        enhancer.set_scale(clamped)
+                        extra_ratio = float(enhance_scale) / enhancer.get_scale()
+                    else:
+                        extra_ratio = 1.0
+
+                try:
+                    with Image.open(src) as img:
+                        result = enhancer.enhance_image(img)
+                    if abs(extra_ratio - 1.0) > 1e-3:
+                        nw = max(1, int(round(result.width * extra_ratio)))
+                        nh = max(1, int(round(result.height * extra_ratio)))
+                        resample = Image.Resampling.BOX if extra_ratio < 1.0 else Image.Resampling.LANCZOS
+                        result = result.resize((nw, nh), resample)
+                    if denoise_strength > 0 or sharpen_strength > 0:
+                        has_alpha = result.mode == "RGBA"
+                        alpha_ch = result.getchannel("A") if has_alpha else None
+                        rgb_arr = np.array(result.convert("RGB"))
+                        bgr_arr = np.ascontiguousarray(rgb_arr[:, :, ::-1])
+                        if denoise_strength > 0:
+                            bgr_arr = ImageService.apply_denoise(bgr_arr, denoise_strength)
+                        if sharpen_strength > 0:
+                            bgr_arr = ImageService.apply_sharpen(bgr_arr, sharpen_strength)
+                        result = Image.fromarray(np.ascontiguousarray(bgr_arr[:, :, ::-1]), mode="RGB")
+                        if alpha_ch is not None:
+                            result.putalpha(alpha_ch)
+                    out = resolve_output(src, output_path or None, suffix=".png")
+                    ext_low = out.suffix.lower()
+                    if ext_low == ".png":
+                        result.save(out, format="PNG", compress_level=3)
+                    elif ext_low == ".webp":
+                        result.save(out, format="WEBP", quality=92, method=4)
+                    elif ext_low in (".jpg", ".jpeg"):
+                        if result.mode == "RGBA":
+                            bg = Image.new("RGB", result.size, (255, 255, 255))
+                            bg.paste(result, mask=result.getchannel("A"))
+                            result = bg
+                        else:
+                            result = result.convert("RGB")
+                        result.save(out, format="JPEG", quality=95)
+                    else:
+                        result.save(out)
+                finally:
+                    enhancer.unload_model()
+                return ok({"output_path": str(out), "model_key": key, "width": result.width, "height": result.height})
             if action == "depth":
                 from constants.model_config import DEFAULT_DEPTH_MODEL_KEY, DEPTH_MODELS
                 from services.depth_service import DepthEstimator, is_animated_image, is_video_path

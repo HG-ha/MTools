@@ -316,48 +316,47 @@ def video_interpolate(
     input_path: Path,
     output_path: Path,
     multiplier: float = 2.0,
-    model_key: str = "rife49_standard",
-) -> None:
-    from constants import FRAME_INTERPOLATION_MODELS
+    model_key: str = "",
+    scene_detect: bool = True,
+) -> dict:
+    from constants import DEFAULT_INTERPOLATION_MODEL_KEY, FRAME_INTERPOLATION_MODELS
     from services.frame_interpolation_service import FrameInterpolationService
+    from services.video_frames import process_video_frames
 
-    if model_key not in FRAME_INTERPOLATION_MODELS:
-        raise ValueError(f"未知插帧模型: {model_key}")
-    info = FRAME_INTERPOLATION_MODELS[model_key]
+    if multiplier <= 1.0:
+        raise ValueError("插帧倍率 multiplier 必须大于 1.0")
+    raw_key = (model_key or cfg.get_config_value("interpolation_model_key", DEFAULT_INTERPOLATION_MODEL_KEY)).strip()
+    key_lookup = {k.lower(): k for k in FRAME_INTERPOLATION_MODELS}
+    key = key_lookup.get(raw_key.lower(), raw_key)
+    if key not in FRAME_INTERPOLATION_MODELS:
+        raise ValueError(f"未知插帧模型: {raw_key}（可选: {', '.join(FRAME_INTERPOLATION_MODELS.keys())}）")
+
+    info = FRAME_INTERPOLATION_MODELS[key]
     model_path = cfg.get_data_dir() / "models" / "rife" / info.filename
+    if not model_path.exists() and not model_key:
+        for cand_key, cand_info in FRAME_INTERPOLATION_MODELS.items():
+            cand_mp = cfg.get_data_dir() / "models" / "rife" / cand_info.filename
+            if cand_mp.exists():
+                key, info, model_path = cand_key, cand_info, cand_mp
+                break
     if not model_path.exists():
         raise FileNotFoundError(f"插帧模型未下载: {model_path}")
-    svc = FrameInterpolationService(model_name=model_key, config_service=cfg)
-    svc.load_model(model_path)
-    cap = cv2.VideoCapture(str(input_path))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
-    w, h = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    ret, prev = cap.read()
-    if not ret:
-        cap.release()
-        svc.unload_model()
-        raise RuntimeError("无法读取视频")
 
-    silent = output_path.with_suffix(".silent_tmp.mp4")
-    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-    out_fps = fps * multiplier
-    writer = cv2.VideoWriter(str(silent), fourcc, out_fps, (w, h))
-    writer.write(prev)
-    n_insert = max(1, int(multiplier) - 1)
-    while True:
-        ret, nxt = cap.read()
-        if not ret:
-            break
-        for i in range(n_insert):
-            t = (i + 1) / (n_insert + 1)
-            mid = svc.interpolate(prev, nxt, timestep=t)
-            writer.write(mid)
-        writer.write(nxt)
-        prev = nxt
-    cap.release()
-    writer.release()
-    svc.unload_model()
-    remux_audio_from_source(ff, silent, input_path, output_path)
+    svc = FrameInterpolationService(model_name=key, config_service=cfg)
+    svc.load_model(model_path)
+    try:
+        process_video_frames(
+            ff,
+            input_path,
+            output_path,
+            lambda frames, fps: svc.interpolate_video_frames(frames, fps, scene_detect=scene_detect),
+            fps_multiplier=float(multiplier),
+            deinterlace=True,
+            use_gpu=cfg.get_config_value("gpu_acceleration", True),
+        )
+        return {"model_key": key, "multiplier": float(multiplier), "scene_detect": bool(scene_detect)}
+    finally:
+        svc.unload_model()
 
 
 def video_enhance(
@@ -365,34 +364,65 @@ def video_enhance(
     ff,
     input_path: Path,
     output_path: Path,
-    model_key: str = "realesrgan_x4plus",
+    model_key: str = "",
     max_frames: int = 0,
-    scale: int = 0,
-) -> None:
+    scale: float = 0,
+) -> dict:
     from constants.model_config import DEFAULT_ENHANCE_MODEL_KEY, IMAGE_ENHANCE_MODELS
     from services.video_frames import process_video_frames
 
-    if model_key.lower() == DEFAULT_ENHANCE_MODEL_KEY.lower():
-        model_key = DEFAULT_ENHANCE_MODEL_KEY
-    if model_key not in IMAGE_ENHANCE_MODELS:
-        raise ValueError(f"未知增强模型: {model_key}")
-    model = IMAGE_ENHANCE_MODELS[model_key]
-    model_path = cfg.get_data_dir() / "models" / "image_enhance" / model.version / model.filename
-    enhancer = make_image_enhancer(cfg, model_path, model)
-    try:
-        out_scale = scale if scale > 0 else model.scale
-        # The MCP API historically accepted other integer output sizes, too.
+    default_vid_key = "realesr-general-x4v3" if "realesr-general-x4v3" in IMAGE_ENHANCE_MODELS else DEFAULT_ENHANCE_MODEL_KEY
+    raw_key = (
+        model_key
+        or cfg.get_config_value("video_enhance_model_key", "")
+        or cfg.get_config_value("enhance_model_key", default_vid_key)
+    ).strip()
+
+    if raw_key.lower() == "anime4k_fast":
+        from services.anime4k_service import Anime4KEnhancer
+
+        out_scale = float(scale) if scale > 0 else 2.0
+        clamped = min(max(out_scale, 1.0), 4.0)
+        enhancer = Anime4KEnhancer(scale=clamped)
+        key = "anime4k_fast"
+    else:
+        key_lookup = {k.lower(): k for k in IMAGE_ENHANCE_MODELS}
+        key = key_lookup.get(raw_key.lower(), raw_key)
+        if key not in IMAGE_ENHANCE_MODELS:
+            raise ValueError(f"未知增强模型: {raw_key}（可选: anime4k_fast, {', '.join(IMAGE_ENHANCE_MODELS.keys())}）")
+        model = IMAGE_ENHANCE_MODELS[key]
+        model_path = cfg.get_data_dir() / "models" / "image_enhance" / model.version / model.filename
+        if not model_path.exists() and not model_key:
+            for cand_key, cand_model in IMAGE_ENHANCE_MODELS.items():
+                cand_mp = cfg.get_data_dir() / "models" / "image_enhance" / cand_model.version / cand_model.filename
+                if cand_mp.exists():
+                    key, model, model_path = cand_key, cand_model, cand_mp
+                    break
+        if not model_path.exists():
+            raise FileNotFoundError(f"增强模型未下载: {model_path}（可传 model_key='anime4k_fast' 免下载实时超分）")
+        enhancer = make_image_enhancer(cfg, model_path, model)
+        out_scale = float(scale) if scale > 0 else float(model.scale)
         enhancer.set_scale(min(max(out_scale, model.min_scale), model.max_scale))
 
+    try:
         def transform(frames, fps):
             for frame in enhancer.enhance_video_frames(frames):
-                if out_scale != enhancer.get_scale():
+                if abs(out_scale - enhancer.get_scale()) > 1e-3:
                     ratio = out_scale / enhancer.get_scale()
-                    frame = cv2.resize(frame, None, fx=ratio, fy=ratio, interpolation=cv2.INTER_CUBIC)
+                    interp = cv2.INTER_AREA if ratio < 1.0 else cv2.INTER_CUBIC
+                    frame = cv2.resize(frame, None, fx=ratio, fy=ratio, interpolation=interp)
                 yield frame
 
-        process_video_frames(ff, input_path, output_path, transform, scale=out_scale, max_frames=max_frames,
-                             use_gpu=cfg.get_config_value("gpu_acceleration", True))
+        process_video_frames(
+            ff,
+            input_path,
+            output_path,
+            transform,
+            scale=out_scale,
+            max_frames=max_frames,
+            use_gpu=cfg.get_config_value("gpu_acceleration", True),
+        )
+        return {"model_key": key, "scale": out_scale}
     finally:
         enhancer.unload_model()
 

@@ -289,6 +289,38 @@ class VideoFrameTests(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         self.assertEqual(int(out[3].pixels[0, 0, 0]), 204)
 
+    def test_enhance_image_preserves_rgba_alpha_and_supports_cancellation(self):
+        from PIL import Image
+        from services.anime4k_service import Anime4KEnhancer
+
+        enhancer = ImageEnhancer.__new__(ImageEnhancer)
+        enhancer.sess = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(shape=[1, 3, "h", "w"])])
+        enhancer.using_gpu = False
+        enhancer._coreml_enabled = False
+        enhancer.tile_size, enhancer.tile_overlap = 32, 4
+        enhancer.model_scale = 2
+        enhancer.current_scale = 2.0
+        enhancer._process_tile = lambda tile: np.repeat(np.repeat(tile, 2, axis=0), 2, axis=1)
+
+        rgba = np.zeros((35, 50, 4), dtype=np.uint8)
+        rgba[:, :, :3] = (120, 60, 210)
+        rgba[5:30, 10:40, 3] = 255
+        pil_in = Image.fromarray(rgba, mode="RGBA")
+
+        out_img = enhancer.enhance_image(pil_in)
+        self.assertEqual(out_img.mode, "RGBA")
+        self.assertEqual(out_img.size, (100, 70))
+        out_arr = np.array(out_img)
+        self.assertEqual(int(out_arr[0, 0, 3]), 0)
+        self.assertEqual(int(out_arr[35, 50, 3]), 255)
+
+        a4k_out = Anime4KEnhancer(scale=2.0).enhance_image(pil_in)
+        self.assertEqual(a4k_out.mode, "RGBA")
+        self.assertEqual(a4k_out.size, (100, 70))
+
+        with self.assertRaises(InterruptedError):
+            enhancer.enhance_image(Image.new("RGB", (80, 80)), cancelled=lambda: True)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class VideoExportTests(unittest.TestCase):

@@ -71,8 +71,13 @@ TOOL_GUIDES: dict[str, dict[str, Any]] = {
     "image.qrcode": _g("生成二维码", ["text"], ["output_path", "qrcode_level"], {"text": "https://example.com"}),
     "image.to_base64": _g("图片转 Base64", ["input_path"], [], {"input_path": "C:/a.jpg"}),
     "image.gif": _g("GIF 调整", ["input_path"], ["output_path", "gif_speed", "gif_reverse"], {"input_path": "C:/a.gif", "gif_speed": 1.5}),
-    "image.enhance": _g("AI 图像增强", ["input_path"], ["output_path", "model_key", "denoise_strength", "sharpen_strength"],
-                        {"input_path": "C:/a.jpg"}, "需已下载增强模型"),
+    "image.enhance": _g(
+        "AI 图像增强/超分",
+        ["input_path"],
+        ["output_path", "model_key", "enhance_scale", "denoise_strength", "sharpen_strength"],
+        {"input_path": "C:/a.png", "model_key": "anime4k_fast", "enhance_scale": 2},
+        "保留 PNG/WebP Alpha 透明通道；model_key='anime4k_fast' 免下载实时超分，或用 realesr-general-x4v3 / RealESRGAN_x4plus 等 ONNX 模型",
+    ),
     "image.depth": _g(
         "深度估计",
         ["input_path"],
@@ -131,13 +136,18 @@ TOOL_GUIDES: dict[str, dict[str, Any]] = {
     ),
     "video.repair": _g("视频修复", ["input_path"], ["output_path"], {"input_path": "C:/broken.mp4"}),
     "video.enhance": _g(
-        "AI 视频增强", ["input_path"],
+        "AI 视频增强/超分", ["input_path"],
         ["output_path", "model_key", "max_enhance_frames", "enhance_scale"],
-        {"input_path": "C:/a.mp4"},
-        "会保留音轨；max_enhance_frames=0 表示处理全部帧；耗时较长",
+        {"input_path": "C:/a.mp4", "model_key": "anime4k_fast", "enhance_scale": 2},
+        "硬件编解码异步流水线并保留音轨；model_key='anime4k_fast' 免下载实时超分，或用 realesr-general-x4v3 / realesr-animevideov3 / RealESRGAN_x4plus",
     ),
-    "video.interpolation": _g("AI 视频插帧", ["input_path"], ["output_path", "multiplier", "model_key"],
-                              {"input_path": "C:/a.mp4", "multiplier": 2.0}, "会保留音轨"),
+    "video.interpolation": _g(
+        "AI 视频插帧",
+        ["input_path"],
+        ["output_path", "multiplier", "model_key", "scene_detect"],
+        {"input_path": "C:/a.mp4", "multiplier": 2.0, "model_key": "rife49_fast", "scene_detect": True},
+        "支持任意倍率（如 2.0 / 2.5）、转场防伪影与保留音轨；默认使用 FP16 极速版 rife49_fast",
+    ),
     "video.subtitle_remove": _g(
         "去字幕/水印", ["input_path"],
         ["output_path", "model_key", "subtitle_region", "left", "top", "right", "bottom"],
@@ -375,15 +385,35 @@ def get_help(tool_id: str = "") -> dict[str, Any]:
             "call_methods": {
                 "atomic_tool": "首选。mtools_tool_ids 返回 atomic_tool 列，参数 schema 含 description",
                 "mtools_run": "备选。tool_id + params_json",
+                "mtools_local_ai": "本地 GGUF 大模型：status/chat/generate_image/generate_video/generate_audio/download_model/start_api_server 等",
                 "mtools_websocket": "WebSocket：connect/send/receive/status/disconnect",
             },
             "common_rules": [
                 "文件路径必须是本机绝对路径",
                 "output_path 可省略，自动生成到 MTools 输出目录",
-                "AI 类功能需先在 MTools 桌面版下载对应模型",
+                "图像/视频超分可传 model_key='anime4k_fast' 免下载极速运行；本地 GGUF 大模型支持直接通过 mtools_local_ai 搜索下载与调用",
                 "返回值为 JSON 字符串，含 ok 字段",
             ],
             "tool_count": len(TOOL_ID_MAP),
+        }
+
+    if tool_id in ("mtools_local_ai", "local_ai"):
+        from mcp_server.capabilities import CAPABILITIES
+        return {
+            "tool_id": "mtools_local_ai",
+            "mcp_tool": "mtools_local_ai",
+            "summary": CAPABILITIES["mtools_local_ai"]["description"],
+            "actions": CAPABILITIES["mtools_local_ai"]["actions"],
+            "examples": {
+                "status": {"action": "status"},
+                "chat": {"action": "chat", "prompt": "用一句话解释量子隧穿", "enable_thinking": True},
+                "vision_ocr": {"action": "chat", "image_path": "/path/to/invoice.png", "prompt": "提取图中全部文字"},
+                "generate_image": {"action": "generate_image", "prompt": "sunset mountain lake, 4k", "width": 512, "height": 512},
+                "generate_video": {"action": "generate_video", "prompt": "ocean waves crashing on rocks", "video_frames": 9},
+                "voice_clone": {"action": "generate_audio", "prompt": "你好，这是本地零样本克隆语音", "speaker_file": "/path/to/ref.wav"},
+                "music_gen": {"action": "generate_audio", "prompt": "阳光洒满清晨的街道", "music_tags": "acoustic pop, 96 BPM"},
+                "open_api": {"action": "start_api_server", "api_port": 11435},
+            },
         }
 
     if tool_id not in TOOL_ID_MAP:

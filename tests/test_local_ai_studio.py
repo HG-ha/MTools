@@ -768,3 +768,255 @@ def test_multimodal_capabilities_launch_params_and_open_api_gateway(tmp_path: Pa
     finally:
         api_srv.stop()
 
+
+def test_mcp_local_ai_and_media_enhance_interpolation_completeness(tmp_path: Path) -> None:
+    import numpy as np
+    from PIL import Image
+
+    from mcp_server.action_guides import get_help
+    from mcp_server.capabilities import CAPABILITIES
+    from mcp_server.register_image import register_handlers_only as register_image_handlers
+    from mcp_server.register_media import register_handlers_only as register_media_handlers
+
+    cfg = _TempConfig(tmp_path)
+    init_runtime(cfg)
+
+    class _DummyMcp:
+        def tool(self, **_kw):
+            return lambda fn: fn
+
+    register_local_ai_mcp(_DummyMcp())
+    register_image_handlers()
+    register_media_handlers()
+
+    # 1. MCP 能力发现与帮助文档完整性
+    assert "mtools_local_ai" in CAPABILITIES
+    assert {"chat", "generate_image", "generate_video", "generate_audio", "download_model", "configure_launch_params", "start_api_server"}.issubset(
+        CAPABILITIES["mtools_local_ai"]["actions"].keys()
+    )
+    help_root = get_help("")
+    assert "mtools_local_ai" in help_root["call_methods"]
+    help_ai = get_help("mtools_local_ai")
+    assert help_ai["mcp_tool"] == "mtools_local_ai"
+    assert "generate_video" in help_ai["examples"]
+
+    # 2. 导入全模态测试权重并验证“当前已挂载对话模型时，跨模态自动选型绝不误用对话模型”
+    for stem, cap in [
+        ("Qwen3-Chat", "chat"),
+        ("PaddleOCR-Vision", "vision"),
+        ("Z-Image", "image_gen"),
+        ("Wan21-Video", "video_gen"),
+        ("OuteTTS-Voice", "tts"),
+        ("YuE2-Music", "music_gen"),
+    ]:
+        f = tmp_path / f"{stem}.gguf"
+        f.write_bytes(b"GGUF_MOCK")
+        res_imp = json.loads(call_handler("mtools_local_ai", action="import_gguf", model_path=str(f), category=cap))
+        assert res_imp["ok"] is True
+
+    eng_svc = LocalAiEngineService.instance(cfg)
+    gguf_svc = GgufModelService.instance(cfg)
+    chat_rec = gguf_svc.get_installed_model("local:Qwen3-Chat")
+    assert chat_rec is not None
+    # 模拟当前内存里正常驻着纯文本对话模型 Qwen3-Chat
+    eng_svc._loaded_model = dict(chat_rec)
+
+    seen_calls: dict[str, Any] = {}
+
+    def _fake_gen_img(rec, prompt, **kw):
+        seen_calls["img"] = (rec["id"], kw["width"], kw["height"], kw["steps"])
+        return {"image_path": str(tmp_path / "out.png"), "width": kw["width"], "height": kw["height"]}
+
+    def _fake_gen_vid(rec, prompt, **kw):
+        seen_calls["vid"] = (rec["id"], kw["width"], kw["height"], kw["video_frames"], kw["steps"])
+        return {"video_path": str(tmp_path / "out.mp4"), "frames": kw["video_frames"]}
+
+    def _fake_gen_aud(rec, prompt, **kw):
+        seen_calls["aud"] = (rec["id"], kw.get("music_tags"), kw.get("lang"), str(kw.get("speaker_file") or ""))
+        return {"audio_path": str(tmp_path / "out.wav"), "duration_s": 2.5}
+
+    with (
+        patch.object(eng_svc, "generate_image", side_effect=_fake_gen_img),
+        patch.object(eng_svc, "generate_video", side_effect=_fake_gen_vid),
+        patch.object(eng_svc, "generate_audio", side_effect=_fake_gen_aud),
+        patch.object(eng_svc, "load_model", side_effect=lambda rec, **kw: seen_calls.__setitem__("loaded_for_chat", rec["id"]) or {"mode": rec["capability"]}),
+        patch.object(eng_svc, "stream_chat_completion", return_value={"answer": "识图结果", "thinking": ""}),
+    ):
+        r_img = json.loads(call_handler("mtools_local_ai", action="generate_image", prompt="cat"))
+        assert r_img["ok"] is True
+        assert seen_calls["img"] == ("local:Z-Image", 512, 512, 6)
+
+        r_vid = json.loads(call_handler("mtools_local_ai", action="generate_video", prompt="waves", video_frames=9))
+        assert r_vid["ok"] is True
+        assert seen_calls["vid"] == ("local:Wan21-Video", 480, 272, 9, 10)
+
+        r_music = json.loads(
+            call_handler("mtools_local_ai", action="generate_audio", prompt="清晨阳光", music_tags="acoustic pop, 96 BPM")
+        )
+        assert r_music["ok"] is True
+        assert seen_calls["aud"][0] == "local:YuE2-Music"
+        assert seen_calls["aud"][1] == "acoustic pop, 96 BPM"
+
+        ref_wav = tmp_path / "ref.wav"
+        ref_wav.write_bytes(b"RIFF")
+        r_clone = json.loads(
+            call_handler("mtools_local_ai", action="generate_audio", prompt="你好", speaker_file=str(ref_wav), language="zh")
+        )
+        assert r_clone["ok"] is True
+        assert seen_calls["aud"][0] == "local:OuteTTS-Voice"
+        assert seen_calls["aud"][2] == "zh"
+
+        # 携带图片调用 chat 时，即使当前挂载的是纯文本 Qwen3-Chat，也应自动切换至视觉模型 PaddleOCR-Vision
+        r_vis = json.loads(call_handler("mtools_local_ai", action="chat", prompt="提取文字", image_path=str(ref_wav)))
+        assert r_vis["ok"] is True
+        assert seen_calls["loaded_for_chat"] == "local:PaddleOCR-Vision"
+
+    eng_svc._loaded_model = None
+
+    # 3. 启动参数、开放 API 网关配置与模型删除生命周期
+    r_lp = json.loads(
+        call_handler(
+            "mtools_local_ai",
+            action="configure_launch_params",
+            ctx_size=16384,
+            kv_cache_type="q8_0",
+            keep_alive_minutes=30,
+        )
+    )
+    assert r_lp["ok"] is True and r_lp["effective_params"]["ctx_size"] == 16384
+
+    r_cfg_api = json.loads(
+        call_handler(
+            "mtools_local_ai",
+            action="configure_api_server",
+            api_port=11439,
+            allow_lan="false",
+            api_key="mcp-key",
+            auto_start_server="true",
+        )
+    )
+    assert r_cfg_api["ok"] is True
+    assert r_cfg_api["config"]["port"] == 11439
+    assert r_cfg_api["config"]["auto_start_server"] is True
+
+    r_del = json.loads(call_handler("mtools_local_ai", action="delete_model", model_id="local:YuE2-Music"))
+    assert r_del["ok"] is True
+    assert gguf_svc.get_installed_model("local:YuE2-Music") is None
+
+    # 4. 图片超分 MCP：支持 anime4k_fast 免下载实时超分、RGBA 透明通道保留、RGB 色彩不反转及大小写容错
+    rgba_in = tmp_path / "icon_rgba.png"
+    arr_in = np.zeros((24, 24, 4), dtype=np.uint8)
+    arr_in[:, :, 0] = 230  # Red channel = 230
+    arr_in[:, :, 2] = 20   # Blue channel = 20
+    arr_in[4:20, 4:20, 3] = 180
+    Image.fromarray(arr_in, mode="RGBA").save(rgba_in)
+
+    rgba_out = tmp_path / "icon_rgba_2x.png"
+    r_img_sr = json.loads(
+        call_handler(
+            "mtools_image",
+            action="enhance",
+            input_path=str(rgba_in),
+            output_path=str(rgba_out),
+            model_key="anime4k_fast",
+            enhance_scale=2.0,
+            denoise_strength=10,
+            sharpen_strength=15,
+        )
+    )
+    assert r_img_sr["ok"] is True, r_img_sr
+    with Image.open(rgba_out) as out_im:
+        assert out_im.size == (48, 48)
+        assert out_im.mode == "RGBA"
+        out_np = np.array(out_im)
+        # 验证降噪/锐化后红蓝通道未发生 BGR 反转，且外圈透明、内圈半透明保留
+        assert int(out_np[24, 24, 0]) > 180 and int(out_np[24, 24, 2]) < 60
+        assert int(out_np[0, 0, 3]) == 0 and int(out_np[24, 24, 3]) > 150
+
+    # 验证小写默认模型名不会报“未知增强模型: realesrgan_x4plus”
+    r_case = json.loads(
+        call_handler("mtools_image", action="enhance", input_path=str(rgba_in), model_key="realesrgan_x4plus")
+    )
+    assert r_case["ok"] is False
+    assert "未知增强模型" not in r_case["error"]
+    assert "anime4k_fast" in r_case["error"]
+
+    # 5. 视频超分与视频插帧 MCP：验证 anime4k_fast 与新式异步流水线 + scene_detect 透传
+    import av
+
+    vid_in = tmp_path / "tiny.mp4"
+    with av.open(str(vid_in), mode="w") as container:
+        stream = container.add_stream("mpeg4", rate=12)
+        stream.width = 64
+        stream.height = 48
+        stream.pix_fmt = "yuv420p"
+        for idx in range(4):
+            frm = np.full((48, 64, 3), 40 + idx * 30, dtype=np.uint8)
+            for pkt in stream.encode(av.VideoFrame.from_ndarray(frm, format="bgr24")):
+                container.mux(pkt)
+        for pkt in stream.encode():
+            container.mux(pkt)
+
+    vid_sr_out = tmp_path / "tiny_sr.mp4"
+    r_vid_sr = json.loads(
+        call_handler(
+            "mtools_video",
+            action="enhance",
+            input_path=str(vid_in),
+            output_path=str(vid_sr_out),
+            model_key="anime4k_fast",
+            enhance_scale=2.0,
+        )
+    )
+    assert r_vid_sr["ok"] is True, r_vid_sr
+    assert vid_sr_out.is_file() and vid_sr_out.stat().st_size > 0
+    with av.open(str(vid_sr_out)) as c_out:
+        vs = c_out.streams.video[0]
+        assert (vs.width, vs.height) == (128, 96)
+
+    # 验证 video.interpolation 走真实 FrameInterpolationService.interpolate_video_frames + TimedFrame + 2.5x 分数倍率
+    from constants import FRAME_INTERPOLATION_MODELS
+    from services.frame_interpolation_service import FrameInterpolationService
+
+    rife_dir = cfg.get_data_dir() / "models" / "rife"
+    rife_dir.mkdir(parents=True, exist_ok=True)
+    (rife_dir / FRAME_INTERPOLATION_MODELS["rife49_fast"].filename).write_bytes(b"FAKE_ONNX")
+
+    interp_calls: list[dict[str, Any]] = []
+    orig_interp = FrameInterpolationService.interpolate_video_frames
+
+    def _spy_interp(self, frames, output_fps, *, cancelled=None, scene_detect=False):
+        interp_calls.append({"model_name": self.model_name, "scene_detect": scene_detect, "fps": float(output_fps)})
+        return orig_interp(self, frames, output_fps, cancelled=cancelled, scene_detect=scene_detect)
+
+    vid_interp_out = tmp_path / "tiny_interp.mp4"
+    with (
+        patch.object(FrameInterpolationService, "load_model", lambda self, p: interp_calls.append({"loaded": Path(p).name})),
+        patch.object(FrameInterpolationService, "unload_model", lambda self: interp_calls.append({"unloaded": True})),
+        patch.object(FrameInterpolationService, "_prepare_frame", lambda self, img: img),
+        patch.object(
+            FrameInterpolationService,
+            "_interpolate_prepared",
+            lambda self, a, b, t, h, w: ((1.0 - t) * a + t * b).astype(np.uint8),
+        ),
+        patch.object(FrameInterpolationService, "interpolate_video_frames", _spy_interp),
+    ):
+        r_vid_itp = json.loads(
+            call_handler(
+                "mtools_video",
+                action="interpolation",
+                input_path=str(vid_in),
+                output_path=str(vid_interp_out),
+                multiplier=2.5,
+                scene_detect=False,
+            )
+        )
+    assert r_vid_itp["ok"] is True, r_vid_itp
+    assert r_vid_itp["model_key"] == "rife49_fast"
+    assert r_vid_itp["multiplier"] == 2.5
+    assert r_vid_itp["scene_detect"] is False
+    assert any(c.get("model_name") == "rife49_fast" and c.get("scene_detect") is False and abs(c.get("fps", 0) - 30.0) < 0.01 for c in interp_calls)
+    assert any(c.get("unloaded") is True for c in interp_calls)
+    assert vid_interp_out.is_file() and vid_interp_out.stat().st_size > 0
+
+

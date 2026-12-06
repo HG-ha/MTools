@@ -103,8 +103,23 @@ class Anime4KEnhancer:
             last_output = out
             yield out
 
-    def enhance_image(self, image: Image.Image) -> Image.Image:
+    def enhance_image(self, image: Image.Image, *, cancelled=None) -> Image.Image:
+        if cancelled is not None and cancelled():
+            raise InterruptedError("已取消图像增强")
+        has_alpha = image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info)
+        if has_alpha:
+            rgba = np.array(image.convert("RGBA"))
+            bgr = rgba[:, :, 2::-1]
+            alpha = rgba[:, :, 3]
+            out_bgr = self._enhance_bgr(bgr)
+            oh, ow = out_bgr.shape[:2]
+            if (oh, ow) != alpha.shape[:2]:
+                interp = cv2.INTER_AREA if self.current_scale < 1.0 else cv2.INTER_CUBIC
+                alpha = cv2.resize(alpha, (ow, oh), interpolation=interp)
+            out_rgba = np.dstack((out_bgr[:, :, ::-1], alpha))
+            return Image.fromarray(out_rgba, mode="RGBA")
+
         rgb = np.array(image.convert("RGB"))
-        bgr = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        bgr = np.ascontiguousarray(rgb[:, :, ::-1])
         out_bgr = self._enhance_bgr(bgr)
-        return Image.fromarray(cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB))
+        return Image.fromarray(np.ascontiguousarray(out_bgr[:, :, ::-1]))

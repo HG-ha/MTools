@@ -2818,11 +2818,11 @@ class ImageEnhancer:
                 # 提取tile
                 tile = image[y_start:y_end, x_start:x_end]
                 
-                # 如果tile尺寸不足，需要padding
+                # 如果tile尺寸不足（图像本身小于tile_size），使用边缘延拓替代黑边零填充，消除边缘暗晕
                 if tile.shape[0] < tile_size or tile.shape[1] < tile_size:
-                    padded_tile = np.zeros((tile_size, tile_size, tile.shape[2]), dtype=tile.dtype)
-                    padded_tile[:tile.shape[0], :tile.shape[1]] = tile
-                    tile = padded_tile
+                    pad_h = tile_size - tile.shape[0]
+                    pad_w = tile_size - tile.shape[1]
+                    tile = np.pad(tile, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
                 
                 tiles.append((tile, y_start, y_end, x_start, x_end))
         
@@ -2988,81 +2988,66 @@ class ImageEnhancer:
             previous, last_output = frame, output
             yield output
 
-    def enhance_image(self, image: Image.Image) -> Image.Image:
-        """增强单张图像（使用tile分块处理）。
-        
-        Args:
-            image: 输入的PIL图像
-        
-        Returns:
-            增强后的PIL图像（放大scale倍）
-        """
-        try:
-            # 转换为RGB模式
+    def enhance_image(self, image: Image.Image, *, cancelled=None) -> Image.Image:
+        """增强单张图像（流式行带融合 + CoreML 静态分块复用 + RGBA 透明通道保留）。"""
+        has_alpha = image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info)
+        alpha_np = None
+        if has_alpha:
+            rgba_np = np.array(image.convert('RGBA'))
+            alpha_np = rgba_np[:, :, 3]
+            image_np = np.ascontiguousarray(rgba_np[:, :, 2::-1])
+        else:
             if image.mode not in ('RGB', 'L'):
                 image = image.convert('RGB')
-            
-            # 转换为numpy数组（BGR格式）
-            image_np = np.array(image)
-            if len(image_np.shape) == 2:  # 灰度图
-                image_np = cv2.cvtColor(image_np, cv2.COLOR_GRAY2BGR)
-            else:  # RGB -> BGR
-                image_np = cv2.cvtColor(image_np, cv2.COLOR_RGB2BGR)
-            
-            h, w = image_np.shape[:2]
-            
-            # 如果图像尺寸小于等于tile_size，直接处理
-            if h <= self.tile_size and w <= self.tile_size:
-                # 需要padding到tile_size
-                padded = np.zeros((self.tile_size, self.tile_size, image_np.shape[2]), dtype=image_np.dtype)
-                padded[:h, :w] = image_np
-                
-                result_np = self._process_tile(padded)
-                
-                # 裁剪到实际输出尺寸（使用模型原生倍率）
-                result_np = result_np[:h * self.model_scale, :w * self.model_scale]
+            arr = np.array(image)
+            if arr.ndim == 2:
+                image_np = cv2.cvtColor(arr, cv2.COLOR_GRAY2BGR)
             else:
-                # 大图像需要分块处理
-                tiles_with_pos = self._split_into_tiles(image_np)
-                
-                # ⚡ 性能优化：使用批量推理
-                # 分离tile数据和位置信息
-                tiles_only = [tile for tile, _, _, _, _ in tiles_with_pos]
-                positions = [(y_start, y_end, x_start, x_end) for _, y_start, y_end, x_start, x_end in tiles_with_pos]
-                
-                # 批量处理所有tiles（关键优化！）
-                # batch_size根据GPU显存自动调整：
-                # - 小tile(512): batch=8
-                # - 中tile(1024): batch=4  
-                # - 大tile(2048): batch=2
-                batch_size = max(2, min(8, 4096 // self.tile_size))
-                processed_tiles_list = self._process_tiles_batch(tiles_only, batch_size=batch_size)
-                
-                # 重新组合tile和位置信息
-                processed_tiles = []
-                for processed_tile, (y_start, y_end, x_start, x_end) in zip(processed_tiles_list, positions):
-                    processed_tiles.append((processed_tile, y_start, y_end, x_start, x_end))
-                
-                # 合并tiles（使用模型原生倍率）
-                output_h = h * self.model_scale
-                output_w = w * self.model_scale
-                result_np = self._merge_tiles(processed_tiles, output_h, output_w)
-            
-            # 如果自定义倍率不等于模型倍率，需要进行缩放
-            if abs(self.current_scale - self.model_scale) > 0.01:
-                # 计算目标尺寸
-                target_h = int(h * self.current_scale)
-                target_w = int(w * self.current_scale)
-                # 使用高质量插值进行缩放
-                result_np = cv2.resize(result_np, (target_w, target_h), interpolation=cv2.INTER_LANCZOS4)
-            
-            # 转换回PIL图像（BGR -> RGB）
-            result_rgb = cv2.cvtColor(result_np, cv2.COLOR_BGR2RGB)
-            result_image = Image.fromarray(result_rgb)
-            
-            return result_image
-        finally:
-            self._clear_memory()
+                image_np = np.ascontiguousarray(arr[:, :, ::-1])
+
+        h, w = image_np.shape[:2]
+        shape = self.sess.get_inputs()[0].shape
+        dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
+        use_coreml = getattr(self, "_coreml_enabled", False)
+        batch_size = 1 if (not self.using_gpu or use_coreml or shape[0] == 1) else max(2, min(8, 4096 // self.tile_size))
+        direct_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
+
+        result_np = None
+        if dynamic_spatial and h * w <= direct_budget:
+            # 补齐到 4 的整数倍后直接单次过卡，省去零填充到 512x512 的无效算力浪费与黑边伪影
+            pad_h = (-h) % 4
+            pad_w = (-w) % 4
+            inp_bgr = np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge") if (pad_h or pad_w) else image_np
+            try:
+                out_padded = self._process_tile(inp_bgr)
+                result_np = out_padded[: h * self.model_scale, : w * self.model_scale]
+            except RuntimeError:
+                result_np = None
+
+        if result_np is None:
+            if h <= self.tile_size and w <= self.tile_size:
+                pad_h = self.tile_size - h
+                pad_w = self.tile_size - w
+                padded = np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge") if (pad_h or pad_w) else image_np
+                result_np = self._process_tile(padded)[: h * self.model_scale, : w * self.model_scale]
+            else:
+                # 采用与视频一致的行带流式浮点羽化，峰值内存降低 10 倍以上并支持随时取消
+                result_np, _ = self._enhance_video_tiles(image_np, None, {}, batch_size, cancelled)
+
+        target_h = max(1, int(h * self.current_scale))
+        target_w = max(1, int(w * self.current_scale))
+        if (result_np.shape[0], result_np.shape[1]) != (target_h, target_w):
+            interp = cv2.INTER_AREA if self.current_scale < self.model_scale else cv2.INTER_LANCZOS4
+            result_np = cv2.resize(result_np, (target_w, target_h), interpolation=interp)
+
+        if alpha_np is not None:
+            if (alpha_np.shape[0], alpha_np.shape[1]) != (target_h, target_w):
+                a_interp = cv2.INTER_AREA if self.current_scale < 1.0 else cv2.INTER_LANCZOS4
+                alpha_np = cv2.resize(alpha_np, (target_w, target_h), interpolation=a_interp)
+            out_rgba = np.dstack((result_np[:, :, ::-1], alpha_np))
+            return Image.fromarray(out_rgba, mode='RGBA')
+
+        return Image.fromarray(np.ascontiguousarray(result_np[:, :, ::-1]))
     
     def enhance_image_batch(self, images: list[Image.Image]) -> list[Image.Image]:
         """批量增强多张图像（真正的批量推理优化）。
@@ -3076,6 +3061,10 @@ class ImageEnhancer:
         if not images:
             return []
         
+        # CoreML 静态分块会话已针对 batch=1 编译预热，逐张直跑比动态重编 batch 更快更省内存
+        if getattr(self, "_coreml_enabled", False) or not self.using_gpu:
+            return [self.enhance_image(img) for img in images]
+
         # 检查所有图像是否尺寸相同（视频帧通常尺寸相同）
         first_size = images[0].size
         all_same_size = all(img.size == first_size for img in images)

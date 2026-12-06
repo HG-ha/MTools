@@ -227,10 +227,11 @@ def _mtools_video_impl():
         model_key: str = "",
         bitrate: int = 192,
         multiplier: float = 2.0,
+        scene_detect: bool = True,
         subtitle_region: str = "bottom",
         vocal_keep: Literal["vocals", "instrumental"] = "vocals",
         max_enhance_frames: int = 0,
-        enhance_scale: int = 0,
+        enhance_scale: float = 0,
         crf: int = 0,
         scale: str = "original",
         fps: float = 0.0,
@@ -359,17 +360,17 @@ def _mtools_video_impl():
                 return ok({"output_path": str(out)}) if ok2 else fail("去字幕失败")
             if action == "interpolation":
                 out = resolve_output(src, output_path or None, suffix=".mp4")
-                video_interpolate(cfg, ff, src, out, multiplier, model_key or "rife49_standard")
-                return ok({"output_path": str(out)})
+                meta = video_interpolate(cfg, ff, src, out, multiplier, model_key, scene_detect=scene_detect)
+                return ok({"output_path": str(out), **(meta or {})})
             if action == "enhance":
                 out = resolve_output(src, output_path or None, suffix=".mp4")
-                video_enhance(
+                meta = video_enhance(
                     cfg, ff, src, out,
-                    model_key or "realesrgan_x4plus",
+                    model_key,
                     max_enhance_frames,
                     enhance_scale,
                 )
-                return ok({"output_path": str(out)})
+                return ok({"output_path": str(out), **(meta or {})})
             if action == "subtitle":
                 out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / f"{src.stem}.srt"
                 import asyncio

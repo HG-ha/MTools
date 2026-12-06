@@ -77,4 +77,9 @@ def register(mcp) -> None:
             }
             for k, v in sorted(TOOL_ID_MAP.items())
         ]
-        return ok({"count": len(items), "tools": items, "hint": "优先调用 atomic_tool 列出的工具名"})
+        return ok({
+            "count": len(items),
+            "tools": items,
+            "standalone_mcp_tools": ["mtools_local_ai", "mtools_websocket", "mtools_subtitle_convert"],
+            "hint": "优先调用 atomic_tool 列出的工具名；本地 GGUF 大模型请调 mtools_local_ai（详见 mtools_help('mtools_local_ai')）",
+        })

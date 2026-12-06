@@ -4,10 +4,12 @@
 提供图像超分辨率增强功能的用户界面。
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import gc
+import time
 import webbrowser
 from pathlib import Path
-from typing import Callable, List, Optional, Dict
+from typing import Callable, List, Optional, Dict, Union
 from utils import logger
 
 import flet as ft
@@ -29,9 +31,31 @@ from constants import (
 )
 from constants.model_config import ImageEnhanceModelInfo
 from services import ConfigService, ImageService
+from services.anime4k_service import Anime4KEnhancer
 from services.image_service import ImageEnhancer
 from utils import format_file_size, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
+
+ANIME4K_IMAGE_MODEL_INFO = ImageEnhanceModelInfo(
+    name="anime4k_fast",
+    display_name="Anime4K 实时边缘锐化超分",
+    url="",
+    size_mb=0,
+    quality="边缘抗锯齿与防振铃自适应锐化",
+    performance="免下载 · 毫秒级极速超分",
+    filename="",
+    version="anime4k",
+    scale=2,
+    min_scale=1.0,
+    max_scale=4.0,
+    support_custom_scale=True,
+)
+
+
+def _get_image_enhance_model_info(key: str) -> ImageEnhanceModelInfo:
+    if key == "anime4k_fast":
+        return ANIME4K_IMAGE_MODEL_INFO
+    return IMAGE_ENHANCE_MODELS[key]
 
 class ImageEnhanceView(ModelToolView):
     """图像增强视图类。
@@ -71,14 +95,17 @@ class ImageEnhanceView(ModelToolView):
         self.on_back: Optional[Callable] = on_back
         
         self.selected_files: List[Path] = []
-        self.enhancer: Optional[ImageEnhancer] = None
+        self.enhancer: Optional[Union[ImageEnhancer, Anime4KEnhancer]] = None
+        self.is_processing: bool = False
+        self.should_cancel: bool = False
+        self.is_destroyed: bool = False
         
         # 当前选择的模型
         saved_model_key = self.config_service.get_config_value("enhance_model_key", DEFAULT_ENHANCE_MODEL_KEY)
-        if saved_model_key not in IMAGE_ENHANCE_MODELS:
+        if saved_model_key != "anime4k_fast" and saved_model_key not in IMAGE_ENHANCE_MODELS:
             saved_model_key = DEFAULT_ENHANCE_MODEL_KEY
         self.current_model_key: str = saved_model_key
-        self.current_model: ImageEnhanceModelInfo = IMAGE_ENHANCE_MODELS[self.current_model_key]
+        self.current_model: ImageEnhanceModelInfo = _get_image_enhance_model_info(self.current_model_key)
         
         self.expand: bool = True
         self.padding: ft.padding = ft.Padding.only(
@@ -98,6 +125,12 @@ class ImageEnhanceView(ModelToolView):
         self._build_ui()
         self._ui_built = True
         attach_model_management(self, "enhance")
+        if hasattr(self, "_model_selectors"):
+            self._model_selectors.extend([
+                self.scale_slider, self.denoise_slider, self.sharpen_slider,
+                self.quality_slider, self.output_mode_radio,
+                self.custom_output_dir, self.browse_output_button,
+            ])
     
     def _get_model_path(self) -> Path:
         """获取当前选择的模型文件路径。
@@ -172,28 +205,22 @@ class ImageEnhanceView(ModelToolView):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
         
-        # 模型选择下拉框
+        # 模型选择下拉框（覆盖高清照片精修、轻量快速与 Anime4K 毫秒级超分）
         model_options = []
         for key, model in IMAGE_ENHANCE_MODELS.items():
-            if model.size_mb < 100:
-                size_text = f"{model.size_mb}MB  "
-            elif model.size_mb < 1000:
-                size_text = f"{model.size_mb}MB "
-            else:
-                size_text = f"{model.size_mb}MB"
-            
-            option_text = f"{model.display_name}  |  {size_text}"
             model_options.append(
-                ft.dropdown.Option(key=key, text=option_text)
+                ft.dropdown.Option(key=key, text=f"{model.display_name} ({model.size_mb}MB)")
             )
+        model_options.append(
+            ft.dropdown.Option(key="anime4k_fast", text="实时引擎 · Anime4K 边缘锐化超分 (免下载)")
+        )
         
         self.model_selector: ft.Dropdown = workspace_dropdown(
             options=model_options,
             value=self.current_model_key,
-            label="选择模型",
+            label="选择增强引擎 / 模型",
             hint_text="选择图像增强模型",
             on_select=self._on_model_select_change,
-            width=320,
             dense=True,
             text_size=13,
         )
@@ -388,15 +415,29 @@ class ImageEnhanceView(ModelToolView):
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
         
-        # 进度显示
+        # 进度显示与取消按钮
         self.progress_bar: ft.ProgressBar = ft.ProgressBar(value=0, visible=False)
         self.progress_text: ft.Text = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
+        self.cancel_button: ft.Container = ft.Container(
+            content=ft.OutlinedButton(
+                "取消处理",
+                icon=ft.Icons.CANCEL_OUTLINED,
+                on_click=self._on_cancel,
+            ),
+            visible=False,
+        )
         
         progress_container: ft.Container = ft.Container(
             content=ft.Column(
                 controls=[
                     self.progress_bar,
-                    self.progress_text,
+                    ft.Row(
+                        controls=[
+                            ft.Container(content=self.progress_text, expand=True),
+                            self.cancel_button,
+                        ],
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
                 ],
                 spacing=PADDING_MEDIUM // 2,
             ),
@@ -434,6 +475,8 @@ class ImageEnhanceView(ModelToolView):
         
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
+        if self.is_processing:
+            self._on_cancel(e)
         if self.on_back:
             self.on_back()
     
@@ -446,13 +489,13 @@ class ImageEnhanceView(ModelToolView):
     def _switch_model(self, new_model_key: str) -> None:
         """切换到新模型。"""
         if self.enhancer:
+            self.enhancer.unload_model()
             self.enhancer = None
             gc.collect()
         
         self.current_model_key = new_model_key
-        self.current_model = IMAGE_ENHANCE_MODELS[new_model_key]
+        self.current_model = _get_image_enhance_model_info(new_model_key)
         self.config_service.set_config_value("enhance_model_key", new_model_key)
-        
         
         self.model_info_text.value = f"放大: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}"
         
@@ -645,9 +688,28 @@ class ImageEnhanceView(ModelToolView):
     
     def _update_process_button(self) -> None:
         """更新处理按钮状态。"""
+        if self.is_destroyed:
+            return
         button = self.process_button.content
-        button.disabled = not (self.selected_files)
-        self.process_button.update()
+        button.disabled = not self.selected_files or self.is_processing or self._model_task_active
+        try:
+            self.process_button.update()
+        except Exception:
+            pass
+
+    def _on_cancel(self, e: ft.ControlEvent) -> None:
+        """取消图像增强任务。"""
+        self.should_cancel = True
+        enhancer = self.enhancer
+        if enhancer is not None and hasattr(enhancer, "request_cancel"):
+            enhancer.request_cancel()
+        self.cancel_button.content.disabled = True
+        self.progress_text.value = "正在取消，等待当前图片推理安全退出…"
+        try:
+            self.cancel_button.update()
+            self.progress_text.update()
+        except Exception:
+            pass
     
     @model_action
     async def _on_process(self, e: ft.ControlEvent) -> None:
@@ -656,6 +718,11 @@ class ImageEnhanceView(ModelToolView):
             self._show_snackbar("请先选择图片文件", ft.Colors.ORANGE)
             return
         
+        if self.current_model_key == "anime4k_fast" and not isinstance(self.enhancer, Anime4KEnhancer):
+            self.enhancer = Anime4KEnhancer(scale=self.scale_slider.value)
+        elif self.enhancer is not None:
+            self.enhancer.set_scale(self.scale_slider.value)
+
         if not self.enhancer:
             self._show_snackbar("模型未加载，请稍候", ft.Colors.RED)
             return
@@ -669,8 +736,12 @@ class ImageEnhanceView(ModelToolView):
         output_dir.mkdir(parents=True, exist_ok=True)
         
         # 禁用处理按钮并显示进度
+        self.is_processing = True
+        self.should_cancel = False
         button = self.process_button.content
         button.disabled = True
+        self.cancel_button.content.disabled = False
+        self.cancel_button.visible = True
         self.progress_bar.visible = True
         self.progress_text.visible = True
         self.progress_bar.value = 0
@@ -692,7 +763,7 @@ class ImageEnhanceView(ModelToolView):
         await self._process_images_task()
     
     async def _process_images_task(self) -> None:
-        """异步处理图像增强任务。"""
+        """异步处理图像增强任务（GPU 推理与后台多线程落盘流水线并行）。"""
         import asyncio
         
         output_dir = self._process_output_dir
@@ -701,98 +772,146 @@ class ImageEnhanceView(ModelToolView):
         sharpen_strength = self._process_sharpen
         quality = self._process_quality
         files = self._process_files
+        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
         
         self._process_finished = False
         self._pending_progress = None
         
         async def _poll_progress():
             while not self._process_finished:
-                if self._pending_progress:
+                if self._pending_progress and not self.is_destroyed:
                     vals = self._pending_progress
                     self._pending_progress = None
                     self.progress_bar.value = vals[0]
                     self.progress_text.value = vals[1]
                     try:
-                        self._page.update()
+                        self._page.update(self.progress_bar, self.progress_text)
                     except Exception:
                         pass
-                await asyncio.sleep(0.3)
+                await asyncio.sleep(0.25)
+
+        def _cancelled() -> bool:
+            return self.should_cancel or self._left_tool
+
+        def _postprocess_and_save(result_img, file_path: Path) -> None:
+            from PIL import Image
+            import cv2
+            import numpy as np
+
+            if denoise_strength > 0 or sharpen_strength > 0:
+                has_a = result_img.mode == "RGBA"
+                if has_a:
+                    rgba_arr = np.array(result_img)
+                    alpha_ch = rgba_arr[:, :, 3]
+                    bgr_arr = np.ascontiguousarray(rgba_arr[:, :, 2::-1])
+                else:
+                    bgr_arr = np.ascontiguousarray(np.array(result_img.convert("RGB"))[:, :, ::-1])
+                    alpha_ch = None
+                if denoise_strength > 0:
+                    bgr_arr = self.image_service.apply_denoise(bgr_arr, denoise_strength)
+                if sharpen_strength > 0:
+                    bgr_arr = self.image_service.apply_sharpen(bgr_arr, sharpen_strength)
+                if alpha_ch is not None:
+                    result_img = Image.fromarray(np.dstack((bgr_arr[:, :, ::-1], alpha_ch)), mode="RGBA")
+                else:
+                    result_img = Image.fromarray(np.ascontiguousarray(bgr_arr[:, :, ::-1]))
+
+            output_filename = f"{file_path.stem}_enhanced{file_path.suffix}"
+            base_out = (file_path.parent if output_mode == "new" else output_dir) / output_filename
+            output_path = get_unique_path(base_out, add_sequence=add_sequence)
+            ext = output_path.suffix.lower()
+
+            if ext in (".jpg", ".jpeg", ".jfif"):
+                if result_img.mode != "RGB":
+                    result_img = result_img.convert("RGB")
+                result_img.save(output_path, quality=quality, subsampling=0 if quality >= 92 else -1)
+            elif ext == ".png":
+                # compress_level=3 无损保存较 level=9 + optimize 提速 15~30 倍，避免大图保存阻塞数秒
+                result_img.save(output_path, compress_level=3)
+            elif ext == ".webp":
+                result_img.save(output_path, quality=quality, method=4)
+            elif ext == ".bmp":
+                if result_img.mode not in ("RGB", "L"):
+                    result_img = result_img.convert("RGB")
+                result_img.save(output_path)
+            else:
+                result_img.save(output_path, quality=quality)
+
+        def _load_pil_fully(p: Path):
+            from PIL import Image
+            with Image.open(p) as im:
+                im.load()
+                return im.copy()
         
         def _do_process():
             total_files = len(files)
             success_count = 0
-            oom_error_count = 0  # 记录显存不足错误次数
-            
-            for i, file_path in enumerate(files):
-                try:
-                    progress = i / total_files
-                    self._pending_progress = (progress, f"正在增强: {file_path.name} ({i+1}/{total_files})")
-                    
-                    # 读取图片
-                    from PIL import Image
-                    import cv2
-                    import numpy as np
-                    
-                    image = Image.open(file_path)
-                    
-                    # 增强图像
-                    result = self.enhancer.enhance_image(image)
-                    
-                    # 应用后处理（如果启用）
-                    if denoise_strength > 0 or sharpen_strength > 0:
-                        # 转换为numpy数组进行处理
-                        result_np = np.array(result)
-                        result_np = cv2.cvtColor(result_np, cv2.COLOR_RGB2BGR)
-                        
-                        # 应用降噪
-                        if denoise_strength > 0:
-                            result_np = self.image_service.apply_denoise(result_np, denoise_strength)
-                        
-                        # 应用锐化
-                        if sharpen_strength > 0:
-                            result_np = self.image_service.apply_sharpen(result_np, sharpen_strength)
-                        
-                        # 转换回PIL
-                        result_np = cv2.cvtColor(result_np, cv2.COLOR_BGR2RGB)
-                        result = Image.fromarray(result_np)
-                    
-                    # 生成输出文件名
-                    if output_mode == "new":
-                        output_filename = f"{file_path.stem}_enhanced{file_path.suffix}"
-                        output_path = file_path.parent / output_filename
-                    else:
-                        output_filename = f"{file_path.stem}_enhanced{file_path.suffix}"
-                        output_path = output_dir / output_filename
-                    
-                    # 根据全局设置决定是否添加序号
-                    add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                    output_path = get_unique_path(output_path, add_sequence=add_sequence)
-                    
-                    # 保存结果
-                    if output_path.suffix.lower() in ['.jpg', '.jpeg']:
-                        result.save(output_path, quality=quality, optimize=True)
-                    elif output_path.suffix.lower() == '.png':
-                        result.save(output_path, optimize=True, compress_level=9)
-                    elif output_path.suffix.lower() == '.webp':
-                        result.save(output_path, quality=quality, method=6)
-                    else:
-                        result.save(output_path, quality=quality, optimize=True)
-                    
-                    success_count += 1
-                    
-                except Exception as ex:
-                    error_msg = str(ex)
-                    logger.error(f"处理失败 {file_path.name}: {error_msg}")
-                    
-                    # 检测显存不足错误
-                    if any(keyword in error_msg.lower() for keyword in [
-                        "available memory", "out of memory", "显存不足"
-                    ]):
-                        oom_error_count += 1
-                        self._pending_progress = (
-                            i / total_files,
-                            f"⚠️ GPU 显存不足: {file_path.name}"
-                        )
+            oom_error_count = 0
+            enhancer = self.enhancer
+            t_batch_start = time.perf_counter()
+
+            if hasattr(enhancer, "begin_video_task"):
+                enhancer.begin_video_task()
+            try:
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="img-sr-io") as io_pool:
+                    pending_saves = []
+                    next_img_future = io_pool.submit(_load_pil_fully, files[0]) if files else None
+
+                    for i, file_path in enumerate(files):
+                        if _cancelled():
+                            break
+                        try:
+                            elapsed = time.perf_counter() - t_batch_start
+                            eta_txt = ""
+                            if i > 0 and elapsed > 0.05:
+                                avg_s = elapsed / i
+                                rem_s = max(1, int(round(avg_s * (total_files - i))))
+                                eta_txt = f" · 平均 {avg_s:.2f}s/张 · 剩余约 {rem_s}s"
+                            self._pending_progress = (
+                                i / total_files,
+                                f"正在增强: {file_path.name} ({i+1}/{total_files}){eta_txt}",
+                            )
+
+                            image = next_img_future.result() if next_img_future is not None else _load_pil_fully(file_path)
+                            if i + 1 < total_files and not _cancelled():
+                                next_img_future = io_pool.submit(_load_pil_fully, files[i + 1])
+                            else:
+                                next_img_future = None
+
+                            # 控制待写盘队列上限为 2 张，避免超大图堆积过多内存
+                            while len(pending_saves) >= 2:
+                                done_fut = pending_saves.pop(0)
+                                done_fut.result()
+                                success_count += 1
+
+                            result = enhancer.enhance_image(image, cancelled=_cancelled)
+                            pending_saves.append(io_pool.submit(_postprocess_and_save, result, file_path))
+
+                        except InterruptedError:
+                            break
+                        except Exception as ex:
+                            error_msg = str(ex)
+                            logger.error(f"处理失败 {file_path.name}: {error_msg}")
+                            if any(keyword in error_msg.lower() for keyword in [
+                                "available memory", "out of memory", "显存不足"
+                            ]):
+                                oom_error_count += 1
+                                self._pending_progress = (
+                                    i / total_files,
+                                    f"GPU 显存不足: {file_path.name}",
+                                )
+
+                    for fut in pending_saves:
+                        if _cancelled():
+                            break
+                        try:
+                            fut.result()
+                            success_count += 1
+                        except Exception as save_ex:
+                            logger.error(f"保存增强图片失败: {save_ex}")
+            finally:
+                if hasattr(enhancer, "finish_video_task"):
+                    enhancer.finish_video_task()
             
             return success_count, total_files, oom_error_count
         
@@ -804,6 +923,8 @@ class ImageEnhanceView(ModelToolView):
             self._on_process_complete(success_count, total_files, output_dir, oom_error_count)
         except Exception as e:
             self._process_finished = True
+            self.is_processing = False
+            self.cancel_button.visible = False
             await poll_task
             self.progress_bar.visible = False
             self.progress_text.visible = False
@@ -816,28 +937,29 @@ class ImageEnhanceView(ModelToolView):
             self._show_snackbar(f"处理失败: {e}", ft.Colors.RED)
     
     def _on_process_complete(self, success_count: int, total: int, output_dir: Path, oom_error_count: int = 0) -> None:
-        """处理完成回调。
-        
-        Args:
-            success_count: 成功处理的数量
-            total: 总数量
-            output_dir: 输出目录
-            oom_error_count: 显存不足错误次数
-        """
-        self.progress_bar.value = 1.0
-        self.progress_text.value = f"处理完成! 成功: {success_count}/{total}"
+        """处理完成回调。"""
+        self.is_processing = False
+        if self.is_destroyed or self._left_tool:
+            return
+        self.cancel_button.visible = False
+        if not self.should_cancel:
+            self.progress_bar.value = 1.0
+            self.progress_text.value = f"处理完成! 成功: {success_count}/{total}"
+        else:
+            self.progress_text.value = f"处理已取消! 已完成: {success_count}/{total}"
         button = self.process_button.content
-        button.disabled = False
+        button.disabled = self._model_task_active
         
         try:
             self._page.update()
         except Exception:
             pass
         
-        # 如果有显存不足错误，优先显示警告
-        if oom_error_count > 0:
+        if self.should_cancel:
+            self._show_snackbar(f"已取消处理，已完成 {success_count} 张图片", ft.Colors.ORANGE)
+        elif oom_error_count > 0:
             self._show_snackbar(
-                f"⚠️ {oom_error_count} 个文件因 GPU 显存不足处理失败！建议：降低显存限制、处理较小图片或关闭 GPU 加速",
+                f"{oom_error_count} 个文件因显存不足处理失败，建议切换轻量 General V3 模型或降低放大倍率",
                 ft.Colors.ORANGE
             )
         elif self.output_mode_radio.value == "new":
@@ -936,6 +1058,12 @@ class ImageEnhanceView(ModelToolView):
         except Exception:
             pass
     
+    def will_unmount(self):
+        super().will_unmount()
+        enhancer = self.enhancer
+        if self._model_task_active and enhancer is not None and hasattr(enhancer, "request_cancel"):
+            enhancer.request_cancel()
+
     def _release_sessions(self):
         if self.enhancer is not None:
             self.enhancer.unload_model()
@@ -943,17 +1071,22 @@ class ImageEnhanceView(ModelToolView):
 
     async def prepare_models(self):
         import asyncio
-        if self.enhancer is None:
+        if self.current_model_key == "anime4k_fast":
+            if not isinstance(self.enhancer, Anime4KEnhancer):
+                self.enhancer = Anime4KEnhancer(scale=self.scale_slider.value)
+            else:
+                self.enhancer.set_scale(self.scale_slider.value)
+            return
+        if self.enhancer is None or isinstance(self.enhancer, Anime4KEnhancer):
             from services.image_service import make_image_enhancer
             self.enhancer = await asyncio.to_thread(make_image_enhancer, self.config_service, self._get_model_path(), self.current_model)
             self.enhancer.set_scale(self.scale_slider.value)
 
     def _dispose_tool(self) -> None:
-        """清理视图资源，释放内存。
-        
-        在视图被销毁时调用，确保所有资源被正确释放。
-        """
+        """清理视图资源，释放内存。"""
         import gc
+        self.is_destroyed = True
+        self.should_cancel = True
         
         try:
             # 1. 卸载图像增强模型（使用 unload_model 更彻底地释放内存）
