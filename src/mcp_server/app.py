@@ -11,6 +11,7 @@ from mcp_server import (
     register_dev,
     register_dispatch,
     register_image,
+    register_local_ai,
     register_media,
     register_others,
     register_websocket,
@@ -81,6 +82,7 @@ def _register_all() -> None:
     register_media.register_subtitle_only(mcp)
     register_others.register_ai_subtitle_only(mcp)
     register_websocket.register(mcp)
+    register_local_ai.register(mcp)
     register_dispatch.register(mcp)
 
 

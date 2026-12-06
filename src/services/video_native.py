@@ -1,12 +1,14 @@
-"""In-process libav frame transport for the desktop video processors."""
+"""In-process libav 3-stage async producer-consumer frame pipeline for desktop video processors."""
 
 from collections import deque
 from contextlib import ExitStack
 from dataclasses import dataclass
 from fractions import Fraction
-from itertools import chain
+import os
 from math import ceil
+from queue import Empty, Full, Queue
 import sys
+import threading
 
 import numpy as np
 
@@ -33,11 +35,40 @@ def _decoder_device(av, encoder):
     return next((av.codec.hwaccel.HWAccel(name) for name in candidates if name in devices), None)
 
 
-class _TransformFrames:
-    """Expose BGR arrays and their playback time while a transform buffers frames."""
-    def __init__(self, decoded, time_base):
-        self.decoded = decoded
+def _put_interruptible(q: Queue, item, stop_event: threading.Event, err_holder: list | None = None) -> bool:
+    while not stop_event.is_set():
+        if err_holder and err_holder[0] is not None:
+            raise err_holder[0]
+        try:
+            q.put(item, timeout=0.05)
+            return True
+        except Full:
+            continue
+    return False
+
+
+def _drain_queue(q: Queue) -> None:
+    while True:
+        try:
+            q.get_nowait()
+        except Empty:
+            break
+
+
+class _AsyncTransformFrames:
+    """Expose BGR arrays and their playback time on the transform thread while forwarding audio events."""
+
+    def __init__(self, first_video, decode_queue: Queue, encode_queue: Queue, decode_sem: threading.BoundedSemaphore,
+                 time_base, stop_event: threading.Event, dec_err: list, enc_err: list):
+        self._pending_first = first_video
+        self._decode_queue = decode_queue
+        self._encode_queue = encode_queue
+        self._decode_sem = decode_sem
         self.time_base = time_base
+        self._stop_event = stop_event
+        self._dec_err = dec_err
+        self._enc_err = enc_err
+        self._eof = False
         self.start_pts = None
         self.timestamp = 0.0
         self.timestamp_fraction = Fraction(0)
@@ -47,8 +78,58 @@ class _TransformFrames:
     def __iter__(self):
         return self
 
+    def drain_trailing_events(self):
+        while not self._eof and not self._stop_event.is_set():
+            if self._dec_err[0] is not None:
+                raise self._dec_err[0]
+            if self._enc_err[0] is not None:
+                raise self._enc_err[0]
+            try:
+                kind, payload = self._decode_queue.get(timeout=0.05)
+            except Empty:
+                continue
+            if kind == "_eof":
+                self._eof = True
+                break
+            if kind == "video":
+                try:
+                    self._decode_sem.release()
+                except ValueError:
+                    pass
+                self._pending_first = payload
+                break
+            self._encode_queue.put((kind, payload))
+
     def __next__(self):
-        pixels, pts, duration = next(self.decoded)
+        if self._pending_first is not None:
+            pixels, pts, duration = self._pending_first
+            self._pending_first = None
+        else:
+            if self._eof:
+                raise StopIteration
+            while True:
+                if self._stop_event.is_set():
+                    raise StopIteration
+                if self._dec_err[0] is not None:
+                    raise self._dec_err[0]
+                if self._enc_err[0] is not None:
+                    raise self._enc_err[0]
+                try:
+                    kind, payload = self._decode_queue.get(timeout=0.05)
+                except Empty:
+                    continue
+                if kind == "_eof":
+                    self._eof = True
+                    raise StopIteration
+                if kind == "video":
+                    try:
+                        self._decode_sem.release()
+                    except ValueError:
+                        pass
+                    pixels, pts, duration = payload
+                    break
+                self._encode_queue.put((kind, payload))
+
         if self.start_pts is None:
             self.start_pts = pts
         self.timestamp_fraction = (pts - self.start_pts) * self.time_base
@@ -58,8 +139,8 @@ class _TransformFrames:
         return pixels
 
 
-def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, limit, copy_audio):
-    """Demux video and audio in one pass, including audio around a clip boundary."""
+def _demux_and_decode_events(av, src, video, audio, *, fps, rotation, limit, copy_audio):
+    """Demux video and audio on a single owner thread, yielding ordered video/audio events."""
     origin = Fraction(src.start_time or 0, av.time_base)
     video_offset = round(origin / video.time_base)
     audio_offset = round(origin / audio.time_base) if audio else 0
@@ -70,19 +151,17 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
     pending_audio = deque()
     converter = av.video.reformatter.VideoReformatter()
 
-    def mux_audio(packet):
+    def emit_audio(packet):
         if packet.dts is not None:
             packet.dts -= audio_offset
         if packet.pts is not None:
             packet.pts -= audio_offset
         if copy_audio:
-            packet.stream = out_audio
-            dst.mux(packet)
-        else:
-            for samples in packet.decode():
-                dst.mux(out_audio.encode(samples))
+            return ("audio_copy", packet)
+        return ("audio_samples", list(packet.decode()))
 
     packets = src.demux(video, audio) if audio else src.demux(video)
+    early_audio = deque()
 
     def decoded_video():
         for packet in packets:
@@ -90,17 +169,22 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
                 yield from packet.decode()
             elif packet.size and packet.dts is not None:
                 if limit <= 0:
-                    mux_audio(packet)
+                    early_audio.append(emit_audio(packet))
                 else:
                     pending_audio.append(packet)
 
     decoded = decoded_video()
     frame = next(decoded, None)
+    while early_audio:
+        yield early_audio.popleft()
+
     while frame is not None:
         pts = frame.pts if frame.pts is not None else next_pts
         duration = frame.duration or nominal_duration
         received += 1
         following = next(decoded, None)
+        while early_audio:
+            yield early_audio.popleft()
         if following is not None and following.pts is not None and following.pts > pts:
             duration = following.pts - pts
         elif following is None and video.duration is not None:
@@ -110,33 +194,37 @@ def _decoded_frames(av, src, dst, video, audio, out_audio, *, fps, rotation, lim
         next_pts = pts + duration
         cutoff = (next_pts if received == limit else pts) * video.time_base
         while pending_audio and pending_audio[0].dts * audio.time_base < cutoff:
-            mux_audio(pending_audio.popleft())
+            yield emit_audio(pending_audio.popleft())
         bgr = converter.reformat(frame, format="bgr24")
         plane = bgr.planes[0]
         pixels = np.ndarray((bgr.height, bgr.width, 3), np.uint8,
                             buffer=plane, strides=(plane.line_size, 3, 1))
         if rotation:
             pixels = np.rot90(pixels, rotation // 90)
-        yield pixels, pts - video_offset, duration
+        yield ("video", (pixels, pts - video_offset, duration))
         if received == limit:
             break
         frame = following
+
+    while early_audio:
+        yield early_audio.popleft()
 
     if limit > 0 and received and audio:
         if received < limit:
             cutoff = next_pts * video.time_base
             while pending_audio and pending_audio[0].dts * audio.time_base < cutoff:
-                mux_audio(pending_audio.popleft())
+                yield emit_audio(pending_audio.popleft())
         if not pending_audio:
             for packet in packets:
                 if packet.stream.index == audio.index and packet.size and packet.dts is not None:
                     if packet.dts * audio.time_base >= cutoff:
                         break
-                    mux_audio(packet)
+                    yield emit_audio(packet)
     if audio and not copy_audio:
-        for samples in audio.codec_context.decode(None):
-            dst.mux(out_audio.encode(samples))
-        dst.mux(out_audio.encode())
+        tail_samples = list(audio.codec_context.decode(None))
+        if tail_samples:
+            yield ("audio_samples", tail_samples)
+        yield ("audio_flush", None)
 
 
 def try_native_export(source, pending, stream_index, fps, transform, *, width, height,
@@ -151,19 +239,19 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
 
     codec, options = codec_options
     opts = options.copy()
+    codec_threads = min(6, max(2, (os.cpu_count() or 4) // 2))
     with ExitStack() as stack:
         try:
             accel = _decoder_device(av, codec) if use_gpu else None
             src = stack.enter_context(av.open(str(source), hwaccel=accel))
             video = src.streams[stream_index]
-            # 避免帧级并行队列与推理线程池争抢 CPU，并限制高分辨率缓存。
             video.thread_type = "SLICE"
-            video.codec_context.thread_count = 2
+            video.codec_context.thread_count = codec_threads
             audio = next(iter(src.streams.audio), None)
             dst = stack.enter_context(av.open(str(pending), "w"))
             out = dst.add_stream(codec, rate=output_fps or fps)
             out.width, out.height = width, height
-            out.codec_context.thread_count = 2
+            out.codec_context.thread_count = codec_threads
             out.pix_fmt = "yuv444p" if width % 2 or height % 2 else "yuv420p"
             out.codec_context.time_base = Fraction(1, 1_000_000) if output_fps else video.time_base
             if output_fps:
@@ -173,7 +261,6 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             if "b:v" in opts:
                 out.bit_rate = int(opts.pop("b:v"))
             if "q:v" in opts:
-                # FFmpeg's -q:v sets the qscale flag and a lambda-scaled global quality.
                 opts["global_quality"] = str(int(opts.pop("q:v")) * 118)
                 out.codec_context.flags |= av.codec.context.Flags.qscale
             out.options = opts
@@ -188,79 +275,187 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                         rate = min(rates, key=lambda r: abs(r - rate))
                     out_audio = dst.add_stream(audio_codec, rate=rate)
                     layout = audio.layout
-                    # PCM in Matroska often carries just a channel count.
                     if all(channel.name == "NONE" for channel in layout.channels):
                         layout = {1: "mono", 2: "stereo"}.get(layout.nb_channels, layout)
                     out_audio.layout = layout
                     out_audio.bit_rate = 192_000
             dst.start_encoding()
-            decoded = _decoded_frames(av, src, dst, video, audio, out_audio, fps=fps,
-                                     rotation=rotation, limit=max_frames,
-                                     copy_audio=audio_codec == "copy")
-            stack.callback(decoded.close)
-            first = next(decoded, None)
+            event_iter = _demux_and_decode_events(
+                av, src, video, audio,
+                fps=fps, rotation=rotation, limit=max_frames,
+                copy_audio=audio_codec == "copy",
+            )
+            initial_audio = []
+            first_video = None
+            for kind, payload in event_iter:
+                if kind == "video":
+                    first_video = payload
+                    break
+                initial_audio.append((kind, payload))
         except (av.FFmpegError, ValueError, NotImplementedError) as exc:
             logger.debug(f"进程内编解码初始化失败，使用 FFmpeg 视频管道：{exc}")
             return None
 
-        if first is None:
+        if first_video is None:
+            event_iter.close()
             raise ValueError("未处理到任何视频帧")
-        frames = _TransformFrames(chain((first,), decoded), video.time_base)
+
+        stop_event = threading.Event()
+        # Bound in-flight uncompressed video frames (10 frames per stage) while allowing tiny audio packets to flow freely
+        decode_sem = threading.BoundedSemaphore(10)
+        encode_sem = threading.BoundedSemaphore(10)
+        decode_queue: Queue = Queue()
+        encode_queue: Queue = Queue()
+        dec_err: list = [None]
+        enc_err: list = [None]
         durations = {}
+
+        for item in initial_audio:
+            encode_queue.put(item)
+
+        def _acquire_interruptible(sem: threading.BoundedSemaphore, err_holder: list | None = None) -> bool:
+            while not stop_event.is_set():
+                if err_holder and err_holder[0] is not None:
+                    raise err_holder[0]
+                if sem.acquire(timeout=0.05):
+                    return True
+            return False
+
+        def _decoder_loop():
+            try:
+                for kind, payload in event_iter:
+                    if kind == "video":
+                        if not _acquire_interruptible(decode_sem):
+                            break
+                    if stop_event.is_set():
+                        break
+                    decode_queue.put((kind, payload))
+                decode_queue.put(("_eof", None))
+            except BaseException as exc:
+                dec_err[0] = exc
+                decode_queue.put(("_eof", None))
+            finally:
+                try:
+                    event_iter.close()
+                except Exception:
+                    pass
 
         def mux_video(packets):
             for packet in packets:
-                # Some encoders (including VideoToolbox) replace the display duration
-                # with 1 / average_fps. Match by PTS because B-frames may be reordered.
                 duration = durations.pop(packet.pts * packet.time_base, None)
                 if duration is not None:
                     packet.duration = max(1, round(duration / packet.time_base))
                 dst.mux(packet)
 
+        def _encoder_loop():
+            try:
+                while not stop_event.is_set():
+                    try:
+                        kind, payload = encode_queue.get(timeout=0.05)
+                    except Empty:
+                        continue
+                    if kind == "_flush":
+                        mux_video(out.encode())
+                        return
+                    if kind == "audio_copy":
+                        payload.stream = out_audio
+                        dst.mux(payload)
+                    elif kind == "audio_samples":
+                        for samples in payload:
+                            for pkt in out_audio.encode(samples):
+                                dst.mux(pkt)
+                    elif kind == "audio_flush":
+                        for pkt in out_audio.encode():
+                            dst.mux(pkt)
+                    elif kind == "video":
+                        try:
+                            pixels, pts_val, dur_val, tb_val = payload
+                            result = av.VideoFrame.from_ndarray(pixels, format="bgr24")
+                            result.time_base = tb_val
+                            result.pts = pts_val
+                            result.duration = dur_val
+                            encoder_tick = out.codec_context.time_base
+                            pts_key = round(result.pts * result.time_base / encoder_tick) * encoder_tick
+                            durations[pts_key] = result.duration * result.time_base
+                            mux_video(out.encode(result))
+                        finally:
+                            try:
+                                encode_sem.release()
+                            except ValueError:
+                                pass
+            except BaseException as exc:
+                enc_err[0] = exc
+                stop_event.set()
+
+        decoder_thread = threading.Thread(target=_decoder_loop, name="video-native-decode", daemon=True)
+        encoder_thread = threading.Thread(target=_encoder_loop, name="video-native-encode", daemon=True)
+        decoder_thread.start()
+        encoder_thread.start()
+
+        frames = _AsyncTransformFrames(
+            first_video, decode_queue, encode_queue, decode_sem, video.time_base,
+            stop_event, dec_err, enc_err,
+        )
         transformed_frames = iter(transform(frames, output_fps or float(fps)))
         if hasattr(transformed_frames, "close"):
             stack.callback(transformed_frames.close)
+
         count = 0
         try:
             for transformed in transformed_frames:
+                if dec_err[0] is not None:
+                    raise dec_err[0]
+                if enc_err[0] is not None:
+                    raise enc_err[0]
                 timed = isinstance(transformed, TimedFrame)
                 pixels = transformed.pixels if timed else transformed
                 if pixels.dtype != np.uint8 or pixels.shape != (height, width, 3):
                     raise ValueError("处理后的帧尺寸或格式错误")
                 if not timed and not frames.timings:
                     raise ValueError("处理后的帧数超过输入帧数")
-                # libav accepts padded rows directly. Only repack rotated or strided pixels.
                 if pixels.strides[0] < width * 3 or pixels.strides[1:] != (3, 1):
                     pixels = np.ascontiguousarray(pixels)
-                # 编码器拥有独立像素缓冲，异步驱动退出时不再回调 Python 数组所有者。
-                result = av.VideoFrame.from_ndarray(pixels, format="bgr24")
                 if timed:
-                    result.time_base = out.codec_context.time_base
+                    tb_val = out.codec_context.time_base
                     start = frames.start_pts * video.time_base
-                    result.pts = round((start + transformed.timestamp) / result.time_base)
-                    result.duration = max(1, round(transformed.duration / result.time_base))
+                    pts_val = round((start + transformed.timestamp) / tb_val)
+                    dur_val = max(1, round(transformed.duration / tb_val))
                     frames.timings.clear()
                 else:
-                    result.pts, result.duration = frames.timings.popleft()
-                    result.time_base = video.time_base
-                encoder_tick = out.codec_context.time_base
-                pts = round(result.pts * result.time_base / encoder_tick) * encoder_tick
-                durations[pts] = result.duration * result.time_base
-                mux_video(out.encode(result))
+                    pts_val, dur_val = frames.timings.popleft()
+                    tb_val = video.time_base
+                if not _acquire_interruptible(encode_sem, enc_err):
+                    break
+                encode_queue.put(("video", (pixels, pts_val, dur_val, tb_val)))
                 count += 1
                 if progress:
                     progress(count, total)
+
+            frames.drain_trailing_events()
+            if dec_err[0] is not None:
+                raise dec_err[0]
+            if enc_err[0] is not None:
+                raise enc_err[0]
             if not count or frames.timings or next(frames, None) is not None:
                 raise ValueError("处理后的帧数与输入不一致")
             if output_fps and count != ceil((frames.timestamp_fraction + frames.duration_fraction) * output_fps):
                 raise ValueError("插帧输出帧数与源时间轴不一致")
-            mux_video(out.encode())
-        except InterruptedError:
-            # 先结束图像生成器，再在原工作线程排空编码器，最后由 ExitStack 关闭容器。
-            # 异步硬件编码仍可能持有提交的帧，不能依赖异常后的 GC 代为释放。
+            encode_queue.put(("_flush", None))
+            decoder_thread.join()
+            encoder_thread.join()
+            if dec_err[0] is not None:
+                raise dec_err[0]
+            if enc_err[0] is not None:
+                raise enc_err[0]
+        except BaseException:
+            # 先在当前线程关闭 transform 生成器（此时底层容器尚未关闭），再停掉编解码线程并排空编码器。
+            stop_event.set()
+            _drain_queue(decode_queue)
+            _drain_queue(encode_queue)
             if hasattr(transformed_frames, "close"):
                 transformed_frames.close()
-            decoded.close()
+            decoder_thread.join(timeout=5.0)
+            encoder_thread.join(timeout=5.0)
             try:
                 for _ in out.encode():
                     pass
@@ -268,6 +463,6 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                     for _ in out_audio.encode():
                         pass
             except Exception as exc:
-                logger.debug(f"取消时排空编码器：{exc}")
+                logger.debug(f"取消或异常时排空编码器：{exc}")
             raise
         return count

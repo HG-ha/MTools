@@ -960,7 +960,7 @@ def workspace_text_field(*args, **kwargs) -> ft.TextField:
 
 
 def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
-    """Create a theme-aware selector with the same focus treatment as inputs."""
+    """Create a theme-aware selector with spacious popup menu options and balanced trigger padding."""
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
@@ -969,17 +969,19 @@ def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
         kwargs.setdefault("dense", True)
         if kwargs.get("label") and kwargs.get("height") is None:
             kwargs.setdefault("label_style", ft.TextStyle(size=11, color=ft.Colors.ON_SURFACE_VARIANT))
-            kwargs.setdefault("content_padding", ft.Padding.only(left=10, right=10, top=13, bottom=6))
+            kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=4, top=14, bottom=8))
         else:
-            kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=10, vertical=7))
-        kwargs.setdefault("trailing_icon", ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED)
-        kwargs.setdefault("selected_trailing_icon", ft.Icons.KEYBOARD_ARROW_UP_ROUNDED)
+            kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=4, top=8, bottom=8))
+        kwargs.setdefault("trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=18))
+        kwargs.setdefault("selected_trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=18))
+        kwargs.setdefault("menu_height", 340)
         kwargs.setdefault("menu_style", ft.MenuStyle(
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            shape=ft.RoundedRectangleBorder(radius=8),
+            shape=ft.RoundedRectangleBorder(radius=10),
             side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
-            elevation=4,
-            padding=ft.Padding.symmetric(vertical=3),
+            elevation=6,
+            padding=ft.Padding.symmetric(horizontal=8, vertical=8),
+            visual_density=ft.VisualDensity.COMFORTABLE,
         ))
     return SurfaceDropdown(*args, **kwargs)
 
@@ -1048,7 +1050,7 @@ def empty_state_box(
     )
 
 
-class WorkspacePreviewPanel(ft.Container):
+class WorkspacePreviewPanel(SurfaceContainer):
     """Consistent preview surface with header, centered empty placeholder, and responsive image canvas."""
 
     def __init__(
@@ -1069,6 +1071,7 @@ class WorkspacePreviewPanel(ft.Container):
         self._canvas.visible = False
         self._empty = empty_state_box(empty_icon, empty_title, empty_hint, expand=True)
         super().__init__(
+            surface_role="panel",
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -1128,7 +1131,8 @@ def metric_card(
     ]
     if subtitle:
         cols.append(ft.Text(subtitle, size=10, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS))
-    return ft.Container(
+    return SurfaceContainer(
+        surface_role="card",
         content=ft.Column(cols, spacing=1, tight=True),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -1228,7 +1232,7 @@ def progress_bar_row(
     )
 
 
-class StructuredResultPanel(ft.Container):
+class StructuredResultPanel(SurfaceContainer):
     """Structured Material 3 output panel (KPI cards + badges + bars + KV rows + copyable raw text)."""
 
     def __init__(
@@ -1250,6 +1254,7 @@ class StructuredResultPanel(ft.Container):
         self._body_col.visible = False
         self.raw_text: str = ""
         super().__init__(
+            surface_role="panel",
             content=ft.Column(
                 controls=[
                     ft.Row(
@@ -1357,7 +1362,8 @@ def segmented_tabs(
         _style(key, is_act)
         row_controls.append(btn)
 
-    bar = ft.Container(
+    bar = SurfaceContainer(
+        surface_role="panel",
         content=ft.Row(row_controls, spacing=3, tight=True),
         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),

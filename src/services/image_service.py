@@ -2414,8 +2414,8 @@ class ImageEnhancer:
         sess_options.log_severity_level = 3  # ERROR级别
         
         # 应用性能优化参数
-        # 自动模式为桌面渲染和编解码预留 CPU，禁用推理线程池空转。
-        sess_options.intra_op_num_threads = cpu_threads if cpu_threads > 0 else max(1, min(4, (os.cpu_count() or 2) // 2))
+        # 自动模式充分利用大核并行度，同时禁用推理线程池空转
+        sess_options.intra_op_num_threads = cpu_threads if cpu_threads > 0 else max(2, min(8, (os.cpu_count() or 4) - 2))
         sess_options.inter_op_num_threads = 1
         sess_options.add_session_config_entry("session.intra_op.allow_spinning", "0")
         sess_options.add_session_config_entry("session.inter_op.allow_spinning", "0")
@@ -2432,9 +2432,11 @@ class ImageEnhancer:
             sess_options.optimized_model_filepath = str(cache_path)
         
         from utils.onnx_helper import create_provider_options
+        is_darwin = platform.system() == "Darwin"
         providers = create_provider_options(
             use_gpu, gpu_device_id, gpu_memory_limit,
             allowed_providers=("CUDAExecutionProvider", "DmlExecutionProvider", "CoreMLExecutionProvider", "ROCMExecutionProvider"),
+            allow_darwin_gpu=False,
         )
         if any((provider[0] if isinstance(provider, tuple) else provider) == "DmlExecutionProvider"
                for provider in providers):
@@ -2442,6 +2444,11 @@ class ImageEnhancer:
             sess_options.enable_mem_pattern = False
             sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         
+        self._model_path = model_path
+        self._cpu_threads = sess_options.intra_op_num_threads
+        self._coreml_enabled = False
+        self._coreml_sessions: dict[tuple[int, int, int], object] = {}
+
         try:
             self.sess = ort.InferenceSession(
                 str(model_path),
@@ -2449,9 +2456,19 @@ class ImageEnhancer:
                 providers=providers
             )
             
-            # 记录实际使用的提供者
             actual_provider = self.sess.get_providers()[0]
-            self.using_gpu = actual_provider != 'CPUExecutionProvider'
+            prov_name = actual_provider[0] if isinstance(actual_provider, tuple) else actual_provider
+            can_coreml = (
+                is_darwin
+                and bool(use_gpu)
+                and prov_name == 'CPUExecutionProvider'
+                and 'CoreMLExecutionProvider' in ort.get_available_providers()
+                and isinstance(self.sess, ort.InferenceSession)
+            )
+            if can_coreml:
+                prov_name = 'CoreMLExecutionProvider'
+                self._coreml_enabled = True
+            self.using_gpu = prov_name != 'CPUExecutionProvider'
                 
         except Exception as e:
             raise RuntimeError(f"加载ONNX模型失败: {e}")
@@ -2462,21 +2479,30 @@ class ImageEnhancer:
         self.current_scale: float = float(scale)  # 当前实际使用的放大倍率（可自定义）
         
         # 记录实际使用的执行提供者
-        self.device_info = self.sess.get_providers()[0]
+        self.device_info = prov_name
         
         # 获取模型的输入尺寸要求
         input_shape = self.sess.get_inputs()[0].shape
-        # 通常是 [batch, channels, height, width]，但有些模型可能是动态的
+        self._symbolic_input_shape = list(input_shape)
+        # 动态尺寸模型在 GPU 下默认采用 512 分块（较 128 分块减少 16 倍推理调度与边缘羽化开销）
         if len(input_shape) >= 3 and isinstance(input_shape[-2], int) and isinstance(input_shape[-1], int):
-            self.tile_size = input_shape[-1]  # 使用模型要求的尺寸
+            self.tile_size = input_shape[-1]
         else:
-            self.tile_size = 128  # 默认使用128作为tile大小
+            self.tile_size = 512 if self.using_gpu else 256
         
         # tile之间的重叠像素（用于避免边缘伪影）
         self.tile_overlap = 8
-        
-        # 记录实际使用的执行提供者
-        self.device_info = self.sess.get_providers()[0]
+
+        # Apple Silicon CoreML Metal 1-Partition 融合会话预热（将 PRelu 转为纯 GPU 图并固定分块尺寸）
+        if self._coreml_enabled:
+            try:
+                self._get_coreml_session(1, self.tile_size, self.tile_size)
+            except Exception as exc:
+                logger.debug(f"CoreML 静态尺寸预热回退 CPU 会话: {exc}")
+                self._coreml_enabled = False
+                self.using_gpu = False
+                self.device_info = 'CPUExecutionProvider'
+                self.tile_size = 256
     
     def __del__(self):
         """析构函数：确保对象销毁时清理 ONNX Runtime 会话。"""
@@ -2490,6 +2516,8 @@ class ImageEnhancer:
     def unload_model(self) -> None:
         """卸载模型并释放内存。"""
         try:
+            if hasattr(self, '_coreml_sessions') and self._coreml_sessions:
+                self._coreml_sessions.clear()
             if hasattr(self, 'sess') and self.sess is not None:
                 del self.sess
                 self.sess = None
@@ -2497,6 +2525,33 @@ class ImageEnhancer:
             logger.info("ImageEnhancer 模型已卸载")
         except Exception as e:
             logger.error(f"卸载 ImageEnhancer 模型失败: {e}")
+
+    def _get_coreml_session(self, batch: int, h: int, w: int):
+        cache = getattr(self, "_coreml_sessions", None)
+        if cache is None:
+            self._coreml_sessions = cache = {}
+        key = (int(batch), int(h), int(w))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        if len(cache) >= 2:
+            # 最多保留分块会话与整帧会话两份缓存，控制常驻内存
+            oldest_key = next(iter(cache))
+            cache.pop(oldest_key, None)
+        sym = getattr(self, "_symbolic_input_shape", [])
+        overrides: list[tuple[str, int]] = []
+        target_dims = (batch, 3, h, w)
+        for idx, dim in enumerate(sym[:4]):
+            if isinstance(dim, str) and dim:
+                overrides.append((dim, target_dims[idx]))
+        from utils.onnx_gpu_fastpath import build_coreml_shaped_session
+        sess = build_coreml_shaped_session(
+            self._model_path,
+            overrides,
+            cpu_threads=getattr(self, "_cpu_threads", 0),
+        )
+        cache[key] = sess
+        return sess
     
     def set_scale(self, scale: float) -> None:
         """设置自定义放大倍率。
@@ -2543,55 +2598,23 @@ class ImageEnhancer:
         return provider_map.get(self.device_info, self.device_info)
     
     def _preprocess_image(self, image: np.ndarray) -> np.ndarray:
-        """预处理图像。
-        
-        Args:
-            image: 输入图像数组 (H, W, C)，BGR格式
-        
-        Returns:
-            预处理后的图像张量 (1, C, H, W)
-        """
-        # 转换为 RGB
-        if len(image.shape) == 2:
-            image = cv2.cvtColor(image, cv2.COLOR_GRAY2RGB)
+        """预处理图像（单次连续内存重排 + 原地归一化，消除多余拷贝）。"""
+        if image.ndim == 2:
+            chw = np.broadcast_to(image[np.newaxis, :, :], (3, image.shape[0], image.shape[1]))
         elif image.shape[2] == 4:
-            image = cv2.cvtColor(image, cv2.COLOR_BGRA2RGB)
+            chw = image[:, :, 2::-1].transpose(2, 0, 1)
         else:
-            image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
-        
-        # 转换为float32并归一化到[0, 1]
-        image = image.astype(np.float32) / 255.0
-        
-        # 转换维度: (H, W, C) -> (C, H, W)
-        image = np.transpose(image, (2, 0, 1))
-        
-        # 添加batch维度: (C, H, W) -> (1, C, H, W)
-        image = np.expand_dims(image, axis=0)
-        
-        return image
+            chw = image.transpose(2, 0, 1)[::-1]
+        tensor = np.ascontiguousarray(chw, dtype=np.float32)
+        tensor *= np.float32(1.0 / 255.0)
+        return tensor[np.newaxis, ...]
     
     def _postprocess_image(self, output: np.ndarray) -> np.ndarray:
-        """后处理模型输出。
-        
-        Args:
-            output: 模型输出 (1, C, H, W)
-        
-        Returns:
-            处理后的图像数组 (H, W, C)，BGR格式
-        """
-        # 移除batch维度: (1, C, H, W) -> (C, H, W)
-        output = np.squeeze(output, axis=0)
-        
-        # 转换维度: (C, H, W) -> (H, W, C)
-        output = np.transpose(output, (1, 2, 0))
-        
-        # 反归一化并限制范围
-        output = np.clip(output * 255.0, 0, 255).astype(np.uint8)
-        
-        # 转换回 BGR
-        output = cv2.cvtColor(output, cv2.COLOR_RGB2BGR)
-        
-        return output
+        """后处理模型输出（通道轴零拷贝翻转 BGR，省去 4K cvtColor 拷贝）。"""
+        chw_bgr = output[0][::-1]
+        hwc = np.transpose(chw_bgr, (1, 2, 0))
+        scaled = np.clip(hwc * np.float32(255.0), 0.0, 255.0)
+        return scaled.astype(np.uint8)
     
     def _clear_memory(self) -> None:
         """清理内存。"""
@@ -2618,9 +2641,18 @@ class ImageEnhancer:
                 self._active_run_options.terminate = True
 
     def _run_model(self, inputs):
+        target_sess = self.sess
+        if getattr(self, "_coreml_enabled", False):
+            arr = inputs.get(self.input_name)
+            if arr is not None and arr.ndim == 4:
+                try:
+                    target_sess = self._get_coreml_session(arr.shape[0], arr.shape[2], arr.shape[3])
+                except Exception:
+                    target_sess = self.sess
+
         event = getattr(self, "_video_cancel_event", None)
         if event is None:
-            return self.sess.run([self.output_name], inputs)
+            return target_sess.run([self.output_name], inputs)
         import onnxruntime as ort
         with self._video_cancel_lock:
             if event.is_set():
@@ -2628,7 +2660,7 @@ class ImageEnhancer:
             options = ort.RunOptions()
             self._active_run_options = options
         try:
-            output = self.sess.run([self.output_name], inputs, run_options=options)
+            output = target_sess.run([self.output_name], inputs, run_options=options)
             if event.is_set():
                 raise InterruptedError("已取消视频增强")
             return output
@@ -2916,7 +2948,11 @@ class ImageEnhancer:
         previous_tiles = {}
         shape = self.sess.get_inputs()[0].shape
         dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
-        batch_size = 1 if not self.using_gpu or shape[0] == 1 else max(1, min(8, 4096 // self.tile_size))
+        use_coreml = getattr(self, "_coreml_enabled", False)
+        batch_size = 1 if (not self.using_gpu or use_coreml or shape[0] == 1) else max(1, min(8, 4096 // self.tile_size))
+        direct_pixel_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
+        checked_shape = None
+        frame_idx = 0
         for frame in frames:
             if cancelled is not None and cancelled():
                 raise InterruptedError("已取消视频增强")
@@ -2925,17 +2961,19 @@ class ImageEnhancer:
                 continue
 
             h, w = frame.shape[:2]
-            native_pixels = h * w * self.model_scale**2
-            target_pixels = int(h * scale) * int(w * scale)
-            memory_guard.check(native_pixels * 3 + target_pixels * 6 + self.tile_size**2 * 2048 * batch_size)
+            if checked_shape != (h, w) or (frame_idx & 31) == 0:
+                native_pixels = h * w * self.model_scale**2
+                target_pixels = int(h * scale) * int(w * scale)
+                memory_guard.check(native_pixels * 3 + target_pixels * 6 + self.tile_size**2 * 2048 * batch_size)
+                checked_shape = (h, w)
+            frame_idx += 1
+
             output = None
-            # A small rectangular frame fits the same inference memory budget as
-            # one square tile. Dynamic models can use its true image boundaries.
-            if dynamic_spatial and h * w <= self.tile_size ** 2 and h % 4 == 0 and w % 4 == 0:
+            # 中小尺寸视频帧在预算内直接整帧单次 GPU 推理，省去分块拆分与浮点羽化开销
+            if dynamic_spatial and h * w <= direct_pixel_budget and h % 4 == 0 and w % 4 == 0:
                 try:
                     output = self._process_tile(frame)
                 except RuntimeError:
-                    # Some exports advertise dynamic axes but require a fixed shape.
                     dynamic_spatial = False
             if output is None:
                 output, previous_tiles = self._enhance_video_tiles(frame, previous, previous_tiles,
@@ -2945,8 +2983,8 @@ class ImageEnhancer:
             if cancelled is not None and cancelled():
                 raise InterruptedError("已取消视频增强")
             if abs(scale - self.model_scale) > 0.01:
-                output = cv2.resize(output, (int(w * scale), int(h * scale)),
-                                    interpolation=cv2.INTER_LANCZOS4)
+                interp = cv2.INTER_AREA if scale < self.model_scale else cv2.INTER_LANCZOS4
+                output = cv2.resize(output, (int(w * scale), int(h * scale)), interpolation=interp)
             previous, last_output = frame, output
             yield output
 

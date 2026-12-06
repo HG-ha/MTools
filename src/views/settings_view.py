@@ -1657,6 +1657,8 @@ class SettingsView(ft.Container):
         get = self.config_service.get_config_value
         self.recommendations_switch = ft.Switch(label="显示推荐工具页面",
             value=get("show_recommendations_page", True), on_change=self._on_recommendations_switch_change)
+        self.local_ai_switch = ft.Switch(label="显示本地模型页面",
+            value=get("show_local_ai_page", True), on_change=self._on_local_ai_switch_change)
         self.save_logs_switch = ft.Switch(label="保存日志到文件",
             value=get("save_logs", False), on_change=self._on_save_logs_switch_change)
         self.show_weather_switch = ft.Switch(label="标题栏显示天气",
@@ -1676,8 +1678,8 @@ class SettingsView(ft.Container):
             tooltip="登录 macOS 后自动启动当前应用" if sys.platform == "darwin" else
                     "登录 Windows 后自动启动 MTools；若在系统启动应用中禁用，需在系统中重新启用",
             on_change=self._on_auto_start_switch_change)
-        switches = [self.recommendations_switch, self.show_weather_switch, self.minimize_to_tray_switch,
-                    self.save_logs_switch, self.auto_start_switch]
+        switches = [self.recommendations_switch, self.local_ai_switch, self.show_weather_switch,
+                    self.minimize_to_tray_switch, self.save_logs_switch, self.auto_start_switch]
         return ft.Container(ft.Column([
             ft.Text("界面与启动", size=16, weight=ft.FontWeight.W_600),
             ft.ResponsiveRow([ft.Container(switch, col={"xs": 12, "sm": 6, "lg": 4}) for switch in switches],
@@ -1916,6 +1918,17 @@ class SettingsView(ft.Container):
             
             status = "已显示" if enabled else "已隐藏"
             self._show_snackbar(f"推荐工具页面{status}", ft.Colors.GREEN)
+        else:
+            self._show_snackbar("设置更新失败", ft.Colors.RED)
+
+    def _on_local_ai_switch_change(self, e: ft.ControlEvent) -> None:
+        """侧边栏本地模型页面开关改变事件。"""
+        enabled = bool(e.control.value)
+        if self.config_service.set_config_value("show_local_ai_page", enabled):
+            if hasattr(self._page, "_main_view"):
+                self._page._main_view.update_local_ai_visibility(enabled)
+            status = "已显示" if enabled else "已隐藏"
+            self._show_snackbar(f"本地模型入口{status}", ft.Colors.GREEN)
         else:
             self._show_snackbar("设置更新失败", ft.Colors.RED)
     
@@ -3361,13 +3374,21 @@ class SettingsView(ft.Container):
         store = get_model_store(self.config_service)
         from services.extension_store import get_extension_store
         extension_store = get_extension_store(self.config_service)
-        if any(job.state in ACTIVE_DOWNLOAD_STATES for job in [*store.jobs.copy().values(), *extension_store.jobs.copy().values()]):
+        from services.gguf_model_service import GgufModelService
+        gguf_tasks = GgufModelService.instance(self.config_service).tasks.copy().values()
+        has_active_gguf = any(t.state in ("queued", "downloading") for t in gguf_tasks)
+        if has_active_gguf or any(job.state in ACTIVE_DOWNLOAD_STATES for job in [*store.jobs.copy().values(), *extension_store.jobs.copy().values()]):
             is_custom = self.config_service.get_data_dir() != self.config_service._get_default_data_dir()
             self.dir_type_radio.value = "custom" if is_custom else "default"
             self.browse_button.disabled = not is_custom
             self._page.update()
             self._show_snackbar("请先等待模型或扩展安装完成，或在管理界面取消任务后，再更改数据目录。", ft.Colors.ORANGE)
             return False
+        try:
+            from services.local_ai_engine_service import LocalAiEngineService
+            LocalAiEngineService.instance(self.config_service).shutdown_all()
+        except Exception:
+            pass
         return True
 
     def _on_dir_type_change(self, e: ft.ControlEvent) -> None:

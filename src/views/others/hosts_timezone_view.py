@@ -207,8 +207,8 @@ class HostsTimezoneView(ft.Container):
 
     def _validate_hosts(self) -> None:
         res = OthersAdvancedService.validate_hosts(self.hosts_editor.value or "")
-        status = "✅ 语法合法" if res["valid"] else f"❌ {res['error_count']} 处语法错误"
-        dup = f"  |  ⚠️ {res['duplicate_count']} 处冲突映射" if res["duplicate_count"] else ""
+        status = "语法合法" if res["valid"] else f"{res['error_count']} 处语法错误"
+        dup = f"  |  {res['duplicate_count']} 处冲突映射" if res["duplicate_count"] else ""
         self.hosts_status.value = f"{status}  |  有效映射: {res['entry_count']} 条{dup}"
         self._safe_update()
 

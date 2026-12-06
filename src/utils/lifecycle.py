@@ -62,3 +62,48 @@ def is_control_mounted(ctrl) -> bool:
     except Exception:
         return False
 
+
+def reap_orphan_macos_flet_clients() -> int:
+    """清理 macOS 开发模式下因后端进程强制终止而遗留的孤儿 Flet.app 窗口进程。"""
+    import os
+    import sys
+
+    if sys.platform != "darwin":
+        return 0
+    try:
+        import psutil
+
+        live_open_args: list[str] = []
+        flet_candidates: list[tuple[psutil.Process, list[str]]] = []
+
+        for p in psutil.process_iter(["pid", "cmdline"]):
+            try:
+                cmd = p.info.get("cmdline") or []
+                if not cmd:
+                    continue
+                exe = cmd[0]
+                joined = " ".join(cmd)
+                if exe == "open" and "Flet.app" in joined and "-args" in cmd:
+                    idx = cmd.index("-args")
+                    if idx + 1 < len(cmd):
+                        live_open_args.append(cmd[idx + 1].lstrip("/"))
+                elif "Flet.app/Contents/MacOS/Flet" in exe:
+                    flet_candidates.append((p, cmd))
+            except (psutil.NoSuchProcess, psutil.AccessDenied, ValueError):
+                continue
+
+        reaped = 0
+        for proc, cmd in flet_candidates:
+            sock_arg = cmd[1].lstrip("/") if len(cmd) > 1 else ""
+            if sock_arg and any(sock_arg == live or sock_arg.endswith(live) for live in live_open_args):
+                continue
+            try:
+                proc.terminate()
+                reaped += 1
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        return reaped
+    except Exception:
+        return 0
+
+

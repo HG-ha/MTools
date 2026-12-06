@@ -296,7 +296,7 @@ class SystemMonitorView(ft.Container):
         mem_pct = float(mem.get("percent") or 0.0)
         mem_color = ft.Colors.ERROR if mem_pct >= 88 else (ft.Colors.AMBER if mem_pct >= 72 else ft.Colors.PRIMARY)
 
-        bat_val = f"{bat['percent']:.0f}% {'⚡充电' if bat.get('power_plugged') else '🔋电池'}" if bat else "AC 电源"
+        bat_val = f"{bat['percent']:.0f}% ({'充电中' if bat.get('power_plugged') else '电池供电'})" if bat else "AC 电源"
 
         self.kpi_row.controls = [
             metric_card("CPU 总负载", f"{cpu_pct:.1f}%", load_sub, accent_color=cpu_color, min_width=145),

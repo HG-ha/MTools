@@ -13,6 +13,8 @@ import flet as ft
 from utils.file_utils import wrap_dropzone
 
 from components import CustomTitleBar, ToolInfo, ToolSearchDialog
+from components.surface import SurfaceContainer
+from components.workspace_ui import workspace_text_field
 from constants import (
     APP_VERSION,
     BUILD_CUDA_VARIANT,
@@ -128,6 +130,7 @@ def get_full_version_string() -> str:
         return version
 if TYPE_CHECKING:
     from services import EncodingService, FFmpegService, ImageService
+    from views.ai.local_ai_view import LocalAiView
     from views.media.media_view import MediaView
     from views.dev_tools.dev_tools_view import DevToolsView
     from views.others.others_view import OthersView
@@ -176,6 +179,7 @@ class MainView(ft.Column):
         self.dev_tools_view: Optional["DevToolsView"] = None
         self.media_view: Optional["MediaView"] = None  # 统一的媒体处理视图
         self.others_view: Optional["OthersView"] = None
+        self.local_ai_view: Optional["LocalAiView"] = None
         self.settings_view: Optional["SettingsView"] = None  # 懒加载，首次打开时创建
         
         # 创建UI组件
@@ -274,16 +278,10 @@ class MainView(ft.Column):
         )
         self._page.show_dialog(snackbar)
     
-    def _build_ui(self) -> None:
-        """构建用户界面。"""
-        # 检查是否显示推荐工具页面
-        show_recommendations = self.config_service.get_config_value("show_recommendations_page", True)
-        
-        # 构建导航栏目的地
-        destinations = []
-        
-        # 如果启用推荐工具页面，添加到导航栏
-        if show_recommendations:
+    def _build_nav_destinations(self) -> list[ft.NavigationRailDestination]:
+        """根据配置构建左侧导航栏目的地列表。"""
+        destinations: list[ft.NavigationRailDestination] = []
+        if self.show_recommendations:
             destinations.append(
                 ft.NavigationRailDestination(
                     icon=ft.Icons.LIGHTBULB_OUTLINE,
@@ -291,8 +289,6 @@ class MainView(ft.Column):
                     label="推荐工具",
                 )
             )
-        
-        # 添加其他固定的导航项
         destinations.extend([
             ft.NavigationRailDestination(
                 icon=ft.Icons.IMAGE_OUTLINED,
@@ -315,7 +311,26 @@ class MainView(ft.Column):
                 label="其他工具",
             ),
         ])
-        
+        if self.show_local_ai:
+            destinations.append(
+                ft.NavigationRailDestination(
+                    icon=ft.Icons.AUTO_AWESOME_OUTLINED,
+                    selected_icon=ft.Icons.AUTO_AWESOME,
+                    label="本地模型",
+                )
+            )
+        return destinations
+
+    def _build_ui(self) -> None:
+        """构建用户界面。"""
+        # 检查是否显示推荐工具页面与本地模型页面
+        show_recommendations = self.config_service.get_config_value("show_recommendations_page", True)
+        show_local_ai = self.config_service.get_config_value("show_local_ai_page", True)
+        self.show_recommendations = show_recommendations
+        self.show_local_ai = show_local_ai
+
+        destinations = self._build_nav_destinations()
+
         # 创建导航栏
         self.navigation_rail: ft.NavigationRail = ft.NavigationRail(
             selected_index=0,
@@ -329,11 +344,9 @@ class MainView(ft.Column):
             bgcolor=ft.Colors.TRANSPARENT,
         )
         
-        # 保存是否显示推荐页面的状态
-        self.show_recommendations = show_recommendations
-        
         # 保留右下角的搜索入口，用紧凑的中性样式减少对内容的遮挡。
-        self.search_entry = ft.Container(
+        self.search_entry = SurfaceContainer(
+            surface_role="card",
             key="search_fab",
             content=ft.Row(
                 controls=[
@@ -527,6 +540,17 @@ class MainView(ft.Column):
                 self.content_container,
             )
         return self.others_view
+
+    def _get_or_create_local_ai_view(self) -> "LocalAiView":
+        """获取或创建本地大模型创作视图（懒加载且常驻槽位）。"""
+        if self.local_ai_view is None:
+            from views.ai.local_ai_view import LocalAiView
+
+            self.local_ai_view = LocalAiView(
+                self._page,
+                self.config_service,
+            )
+        return self.local_ai_view
     
     def _safe_go(self, route: str) -> None:
         """安全的路由跳转，关闭过程中不再操作 page。"""
@@ -828,7 +852,24 @@ class MainView(ft.Column):
                         open_fn=lambda: view.open_tool(tool_name),
                     )
                 self.hide_search_button(update=False)
-        
+
+        elif parts[0] == "ai":
+            # 本地模型创作中心路由
+            offset = 0 if self.show_recommendations else -1
+            self.navigation_rail.selected_index = (5 + offset) if self.show_local_ai else None
+            view = self._get_or_create_local_ai_view()
+            self.content_container.content = view
+            self.hide_search_button(update=False)
+            pending_text = getattr(self, "_pending_handoff_text", None)
+            pending_files = getattr(self, "_pending_handoff_files", None)
+            if pending_text is not None or pending_files is not None:
+                self._pending_handoff_text = None
+                self._pending_handoff_files = None
+                if pending_text and hasattr(view, "apply_handoff_text"):
+                    view.apply_handoff_text(pending_text)
+                if pending_files and hasattr(view, "add_files"):
+                    view.add_files(pending_files)
+
         elif parts[0] == "settings":
             # 设置页面路由（懒加载）
             self.navigation_rail.selected_index = None
@@ -892,6 +933,9 @@ class MainView(ft.Column):
         elif selected_index == 4 + offset:
             # 其他工具
             self._safe_go("/others")
+        elif self.show_local_ai and selected_index == 5 + offset:
+            # 本地模型
+            self._safe_go("/ai")
     
     def _open_tool_by_id(self, tool_id: str) -> None:
         """根据工具ID打开工具（使用路由导航）。
@@ -965,6 +1009,8 @@ class MainView(ft.Column):
             self._safe_go(f"/dev/{tool_name}")
         elif category == "others":
             self._safe_go(f"/others/{tool_name}")
+        elif category == "ai":
+            self._safe_go("/ai")
 
     def open_tool_with_payload(self, tool_id: str, *, text: Optional[str] = None, files: Optional[list] = None) -> None:
         """打开目标工具并自动注入文本或文件（供剪贴板智能路由与跨工具一键流转使用）。"""
@@ -977,7 +1023,19 @@ class MainView(ft.Column):
         """打开搜索对话框。"""
         # 从全局注册表获取工具并转换为ToolInfo
         tools_metadata = get_all_tools()
-        tools = []
+        tools = [
+            ToolInfo(
+                name="本地大模型",
+                description="官方 GGUF 对话推理、深度思考、多模态看图 OCR、极速文生图与模型市场",
+                category="本地模型",
+                keywords=[
+                    "大模型", "本地模型", "ai", "llm", "gguf", "llama", "llama.cpp",
+                    "qwen", "deepseek", "minicpm", "文生图", "图生图", "多模态", "看图", "ocr",
+                ],
+                icon=ft.Icons.AUTO_AWESOME,
+                on_click=lambda: self._safe_go("/ai"),
+            )
+        ]
         for metadata in tools_metadata:
             # 获取图标对象
             icon = getattr(ft.Icons, metadata.icon, ft.Icons.HELP_OUTLINE)
@@ -1085,7 +1143,7 @@ class MainView(ft.Column):
             pass
 
         list_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=340)
-        search_tf = ft.TextField(
+        search_tf = workspace_text_field(
             hint_text="搜索剪贴板历史…",
             dense=True,
             autofocus=True,
@@ -1213,79 +1271,47 @@ class MainView(ft.Column):
             logger.error(f"导航到屏幕录制失败: {ex}")
     
     def update_recommendations_visibility(self, show: bool) -> None:
-        """更新推荐工具页面的显示状态（使用路由系统）。
-        
-        Args:
-            show: 是否显示推荐工具页面
-        """
-        # 如果状态没有变化，不需要更新
+        """更新推荐工具页面的显示状态（使用路由系统）。"""
         if self.show_recommendations == show:
             return
-        
-        # 使用保存的页面引用
         page = self._page
         if not page:
             return
-        
-        # 获取当前路由
-        current_route = page.route
-        
-        # 更新状态
+        current_route = page.route or ""
         self.show_recommendations = show
-        
-        # 重建导航栏目的地
-        destinations = []
-        
-        # 如果启用推荐工具页面，添加到导航栏
-        if show:
-            destinations.append(
-                ft.NavigationRailDestination(
-                    icon=ft.Icons.LIGHTBULB_OUTLINE,
-                    selected_icon=ft.Icons.LIGHTBULB,
-                    label="推荐工具",
-                )
-            )
-        
-        # 添加其他固定的导航项
-        destinations.extend([
-            ft.NavigationRailDestination(
-                icon=ft.Icons.IMAGE_OUTLINED,
-                selected_icon=ft.Icons.IMAGE_ROUNDED,
-                label="图片处理",
-            ),
-            ft.NavigationRailDestination(
-                icon=ft.Icons.PERM_MEDIA_OUTLINED,
-                selected_icon=ft.Icons.PERM_MEDIA_ROUNDED,
-                label="媒体处理",
-            ),
-            ft.NavigationRailDestination(
-                icon=ft.Icons.DEVELOPER_MODE_OUTLINED,
-                selected_icon=ft.Icons.DEVELOPER_MODE_ROUNDED,
-                label="开发工具",
-            ),
-            ft.NavigationRailDestination(
-                icon=ft.Icons.EXTENSION_OUTLINED,
-                selected_icon=ft.Icons.EXTENSION_ROUNDED,
-                label="其他工具",
-            ),
-        ])
-        
-        # 更新导航栏的 destinations
-        self.navigation_rail.destinations = destinations
-        
-        # 使用保存的页面引用
-        page = self._page
-        if not page:
-            return
-        
-        # 如果隐藏推荐页且当前在根路由，重定向到图片处理
+        self.navigation_rail.destinations = self._build_nav_destinations()
+
         if not show and (not current_route or current_route == "/"):
             self._safe_go("/image")
-        elif show and not current_route.startswith("/image") and not current_route.startswith("/media") and not current_route.startswith("/dev") and not current_route.startswith("/others") and not current_route.startswith("/settings"):
-            # 如果显示推荐页且当前不在其他页面，导航到首页
+        elif (
+            show
+            and not current_route.startswith("/image")
+            and not current_route.startswith("/media")
+            and not current_route.startswith("/dev")
+            and not current_route.startswith("/others")
+            and not current_route.startswith("/ai")
+            and not current_route.startswith("/settings")
+        ):
             self._safe_go("/")
         else:
-            # 重新处理当前路由以更新导航栏选中状态
+            self._last_route = None
+            self.handle_route_change(current_route)
+
+    def update_local_ai_visibility(self, show: bool) -> None:
+        """更新左侧导航栏「本地模型」入口的显示状态。"""
+        if self.show_local_ai == show:
+            return
+        page = self._page
+        if not page:
+            return
+        current_route = page.route or ""
+        self.show_local_ai = show
+        self.navigation_rail.destinations = self._build_nav_destinations()
+
+        if not show and current_route.startswith("/ai"):
+            self._safe_go("/" if self.show_recommendations else "/image")
+        else:
+            self._last_route = None
             self.handle_route_change(current_route)
     
     def _switch_content_with_animation(self, new_content):

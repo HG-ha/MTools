@@ -153,7 +153,7 @@ class HexInspectorView(ft.Container):
             off = self._parse_int(self.offset_input.value or "0", 0)
             length = self._parse_int(self.length_input.value or "2048", 2048)
             magic = DevBinaryGitService.detect_magic_bytes(self._data, self._filename)
-            warn = " ⚠️ 扩展名与真实魔数不匹配！" if magic["extension_mismatch"] else ""
+            warn = " [注意：扩展名与真实魔数不匹配]" if magic["extension_mismatch"] else ""
             self.magic_text.value = (
                 f"文件: {self._filename} ({magic['size_bytes']} B)  |  "
                 f"识别类型: {magic['detected_type']}{warn}"

@@ -52,6 +52,7 @@ tests/*
 !tests/test_ux_polish_mtr_and_github_accel.py
 !tests/test_wave4_20_tools.py
 !tests/test_zero_dep_dev_expansion.py
+!tests/test_local_ai_studio.py
 .pytest_cache/
 .DS_Store
 

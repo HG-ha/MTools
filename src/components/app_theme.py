@@ -29,6 +29,14 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
         overlay_color=ft.Colors.with_opacity(0.10, ft.Colors.ON_PRIMARY),
         visual_density=ft.VisualDensity.COMPACT,
     )
+    menu_surface = ft.MenuStyle(
+        bgcolor=palette["surface_container_high"],
+        shape=ft.RoundedRectangleBorder(radius=10),
+        side=ft.BorderSide(1, palette["outline_variant"]),
+        elevation=6,
+        padding=ft.Padding.symmetric(horizontal=8, vertical=8),
+        visual_density=ft.VisualDensity.COMFORTABLE,
+    )
     return ft.Theme(
         color_scheme_seed=accent,
         color_scheme=ft.ColorScheme(**palette),
@@ -36,6 +44,19 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
         canvas_color=palette["surface"],
         font_family=font_family,
         visual_density=ft.VisualDensity.COMPACT,
+        dropdown_theme=ft.DropdownTheme(
+            text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=font_family),
+            menu_style=menu_surface,
+        ),
+        popup_menu_theme=ft.PopupMenuTheme(
+            color=palette["surface_container_high"],
+            shape=ft.RoundedRectangleBorder(radius=10),
+            elevation=6,
+            icon_size=17,
+            icon_color=palette["on_surface_variant"],
+            label_text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=font_family),
+            menu_padding=ft.Padding.symmetric(horizontal=6, vertical=8),
+        ),
         navigation_rail_theme=ft.NavigationRailTheme(
             min_width=74,
             min_extended_width=176,

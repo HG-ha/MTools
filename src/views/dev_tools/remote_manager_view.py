@@ -50,6 +50,16 @@ def _human_size(n: int) -> str:
     return f"{val:.1f} GB"
 
 
+def _menu_item(content: str, *, icon=None, on_click=None) -> ft.PopupMenuItem:
+    return ft.PopupMenuItem(
+        content=content,
+        icon=icon,
+        height=40,
+        padding=ft.Padding.symmetric(horizontal=16, vertical=8),
+        on_click=on_click,
+    )
+
+
 class RemoteManagerView(ft.Container):
     """集加密主机资产树、多标签内嵌 SSH PTY + 文件管理、纯 Python VNC 实时远程桌面与 RDP 预检托管于一体的远程工作台。"""
 
@@ -202,9 +212,9 @@ class RemoteManagerView(ft.Container):
                     icon_size=17,
                     tooltip="导入与批量探活",
                     items=[
-                        ft.PopupMenuItem(content="导入 ~/.ssh/config", icon=ft.Icons.TERMINAL, on_click=self._on_import_ssh_config),
-                        ft.PopupMenuItem(content="导入 .rdp 文件", icon=ft.Icons.DESKTOP_WINDOWS, on_click=self._on_import_rdp),
-                        ft.PopupMenuItem(content="并发探活全部主机", icon=ft.Icons.NETWORK_CHECK, on_click=self._on_probe_all),
+                        _menu_item("导入 ~/.ssh/config", icon=ft.Icons.TERMINAL, on_click=self._on_import_ssh_config),
+                        _menu_item("导入 .rdp 文件", icon=ft.Icons.DESKTOP_WINDOWS, on_click=self._on_import_rdp),
+                        _menu_item("并发探活全部主机", icon=ft.Icons.NETWORK_CHECK, on_click=self._on_probe_all),
                     ],
                 ),
                 ft.FilledButton("新建主机", icon=ft.Icons.ADD, on_click=lambda _: self._open_host_dialog(None)),
@@ -214,8 +224,7 @@ class RemoteManagerView(ft.Container):
         # ── 左栏：主机资产列表 ──
         self.proto_filter = workspace_dropdown(
             value="all",
-            width=80,
-            content_padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+            width=84,
             options=[
                 ft.dropdown.Option("all", "全部"),
                 ft.dropdown.Option("ssh", "SSH"),
@@ -411,14 +420,14 @@ class RemoteManagerView(ft.Container):
         for t in tabs:
             mark = "● " if t.tab_id == cur_id else "  "
             items.append(
-                ft.PopupMenuItem(
-                    content=f"{mark}[{t.protocol.upper()}] {t.title}",
+                _menu_item(
+                    f"{mark}[{t.protocol.upper()}] {t.title}",
                     on_click=lambda _, tid=t.tab_id: self._switch_tab(tid),
                 )
             )
         items.append(
-            ft.PopupMenuItem(
-                content="返回主机资产概览",
+            _menu_item(
+                "返回主机资产概览",
                 icon=ft.Icons.DASHBOARD_OUTLINED,
                 on_click=lambda _: (self.set_fullscreen(False, update=False), self._switch_tab(self.OVERVIEW_TAB)),
             )
@@ -1046,7 +1055,7 @@ class RemoteManagerView(ft.Container):
         macro_menu = ft.PopupMenuButton(
             tooltip="常用运维巡检宏命令",
             items=[
-                ft.PopupMenuItem(content=lbl, icon=ft.Icons.BOLT, on_click=lambda _, c=cmd, s=sess: s.send_line(c))
+                _menu_item(lbl, icon=ft.Icons.BOLT, on_click=lambda _, c=cmd, s=sess: s.send_line(c))
                 for lbl, cmd in macros
             ],
             content=ft.Container(
@@ -1063,14 +1072,14 @@ class RemoteManagerView(ft.Container):
         key_menu = ft.PopupMenuButton(
             tooltip="发送终端控制键与剪贴板动作",
             items=[
-                ft.PopupMenuItem(content="Ctrl+C (中断 SIGINT)", icon=ft.Icons.STOP_CIRCLE_OUTLINED, on_click=lambda _, s=sess: s.send_ctrl_c()),
-                ft.PopupMenuItem(content="Ctrl+D (EOF / 退出)", icon=ft.Icons.LOGOUT, on_click=lambda _, s=sess: s.send_ctrl_d()),
-                ft.PopupMenuItem(content="Ctrl+Z (挂起任务)", icon=ft.Icons.PAUSE_CIRCLE_OUTLINE, on_click=lambda _, s=sess: s.send(b"\x1a")),
-                ft.PopupMenuItem(content="Ctrl+L (清屏)", icon=ft.Icons.CLEANING_SERVICES_OUTLINED, on_click=lambda _, s=sess: s.send(b"\x0c")),
-                ft.PopupMenuItem(content="Tab (自动补全)", icon=ft.Icons.KEYBOARD_TAB, on_click=lambda _, s=sess: s.send(b"\t")),
-                ft.PopupMenuItem(content="Esc (退出编辑态)", icon=ft.Icons.KEYBOARD_RETURN, on_click=lambda _, s=sess: s.send(b"\x1b")),
-                ft.PopupMenuItem(content="粘贴本机剪贴板 (Ctrl+Shift+V)", icon=ft.Icons.CONTENT_PASTE, on_click=lambda _, s=sess: self._paste_clipboard_to_ssh(s)),
-                ft.PopupMenuItem(content="复制屏幕输出 (Ctrl+Shift+C)", icon=ft.Icons.COPY, on_click=lambda _, s=sess: self._copy_text(s.screen.render_text(tail_lines=240), "已复制终端屏幕内容")),
+                _menu_item("Ctrl+C (中断 SIGINT)", icon=ft.Icons.STOP_CIRCLE_OUTLINED, on_click=lambda _, s=sess: s.send_ctrl_c()),
+                _menu_item("Ctrl+D (EOF / 退出)", icon=ft.Icons.LOGOUT, on_click=lambda _, s=sess: s.send_ctrl_d()),
+                _menu_item("Ctrl+Z (挂起任务)", icon=ft.Icons.PAUSE_CIRCLE_OUTLINE, on_click=lambda _, s=sess: s.send(b"\x1a")),
+                _menu_item("Ctrl+L (清屏)", icon=ft.Icons.CLEANING_SERVICES_OUTLINED, on_click=lambda _, s=sess: s.send(b"\x0c")),
+                _menu_item("Tab (自动补全)", icon=ft.Icons.KEYBOARD_TAB, on_click=lambda _, s=sess: s.send(b"\t")),
+                _menu_item("Esc (退出编辑态)", icon=ft.Icons.KEYBOARD_RETURN, on_click=lambda _, s=sess: s.send(b"\x1b")),
+                _menu_item("粘贴本机剪贴板 (Ctrl+Shift+V)", icon=ft.Icons.CONTENT_PASTE, on_click=lambda _, s=sess: self._paste_clipboard_to_ssh(s)),
+                _menu_item("复制屏幕输出 (Ctrl+Shift+C)", icon=ft.Icons.COPY, on_click=lambda _, s=sess: self._copy_text(s.screen.render_text(tail_lines=240), "已复制终端屏幕内容")),
             ],
             content=ft.Container(
                 padding=ft.Padding.symmetric(horizontal=8, vertical=3),
@@ -1534,43 +1543,43 @@ class RemoteManagerView(ft.Container):
         combo_menu = ft.PopupMenuButton(
             tooltip="发送系统级组合快捷键与剪贴板同步",
             items=[
-                ft.PopupMenuItem(
-                    content="Ctrl + Alt + Del (解锁/安全菜单)",
+                _menu_item(
+                    "Ctrl + Alt + Del (解锁/安全菜单)",
                     icon=ft.Icons.SECURITY,
                     on_click=lambda _, v=vnc: v.send_combo([X11_KEYSYMS["Control_L"], X11_KEYSYMS["Alt_L"], X11_KEYSYMS["Delete"]]),
                 ),
-                ft.PopupMenuItem(
-                    content="Alt + Tab (切换远程窗口)",
+                _menu_item(
+                    "Alt + Tab (切换远程窗口)",
                     icon=ft.Icons.SWAP_HORIZ,
                     on_click=lambda _, v=vnc: v.send_combo([X11_KEYSYMS["Alt_L"], X11_KEYSYMS["Tab"]]),
                 ),
-                ft.PopupMenuItem(
-                    content="Win / Super 键 (远程开始菜单)",
+                _menu_item(
+                    "Win / Super 键 (远程开始菜单)",
                     icon=ft.Icons.WINDOW,
                     on_click=lambda _, v=vnc: v.tap_key(X11_KEYSYMS["Super_L"]),
                 ),
-                ft.PopupMenuItem(
-                    content="Ctrl + Shift + Esc (任务管理器)",
+                _menu_item(
+                    "Ctrl + Shift + Esc (任务管理器)",
                     icon=ft.Icons.MONITOR_HEART_OUTLINED,
                     on_click=lambda _, v=vnc: v.send_combo([X11_KEYSYMS["Control_L"], X11_KEYSYMS["Shift_L"], X11_KEYSYMS["Escape"]]),
                 ),
-                ft.PopupMenuItem(
-                    content="Alt + F4 (关闭远程当前窗口)",
+                _menu_item(
+                    "Alt + F4 (关闭远程当前窗口)",
                     icon=ft.Icons.CLOSE,
                     on_click=lambda _, v=vnc: v.send_combo([X11_KEYSYMS["Alt_L"], X11_KEYSYMS["F4"]]),
                 ),
-                ft.PopupMenuItem(
-                    content="远程复制 Ctrl + C",
+                _menu_item(
+                    "远程复制 Ctrl + C",
                     icon=ft.Icons.COPY,
                     on_click=lambda _, v=vnc: v.send_combo([X11_KEYSYMS["Control_L"], ord("c")]),
                 ),
-                ft.PopupMenuItem(
-                    content="同步本机剪贴板并粘贴 (Ctrl+Shift+V)",
+                _menu_item(
+                    "同步本机剪贴板并粘贴 (Ctrl+Shift+V)",
                     icon=ft.Icons.CONTENT_PASTE_GO,
                     on_click=lambda _, v=vnc: self._push_local_clipboard_to_vnc(v, also_paste=True),
                 ),
-                ft.PopupMenuItem(
-                    content="拉取远程剪贴板到本机",
+                _menu_item(
+                    "拉取远程剪贴板到本机",
                     icon=ft.Icons.DOWNLOAD_DONE,
                     on_click=lambda _, v=vnc: self._pull_vnc_clipboard_to_local(v),
                 ),

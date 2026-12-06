@@ -125,6 +125,8 @@ class DnsLookupView(ft.Container):
             dns_menu_items.append(
                 ft.PopupMenuItem(
                     content=text,
+                    height=40,
+                    padding=ft.Padding.symmetric(horizontal=16, vertical=8),
                     on_click=on_click_handler
                 )
             )

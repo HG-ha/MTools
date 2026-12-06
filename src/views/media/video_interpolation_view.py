@@ -5,6 +5,7 @@
 """
 
 import gc
+import time
 from pathlib import Path
 from typing import Callable, List, Optional
 
@@ -95,8 +96,8 @@ class VideoInterpolationView(ModelToolView):
         attach_model_management(self, "interpolation")
         if hasattr(self, "_model_selectors"):
             self._model_selectors.extend([
-                self.fps_multiplier_radio, self.custom_multiplier_field, self.quality_slider,
-                self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
+                self.fps_multiplier_radio, self.custom_multiplier_field, self.scene_detect_switch,
+                self.quality_slider, self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
             ])
     
     def _get_model_path(self) -> Path:
@@ -308,6 +309,13 @@ class VideoInterpolationView(ModelToolView):
             weight=ft.FontWeight.W_500,
         )
         
+        saved_scdet = bool(self.config_service.get_config_value("video_interpolation_scdet", True))
+        self.scene_detect_switch = ft.Switch(
+            label="智能转场保护（跳过切镜防伪影）",
+            value=saved_scdet,
+            on_change=lambda e: self.config_service.set_config_value("video_interpolation_scdet", bool(e.control.value)),
+        )
+
         # 插帧设置区域
         interpolation_section = ft.Container(
             content=ft.Column(
@@ -318,12 +326,12 @@ class VideoInterpolationView(ModelToolView):
                     ft.Container(height=PADDING_SMALL // 2),
                     self.custom_multiplier_field,
                     self.multiplier_hint_text,
-                    ft.Container(height=PADDING_SMALL // 2),
+                    self.scene_detect_switch,
                     ft.Row(
                         controls=[
                             ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.Text(
-                                "帧率越高视频越流畅，但文件也越大",
+                                "帧率越高视频越流畅，开启智能转场保护可避免镜头切换处果冻残影",
                                 size=11,
                                 color=ft.Colors.ON_SURFACE_VARIANT,
                             ),
@@ -757,7 +765,7 @@ class VideoInterpolationView(ModelToolView):
         for fps in [24, 25, 30, 60]:
             target = int(fps * multiplier)
             examples.append(f"{fps}→{target}")
-        return f"⚡ {multiplier}x 倍率示例: {', '.join(examples)} fps"
+        return f"{multiplier}x 倍率示例: {', '.join(examples)} fps"
     
     def _get_current_multiplier(self) -> float:
         """获取当前选择的倍数。"""
@@ -820,7 +828,7 @@ class VideoInterpolationView(ModelToolView):
                 pass
         except ValueError:
             # 输入无效，显示错误
-            self.multiplier_hint_text.value = "⚠️ 请输入有效的数字 (1.0 - 10.0)"
+            self.multiplier_hint_text.value = "请输入有效的数字 (1.0 - 10.0)"
             self.multiplier_hint_text.color = ft.Colors.ERROR
             try:
                 self._page.update()
@@ -930,9 +938,9 @@ class VideoInterpolationView(ModelToolView):
                         self.progress_bar.value = value
                         self.progress_text.value = text
                         if current_file:
-                            self.current_file_text.value = f"📁 {current_file}"
+                            self.current_file_text.value = f"当前文件: {current_file}"
                         if stage:
-                            self.stage_text.value = f"⚙️ {stage}"
+                            self.stage_text.value = stage
                         try:
                             self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
                         except Exception:
@@ -949,9 +957,9 @@ class VideoInterpolationView(ModelToolView):
                     self.progress_bar.value = value
                     self.progress_text.value = text
                     if current_file:
-                        self.current_file_text.value = f"📁 {current_file}"
+                        self.current_file_text.value = f"当前文件: {current_file}"
                     if stage:
-                        self.stage_text.value = f"⚙️ {stage}"
+                        self.stage_text.value = stage
                     try:
                         self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
                     except Exception:
@@ -1038,6 +1046,9 @@ class VideoInterpolationView(ModelToolView):
             add_sequence=self.config_service.get_config_value("output_add_sequence", False),
         )
 
+        use_scdet = bool(self.scene_detect_switch.value)
+        t_clip_start = time.perf_counter()
+
         def cancelled():
             return self.should_cancel or self._left_tool
 
@@ -1045,14 +1056,23 @@ class VideoInterpolationView(ModelToolView):
             if multiplier == 1:
                 yield from frames
             else:
-                yield from self.interpolator.interpolate_video_frames(frames, output_fps, cancelled=cancelled)
+                yield from self.interpolator.interpolate_video_frames(
+                    frames, output_fps, cancelled=cancelled, scene_detect=use_scdet
+                )
 
         def progress(count, total):
             fraction = min(count / total, .99) if total else 0
+            elapsed = max(1e-3, time.perf_counter() - t_clip_start)
+            fps_now = count / elapsed
+            eta_part = ""
+            if total and count < total and fps_now > 0.1:
+                eta_s = int(round((total - count) / fps_now))
+                eta_part = f" · 剩余约 {eta_s}s"
             self._update_progress(
                 (current_idx - 1 + fraction) / total_count,
                 f"正在处理 ({current_idx}/{total_count})",
-                input_path.name, f"插帧处理中 · 已输出 {count} 帧",
+                input_path.name,
+                f"已输出 {count}/{total or '…'} 帧 · {fps_now:.1f} FPS{eta_part}",
             )
 
         self._update_progress((current_idx - 1) / total_count,
@@ -1096,7 +1116,7 @@ class VideoInterpolationView(ModelToolView):
             self.progress_text.value = f"插帧完成 · 成功 {success_count}/{total}，失败 {total - success_count}"
             self.stage_text.value = "请查看失败提示"
         else:
-            self.progress_text.value = f"✓ 处理完成 - 成功: {success_count}/{total}"
+            self.progress_text.value = f"处理完成 - 成功: {success_count}/{total}"
             self.stage_text.value = "所有文件处理完成"
         
         button = self.process_button.content

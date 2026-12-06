@@ -145,6 +145,10 @@ def main(page: ft.Page) -> None:
 
     mcp_server_service = McpServerService(config_service)
     main_view.mcp_server_service = mcp_server_service
+
+    # 按用户配置在后台异步自启本地开放 API 网关及预热常驻模型（不阻塞首屏渲染）
+    from services.local_ai_api_server import run_local_ai_startup_hooks
+    run_local_ai_startup_hooks(config_service)
     
     # 导航到初始路由（根据配置决定显示推荐页还是图片处理页）
     show_recommendations = config_service.get_config_value("show_recommendations_page", True)
@@ -772,6 +776,9 @@ if __name__ == "__main__":
                 if candidate.exists():
                     assets_path = candidate
                     break
+
+        from utils.lifecycle import reap_orphan_macos_flet_clients
+        reap_orphan_macos_flet_clients()
 
         ft.run(main, assets_dir=str(assets_path))
     except Exception as _exc:

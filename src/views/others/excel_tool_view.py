@@ -106,11 +106,11 @@ class ExcelToolView(ft.Container):
                 ),
             ),
             items=[
-                ft.PopupMenuItem(content=ft.Text("导出为 CSV (.csv)"), on_click=lambda _: self._page.run_task(self._export_preview, "csv")),
-                ft.PopupMenuItem(content=ft.Text("导出为 TSV (.tsv)"), on_click=lambda _: self._page.run_task(self._export_preview, "tsv")),
-                ft.PopupMenuItem(content=ft.Text("导出为 JSON (.json)"), on_click=lambda _: self._page.run_task(self._export_preview, "json")),
-                ft.PopupMenuItem(content=ft.Text("导出为 Markdown 表格 (.md)"), on_click=lambda _: self._page.run_task(self._export_preview, "md")),
-                ft.PopupMenuItem(content=ft.Text("导出为 SQL INSERT (.sql)"), on_click=lambda _: self._page.run_task(self._export_preview, "sql")),
+                ft.PopupMenuItem(content=ft.Text("导出为 CSV (.csv)"), height=40, padding=ft.Padding.symmetric(horizontal=16, vertical=8), on_click=lambda _: self._page.run_task(self._export_preview, "csv")),
+                ft.PopupMenuItem(content=ft.Text("导出为 TSV (.tsv)"), height=40, padding=ft.Padding.symmetric(horizontal=16, vertical=8), on_click=lambda _: self._page.run_task(self._export_preview, "tsv")),
+                ft.PopupMenuItem(content=ft.Text("导出为 JSON (.json)"), height=40, padding=ft.Padding.symmetric(horizontal=16, vertical=8), on_click=lambda _: self._page.run_task(self._export_preview, "json")),
+                ft.PopupMenuItem(content=ft.Text("导出为 Markdown 表格 (.md)"), height=40, padding=ft.Padding.symmetric(horizontal=16, vertical=8), on_click=lambda _: self._page.run_task(self._export_preview, "md")),
+                ft.PopupMenuItem(content=ft.Text("导出为 SQL INSERT (.sql)"), height=40, padding=ft.Padding.symmetric(horizontal=16, vertical=8), on_click=lambda _: self._page.run_task(self._export_preview, "sql")),
             ],
         )
 

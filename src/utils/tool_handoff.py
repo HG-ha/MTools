@@ -89,6 +89,8 @@ def build_handoff_menu(
         items.append(
             ft.PopupMenuItem(
                 content=label,
+                height=40,
+                padding=ft.Padding.symmetric(horizontal=16, vertical=8),
                 on_click=lambda e, tid=tool_id: send_to_tool(page, tid, text=get_text()),
             )
         )

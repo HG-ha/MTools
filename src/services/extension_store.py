@@ -1,17 +1,28 @@
-"""Shared inventory and transactional installation of external command-line tools."""
+"""Shared inventory, update checking, and transactional installation of external command-line tools."""
+
+from __future__ import annotations
 
 from dataclasses import dataclass
+import json
+import os
 from pathlib import Path
 import platform
+from queue import Empty, Queue
 import shutil
+import stat
 import subprocess
+import tarfile
 import tempfile
 import threading
-from queue import Queue, Empty
+import time
+from typing import Any, Callable
+import zipfile
+
+import httpx
 
 from services.ffmpeg_service import FFmpegService
 from services.image_service import ImageService
-from services.model_store import DownloadJob, ACTIVE_DOWNLOAD_STATES
+from services.model_store import ACTIVE_DOWNLOAD_STATES, DownloadJob
 
 
 @dataclass(frozen=True)
@@ -20,10 +31,29 @@ class ExtensionSpec:
     name: str
     purpose: str
     windows_only: bool = False
+    supports_backend_choice: bool = False
+    github_repo: str = ''
 
+
+AI_ENGINE_KEYS = ('llama_cpp', 'sd_cpp')
 
 EXTENSIONS = {
-    spec.key: spec for spec in (
+    spec.key: spec
+    for spec in (
+        ExtensionSpec(
+            'llama_cpp',
+            'AI 对话与识图引擎 (llama.cpp)',
+            '驱动本地智能对话、深度思考、图片问答与文档表格识别',
+            supports_backend_choice=True,
+            github_repo='ggml-org/llama.cpp',
+        ),
+        ExtensionSpec(
+            'sd_cpp',
+            'AI 绘画引擎 (stable-diffusion.cpp)',
+            '驱动本地文字生图与参考图创作',
+            supports_backend_choice=True,
+            github_repo='leejet/stable-diffusion.cpp',
+        ),
         ExtensionSpec('ffmpeg', 'FFmpeg / FFprobe', '音视频转换、压缩、增强、插帧、字幕与深度视频'),
         ExtensionSpec('pngquant', 'pngquant', 'PNG 标准与极限压缩'),
         ExtensionSpec('mozjpeg', 'MozJPEG', 'JPEG 标准与极限压缩', windows_only=True),
@@ -38,6 +68,10 @@ class ExtensionInfo:
     version: str = ''
     message: str = ''
     managed: bool = False
+    backend: str = ''
+    installed_tag: str = ''
+    latest_tag: str = ''
+    update_available: bool = False
 
 
 class _InstallConfig:
@@ -60,7 +94,144 @@ class _StagedFFmpeg(FFmpegService):
         return self.config_service.get_data_dir() / 'tools' / 'ffmpeg'
 
 
+def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
+    getter = getattr(config, 'get_config_value', None)
+    if callable(getter):
+        try:
+            return getter(key, default)
+        except Exception:
+            return default
+    return default
+
+
+def _cfg_set(config: Any, key: str, value: Any) -> None:
+    setter = getattr(config, 'set_config_value', None)
+    if callable(setter):
+        try:
+            setter(key, value)
+        except Exception:
+            pass
+
+
+def _resolve_default_backend(sys_name: str, machine: str) -> str:
+    m = (machine or '').lower()
+    if sys_name == 'Darwin':
+        return 'metal' if ('arm' in m or 'aarch64' in m) else 'cpu'
+    if sys_name in ('Windows', 'Linux'):
+        return 'vulkan'
+    return 'cpu'
+
+
+def select_ai_engine_asset(
+    key: str,
+    assets: list[dict[str, Any]],
+    *,
+    sys_name: str | None = None,
+    machine: str | None = None,
+    backend: str = 'auto',
+) -> tuple[dict[str, Any] | None, str]:
+    """Select the best prebuilt archive asset from a llama.cpp or stable-diffusion.cpp GitHub release."""
+    sname = sys_name or platform.system()
+    mach = (machine or platform.machine() or '').lower()
+    is_arm = ('arm' in mach) or ('aarch64' in mach)
+    eff_backend = _resolve_default_backend(sname, mach) if backend in ('', 'auto') else backend.lower()
+
+    valid_assets = [
+        a for a in assets
+        if isinstance(a, dict)
+        and str(a.get('name', '')).lower().endswith(('.zip', '.tar.gz', '.tgz'))
+        and not str(a.get('name', '')).lower().startswith('cudart-')
+        and 'xcframework' not in str(a.get('name', '')).lower()
+        and 'android' not in str(a.get('name', '')).lower()
+        and '-ui.' not in str(a.get('name', '')).lower()
+    ]
+    if not valid_assets:
+        return None, eff_backend
+
+    def _pick(pred: Callable[[str], bool]) -> dict[str, Any] | None:
+        for item in valid_assets:
+            if pred(str(item.get('name', '')).lower()):
+                return item
+        return None
+
+    if key == 'llama_cpp':
+        if sname == 'Darwin':
+            hit = _pick(lambda n: 'macos-arm64' in n) if is_arm else _pick(lambda n: 'macos-x64' in n)
+            return hit, ('metal' if is_arm else 'cpu')
+
+        if sname == 'Windows':
+            arch_tok = 'arm64' if is_arm else 'x64'
+            order = [eff_backend, 'vulkan', 'cpu']
+            for bk in dict.fromkeys(order):
+                if bk == 'vulkan':
+                    hit = _pick(lambda n, a=arch_tok: f'win-vulkan-{a}' in n)
+                elif bk == 'cuda':
+                    hit = _pick(lambda n, a=arch_tok: 'win-cuda-' in n and a in n)
+                elif bk == 'rocm':
+                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and 'x64' in n)
+                else:
+                    hit = _pick(lambda n, a=arch_tok: f'win-cpu-{a}' in n)
+                if hit:
+                    return hit, bk
+
+        if sname == 'Linux':
+            arch_tok = 'arm64' if is_arm else 'x64'
+            order = [eff_backend, 'vulkan', 'cpu']
+            for bk in dict.fromkeys(order):
+                if bk == 'vulkan':
+                    hit = _pick(lambda n, a=arch_tok: f'ubuntu-vulkan-{a}' in n)
+                elif bk == 'cuda':
+                    hit = _pick(lambda n, a=arch_tok: 'ubuntu-cuda-' in n and a in n)
+                elif bk == 'rocm':
+                    hit = _pick(lambda n: 'ubuntu-rocm-' in n and 'x64' in n)
+                else:
+                    hit = _pick(
+                        lambda n, a=arch_tok: f'ubuntu-{a}' in n
+                        and all(x not in n for x in ('vulkan', 'cuda', 'rocm', 'sycl', 'openvino'))
+                    )
+                if hit:
+                    return hit, bk
+
+    elif key == 'sd_cpp':
+        if sname == 'Darwin':
+            hit = _pick(lambda n: ('darwin' in n or 'macos' in n) and ('arm64' in n if is_arm else 'x86_64' in n or 'arm64' in n))
+            return hit, ('metal' if is_arm else 'cpu')
+
+        if sname == 'Windows':
+            order = [eff_backend, 'vulkan', 'cpu']
+            for bk in dict.fromkeys(order):
+                if bk == 'vulkan':
+                    hit = _pick(lambda n: 'win-vulkan-x64' in n)
+                elif bk == 'cuda':
+                    hit = _pick(lambda n: 'win-cuda' in n and 'x64' in n)
+                elif bk == 'rocm':
+                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and 'x64' in n)
+                else:
+                    hit = _pick(lambda n: 'win-cpu-x64' in n or 'win-avx2-x64' in n)
+                if hit:
+                    return hit, bk
+
+        if sname == 'Linux':
+            order = [eff_backend, 'vulkan', 'cpu']
+            for bk in dict.fromkeys(order):
+                if bk == 'vulkan':
+                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'vulkan' in n)
+                elif bk == 'rocm':
+                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'rocm' in n)
+                else:
+                    hit = _pick(
+                        lambda n: ('linux' in n or 'ubuntu' in n)
+                        and all(x not in n for x in ('vulkan', 'rocm', 'cuda'))
+                    )
+                if hit:
+                    return hit, bk
+
+    return None, eff_backend
+
+
 class ExtensionStore:
+    _pre_modify_hooks: dict[str, list[Callable[[], None]]] = {}
+
     def __init__(self, config):
         self.config = config
         self.root = Path(config.get_data_dir()) / 'tools'
@@ -68,29 +239,92 @@ class ExtensionStore:
         self._lock = threading.RLock()
         self._queue = Queue()
         self._worker = None
+        self._latest_tags: dict[str, str] = {}
+        self._last_update_check_ts: float = 0.0
+
+    @classmethod
+    def register_pre_modify_hook(cls, key: str, hook: Callable[[], None]) -> None:
+        bucket = cls._pre_modify_hooks.setdefault(key, [])
+        if hook not in bucket:
+            bucket.append(hook)
 
     @staticmethod
     def supported(key):
         return not EXTENSIONS[key].windows_only or platform.system() == 'Windows'
+
+    @staticmethod
+    def backend_options(key: str) -> list[tuple[str, str]]:
+        if key not in AI_ENGINE_KEYS:
+            return []
+        if platform.system() == 'Darwin':
+            is_arm = 'arm' in (platform.machine() or '').lower()
+            return [('metal', 'Metal GPU (Apple 原生)')] if is_arm else [('cpu', 'CPU')]
+        return [
+            ('auto', '自动推荐 (Vulkan 通用显卡)'),
+            ('vulkan', 'Vulkan (AMD / NVIDIA / 核显)'),
+            ('cuda', 'CUDA (NVIDIA 独显专版)'),
+            ('rocm', 'ROCm (AMD 独显专版)'),
+            ('cpu', 'CPU 纯处理器'),
+        ]
+
+    def get_backend_preference(self, key: str) -> str:
+        if platform.system() == 'Darwin':
+            return _resolve_default_backend('Darwin', platform.machine())
+        return str(_cfg_get(self.config, f'ext_{key}_backend', 'auto') or 'auto')
+
+    def set_backend_preference(self, key: str, backend: str) -> None:
+        _cfg_set(self.config, f'ext_{key}_backend', backend or 'auto')
 
     def binaries(self, key, directory=None):
         root = Path(directory) if directory is not None else self.root / key
         windows = platform.system() == 'Windows'
         if key == 'ffmpeg':
             return [root / 'bin' / (name + ('.exe' if windows else '')) for name in ('ffmpeg', 'ffprobe')]
+        if key == 'llama_cpp':
+            return [root / 'bin' / ('llama-server.exe' if windows else 'llama-server')]
+        if key == 'sd_cpp':
+            return [root / 'bin' / ('sd-cli.exe' if windows else 'sd-cli')]
         if key == 'mozjpeg':
             return [root / 'shared' / 'Release' / 'cjpeg.exe']
         return [root / 'pngquant' / 'pngquant.exe' if windows else root / 'pngquant']
 
+    def _read_manifest(self, key: str) -> dict[str, Any]:
+        mf = self.root / key / 'manifest.json'
+        if mf.is_file():
+            try:
+                return json.loads(mf.read_text(encoding='utf-8'))
+            except Exception:
+                return {}
+        return {}
+
     @staticmethod
     def _version(path, key):
-        result = subprocess.run([str(path), '-version' if key != 'pngquant' else '--version'],
-                                capture_output=True, text=True, errors='replace', timeout=4,
-                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
-        text = (result.stdout or result.stderr).strip()
-        if result.returncode != 0 or not text:
-            raise RuntimeError(f'无法运行 {Path(path).name}（退出码 {result.returncode}）')
-        return text.splitlines()[0][:180]
+        env = os.environ.copy()
+        bin_dir = str(Path(path).parent)
+        if platform.system() == 'Darwin':
+            env['DYLD_LIBRARY_PATH'] = f"{bin_dir}:{env.get('DYLD_LIBRARY_PATH', '')}".rstrip(':')
+        elif platform.system() == 'Linux':
+            env['LD_LIBRARY_PATH'] = f"{bin_dir}:{env.get('LD_LIBRARY_PATH', '')}".rstrip(':')
+        else:
+            env['PATH'] = f"{bin_dir};{env.get('PATH', '')}".rstrip(';')
+
+        flags_to_try = (['--version', '--help'] if key == 'sd_cpp' else ['-version' if key == 'ffmpeg' else '--version'])
+        last_err = ''
+        for flag in flags_to_try:
+            result = subprocess.run(
+                [str(path), flag],
+                capture_output=True,
+                text=True,
+                errors='replace',
+                timeout=6,
+                env=env,
+                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+            )
+            text = (result.stdout or result.stderr).strip()
+            if result.returncode == 0 and text:
+                return text.splitlines()[0][:180]
+            last_err = f'退出码 {result.returncode}'
+        raise RuntimeError(f'无法运行 {Path(path).name}（{last_err}）')
 
     def inspect(self, key):
         if not self.supported(key):
@@ -98,35 +332,141 @@ class ExtensionStore:
         directory = self.root / key
         paths = self.binaries(key)
         managed = directory.is_dir() and not directory.is_symlink() and all(
-            p.resolve().is_relative_to(directory.resolve()) for p in paths)
+            p.resolve().is_relative_to(directory.resolve()) for p in paths if p.exists()
+        ) and all(p.exists() for p in paths)
+
         if not any(p.exists() for p in paths) and not directory.exists():
             if key == 'ffmpeg':
                 ff = FFmpegService(self.config)
                 paths = [ff.get_ffmpeg_path(), ff.get_ffprobe_path()]
                 paths = [Path(shutil.which(str(p)) or str(p)) if p else None for p in paths]
+            elif key in AI_ENGINE_KEYS:
+                exe_name = 'llama-server' if key == 'llama_cpp' else 'sd-cli'
+                found = shutil.which(exe_name)
+                paths = [Path(found) if found else None]
             else:
                 image = ImageService(self.config)
                 paths = [image.pngquant_path if key == 'pngquant' else image.mozjpeg_path]
             managed = False
+
+        latest_tag = self._latest_tags.get(key, '')
         if not any(p and p.is_file() for p in paths):
-            return ExtensionInfo('missing', message='尚未安装')
+            return ExtensionInfo(
+                'missing',
+                message=f'尚未安装（最新官方版 {latest_tag}）' if latest_tag else '尚未安装',
+                latest_tag=latest_tag,
+            )
         try:
             if not all(p and p.is_file() for p in paths):
                 raise RuntimeError('文件不完整，请安装或修复')
             versions = [self._version(p, key) for p in paths]
-            return ExtensionInfo('installed' if managed else 'external', str(paths[0]), versions[0],
-                                 '数据目录中的扩展' if managed else '使用系统或旧目录中的工具', managed)
+            mf = self._read_manifest(key) if managed else {}
+            inst_tag = str(mf.get('tag') or '')
+            inst_backend = str(mf.get('backend') or '')
+            upd_avail = bool(managed and latest_tag and inst_tag and latest_tag != inst_tag)
+            ver_line = versions[0]
+            if inst_tag or inst_backend:
+                tag_part = f'[{inst_tag} · {inst_backend.upper()}] ' if inst_backend else f'[{inst_tag}] '
+                ver_line = tag_part + ver_line
+            return ExtensionInfo(
+                'installed' if managed else 'external',
+                str(paths[0]),
+                ver_line[:180],
+                '数据目录中的扩展' if managed else '使用系统环境变量中的工具',
+                managed,
+                backend=inst_backend,
+                installed_tag=inst_tag,
+                latest_tag=latest_tag,
+                update_available=upd_avail,
+            )
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
-            return ExtensionInfo('broken', str(paths[0] or ''), message=str(exc), managed=managed)
+            return ExtensionInfo('broken', str(paths[0] or ''), message=str(exc), managed=managed, latest_tag=latest_tag)
 
     def scan(self):
         return {key: self.inspect(key) for key in EXTENSIONS}
+
+    # ── 官方 GitHub Release 版本自动检测与加速下载 ──
+
+    def _fetch_github_releases(self, repo: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
+        api_url = f'https://api.github.com/repos/{repo}/releases?per_page=6'
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'MTools-Desktop'}
+        try:
+            with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+                resp = client.get(api_url)
+                resp.raise_for_status()
+                data = resp.json()
+                if isinstance(data, list) and data:
+                    return data
+        except Exception:
+            pass
+
+        # 国内直连受阻时自动启用内置 GitHub 加速镜像回退
+        try:
+            from services.github_accel_service import DEFAULT_MIRRORS
+            for m in DEFAULT_MIRRORS[:3]:
+                mirror_base = str(m['base']).rstrip('/')
+                cand_url = f'{mirror_base}/{api_url}'
+                try:
+                    with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
+                        resp = client.get(cand_url)
+                        if resp.status_code == 200:
+                            data = resp.json()
+                            if isinstance(data, list) and data:
+                                return data
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        raise RuntimeError(f'无法连接 GitHub 获取 {repo} 最新版本，请检查网络或开启 GitHub 加速')
+
+    def resolve_latest_ai_release(self, key: str, *, backend: str | None = None) -> dict[str, Any]:
+        spec = EXTENSIONS[key]
+        pref = backend or self.get_backend_preference(key)
+        releases = self._fetch_github_releases(spec.github_repo)
+        for rel in releases:
+            if rel.get('draft'):
+                continue
+            asset, eff_bk = select_ai_engine_asset(key, rel.get('assets') or [], backend=pref)
+            if asset is not None:
+                tag = str(rel.get('tag_name') or '').strip()
+                if tag:
+                    self._latest_tags[key] = tag
+                return {
+                    'tag': tag,
+                    'backend': eff_bk,
+                    'asset_name': str(asset['name']),
+                    'download_url': str(asset['browser_download_url']),
+                    'size_bytes': int(asset.get('size') or 0),
+                }
+        raise RuntimeError(f'未在 {spec.github_repo} 官方 Release 中找到适配当前系统架构的预编译包')
+
+    def check_updates(self, *, force: bool = False) -> dict[str, ExtensionInfo]:
+        now = time.monotonic()
+        if not force and self._last_update_check_ts > 0 and (now - self._last_update_check_ts) < 21600:
+            return self.scan()
+        for key in AI_ENGINE_KEYS:
+            try:
+                self.resolve_latest_ai_release(key)
+            except Exception:
+                continue
+        self._last_update_check_ts = now
+        return self.scan()
+
+    def _run_pre_modify_hooks(self, key: str) -> None:
+        for hook in list(self._pre_modify_hooks.get(key, ())):
+            try:
+                hook()
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
 
     def _ensure_idle(self, key):
         from services.model_store import get_model_store
         store = get_model_store(self.config)
         if any(getattr(ref(), '_model_task_active', False) for ref in store._runtimes):
             raise RuntimeError('请等待当前模型处理任务结束后再更改扩展')
+        self._run_pre_modify_hooks(key)
         import psutil
         directory = (self.root / key).resolve()
         for process in psutil.Process().children(recursive=True):
@@ -157,7 +497,92 @@ class ExtensionStore:
             if job and job.state in ACTIVE_DOWNLOAD_STATES:
                 job.cancel.set()
 
+    def _download_with_fallback(self, url: str, dest: Path, progress: Callable[[float, str], None], label: str) -> None:
+        urls = [url]
+        try:
+            from services.github_accel_service import DEFAULT_MIRRORS
+            for m in DEFAULT_MIRRORS[:3]:
+                urls.append(f"{str(m['base']).rstrip('/')}/{url}")
+        except Exception:
+            pass
+
+        last_exc: Exception | None = None
+        for idx, cand in enumerate(urls):
+            try:
+                headers = {'User-Agent': 'MTools-Desktop'}
+                with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                    with client.stream('GET', cand) as resp:
+                        resp.raise_for_status()
+                        total = 0 if resp.headers.get('content-encoding') else int(resp.headers.get('content-length') or 0)
+                        received = 0
+                        with dest.open('wb') as fh:
+                            for chunk in resp.iter_bytes(65536):
+                                fh.write(chunk)
+                                received += len(chunk)
+                                ratio = (min(received / total, 0.92) if total else 0.45)
+                                mb_txt = f'{received / 1048576:.1f} MB' + (f' / {total / 1048576:.1f} MB' if total else '')
+                                src_tag = '加速镜像' if idx > 0 else '官方直连'
+                                progress(ratio, f'{label} ({src_tag}) · {mb_txt}')
+                        if received == 0 or (total and received != total):
+                            raise RuntimeError('下载字节数不完整')
+                        return
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                continue
+        raise RuntimeError(f'下载失败: {last_exc}')
+
+    def _install_ai_engine(self, key: str, staging: Path, progress: Callable[[float, str], None]) -> tuple[bool, str]:
+        progress(0.03, '正在查询官方最新构建版本…')
+        rel = self.resolve_latest_ai_release(key)
+        asset_name = rel['asset_name']
+        archive_path = staging / asset_name
+        self._download_with_fallback(rel['download_url'], archive_path, progress, rel['tag'])
+
+        progress(0.94, '正在解压并校验引擎组件…')
+        extracted = staging / 'extracted'
+        extracted.mkdir(parents=True, exist_ok=True)
+        lower_name = asset_name.lower()
+        if lower_name.endswith('.zip'):
+            with zipfile.ZipFile(archive_path) as zf:
+                zf.extractall(extracted)
+        else:
+            with tarfile.open(archive_path) as tf:
+                # 'tar' filter preserves internal relative .dylib/.so symlinks while blocking path traversal
+                tf.extractall(extracted, filter='tar')
+
+        target_exe = self.binaries(key, staging / 'tools' / key)[0].name
+        matches = [p for p in extracted.rglob(target_exe) if p.is_file()]
+        if not matches:
+            return False, f'压缩包中未找到可执行文件 {target_exe}'
+        bin_source_dir = matches[0].parent
+
+        candidate_root = staging / 'tools' / key
+        candidate_bin = candidate_root / 'bin'
+        candidate_bin.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(bin_source_dir), str(candidate_bin))
+
+        if platform.system() != 'Windows':
+            for item in candidate_bin.iterdir():
+                if item.is_file() and not item.is_symlink():
+                    if item.name == target_exe or item.suffix in ('', '.dylib', '.so') or '.so.' in item.name:
+                        item.chmod(item.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            if platform.system() == 'Darwin':
+                subprocess.run(['xattr', '-cr', str(candidate_root)], capture_output=True, timeout=5)
+
+        manifest = {
+            'tag': rel['tag'],
+            'backend': rel['backend'],
+            'asset': asset_name,
+            'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'),
+        }
+        (candidate_root / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')
+        return True, f"已安装 {rel['tag']} ({rel['backend'].upper()})"
+
     def _install(self, key, staging, progress):
+        if key in AI_ENGINE_KEYS:
+            return self._install_ai_engine(key, staging, progress)
         config = _InstallConfig(staging)
         if key == 'ffmpeg':
             return _StagedFFmpeg(config).download_ffmpeg(progress)

@@ -5,8 +5,9 @@
 """
 
 import gc
+import time
 from pathlib import Path
-from typing import Callable, List, Optional
+from typing import Callable, List, Optional, Union
 from utils import logger
 
 import flet as ft
@@ -20,18 +21,41 @@ from components.workspace_ui import batch_file_workspace, tool_header
 from constants import (
     IMAGE_ENHANCE_MODELS,
     BORDER_RADIUS_MEDIUM,
-    DEFAULT_ENHANCE_MODEL_KEY,
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
 )
 from constants.model_config import ImageEnhanceModelInfo
 from services import ConfigService, FFmpegService
+from services.anime4k_service import Anime4KEnhancer
 from services.image_service import ImageEnhancer
 from services.video_frames import process_video_frames
 from utils import format_file_size, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
 from views.media.ffmpeg_install_view import FFmpegInstallView
+
+DEFAULT_VIDEO_ENHANCE_MODEL_KEY = "realesr-general-x4v3"
+
+ANIME4K_MODEL_INFO = ImageEnhanceModelInfo(
+    name="anime4k_fast",
+    display_name="Anime4K 实时边缘锐化超分",
+    url="",
+    size_mb=0,
+    quality="边缘抗锯齿与防振铃自适应锐化",
+    performance="免下载 · 实时帧率高速输出",
+    filename="",
+    version="anime4k",
+    scale=2,
+    min_scale=1.0,
+    max_scale=4.0,
+    support_custom_scale=True,
+)
+
+
+def _get_video_enhance_model_info(key: str) -> ImageEnhanceModelInfo:
+    if key == "anime4k_fast":
+        return ANIME4K_MODEL_INFO
+    return IMAGE_ENHANCE_MODELS[key]
 
 class VideoEnhanceView(ModelToolView):
     """视频增强视图类。
@@ -71,17 +95,17 @@ class VideoEnhanceView(ModelToolView):
         self.on_back: Optional[Callable] = on_back
         
         self.selected_files: List[Path] = []
-        self.enhancer: Optional[ImageEnhancer] = None
+        self.enhancer: Optional[Union[ImageEnhancer, Anime4KEnhancer]] = None
         self.is_processing: bool = False
         self.should_cancel: bool = False
         self.is_destroyed: bool = False  # 视图是否已被销毁
         
-        # 当前选择的模型
-        saved_model_key = self.config_service.get_config_value("video_enhance_model_key", DEFAULT_ENHANCE_MODEL_KEY)
-        if saved_model_key not in IMAGE_ENHANCE_MODELS:
-            saved_model_key = DEFAULT_ENHANCE_MODEL_KEY
+        # 当前选择的模型（视频场景默认优先轻量高速 V3 模型）
+        saved_model_key = self.config_service.get_config_value("video_enhance_model_key", DEFAULT_VIDEO_ENHANCE_MODEL_KEY)
+        if saved_model_key != "anime4k_fast" and saved_model_key not in IMAGE_ENHANCE_MODELS:
+            saved_model_key = DEFAULT_VIDEO_ENHANCE_MODEL_KEY
         self.current_model_key: str = saved_model_key
-        self.current_model: ImageEnhanceModelInfo = IMAGE_ENHANCE_MODELS[self.current_model_key]
+        self.current_model: ImageEnhanceModelInfo = _get_video_enhance_model_info(self.current_model_key)
         
         self.expand: bool = True
         self.padding: ft.padding = ft.Padding.only(
@@ -207,50 +231,44 @@ class VideoEnhanceView(ModelToolView):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
         
-        # 模型选择下拉框（只显示适合视频的模型）
-        video_labels = {
-            "RealESRGAN_x4plus": "高画质 · Real-ESRGAN x4plus",
-            "realesr-general-x4v3": "通用快速 · Real-ESRGAN General x4 V3",
-        }
+        # 模型选择下拉框（优先展示针对视频流高速优化的引擎与模型）
+        video_priority_options = [
+            ("realesr-general-x4v3", f"均衡高速 · General V3 ({IMAGE_ENHANCE_MODELS['realesr-general-x4v3'].size_mb}MB)"),
+            ("realesr-animevideov3", f"极速视频 · Video V3 ({IMAGE_ENHANCE_MODELS['realesr-animevideov3'].size_mb}MB)"),
+            ("anime4k_fast", "实时引擎 · Anime4K 超分 (免下载)"),
+            ("RealESRGAN_x4plus", f"精修画质 · Real-ESRGAN x4plus ({IMAGE_ENHANCE_MODELS['RealESRGAN_x4plus'].size_mb}MB)"),
+        ]
+        seen_keys = {k for k, _ in video_priority_options}
         model_options = [
-            ft.dropdown.Option(key=key, text=f"{name}  |  {IMAGE_ENHANCE_MODELS[key].size_mb}MB")
-            for key, name in video_labels.items()
+            ft.dropdown.Option(key=key, text=label)
+            for key, label in video_priority_options
         ]
         model_options.extend(
-            ft.dropdown.Option(key=key, text=f"{model.display_name}  |  {model.size_mb}MB")
-            for key, model in IMAGE_ENHANCE_MODELS.items() if key not in video_labels
+            ft.dropdown.Option(key=key, text=f"{model.display_name} ({model.size_mb}MB)")
+            for key, model in IMAGE_ENHANCE_MODELS.items() if key not in seen_keys
         )
 
         self.model_selector: ft.Dropdown = workspace_dropdown(
             options=model_options,
             value=self.current_model_key,
-            label="选择模型",
+            label="选择增强引擎 / 模型",
             hint_text="选择视频增强模型",
             on_select=self._on_model_select_change,
-            width=320,
             dense=True,
             text_size=13,
         )
         
         # 模型信息显示
         self.model_info_text: ft.Text = ft.Text(
-            f"放大: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}",
+            f"默认倍率: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}",
             size=11,
             color=ft.Colors.ON_SURFACE_VARIANT,
         )
         
-        # 模型状态显示
-
-        # 下载按钮
-        
-        # 加载模型按钮
-        
-        # 卸载模型按钮
-        
-        # 删除模型按钮
-
-        # 放大倍率设置
-        saved_scale = self.config_service.get_config_value("video_enhance_scale", self.current_model.scale)
+        # 放大倍率设置（视频默认 2.0x 兼顾清晰度与硬件编码吞吐）
+        default_vid_scale = 2.0 if self.current_model.max_scale >= 2.0 else float(self.current_model.scale)
+        saved_scale = float(self.config_service.get_config_value("video_enhance_scale", default_vid_scale))
+        saved_scale = max(self.current_model.min_scale, min(self.current_model.max_scale, saved_scale))
         self.scale_slider: ft.Slider = ft.Slider(
             min=self.current_model.min_scale,
             max=self.current_model.max_scale,
@@ -529,24 +547,25 @@ class VideoEnhanceView(ModelToolView):
     def _switch_model(self, new_model_key: str) -> None:
         """切换到新模型。"""
         if self.enhancer:
+            self.enhancer.unload_model()
             self.enhancer = None
             gc.collect()
         
         self.current_model_key = new_model_key
-        self.current_model = IMAGE_ENHANCE_MODELS[new_model_key]
+        self.current_model = _get_video_enhance_model_info(new_model_key)
         self.config_service.set_config_value("video_enhance_model_key", new_model_key)
         
+        self.model_info_text.value = f"默认倍率: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}"
         
-        self.model_info_text.value = f"放大: {self.current_model.scale}x | {self.current_model.quality} | {self.current_model.performance}"
-        
-        # 更新倍率滑块范围
+        # 更新倍率滑块范围（保留当前合理视频倍率，默认推荐 2.0x）
         self.scale_slider.min = self.current_model.min_scale
         self.scale_slider.max = self.current_model.max_scale
         self.scale_slider.divisions = int((self.current_model.max_scale - self.current_model.min_scale) * 10)
-        # 重置为模型默认倍率
-        self.scale_slider.value = self.current_model.scale
-        self.scale_value_text.value = f"{self.current_model.scale:.1f}x"
-        self.config_service.set_config_value("video_enhance_scale", self.current_model.scale)
+        cur_val = float(self.scale_slider.value or 2.0)
+        next_scale = max(self.current_model.min_scale, min(self.current_model.max_scale, cur_val))
+        self.scale_slider.value = next_scale
+        self.scale_value_text.value = f"{next_scale:.1f}x"
+        self.config_service.set_config_value("video_enhance_scale", next_scale)
         self.scale_slider.update()
         self.scale_value_text.update()
         
@@ -773,6 +792,11 @@ class VideoEnhanceView(ModelToolView):
             self._show_snackbar("请先选择视频文件", ft.Colors.ORANGE)
             return
         
+        if self.current_model_key == "anime4k_fast" and not isinstance(self.enhancer, Anime4KEnhancer):
+            self.enhancer = Anime4KEnhancer(scale=self.scale_slider.value)
+        elif self.enhancer is not None:
+            self.enhancer.set_scale(self.scale_slider.value)
+
         if not self.enhancer:
             self._show_snackbar("模型未加载，请稍候", ft.Colors.RED)
             return
@@ -885,16 +909,26 @@ class VideoEnhanceView(ModelToolView):
         destination = get_unique_path(directory / f"{input_path.stem}_enhanced{suffix}",
                                       add_sequence=self.config_service.get_config_value("output_add_sequence", False))
 
+        t_clip_start = time.perf_counter()
+
         def cancelled():
             return self.should_cancel or self._left_tool
 
         def progress(count, total):
             if cancelled():
                 raise InterruptedError("已取消视频增强")
-            if count == 1 or count % 10 == 0:
+            if count == 1 or count % 4 == 0 or (total and count == total):
                 fraction = min(count / total, 1) if total else 0
-                self._update_progress((file_idx + fraction) / total_files,
-                                      f"[{file_idx+1}/{total_files}] 处理帧 {count}/{total or '…'}")
+                elapsed = max(1e-3, time.perf_counter() - t_clip_start)
+                fps_now = count / elapsed
+                eta_part = ""
+                if total and count < total and fps_now > 0.05:
+                    eta_s = int(round((total - count) / fps_now))
+                    eta_part = f" · 剩余约 {eta_s}s"
+                self._update_progress(
+                    (file_idx + fraction) / total_files,
+                    f"[{file_idx+1}/{total_files}] 帧 {count}/{total or '…'} · {fps_now:.1f} FPS{eta_part}",
+                )
 
         try:
             process_video_frames(
@@ -1058,7 +1092,13 @@ class VideoEnhanceView(ModelToolView):
 
     async def prepare_models(self):
         import asyncio
-        if self.enhancer is None:
+        if self.current_model_key == "anime4k_fast":
+            if not isinstance(self.enhancer, Anime4KEnhancer):
+                self.enhancer = Anime4KEnhancer(scale=self.scale_slider.value)
+            else:
+                self.enhancer.set_scale(self.scale_slider.value)
+            return
+        if self.enhancer is None or isinstance(self.enhancer, Anime4KEnhancer):
             from services.image_service import make_image_enhancer
             self.enhancer = await asyncio.to_thread(make_image_enhancer, self.config_service, self._get_model_path(), self.current_model)
             self.enhancer.set_scale(self.scale_slider.value)

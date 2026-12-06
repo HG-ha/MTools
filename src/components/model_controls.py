@@ -27,6 +27,8 @@ def _model_ids(view):
         return []
     selector = _first(view, "model_dropdown", "model_selector")
     key = selector.value if selector else view.current_model_key
+    if family == "enhance" and key == "anime4k_fast":
+        return []
     if family != "speech":
         return [f"{family}:{key}"]
     ids = [f"{view.current_engine}:{key}"]

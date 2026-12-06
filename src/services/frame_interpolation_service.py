@@ -56,6 +56,12 @@ class FrameInterpolationService:
         self._memory_guard = InferenceMemoryGuard()
         self._model_path = None
         self._cpu_fallback = False
+        self._coreml_enabled = False
+        self._coreml_sessions: dict[tuple[int, int, int], object] = {}
+        self._checked_prep_shape: Optional[tuple[int, int]] = None
+        self._prep_counter: int = 0
+        self._checked_interp_shape: Optional[tuple[int, int]] = None
+        self._interp_counter: int = 0
         
         logger.info(f"初始化 RIFE 插帧服务: {model_name}")
     
@@ -96,11 +102,17 @@ class FrameInterpolationService:
             # 3. 执行模式: ORT_SEQUENTIAL（单帧处理更优）
             # 4. CPU内存池: enable_cpu_mem_arena=True（减少分配开销）
             # 5. DirectML优化: 启用图捕获和元命令（如果使用GPU）
+            cpu_threads = (
+                (self.config_service.get_config_value("onnx_cpu_threads", 0) if self.config_service else 0)
+                or max(2, min(8, (os.cpu_count() or 4) - 2))
+            )
+            use_gpu_cfg = bool(self.config_service.get_config_value("gpu_acceleration", True)) if self.config_service else True
+            is_darwin = os.uname().sysname == "Darwin" if hasattr(os, "uname") else False
             options, providers = create_onnx_session_config(
                 model_path=model_path,
                 config_service=self.config_service,
-                cpu_threads=(self.config_service.get_config_value("onnx_cpu_threads", 0) if self.config_service else 0)
-                            or max(1, min(4, (os.cpu_count() or 2) // 2)),
+                cpu_threads=cpu_threads,
+                allow_darwin_gpu=False,
             )
             
             options.inter_op_num_threads = 1
@@ -111,19 +123,32 @@ class FrameInterpolationService:
             self.sess = ort.InferenceSession(str(model_path), sess_options=options, providers=providers)
             self._model_path = model_path
             self._cpu_fallback = force_cpu
+            self._cpu_threads = cpu_threads
+            self._coreml_sessions = {}
 
-            # 获取实际使用的执行提供者
+            # macOS Apple Silicon: 基础会话用 CPU 秒级解析动态符号维度，实际推理按帧尺寸自动编译并缓存静态 CoreML Metal 会话
+            can_coreml = (
+                is_darwin
+                and not force_cpu
+                and use_gpu_cfg
+                and "CoreMLExecutionProvider" in available_providers
+                and isinstance(self.sess, ort.InferenceSession)
+            )
             actual_providers = self.sess.get_providers()
-            logger.info(f"✓ RIFE 模型加载成功")
-            logger.info(f"  实际使用的执行提供者: {actual_providers[0]}")
+            first_prov = actual_providers[0]
+            prov_name = "CoreMLExecutionProvider" if can_coreml else (first_prov[0] if isinstance(first_prov, tuple) else first_prov)
+            self._coreml_enabled = can_coreml
+            logger.info("RIFE 模型加载成功")
+            logger.info(f"  实际使用的执行提供者: {prov_name}")
             
             # 友好的提示信息
             provider_info = {
                 "CUDAExecutionProvider": "CUDA (NVIDIA GPU 专用加速)",
                 "DmlExecutionProvider": "DirectML (通用GPU加速，支持NVIDIA/AMD/Intel)",
+                "CoreMLExecutionProvider": "CoreML (Apple Metal GPU 加速)",
                 "CPUExecutionProvider": "CPU"
             }
-            friendly_name = provider_info.get(actual_providers[0], actual_providers[0])
+            friendly_name = provider_info.get(prov_name, prov_name)
             logger.info(f"  加速方式: {friendly_name}")
             
             # 显示输入输出信息
@@ -147,78 +172,74 @@ class FrameInterpolationService:
     
     def unload_model(self) -> None:
         """卸载模型并释放内存。"""
+        if hasattr(self, "_coreml_sessions") and self._coreml_sessions:
+            self._coreml_sessions.clear()
+        self._coreml_enabled = False
         if self.sess:
             self.sess = None
             self._combined_input = None
             self._first_inference = True  # 重置标志
             gc.collect()
             logger.info("RIFE 模型已卸载")
+
+    def _get_coreml_session(self, batch: int, h: int, w: int):
+        cache = getattr(self, "_coreml_sessions", None)
+        if cache is None:
+            self._coreml_sessions = cache = {}
+        key = (int(batch), int(h), int(w))
+        hit = cache.get(key)
+        if hit is not None:
+            return hit
+        if len(cache) >= 2:
+            cache.pop(next(iter(cache)), None)
+        overrides: list[tuple[str, int]] = []
+        inp0 = self.sess.get_inputs()[0]
+        sym = list(inp0.shape)
+        if len(sym) == 4:
+            target = (batch, sym[1] if isinstance(sym[1], int) else 8, h, w)
+            for idx, dim in enumerate(sym):
+                if isinstance(dim, str) and dim:
+                    overrides.append((dim, target[idx]))
+        from utils.onnx_gpu_fastpath import build_coreml_shaped_session
+        sess = build_coreml_shaped_session(
+            self._model_path,
+            overrides,
+            cpu_threads=getattr(self, "_cpu_threads", 0),
+        )
+        cache[key] = sess
+        return sess
     
     def get_device_info(self) -> str:
         """获取设备信息。"""
         if not self.sess:
             return "未加载模型"
+        if getattr(self, "_coreml_enabled", False):
+            return "CoreML (Apple Metal GPU)"
         
-        providers = self.sess.get_providers()
+        providers = [p[0] if isinstance(p, tuple) else p for p in self.sess.get_providers()]
         if "CUDAExecutionProvider" in providers:
             return "CUDA (NVIDIA专用)"
         elif "DmlExecutionProvider" in providers:
             return "DirectML (通用GPU)"
+        elif "CoreMLExecutionProvider" in providers:
+            return "CoreML (Apple Metal GPU)"
         else:
             return "CPU"
     
     def preprocess_frame(self, frame: np.ndarray) -> np.ndarray:
-        """预处理帧数据（优化版：减少内存拷贝）。
-        
-        优化策略：
-        1. 确保连续内存布局（避免隐式拷贝）
-        2. 一次性完成类型转换和归一化
-        3. 减少中间变量
-        
-        Args:
-            frame: RGB 格式的帧 (H, W, 3)，值范围 0-255
-            
-        Returns:
-            预处理后的帧 (1, 3, H, W)，值范围 0-1
-        """
-        # 确保使用连续内存（避免后续操作时的隐式拷贝）
-        if not frame.flags['C_CONTIGUOUS']:
-            frame = np.ascontiguousarray(frame)
-        
-        # 根据模型精度选择数据类型
+        """预处理帧数据（单次连续内存重排 + 原地归一化）。"""
         dtype = np.float16 if (self.sess and self.model_info and self.model_info.precision == "fp16") else np.float32
-        
-        # 一次性完成类型转换和归一化（减少中间变量）
-        frame_normalized = frame.astype(dtype) * (dtype(1.0) / dtype(255.0))
-        
-        # 转置为 CHW 格式并添加 batch 维度
-        frame_chw = np.transpose(frame_normalized, (2, 0, 1))
-        frame_batch = frame_chw[np.newaxis, ...]  # 比 expand_dims 稍快
-        
-        return frame_batch
+        chw = np.transpose(frame, (2, 0, 1))
+        buf = np.ascontiguousarray(chw, dtype=dtype)
+        buf *= dtype(1.0 / 255.0)
+        return buf[np.newaxis, ...]
     
     def postprocess_frame(self, frame: np.ndarray) -> np.ndarray:
-        """后处理帧数据。
-        
-        Args:
-            frame: 模型输出 (1, 3, H, W)，值范围 0-1，可能是 float16 或 float32
-            
-        Returns:
-            RGB 格式的帧 (H, W, 3)，值范围 0-255
-        """
-        # 如果是 FP16，先转换为 FP32（用于后续计算）
-        if frame.dtype == np.float16:
-            frame = frame.astype(np.float32)
-        
-        # 移除 batch 维度并转换为 HWC 格式
-        frame = frame[0]  # 1CHW -> CHW
-        frame = np.transpose(frame, (1, 2, 0))  # CHW -> HWC
-        
-        # 钳制到 [0, 1] 并转换为 uint8
-        frame = np.clip(frame, 0, 1)
-        frame = (frame * 255).astype(np.uint8)
-        
-        return frame
+        """后处理帧数据（零中间拷贝转置 + 钳制量化）。"""
+        chw = frame[0]
+        hwc = np.transpose(chw, (1, 2, 0))
+        scaled = np.clip(hwc.astype(np.float32, copy=False) * np.float32(255.0), 0.0, 255.0)
+        return scaled.astype(np.uint8)
     
     def interpolate(
         self,
@@ -257,7 +278,10 @@ class FrameInterpolationService:
         h, w = frame.shape[:2]
         padded_h = (h + multiple - 1) // multiple * multiple
         padded_w = (w + multiple - 1) // multiple * multiple
-        self._memory_guard.check(padded_h * padded_w * 2048)
+        if getattr(self, "_checked_prep_shape", None) != (padded_h, padded_w) or (self._prep_counter & 31) == 0:
+            self._memory_guard.check(padded_h * padded_w * 2048)
+            self._checked_prep_shape = (padded_h, padded_w)
+        self._prep_counter = getattr(self, "_prep_counter", 0) + 1
         padding = ((0, -h % multiple), (0, -w % multiple), (0, 0))
         if padding[0][1] or padding[1][1]:
             frame = np.pad(frame, padding, mode="edge")
@@ -265,16 +289,24 @@ class FrameInterpolationService:
 
     def _interpolate_prepared(self, img0, img1, timestep, orig_h, orig_w):
         with self.inference_lock:
-            # 估算 RIFE 多层特征图的峰值，分配前保留系统和桌面所需空间。
+            # 估算 RIFE 多层特征图的峰值，按分辨率与周期节流检查避免逐帧系统调用开销
             required = img0.shape[2] * img0.shape[3] * 2048
-            self._memory_guard.check(required)
-            gpu = self.sess.get_providers()[0] != "CPUExecutionProvider"
+            ishape = (img0.shape[2], img0.shape[3])
+            if getattr(self, "_checked_interp_shape", None) != ishape or (getattr(self, "_interp_counter", 0) & 31) == 0:
+                self._memory_guard.check(required)
+                self._checked_interp_shape = ishape
+            self._interp_counter = getattr(self, "_interp_counter", 0) + 1
+
+            first_prov = self.sess.get_providers()[0]
+            prov_name = "CoreMLExecutionProvider" if getattr(self, "_coreml_enabled", False) else (
+                first_prov[0] if isinstance(first_prov, tuple) else first_prov
+            )
+            gpu = prov_name != "CPUExecutionProvider"
             configured = self.config_service.get_config_value("gpu_memory_limit", 8192) if self.config_service else 8192
             budget = int(configured) * 1024**2
-            if gpu:
-                provider = self.sess.get_providers()[0]
-                budget = int(self.sess.get_provider_options().get(provider, {}).get("gpu_mem_limit", budget))
-            if gpu and required > budget * .8:
+            if gpu and hasattr(self.sess, "get_provider_options"):
+                budget = int(self.sess.get_provider_options().get(prov_name, {}).get("gpu_mem_limit", budget))
+            if gpu and prov_name != "CoreMLExecutionProvider" and required > budget * .8:
                 self.unload_model()
                 self.load_model(self._model_path, force_cpu=True)
                 gpu = False
@@ -321,8 +353,17 @@ class FrameInterpolationService:
             if self._first_inference:
                 self._first_inference = False
 
+            target_sess = self.sess
+            if getattr(self, "_coreml_enabled", False) and len(input_names) == 1:
+                try:
+                    target_sess = self._get_coreml_session(img0.shape[0], img0.shape[2], img0.shape[3])
+                except Exception as cml_exc:
+                    logger.debug(f"RIFE CoreML 固定尺寸会话构建回退: {cml_exc}")
+                    self._coreml_enabled = False
+                    target_sess = self.sess
+
             try:
-                outputs = self.sess.run(None, inputs)
+                outputs = target_sess.run(None, inputs)
             except Exception as exc:
                 from utils import parse_onnx_error
                 if parse_onnx_error(exc)["type"] != "gpu_memory":
@@ -379,8 +420,8 @@ class FrameInterpolationService:
         return [self._interpolate_prepared(img0, img1, i / (n + 1), h, w)
                 for i in range(1, n + 1)]
 
-    def interpolate_video_frames(self, frames, output_fps, *, cancelled=None):
-        """按原始时间戳采样目标帧率，只缓存相邻原帧及其模型输入。"""
+    def interpolate_video_frames(self, frames, output_fps, *, cancelled=None, scene_detect: bool = False):
+        """按原始时间戳采样目标帧率，支持智能转场检测跳过切镜光流果冻伪影。"""
         from services.video_native import TimedFrame
 
         rate = Fraction(output_fps)
@@ -406,13 +447,26 @@ class FrameInterpolationService:
             if current_time <= previous_time:
                 raise ValueError("源视频帧时间戳必须递增")
             current_input = None
-            identical = np.array_equal(previous, current)
             h, w = previous.shape[:2]
+            identical = np.array_equal(previous, current)
+            is_scene_cut = False
+            if not identical and scene_detect and min(h, w) >= 64:
+                step_y = max(1, h // 32)
+                step_x = max(1, w // 32)
+                mad = float(np.abs(
+                    previous[::step_y, ::step_x].astype(np.int16)
+                    - current[::step_y, ::step_x].astype(np.int16)
+                ).mean())
+                is_scene_cut = mad > 68.0
+
             while Fraction(tick, 1) / rate < current_time:
                 check_cancelled()
                 timestamp = Fraction(tick, 1) / rate
                 if timestamp <= previous_time or identical:
                     pixels = previous
+                elif is_scene_cut:
+                    timestep = float((timestamp - previous_time) / (current_time - previous_time))
+                    pixels = previous if timestep < 0.5 else current
                 else:
                     if previous_input is None:
                         previous_input = self._prepare_frame(previous[:, :, ::-1])

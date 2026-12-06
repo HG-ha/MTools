@@ -244,6 +244,51 @@ class VideoFrameTests(unittest.TestCase):
         result, = SubtitleRemoveView._masked_frames(view, [frame], 24, lambda *args: mask)
         np.testing.assert_array_equal(result, expected)
 
+    def test_anime4k_enhancer_clamps_highlights_reuses_identical_frames_and_cancels(self):
+        from services.anime4k_service import Anime4KEnhancer
+
+        enhancer = Anime4KEnhancer(scale=2.0, strength=0.6)
+        rng = np.random.default_rng(7)
+        f0 = rng.integers(20, 220, (32, 48, 3), dtype=np.uint8)
+        f1 = f0.copy()
+        out0, out1 = list(enhancer.enhance_video_frames([f0, f1]))
+        self.assertEqual(out0.shape, (64, 96, 3))
+        self.assertIs(out0, out1)
+        # Step edge must never overshoot [min, max] of input (zero halo ringing)
+        step_img = np.zeros((32, 32, 3), dtype=np.uint8)
+        step_img[:, :16] = 40
+        step_img[:, 16:] = 200
+        up_step, = list(enhancer.enhance_video_frames([step_img]))
+        self.assertGreaterEqual(int(up_step.min()), 40)
+        self.assertLessEqual(int(up_step.max()), 200)
+        with self.assertRaises(InterruptedError):
+            list(enhancer.enhance_video_frames([f0], cancelled=lambda: True))
+
+    def test_scene_cut_detection_skips_optical_flow_on_hard_cuts(self):
+        service = FrameInterpolationService()
+        calls = []
+        service._prepare_frame = lambda frame: frame
+        service._interpolate_prepared = lambda a, b, t, h, w: calls.append(t) or a
+
+        class CutFrames:
+            def __iter__(self):
+                # Frame 0 -> Frame 1: smooth motion (diff=4); Frame 1 -> Frame 2: hard cut (diff=180)
+                seq = [
+                    np.full((80, 80, 3), 20, np.uint8),
+                    np.full((80, 80, 3), 24, np.uint8),
+                    np.full((80, 80, 3), 204, np.uint8),
+                ]
+                for idx, arr in enumerate(seq):
+                    self.timestamp_fraction = Fraction(idx, 4)
+                    self.duration_fraction = Fraction(1, 4)
+                    yield arr
+
+        out = list(service.interpolate_video_frames(CutFrames(), Fraction(8), scene_detect=True))
+        self.assertEqual(len(out), 6)
+        # Only the smooth transition (0 -> 1) invokes _interpolate_prepared; the hard cut (1 -> 2) skips RIFE!
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(int(out[3].pixels[0, 0, 0]), 204)
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class VideoExportTests(unittest.TestCase):

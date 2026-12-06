@@ -1,6 +1,7 @@
 """Background-only opacity for the app's reusable component surfaces."""
 
 import math
+import unicodedata
 
 import flet as ft
 from constants.app_config import DEFAULT_COMPONENT_OPACITIES
@@ -75,6 +76,40 @@ class SurfaceTextField(_SurfaceOpacity, ft.TextField):
     _surface_attributes = ("fill_color", "hover_color")
 
 
+_DROPDOWN_OPTION_STYLE = ft.ButtonStyle(
+    padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+    shape=ft.RoundedRectangleBorder(radius=7),
+    text_style=ft.TextStyle(size=13),
+    visual_density=ft.VisualDensity.COMFORTABLE,
+)
+
+
 class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
     _surface_role = "input"
     _surface_attributes = ("fill_color",)
+
+    def __init__(self, *args, **kwargs):
+        self._explicit_menu_width = kwargs.get("menu_width") is not None
+        if isinstance(kwargs.get("width"), (int, float)) and 0 < kwargs["width"] < 92:
+            kwargs["width"] = 92
+        super().__init__(*args, **kwargs)
+        self._apply_comfortable_menu_metrics()
+
+    def _apply_comfortable_menu_metrics(self) -> None:
+        opts = list(self.options or [])
+        max_units = 0
+        for opt in opts:
+            if getattr(opt, "style", None) is None:
+                opt.style = _DROPDOWN_OPTION_STYLE
+            raw_label = opt.text if getattr(opt, "text", None) is not None else (getattr(opt, "key", None) or "")
+            units = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(raw_label))
+            if units > max_units:
+                max_units = units
+
+        if not self._explicit_menu_width and isinstance(self.width, (int, float)) and self.width > 0:
+            comfortable_w = min(440, max(172, max_units * 8 + 64))
+            self.menu_width = max(float(self.width), float(comfortable_w))
+
+    def before_update(self):
+        self._apply_comfortable_menu_metrics()
+        super().before_update()

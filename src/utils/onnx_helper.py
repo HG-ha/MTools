@@ -343,6 +343,7 @@ def create_provider_options(
     gpu_memory_limit: int = 8192,
     config_service: Optional['ConfigService'] = None,
     allowed_providers: Optional[tuple[str, ...]] = None,
+    allow_darwin_gpu: bool = False,
 ) -> List[Union[str, Tuple[str, dict]]]:
     """创建统一的Execution Provider配置。
     
@@ -370,10 +371,9 @@ def create_provider_options(
     if config_service is not None:
         use_gpu = config_service.get_config_value("gpu_acceleration", use_gpu)
     
-    # macOS 强制使用 CPU：CoreML 编译模型需要占用主线程 (GCD)，
-    # 会导致界面卡死，暂不支持 GPU 加速
+    # macOS 默认仅对已移入后台线程并做静态尺寸缓存的视频/图像引擎开启 CoreML Metal GPU
     import platform as _platform
-    if _platform.system() == "Darwin":
+    if _platform.system() == "Darwin" and not allow_darwin_gpu:
         use_gpu = False
     
     providers = []
@@ -391,27 +391,20 @@ def create_provider_options(
             memory_limit = cuda_memory_limit(gpu_memory_limit, valid_device_id)
             providers.append(('CUDAExecutionProvider', {
                 'device_id': valid_device_id,
-                # kSameAsRequested: 精确分配所需内存，减少浪费
-                # kNextPowerOfTwo: 分配2的幂次方大小，可能浪费内存
                 'arena_extend_strategy': 'kSameAsRequested',
                 'gpu_mem_limit': memory_limit * 1024 * 1024,
-                # HEURISTIC: 启发式快速选择算法，显存占用低
-                # EXHAUSTIVE: 尝试所有算法找最快的，但需要大量额外显存（不推荐）
-                'cudnn_conv_algo_search': 'HEURISTIC',
+                'cudnn_conv_algo_search': 'DEFAULT' if memory_limit >= 3072 else 'HEURISTIC',
                 'do_copy_in_default_stream': True,
             }))
         # 2. DirectML (Windows 通用 GPU)
-        # 注意：
-        # - DirectML 不支持 gpu_mem_limit 配置，显存由 Windows WDDM 自动管理
-        # - DirectML 不支持 device_id，默认使用 Windows 设置中的"首要 GPU"
-        # - 如需切换 GPU，需要在 Windows 设置 > 显示 > 图形 中配置
         elif 'DmlExecutionProvider' in available_providers:
             providers.append('DmlExecutionProvider')
-        # 3. CoreML (macOS Apple Silicon) - 通常只有一个设备
-        # 注意：CoreML 模型编译需要主线程 (GCD)，在后台线程中加载大模型时
-        # 可能导致界面卡死。macOS 上默认关闭 GPU 加速，可在设置中手动开启。
+        # 3. CoreML (macOS Apple Silicon Metal GPU)
         elif 'CoreMLExecutionProvider' in available_providers:
-            providers.append('CoreMLExecutionProvider')
+            providers.append(('CoreMLExecutionProvider', {
+                'ModelFormat': 'MLProgram',
+                'MLComputeUnits': 'CPUAndGPU',
+            }))
         # 4. ROCm (AMD) - 支持 device_id
         elif 'ROCMExecutionProvider' in available_providers:
             providers.append(('ROCMExecutionProvider', {
@@ -485,7 +478,8 @@ def create_onnx_session_config(
     execution_mode: Optional[str] = None,
     enable_model_cache: Optional[bool] = None,
     model_path: Optional[Path] = None,
-    auto_optimize_for_provider: bool = True
+    auto_optimize_for_provider: bool = True,
+    allow_darwin_gpu: bool = False,
 ) -> Tuple[Any, List[Union[str, Tuple[str, dict]]]]:
     """创建完整的ONNX Runtime会话配置（SessionOptions + Providers）。
     
@@ -577,7 +571,8 @@ def create_onnx_session_config(
     providers = create_provider_options(
         gpu_device_id=gpu_device_id,
         gpu_memory_limit=gpu_memory_limit,
-        config_service=config_service
+        config_service=config_service,
+        allow_darwin_gpu=allow_darwin_gpu,
     )
     
     return sess_options, providers

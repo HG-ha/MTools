@@ -155,6 +155,7 @@ AUDITED_VIEW_MODULES = [
     "views.others.workflow_view",
     # Top-level
     "views.recommendations_view",
+    "views.ai.local_ai_view",
 ]
 
 
@@ -393,4 +394,31 @@ def test_resizable_split_column_drag_and_reset():
     vsplit._on_drag_end(None)
     vsplit._on_double_tap(None)
     assert abs(vsplit.ratio - 0.35) < 1e-6
+
+
+def test_workspace_dropdown_comfortable_menu_spacing_and_dynamic_options():
+    from components.workspace_ui import workspace_dropdown
+
+    dd = workspace_dropdown(
+        value="all",
+        width=80,
+        options=[
+            ft.dropdown.Option("all", "全部"),
+            ft.dropdown.Option("ssh", "SSH 交互终端"),
+        ],
+    )
+    # Ultra-narrow width=80 is gently lifted to >=92 so selected text + arrow never clip
+    assert dd.width >= 92
+    # Popup menu auto-expands well beyond the compact trigger width
+    assert dd.menu_width >= 172
+    assert dd.options[0].style is not None
+    assert dd.options[0].style.visual_density == ft.VisualDensity.COMFORTABLE
+
+    # Dynamically reassigned options also receive spacious ButtonStyle & menu_width on before_update()
+    dd.options = [ft.dropdown.Option("long", "经由 SSH 跳板机加密转发（内网主机直连）")]
+    dd.before_update()
+    assert dd.options[0].style is not None
+    assert dd.options[0].style.visual_density == ft.VisualDensity.COMFORTABLE
+    assert dd.menu_width > 240
+
 

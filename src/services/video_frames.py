@@ -5,8 +5,10 @@ from contextlib import contextmanager, suppress
 from fractions import Fraction
 from math import ceil, isfinite
 from pathlib import Path
+from queue import Empty, Full, Queue
 import subprocess
 import tempfile
+import threading
 
 import numpy as np
 
@@ -63,12 +65,62 @@ def _ffmpeg_pipe(command, *, writing, cwd=None):
             process.wait()
 
 
-def _decoded_frames(reader, width, height) -> Iterator[np.ndarray]:
+def _decoded_frames(reader, width, height, stop_event: threading.Event | None = None) -> Iterator[np.ndarray]:
     size = width * height * 3
-    while data := reader.read(size):
-        if len(data) != size:
-            raise RuntimeError("视频解码产生了不完整的帧")
-        yield np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+    q: Queue = Queue(maxsize=10)
+    err_holder: list = [None]
+    ev = stop_event or threading.Event()
+
+    def _prefetch():
+        try:
+            while not ev.is_set():
+                data = reader.read(size)
+                if not data:
+                    break
+                if len(data) != size:
+                    raise RuntimeError("视频解码产生了不完整的帧")
+                arr = np.frombuffer(data, dtype=np.uint8).reshape(height, width, 3)
+                while not ev.is_set():
+                    try:
+                        q.put(arr, timeout=0.05)
+                        break
+                    except Full:
+                        continue
+        except BaseException as exc:
+            err_holder[0] = exc
+        finally:
+            while not ev.is_set():
+                try:
+                    q.put(None, timeout=0.05)
+                    break
+                except Full:
+                    continue
+
+    t = threading.Thread(target=_prefetch, name="video-pipe-prefetch", daemon=True)
+    t.start()
+    try:
+        while True:
+            if err_holder[0] is not None:
+                raise err_holder[0]
+            try:
+                item = q.get(timeout=0.05)
+            except Empty:
+                if ev.is_set():
+                    break
+                continue
+            if item is None:
+                if err_holder[0] is not None:
+                    raise err_holder[0]
+                break
+            yield item
+    finally:
+        ev.set()
+        while True:
+            try:
+                q.get_nowait()
+            except Empty:
+                break
+        t.join(timeout=2.0)
 
 
 def _pipe_timeline(decode, path, fps, limit, cancelled):
@@ -108,13 +160,17 @@ def _pipe_timeline(decode, path, fps, limit, cancelled):
 
 
 class _PipeFrames:
-    def __init__(self, reader, width, height, timeline, last_duration=Fraction(0)):
-        self.frames = _decoded_frames(reader, width, height)
+    def __init__(self, reader, width, height, timeline, last_duration=Fraction(0), stop_event=None):
+        self.frames = _decoded_frames(reader, width, height, stop_event=stop_event)
         self.timeline = timeline
         self.start = None
         self.timestamp = 0.0
         self.timestamp_fraction = Fraction(0)
         self.duration_fraction = last_duration
+
+    def close(self):
+        with suppress(Exception):
+            self.frames.close()
 
     def __iter__(self):
         return self
@@ -281,16 +337,72 @@ def _pipe_export(ff, source, pending, stream_index, fps, transform, width, heigh
     with (timeline.open(encoding="ascii") as times,
           _ffmpeg_pipe(decode, writing=False) as reader,
           _ffmpeg_pipe(encode + [str(pending)], writing=True, cwd=pending.parent) as writer):
-        frames = _PipeFrames(reader, width, height, times, last_duration)
+        read_stop_ev = threading.Event()
+        stop_ev = threading.Event()
+        write_q: Queue = Queue(maxsize=10)
+        write_err: list = [None]
+
+        def _writer_loop():
+            try:
+                while not stop_ev.is_set():
+                    try:
+                        buf = write_q.get(timeout=0.05)
+                    except Empty:
+                        continue
+                    if buf is None:
+                        return
+                    writer.write(memoryview(buf))
+            except BaseException as exc:
+                write_err[0] = exc
+                stop_ev.set()
+
+        wt = threading.Thread(target=_writer_loop, name="video-pipe-encode", daemon=True)
+        wt.start()
+        frames = _PipeFrames(reader, width, height, times, last_duration, stop_event=read_stop_ev)
         count = 0
-        for transformed in transform(frames, output_fps or float(fps)):
-            frame = transformed.pixels if isinstance(transformed, TimedFrame) else transformed
-            if frame.dtype != np.uint8 or frame.shape != (out_h, out_w, 3):
-                raise ValueError("处理后的帧尺寸或格式错误")
-            writer.write(memoryview(np.ascontiguousarray(frame)))
-            count += 1
-            if progress:
-                progress(count, expected)
-        if count != expected or times.readline():
-            raise ValueError("处理后的帧数与输入不一致")
+        try:
+            for transformed in transform(frames, output_fps or float(fps)):
+                if write_err[0] is not None:
+                    raise write_err[0]
+                frame = transformed.pixels if isinstance(transformed, TimedFrame) else transformed
+                if frame.dtype != np.uint8 or frame.shape != (out_h, out_w, 3):
+                    raise ValueError("处理后的帧尺寸或格式错误")
+                contig = np.ascontiguousarray(frame)
+                while not stop_ev.is_set():
+                    if write_err[0] is not None:
+                        raise write_err[0]
+                    try:
+                        write_q.put(contig, timeout=0.05)
+                        break
+                    except Full:
+                        continue
+                count += 1
+                if progress:
+                    progress(count, expected)
+            if count != expected or times.readline():
+                raise ValueError("处理后的帧数与输入不一致")
+            while not stop_ev.is_set():
+                if write_err[0] is not None:
+                    raise write_err[0]
+                try:
+                    write_q.put(None, timeout=0.05)
+                    break
+                except Full:
+                    continue
+            wt.join()
+            if write_err[0] is not None:
+                raise write_err[0]
+        except BaseException:
+            read_stop_ev.set()
+            stop_ev.set()
+            while True:
+                try:
+                    write_q.get_nowait()
+                except Empty:
+                    break
+            wt.join(timeout=3.0)
+            frames.close()
+            raise
+        finally:
+            frames.close()
     return count
