@@ -241,3 +241,101 @@ def test_windows_first_run_video_freeze_prevention(tmp_path: Path):
         assert r1 == r2
         assert mock_run.call_count == 1
 
+
+def test_media_views_cuda_guard_gpu_filter_and_pyav_compat(tmp_path):
+    """验证剩余修复：CUDA 显存/内存守卫分块上限、外部权重跳过缓存、虚拟显卡过滤、PyAV 兼容与视图回调。"""
+    import asyncio
+    from fractions import Fraction
+    from types import SimpleNamespace
+    import numpy as np
+    from services.image_service import BackgroundRemover, ImageEnhancer
+    from services import video_native
+    from utils.platform_utils import _is_virtual_adapter
+
+    # 1. BackgroundRemover 不应存在误粘贴的 ImageEnhancer.warmup；ImageEnhancer 保留 warmup
+    assert not hasattr(BackgroundRemover, "warmup")
+    assert hasattr(ImageEnhancer, "warmup")
+
+    # 2. CUDA 下 tile_size=512 时 batch_size 限制为 2（避免 4.15 GiB 内存守卫在 8GB 内存机器直接报 MemoryError）
+    enh = ImageEnhancer.__new__(ImageEnhancer)
+    enh.sess = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(shape=["batch", 3, "h", "w"])])
+    enh.using_gpu = True
+    enh.device_info = "CUDAExecutionProvider"
+    enh._coreml_enabled = False
+    enh.tile_size, enh.tile_overlap = 512, 8
+    enh.current_scale = enh.model_scale = 4
+    seen_guard_bytes: list[int] = []
+    seen_batch_sizes: list[int] = []
+
+    def _fake_check(need_bytes: int) -> None:
+        seen_guard_bytes.append(need_bytes)
+
+    def _fake_tiles(frame, previous, previous_tiles, batch_size, cancelled):
+        seen_batch_sizes.append(batch_size)
+        return np.zeros((frame.shape[0] * 4, frame.shape[1] * 4, 3), dtype=np.uint8), {}
+
+    enh._enhance_video_tiles = _fake_tiles
+    frame_1080p = np.zeros((1080, 1920, 3), dtype=np.uint8)
+    with patch("utils.inference_memory.InferenceMemoryGuard.check", side_effect=_fake_check):
+        out = list(enh.enhance_video_frames([frame_1080p]))
+    assert len(out) == 1
+    assert seen_batch_sizes == [2]
+    assert seen_guard_bytes and seen_guard_bytes[0] < int(1.5 * (1024 ** 3))
+
+    # 3. _get_coreml_session 使用 _enable_model_cache 而不是不存在的 self.config_service
+    enh._model_path = tmp_path / "m.onnx"
+    enh._cpu_threads = 4
+    enh._symbolic_input_shape = ["n", 3, "h", "w"]
+    enh._enable_model_cache = False
+    enh._coreml_sessions = {}
+    with patch("utils.onnx_gpu_fastpath.build_coreml_shaped_session", return_value="fake_coreml") as mock_cm:
+        assert enh._get_coreml_session(1, 512, 512) == "fake_coreml"
+        assert mock_cm.call_args.kwargs["enable_disk_cache"] is False
+
+    # 4. 虚拟适配器过滤 Microsoft Remote Display Adapter / Oray / ToDesk，保留真实独显与核显
+    assert _is_virtual_adapter("Microsoft Remote Display Adapter") is True
+    assert _is_virtual_adapter("OrayIddDriver Device") is True
+    assert _is_virtual_adapter("Todesk Virtual Display Adapter") is True
+    assert _is_virtual_adapter("NVIDIA GeForce RTX 4070") is False
+    assert _is_virtual_adapter("AMD Radeon(TM) Graphics") is False
+
+    # 5. PyAV 无硬件解码时不传 hwaccel=None（兼容旧版 PyAV），并在 TypeError 时安全回退 None
+    open_calls: list[dict] = []
+
+    class _FakeAv:
+        class FFmpegError(Exception):
+            pass
+
+        @staticmethod
+        def open(path, *args, **kwargs):
+            open_calls.append(dict(kwargs))
+            raise TypeError("simulated old PyAV mismatch")
+
+    with patch.dict("sys.modules", {"av": _FakeAv}):
+        res = video_native.try_native_export(
+            tmp_path / "in.mp4", tmp_path / "out.mp4", 0, Fraction(30, 1),
+            lambda frames, _fps: frames,
+            width=64, height=64, rotation=0, sar=Fraction(1, 1),
+            codec_options=("libx264", {}), audio_codec="aac",
+            use_gpu=False, total=1, progress=None, max_frames=0,
+        )
+    assert res is None
+    assert open_calls and "hwaccel" not in open_calls[0]
+
+    # 6. VideoInterpolationView 空态回调接收 event 参数、输出目录写入 output_dir_field、设备探测经由 page.run_task
+    from views.media.video_interpolation_view import VideoInterpolationView
+    v = VideoInterpolationView.__new__(VideoInterpolationView)
+    v.is_destroyed = False
+    v.output_dir_field = SimpleNamespace(value="")
+    v.model_info_text = SimpleNamespace(value="")
+    scheduled: list = []
+    v._page = SimpleNamespace(update=lambda: None, run_task=lambda fn: scheduled.append(fn))
+    v._refresh_device_hint_async()
+    assert scheduled == [v._probe_device_hint_task]
+    with patch("views.media.video_interpolation_view.get_directory_path", return_value=str(tmp_path)):
+        asyncio.run(v._on_browse_output(SimpleNamespace()))
+    assert v.output_dir_field.value == str(tmp_path)
+    with patch("views.media.video_interpolation_view.pick_files", return_value=[]):
+        asyncio.run(v._on_select_files(SimpleNamespace()))
+
+

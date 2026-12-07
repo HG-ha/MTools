@@ -5395,11 +5395,24 @@ class LocalAiView(ft.Container):
 
         def _worker() -> None:
             try:
-                info = self.gguf_service.inspect_repo_variants(rid, source=repo.get("source", "modelscope"))
+                specific_caps = ("svg", "music_gen", "tts", "image_gen", "video_gen")
+                inspect_kw: dict[str, Any] = {"source": repo.get("source", "modelscope")}
+                if repo.get("tags"):
+                    inspect_kw["tags"] = repo["tags"]
+                if repo.get("capability") in specific_caps:
+                    inspect_kw["hint_capability"] = repo["capability"]
+                info = self.gguf_service.inspect_repo_variants(rid, **inspect_kw)
                 if self._inspecting_repo_id != rid:
                     return
-                if repo.get("capability") in ("svg", "music_gen"):
+                if repo.get("capability") in specific_caps and info.get("capability") not in specific_caps:
                     info["capability"] = repo["capability"]
+                    info["io_modalities"] = resolve_model_io_modalities({
+                        **repo,
+                        "capability": info["capability"],
+                        "has_mmproj": bool(info.get("mmproj")),
+                        "clip_vision": info.get("clip_vision"),
+                        "_size_probed": True,
+                    })
                 repo["capability"] = info["capability"]
                 repo["has_mmproj"] = bool(info.get("mmproj"))
                 repo["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(repo)
@@ -5454,8 +5467,28 @@ class LocalAiView(ft.Container):
         rid = data["repo_id"]
         src = data["source"]
         cap = data["capability"]
-        cap_label, cap_tone, _ = CAPABILITY_META.get(cap, CAPABILITY_META["chat"])
         installed_map = {m["id"]: m for m in self.gguf_service.list_installed_models()}
+        # 若远端未识别出明确非文本模态但本地已安装模型通过 GGUF 元数据或手动标记确认了真实模态，优先以本地为准
+        if cap == "chat":
+            for inst_m in installed_map.values():
+                if (
+                    str(inst_m.get("repo_id") or "").lower() == rid.lower()
+                    and str(inst_m.get("capability") or "chat") in ("svg", "music_gen", "tts", "image_gen", "video_gen")
+                ):
+                    cap = str(inst_m["capability"])
+                    data["capability"] = cap
+                    data["io_modalities"] = resolve_model_io_modalities({
+                        **inst_m,
+                        "capability": cap,
+                        "has_mmproj": bool(data.get("mmproj") or inst_m.get("mmproj_path")),
+                        "clip_vision": data.get("clip_vision") or inst_m.get("clip_vision_path"),
+                        "_size_probed": True,
+                    })
+                    if self._selected_repo is not None and self._selected_repo.get("repo_id") == rid:
+                        self._selected_repo["capability"] = cap
+                        self._selected_repo["io_modalities"] = data["io_modalities"]
+                    break
+        cap_label, cap_tone, _ = CAPABILITY_META.get(cap, CAPABILITY_META["chat"])
         installed_ids = {mid for mid, m in installed_map.items() if not m.get("missing_shards")}
         incomplete_ids = {mid for mid, m in installed_map.items() if m.get("missing_shards")}
         incomplete_repo_files = {

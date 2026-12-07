@@ -252,44 +252,117 @@ _SEED_CAP_BY_REPO: dict[str, str] = {
     for r in OFFICIAL_SEED_REPOS
 }
 
+_MUSIC_GEN_TAGS = frozenset({
+    "text-to-music", "music-generation", "音乐生成",
+})
+_TTS_TAGS = frozenset({
+    "text-to-speech", "text-to-speech-synthesis", "voice-cloning",
+    "speech-generation", "语音合成", "文本转语音",
+})
+_VIDEO_GEN_TAGS = frozenset({
+    "text-to-video", "image-to-video", "image-text-to-video", "video-to-video",
+    "video-generation", "text-to-video-synthesis", "image-to-video-synthesis",
+    "video-synthesis", "text-to-audio-video", "image-to-audio-video",
+    "image-text-to-audio-video", "video-to-audio-video", "audio-video-generation",
+    "reference-to-video", "reference-to-audio-video",
+    "文本生成视频", "图片生成视频", "文生视频", "图生视频", "视频生成",
+})
+_IMAGE_GEN_TAGS = frozenset({
+    "text-to-image", "image-to-image", "image-generation", "image-editing",
+    "text-to-image-synthesis", "image-synthesis", "text-to-image-generation",
+    "文本生成图片", "文生图", "图生图", "图像生成", "图像编辑",
+})
+_SPECIFIC_MODAL_CAPABILITIES = frozenset({"image_gen", "video_gen", "tts", "music_gen", "svg"})
 
-def infer_repo_capability(repo_id: str, tags: Optional[list[str]] = None) -> str:
+
+def _normalize_tags(raw: Any) -> list[str]:
+    """将 ModelScope Tasks/Tags（可能是 dict 列表或字符串列表）与 HuggingFace tags 统一展平为去重小写标签列表。"""
+    if not raw:
+        return []
+    items = raw if isinstance(raw, (list, tuple, set)) else [raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        cands: list[str] = []
+        if isinstance(item, dict):
+            for k in ("Name", "name", "Task", "task", "Tag", "tag", "ChineseName"):
+                val = item.get(k)
+                if isinstance(val, str) and val.strip():
+                    cands.append(val.strip())
+        elif isinstance(item, str) and item.strip():
+            cands.append(item.strip())
+        for c in cands:
+            low = c.lower()
+            if low not in seen:
+                seen.add(low)
+                out.append(low)
+    return out
+
+
+def infer_repo_capability(repo_id: str, tags: Optional[list[Any]] = None) -> str:
     low = repo_id.lower().strip()
     if low in _SEED_CAP_BY_REPO:
         return _SEED_CAP_BY_REPO[low]
-    tset = {str(t).lower() for t in (tags or [])}
+    tset = set(_normalize_tags(tags))
     if "svg" in low:
         return "svg"
     if any(
         k in low
         for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen")
-    ) or ("text-to-music" in tset):
+    ) or bool(tset & _MUSIC_GEN_TAGS):
         return "music_gen"
     if any(
         k in low
         for k in (
             "-tts", "_tts", "/tts", "kokoro", "voxcpm", "chatterbox",
             "outetts", "orpheus", "soprano", "tiny-voca", "zonos", "drama-3",
+            "cosyvoice", "sparktts", "f5-tts", "f5_tts",
         )
-    ) or ("text-to-speech" in tset):
+    ) or bool(tset & _TTS_TAGS):
         return "tts"
-    if any(
+
+    is_explicit_h3_image = any(
+        k in low for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image")
+    )
+    is_llm_encoder_name = any(
         k in low
         for k in (
-            "wan2.1", "wan2.2", "wan-1.3b", "wan-14b", "wan_",
-            "ltx-video", "ltx2", "cogvideo", "hunyuanvideo", "mochi-1",
+            "text-encoder", "text_encoder", "qwen3-vl", "qwen3_vl", "qwen3vl",
+            "qwen2.5-vl", "qwen2_5_vl", "qwen2-vl", "qwen2_vl",
         )
-    ) or ("text-to-video" in tset or "image-to-video" in tset):
+    )
+
+    # 1. 优先依据上游明确的任务/模态标签（兼容 ModelScope Tasks/Tags 与 HuggingFace pipeline_tag/tags）
+    if bool(tset & _VIDEO_GEN_TAGS) and not is_explicit_h3_image:
         return "video_gen"
-    if any(
-        k in low
-        for k in (
-            "z-image", "z_image", "flux", "sdxl", "sd3", "sd-turbo", "sd_turbo",
-            "dreamshaper", "stable-diffusion", "qwen-image", "hunyuanimage",
-            "kolors", "playground-v",
-        )
-    ) or ("text-to-image" in tset):
+    if bool(tset & _IMAGE_GEN_TAGS):
         return "image_gen"
+
+    # 2. 名称启发式：图片生成优先于视频生成（防止 MiniMax-H3-Image 被 MiniMax-H3 视频前缀抢匹配），并排除配套 LLM 文本编码器仓库
+    if not is_llm_encoder_name:
+        if is_explicit_h3_image or any(
+            k in low
+            for k in (
+                "z-image", "z_image", "flux", "sdxl", "sd3", "sd-turbo", "sd_turbo",
+                "dreamshaper", "stable-diffusion", "qwen-image", "qwen_image",
+                "hunyuanimage", "hunyuan-image", "kolors", "playground-v",
+                "hidream", "hi-dream", "omnigen", "lumina-image", "lumina2",
+                "chroma", "pixart", "auraflow",
+            )
+        ):
+            return "image_gen"
+        if any(
+            k in low
+            for k in (
+                "wan2.1", "wan2.2", "wan2.5", "wan-1.3b", "wan-14b", "wan_",
+                "ltx-video", "ltx-2", "ltx_2", "ltx2", "cogvideo",
+                "hunyuanvideo", "hunyuan-video", "mochi-1",
+                "minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3",
+                "hailuo", "skyreels", "framepack", "step-video", "seedance", "vidu",
+            )
+        ):
+            return "video_gen"
+
     # 注意：社区对 Qwen3.5 / Qwen4 / Gemma3 等纯文本量化仓库常继承上游 image-text-to-text 标签但并未打包 mmproj；
     # 因此名称未显式声明 VL/Vision/OCR 时，默认先归为文本模型，待文件树探测到真实 mmproj 后再精准升级为多模态视觉。
     if any(k in low for k in _EXPLICIT_VISION_NAME_MARKERS):
@@ -300,10 +373,14 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[str]] = None) -> str
 _GGUF_SCALAR_SIZES: dict[int, int] = {
     0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
 }
-_GGUF_VIDEO_ARCHS = frozenset({"wan", "ltxv", "ltx", "cogvideo", "cogvideox", "hunyuan_video", "mochi"})
+_GGUF_VIDEO_ARCHS = frozenset({
+    "wan", "wan2", "ltxv", "ltx", "ltx2", "cogvideo", "cogvideox",
+    "hunyuan_video", "mochi", "minimax_h3", "minimax-h3", "hailuo", "skyreels",
+})
 _GGUF_IMAGE_ARCHS = frozenset({
-    "flux", "flux2", "sd3", "sdxl", "sd1", "sd2", "chroma", "qwen_image",
+    "flux", "flux2", "flux3", "sd3", "sdxl", "sd1", "sd2", "chroma", "qwen_image",
     "z_image", "lumina2", "pixart", "auraflow", "omnigen", "hunyuan_dit",
+    "minimax_h3_image", "minimax-h3-image", "hidream",
 })
 _GGUF_TTS_ARCHS = frozenset({
     "outetts", "kokoro", "chatterbox", "orpheus", "zonos", "voxcpm",
@@ -651,7 +728,11 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 240, max_tensors: int = 
     has_first_stage = any(t.startswith(("first_stage_model.", "vae.")) for t in tnames)
     has_cond_stage = any(t.startswith(("cond_stage_model.", "text_encoders.")) for t in tnames)
     has_dit_blocks = any(
-        t.startswith(("double_blocks.", "single_blocks.", "joint_blocks.", "model.diffusion_model.", "patch_embedding.", "blocks.0."))
+        t.startswith((
+            "double_blocks.", "single_blocks.", "joint_blocks.", "model.diffusion_model.",
+            "patch_embedding.", "patch_embed.", "blocks.0.", "transformer_blocks.",
+            "time_embed.", "img_in.", "txt_in.",
+        ))
         for t in tnames
     )
     out["has_guidance_embed"] = any("guidance" in t.lower() for t in tnames)
@@ -715,27 +796,31 @@ def resolve_dynamic_capability(
     m = main_meta or {}
     mm = mmproj_meta or {}
     arch = str(m.get("architecture") or "").lower()
-    all_tags = set(m.get("tags") or []) | set(mm.get("tags") or [])
+    all_tags = set(_normalize_tags([*(m.get("tags") or []), *(mm.get("tags") or [])]))
     combined_name = f"{repo_or_name} {m.get('name', '')} {mm.get('name', '')} {mm.get('projector_type', '')}".lower()
+    name_hint = infer_repo_capability(combined_name, list(all_tags))
 
     # 1. 根据 GGUF 头部 tags 与音频/视觉投影头精确判定
-    if "text-to-music" in all_tags or any(k in combined_name for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen")):
+    if bool(all_tags & _MUSIC_GEN_TAGS) or any(k in combined_name for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen")):
         return "music_gen"
     if (
         mm.get("has_audio_encoder")
         or arch in _GGUF_TTS_ARCHS
-        or bool(all_tags & {"text-to-speech", "voice-cloning", "speech-generation"})
+        or bool(all_tags & _TTS_TAGS)
     ):
         return "tts"
     if (
         arch in _GGUF_VIDEO_ARCHS
-        or bool(all_tags & {"text-to-video", "image-to-video"})
-        or (m.get("diffusion_layout") in ("bundled", "standalone_dit") and m.get("has_5d_video_tensors"))
+        or (bool(all_tags & _VIDEO_GEN_TAGS) and name_hint != "image_gen")
+        or (
+            m.get("diffusion_layout") in ("bundled", "standalone_dit")
+            and (m.get("has_5d_video_tensors") or name_hint == "video_gen")
+        )
     ):
         return "video_gen"
     if (
         arch in _GGUF_IMAGE_ARCHS
-        or "text-to-image" in all_tags
+        or bool(all_tags & _IMAGE_GEN_TAGS)
         or m.get("diffusion_layout") in ("bundled", "standalone_dit")
     ):
         return "image_gen"
@@ -743,7 +828,7 @@ def resolve_dynamic_capability(
         return "vision"
 
     # 2. 当二进制头未包含特定标签（或测试桩文件）时，回退至仓库/文件名启发式
-    fallback = infer_repo_capability(combined_name, list(all_tags))
+    fallback = name_hint
     if fallback == "chat" and has_mmproj_file and not mm.get("has_audio_encoder"):
         return "vision"
     if fallback == "vision" and m.get("valid_gguf") and not has_mmproj_file and not m.get("has_vision_encoder"):
@@ -922,6 +1007,8 @@ def _is_auxiliary_gguf(rel_path: str, *, repo_capability: str = "chat") -> bool:
     if any(k in fname for k in ("imatrix", "lora", "adapter", "dflash", "eagle", "cvec", "ggml-vocab-", "vocab_only")):
         return True
     if repo_capability in ("image_gen", "video_gen"):
+        if any(seg in f"/{low}" for seg in ("/text_encoders/", "/text_encoder/", "/vae/")):
+            return True
         if "vae" in fname or fname.startswith(("ae-", "ae_", "ae.")):
             return True
         if any(
@@ -929,7 +1016,8 @@ def _is_auxiliary_gguf(rel_path: str, *, repo_capability: str = "chat") -> bool:
             for k in (
                 "umt5", "t5xxl", "t5-v1_1", "t5_v1_1",
                 "clip_l", "clip_g", "clip-l", "clip-g", "clip_vision", "clip-vision",
-                "qwen_3_4b", "qwen2.5-vl", "qwen2_5_vl", "mistral-small", "mistral_small",
+                "qwen_3_4b", "qwen2.5-vl", "qwen2_5_vl", "qwen3-vl", "qwen3_vl", "qwen3vl",
+                "mistral-small", "mistral_small", "text_encoder", "text-encoder",
             )
         ):
             return True
@@ -1323,11 +1411,25 @@ class GgufModelService:
         try:
             raw = json.loads(self.meta_cache_file.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
-                return {
-                    str(k).lower(): v
-                    for k, v in raw.items()
-                    if isinstance(v, dict) and int(v.get("schema_v") or 0) >= 3
-                }
+                out: dict[str, dict[str, Any]] = {}
+                for k, v in raw.items():
+                    if not (isinstance(v, dict) and int(v.get("schema_v") or 0) >= 3):
+                        continue
+                    kl = str(k).lower()
+                    # 自动修复旧版本缓存中被误标为 chat 的明确非文本模态仓库（如 MiniMax-H3 / MiniMax-H3-Image）
+                    if str(v.get("capability") or "chat") == "chat":
+                        re_cap = infer_repo_capability(kl)
+                        if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                            v = dict(v)
+                            v["capability"] = re_cap
+                            v["io_modalities"] = resolve_model_io_modalities({
+                                "repo_id": kl,
+                                "capability": re_cap,
+                                "has_mmproj": bool(v.get("has_mmproj")),
+                                "_size_probed": True,
+                            })
+                    out[kl] = v
+                return out
         except Exception:
             pass
         return {}
@@ -1516,6 +1618,17 @@ class GgufModelService:
                             if new_aux != raw_aux:
                                 item[aux_key] = new_aux
                                 changed = True
+                    # 自动纠正历史版本误标为 chat 的已安装模型（如 MiniMax-H3 / MiniMax-H3-Image），尊重用户手动指定的能力类型
+                    if str(item.get("capability") or "chat") == "chat" and not item.get("capability_manual"):
+                        probe_name = f"{item.get('repo_id') or ''} {mp.stem}"
+                        re_cap = resolve_dynamic_capability(
+                            probe_name,
+                            main_meta=item.get("gguf_meta") if isinstance(item.get("gguf_meta"), dict) else None,
+                            has_mmproj_file=bool(item.get("mmproj_path")),
+                        )
+                        if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                            item["capability"] = re_cap
+                            changed = True
                     item["missing_shards"] = check_missing_gguf_shards(str(item.get("model_path") or ""), item)
                     valid.append(item)
                 else:
@@ -1541,6 +1654,7 @@ class GgufModelService:
             for item in items:
                 if item.get("id") == model_id:
                     item["capability"] = capability
+                    item["capability_manual"] = True
                     updated = True
                     break
             if updated:
@@ -1679,6 +1793,7 @@ class GgufModelService:
             "repo_id": mp.parent.name,
             "source": "local",
             "capability": cap,
+            "capability_manual": bool(capability and capability != "auto"),
             "quant": quant,
             "model_path": str(mp),
             "shard_paths": [str(mp)],
@@ -1772,12 +1887,14 @@ class GgufModelService:
             if dl < 5 and org.lower() not in TRUSTED_GGUF_ORGS and keyword.upper() == "GGUF":
                 continue
             desc = str(m.get("ChineseName") or m.get("Description") or "").strip()
+            ms_tags = _normalize_tags([*(m.get("Tags") or []), *(m.get("Tasks") or []), m.get("Task")])
             out.append({
                 "repo_id": repo_id,
                 "source": "modelscope",
                 "title": re.sub(r"[-_]?gguf$", "", name, flags=re.IGNORECASE) or name,
                 "org": org,
-                "capability": infer_repo_capability(repo_id, m.get("Tasks") or []),
+                "capability": infer_repo_capability(repo_id, ms_tags),
+                "tags": ms_tags,
                 "downloads": dl,
                 "summary": desc[:90] if desc else "支持离线本地运行的 AI 模型",
             })
@@ -1833,15 +1950,14 @@ class GgufModelService:
                         continue
                     org, name = repo_id.split("/", 1)
                     dl = int(m.get("downloads") or 0)
-                    tags = list(m.get("tags") or [])
-                    if m.get("pipeline_tag"):
-                        tags.append(str(m["pipeline_tag"]))
+                    tags = _normalize_tags([*(m.get("tags") or []), m.get("pipeline_tag")])
                     out.append({
                         "repo_id": repo_id,
                         "source": "huggingface",
                         "title": re.sub(r"[-_]?gguf$", "", name, flags=re.IGNORECASE) or name,
                         "org": org,
                         "capability": infer_repo_capability(repo_id, tags),
+                        "tags": tags,
                         "downloads": dl,
                         "summary": "支持离线本地运行的社区热门模型",
                     })
@@ -1880,16 +1996,28 @@ class GgufModelService:
                 fit = evaluate_model_fit_detail(it["resident_bytes"], hw)
                 it["fit_tone"] = "neutral" if no_vars else fit["tone"]
                 it["fit_label"] = "不可独立运行" if no_vars else fit["label"]
+                item_tags = _normalize_tags(it.get("tags"))
+                inferred_fresh = infer_repo_capability(it["repo_id"], item_tags)
+                if it.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and inferred_fresh in _SPECIFIC_MODAL_CAPABILITIES:
+                    it["capability"] = inferred_fresh
                 if c_meta:
-                    if it.get("capability") not in ("svg", "music_gen"):
-                        it["capability"] = c_meta.get("capability") or it.get("capability", "chat")
+                    cached_cap = str(c_meta.get("capability") or "")
+                    cur_cap = str(it.get("capability") or "chat")
+                    if cur_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                        if cached_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                            it["capability"] = cached_cap
+                    elif cached_cap:
+                        it["capability"] = cached_cap
                     it["has_mmproj"] = bool(c_meta.get("has_mmproj"))
-                    it["io_modalities"] = c_meta.get("io_modalities") or resolve_model_io_modalities(it)
+                    if it["capability"] != cached_cap:
+                        it["io_modalities"] = resolve_model_io_modalities({**it, "_size_probed": True})
+                    else:
+                        it["io_modalities"] = c_meta.get("io_modalities") or resolve_model_io_modalities(it)
                     it["_size_probed"] = (sz > 0) or no_vars
                 else:
                     if rid_low not in seed_ids and it.get("capability") == "vision":
                         # 历史 feed_cache 中被旧规则误标为 vision 的非显式 VL 仓库立即纠正
-                        it["capability"] = infer_repo_capability(it["repo_id"])
+                        it["capability"] = infer_repo_capability(it["repo_id"], item_tags)
                     it["io_modalities"] = resolve_model_io_modalities(it)
             return rows
 
@@ -1908,6 +2036,7 @@ class GgufModelService:
                 pass
 
         merged_by_key: dict[str, dict[str, Any]] = {}
+        seed_keys = {s["repo_id"].lower() for s in OFFICIAL_SEED_REPOS}
 
         def _add_many(rows: list[dict[str, Any]], *, prefer: bool = False) -> None:
             for it in rows:
@@ -1915,16 +2044,38 @@ class GgufModelService:
                 existing = merged_by_key.get(norm_key)
                 if existing is None:
                     merged_by_key[norm_key] = dict(it)
-                elif prefer:
-                    # 保留种子库中已经校准的友好中文标题、简介与体积
-                    merged = dict(it)
-                    if existing.get("rec_bytes") and not merged.get("rec_bytes"):
-                        merged["rec_bytes"] = existing["rec_bytes"]
-                    if existing in OFFICIAL_SEED_REPOS or norm_key in {s["repo_id"].lower() for s in OFFICIAL_SEED_REPOS}:
-                        merged["title"] = existing["title"]
-                        merged["summary"] = existing["summary"]
-                        merged["capability"] = existing["capability"]
-                    merged_by_key[norm_key] = merged
+                else:
+                    merged_tags = _normalize_tags([*(existing.get("tags") or []), *(it.get("tags") or [])])
+                    if prefer:
+                        # 保留种子库中已经校准的友好中文标题、简介与体积
+                        merged = dict(it)
+                        if existing.get("rec_bytes") and not merged.get("rec_bytes"):
+                            merged["rec_bytes"] = existing["rec_bytes"]
+                        if existing in OFFICIAL_SEED_REPOS or norm_key in seed_keys:
+                            merged["title"] = existing["title"]
+                            merged["summary"] = existing["summary"]
+                            merged["capability"] = existing["capability"]
+                        elif (
+                            existing.get("capability") in _SPECIFIC_MODAL_CAPABILITIES
+                            and merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES
+                        ):
+                            merged["capability"] = existing["capability"]
+                        merged["tags"] = merged_tags
+                        if merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
+                            re_cap = infer_repo_capability(merged["repo_id"], merged_tags)
+                            if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                                merged["capability"] = re_cap
+                        merged_by_key[norm_key] = merged
+                    else:
+                        # 辅源（如 HuggingFace）合并标签，并在主源未识别出明确非文本模态时补齐精确能力
+                        existing["tags"] = merged_tags
+                        if existing.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
+                            if it.get("capability") in _SPECIFIC_MODAL_CAPABILITIES:
+                                existing["capability"] = it["capability"]
+                            else:
+                                re_cap = infer_repo_capability(existing["repo_id"], merged_tags)
+                                if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                                    existing["capability"] = re_cap
 
         if q:
             ql = q.lower()
@@ -2085,10 +2236,19 @@ class GgufModelService:
             f"无法连接魔搭社区 (ModelScope) 与国内镜像站 ({mirror_used})，请检查本机网络连接或防火墙/代理设置后重试。（详情：{last_err or '未找到可用文件'}）"
         )
 
-    def inspect_repo_variants(self, repo_id: str, *, source: str = "modelscope") -> dict[str, Any]:
+    def inspect_repo_variants(
+        self,
+        repo_id: str,
+        *,
+        source: str = "modelscope",
+        tags: Optional[list[Any]] = None,
+        hint_capability: str = "",
+    ) -> dict[str, Any]:
         resolved_source, gguf_files = self._list_remote_repo_files(repo_id, source)
         hw = self.hardware_info()
-        inferred_cap = infer_repo_capability(repo_id)
+        inferred_cap = infer_repo_capability(repo_id, tags=tags)
+        if inferred_cap not in _SPECIFIC_MODAL_CAPABILITIES and hint_capability in _SPECIFIC_MODAL_CAPABILITIES:
+            inferred_cap = hint_capability
 
         mmprojs = [f for f in gguf_files if "mmproj" in Path(f["path"]).name.lower()]
         best_mmproj: Optional[dict[str, Any]] = None
@@ -2122,25 +2282,40 @@ class GgufModelService:
         has_diffusion_aux = any(
             "vae" in Path(f["path"]).name.lower()
             or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
+            or any(seg in f"/{f['path'].lower()}" for seg in ("/vae/", "/unet/", "/text_encoders/", "/text_encoder/"))
             or any(k in Path(f["path"]).name.lower() for k in ("umt5", "t5xxl", "t5-v1_1", "clip_l", "clip-l"))
             for f in gguf_files
         )
+        if inferred_cap == "chat":
+            sample_file_hint = infer_repo_capability(" ".join(Path(f["path"]).name for f in gguf_files[:8]))
+            if sample_file_hint in _SPECIFIC_MODAL_CAPABILITIES:
+                inferred_cap = sample_file_hint
         if inferred_cap == "chat" and has_diffusion_aux:
-            inferred_cap = "video_gen" if any("umt5" in Path(f["path"]).name.lower() or "t2v" in Path(f["path"]).name.lower() or "i2v" in Path(f["path"]).name.lower() for f in gguf_files) else "image_gen"
+            inferred_cap = "video_gen" if any(
+                any(vk in Path(f["path"]).name.lower() for vk in ("umt5", "t2v", "i2v", "fl2v", "fl2va"))
+                for f in gguf_files
+            ) else "image_gen"
 
         if inferred_cap in ("image_gen", "video_gen"):
             vaes = [
                 f for f in gguf_files
-                if "vae" in Path(f["path"]).name.lower() or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
+                if "vae" in Path(f["path"]).name.lower()
+                or "/vae/" in f"/{f['path'].lower()}"
+                or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
             ]
             if vaes:
                 best_vae = vaes[0]
                 _ensure_size(best_vae)
             tes = [
                 f for f in gguf_files
-                if any(
+                if any(seg in f"/{f['path'].lower()}" for seg in ("/text_encoders/", "/text_encoder/"))
+                or any(
                     k in Path(f["path"]).name.lower()
-                    for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "mistral-small")
+                    for k in (
+                        "umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b",
+                        "qwen2.5-vl", "qwen2_5_vl", "qwen3-vl", "qwen3_vl", "qwen3vl",
+                        "mistral-small", "mistral_small", "text_encoder", "text-encoder",
+                    )
                 )
             ]
             if tes:
@@ -2431,19 +2606,40 @@ class GgufModelService:
                 item["fit_tone"] = fit["tone"]
                 item["fit_label"] = fit["label"]
                 if cached_meta:
-                    if item.get("capability") not in ("svg", "music_gen"):
-                        item["capability"] = cached_meta.get("capability") or item.get("capability", "chat")
+                    cached_cap = str(cached_meta.get("capability") or "")
+                    cur_cap = str(item.get("capability") or "chat")
+                    if cur_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                        if cached_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                            item["capability"] = cached_cap
+                    elif cached_cap:
+                        item["capability"] = cached_cap
                     item["has_mmproj"] = bool(cached_meta.get("has_mmproj"))
-                    item["io_modalities"] = cached_meta.get("io_modalities") or resolve_model_io_modalities(item)
+                    if item["capability"] != cached_cap:
+                        item["io_modalities"] = resolve_model_io_modalities({**item, "_size_probed": True})
+                    else:
+                        item["io_modalities"] = cached_meta.get("io_modalities") or resolve_model_io_modalities(item)
                 item["_size_probed"] = True
                 return True
             try:
-                info = self.inspect_repo_variants(rid, source=item.get("source", "modelscope"))
+                inspect_kw: dict[str, Any] = {"source": item.get("source", "modelscope")}
+                if item.get("tags"):
+                    inspect_kw["tags"] = item["tags"]
+                if item.get("capability") in _SPECIFIC_MODAL_CAPABILITIES:
+                    inspect_kw["hint_capability"] = item["capability"]
+                info = self.inspect_repo_variants(rid, **inspect_kw)
                 item["_size_probed"] = True
-                if info.get("capability") and item.get("capability") not in ("svg", "music_gen"):
-                    item["capability"] = info["capability"]
+                info_cap = str(info.get("capability") or "")
+                if info_cap and (
+                    item.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES
+                    or info_cap in _SPECIFIC_MODAL_CAPABILITIES
+                ):
+                    item["capability"] = info_cap
                 item["has_mmproj"] = bool(info.get("mmproj"))
-                item["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(item)
+                item["io_modalities"] = (
+                    info.get("io_modalities")
+                    if item.get("capability") == info_cap and info.get("io_modalities")
+                    else resolve_model_io_modalities(item)
+                )
                 vs = info.get("variants") or []
                 if vs and vs[0]["total_bytes"] > 0:
                     sz = int(vs[0]["total_bytes"])
@@ -2725,7 +2921,7 @@ class GgufModelService:
                 main_meta = inspect_gguf_file(Path(main_shards[0]))
                 mm_meta = inspect_gguf_file(Path(mmproj_saved)) if mmproj_saved else {}
                 final_cap = resolve_dynamic_capability(
-                    repo_id,
+                    f"{repo_id} {Path(main_shards[0]).stem}",
                     main_meta=main_meta,
                     mmproj_meta=mm_meta,
                     has_mmproj_file=bool(mmproj_saved),

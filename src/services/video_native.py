@@ -183,7 +183,7 @@ def _demux_and_decode_events(av, src, video, audio, *, fps, rotation, limit, cop
 
     while frame is not None:
         pts = frame.pts if frame.pts is not None else next_pts
-        duration = frame.duration or nominal_duration
+        duration = getattr(frame, "duration", None) or nominal_duration
         received += 1
         following = next(decoded, None)
         while early_audio:
@@ -246,7 +246,8 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
     with ExitStack() as stack:
         try:
             accel = _decoder_device(av, codec) if use_gpu else None
-            src = stack.enter_context(av.open(str(source), hwaccel=accel))
+            open_kwargs = {"hwaccel": accel} if accel is not None else {}
+            src = stack.enter_context(av.open(str(source), **open_kwargs))
             video = src.streams[stream_index]
             video.thread_type = "SLICE" if accel is not None else "AUTO"
             video.codec_context.thread_count = codec_threads
@@ -283,7 +284,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                     out_audio.layout = layout
                     out_audio.bit_rate = 192_000
             dst.start_encoding()
-        except (av.FFmpegError, ValueError, NotImplementedError) as exc:
+        except (av.FFmpegError, ValueError, NotImplementedError, TypeError, AttributeError) as exc:
             logger.debug(f"进程内编解码初始化失败，使用 FFmpeg 视频管道：{exc}")
             return None
 
@@ -346,9 +347,10 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
 
         def mux_video(packets):
             for packet in packets:
-                duration = durations.pop(packet.pts * packet.time_base, None)
-                if duration is not None:
-                    packet.duration = max(1, round(duration / packet.time_base))
+                if packet.pts is not None and packet.time_base is not None:
+                    duration = durations.pop(packet.pts * packet.time_base, None)
+                    if duration is not None:
+                        packet.duration = max(1, round(duration / packet.time_base))
                 dst.mux(packet)
 
         def _encoder_loop():
@@ -377,10 +379,11 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                             result = av.VideoFrame.from_ndarray(pixels, format="bgr24")
                             result.time_base = tb_val
                             result.pts = pts_val
-                            result.duration = dur_val
+                            if hasattr(result, "duration"):
+                                result.duration = dur_val
                             encoder_tick = out.codec_context.time_base
                             pts_key = round(result.pts * result.time_base / encoder_tick) * encoder_tick
-                            durations[pts_key] = result.duration * result.time_base
+                            durations[pts_key] = dur_val * result.time_base
                             mux_video(out.encode(result))
                         finally:
                             try:

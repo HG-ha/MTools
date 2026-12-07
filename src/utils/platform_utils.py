@@ -171,6 +171,7 @@ def _is_virtual_adapter(name: str) -> bool:
     virtual_keywords = [
         "VIRTUAL",
         "REMOTE DESKTOP",
+        "REMOTE DISPLAY",
         "BASIC DISPLAY",
         "MICROSOFT BASIC",
         "VMWARE",
@@ -182,6 +183,8 @@ def _is_virtual_adapter(name: str) -> bool:
         "DUET",
         "SPLASHTOP",
         "ANYDESK",
+        "ORAY",
+        "TODESK",
         "IDD",  # Indirect Display Driver
     ]
     
@@ -215,12 +218,31 @@ def _get_gpu_devices_windows() -> List[Dict[str, str]]:
                         except OSError:
                             provider = ""
                         if desc:
+                            vram_bytes = 0
+                            for mem_key in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                                try:
+                                    raw_mem, _ = winreg.QueryValueEx(sub_key, mem_key)
+                                    if isinstance(raw_mem, int) and raw_mem > 0:
+                                        vram_bytes = raw_mem
+                                        break
+                                    if isinstance(raw_mem, bytes) and len(raw_mem) >= 4:
+                                        vram_bytes = int.from_bytes(
+                                            raw_mem[:8] if len(raw_mem) >= 8 else raw_mem[:4],
+                                            "little",
+                                        )
+                                        break
+                                except OSError:
+                                    pass
                             all_adapters.append({
                                 "name": str(desc),
                                 "vendor": _detect_vendor(str(desc), str(provider)),
+                                "_vram_bytes": vram_bytes,
                             })
                 except OSError:
                     continue
+        if any(a.get("_vram_bytes", 0) > 0 for a in all_adapters):
+            # 注册表子键按驱动安装先后编号（常使核显排在独显之前），按显存容量降序对齐 DXGI/DirectML 默认主卡顺序
+            all_adapters.sort(key=lambda a: int(a.get("_vram_bytes", 0)), reverse=True)
     except Exception:
         pass
 

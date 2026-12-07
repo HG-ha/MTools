@@ -150,6 +150,7 @@ class VideoEnhanceView(ModelToolView):
             self.content = FFmpegInstallView(
                 self._page,
                 self.ffmpeg_service,
+                on_installed=self._on_ffmpeg_installed,
                 on_back=self._on_back_click,
                 tool_name="视频增强"
             )
@@ -495,6 +496,27 @@ class VideoEnhanceView(ModelToolView):
         
         # 初始化文件列表
         self._update_file_list()
+
+    def _on_ffmpeg_installed(self) -> None:
+        """FFmpeg 安装完成回调：重建视频增强主界面并绑定模型管理。"""
+        self.padding = ft.Padding.only(
+            left=PADDING_MEDIUM,
+            right=PADDING_MEDIUM,
+            top=PADDING_MEDIUM,
+            bottom=PADDING_MEDIUM,
+        )
+        self._build_ui()
+        attach_model_management(self, "enhance")
+        if hasattr(self, "_model_selectors"):
+            self._model_selectors.extend([
+                self.scale_slider, self.quality_slider, self.output_format_dropdown,
+                self.output_mode_radio, self.custom_output_dir, self.browse_output_button,
+            ])
+        self._process_pending_files()
+        try:
+            self._page.update()
+        except Exception:
+            pass
         
     def _on_back_click(self, e: ft.ControlEvent = None) -> None:
         """返回按钮点击事件。"""

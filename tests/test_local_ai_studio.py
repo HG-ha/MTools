@@ -2925,6 +2925,152 @@ def test_visual_workflow_pipeline_folder_watcher_and_mcp_local_ai(tmp_path):
     assert seen_mcp_aud["channels"] == 2
 
 
+def test_model_capability_inference_modelscope_tags_and_stale_cache_healing(tmp_path: Path) -> None:
+    """验证 ModelScope Tags/Tasks 字典解析、MiniMax-H3 视频/生图区分、独立 DiT 仓库及旧缓存自愈。"""
+    from services.gguf_model_service import resolve_dynamic_capability
+
+    # 1. 名称与混合格式标签（ModelScope Tasks 字典 + Tags 列表）准确区分视频、图片与配套文本编码器
+    assert infer_repo_capability("unsloth/MiniMax-H3-GGUF") == "video_gen"
+    assert infer_repo_capability("unsloth/MiniMax-H3-Image-GGUF") == "image_gen"
+    assert infer_repo_capability("Abiray/MiniMax-H3-GGUF") == "video_gen"
+    assert infer_repo_capability("Abiray/MiniMax-H3-Image-GGUF") == "image_gen"
+    assert infer_repo_capability("mate1510/Qwen3-VL-32B-Instruct-MiniMax-H3-GGUF") == "vision"
+    assert infer_repo_capability(
+        "acme/Unknown-Gen-GGUF",
+        [{"Name": "text-to-image-synthesis", "ChineseName": "文本生成图片"}],
+    ) == "image_gen"
+    assert infer_repo_capability(
+        "acme/Unknown-Clip-GGUF",
+        [{"Name": ""}, "video-generation"],
+    ) == "video_gen"
+    assert infer_repo_capability(
+        "unsloth/MiniMax-H3-Image-GGUF",
+        [{"Name": "text-to-image-synthesis"}, "minimax-h3", "image-generation"],
+    ) == "image_gen"
+
+    # 2. _query_modelscope_gguf 同时解析 Tags 与 Tasks 字典并透传 tags
+    svc = GgufModelService(tmp_path / "data")
+    fake_ms_payload = {
+        "Data": {
+            "Model": {
+                "Models": [
+                    {
+                        "Path": "unsloth",
+                        "Name": "MiniMax-H3-GGUF",
+                        "Downloads": 5000,
+                        "Tasks": [{"Name": "", "ChineseName": ""}],
+                        "Tags": ["gguf", "text-to-video", "image-to-video", "video-generation"],
+                    },
+                    {
+                        "Path": "unsloth",
+                        "Name": "MiniMax-H3-Image-GGUF",
+                        "Downloads": 4000,
+                        "Tasks": [{"Name": "text-to-image-synthesis", "ChineseName": "文本生成图片"}],
+                        "Tags": ["gguf", "minimax-h3", "image-generation", "text-to-image"],
+                    },
+                ]
+            }
+        }
+    }
+
+    class _FakeResp:
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return fake_ms_payload
+
+    with patch("services.gguf_model_service.httpx.put", return_value=_FakeResp()):
+        ms_rows = svc._query_modelscope_gguf("h3 GGUF")
+    by_id = {r["repo_id"]: r for r in ms_rows}
+    assert by_id["unsloth/MiniMax-H3-GGUF"]["capability"] == "video_gen"
+    assert "video-generation" in by_id["unsloth/MiniMax-H3-GGUF"]["tags"]
+    assert by_id["unsloth/MiniMax-H3-Image-GGUF"]["capability"] == "image_gen"
+    assert "text-to-image-synthesis" in by_id["unsloth/MiniMax-H3-Image-GGUF"]["tags"]
+
+    # 3. 合并 ModelScope（缺标签）与 HuggingFace（带明确标签）时保留非文本模态且不被旧缓存中的 chat 覆盖
+    svc._record_repo_meta(
+        "acme/Custom-Vid-GGUF",
+        "chat",
+        False,
+        {"inputs": ["文字"], "outputs": ["文字"], "compact_label": "文字 → 文字"},
+        resident_bytes=4 * (1024 ** 3),
+    )
+    with patch.object(
+        svc,
+        "_query_modelscope_gguf",
+        return_value=[{
+            "repo_id": "acme/Custom-Vid-GGUF",
+            "source": "modelscope",
+            "title": "Custom-Vid",
+            "org": "acme",
+            "capability": "chat",
+            "tags": ["gguf"],
+            "downloads": 100,
+            "summary": "desc",
+        }],
+    ), patch.object(
+        svc,
+        "_query_huggingface_gguf",
+        return_value=[{
+            "repo_id": "acme/Custom-Vid-GGUF",
+            "source": "huggingface",
+            "title": "Custom-Vid",
+            "org": "acme",
+            "capability": "video_gen",
+            "tags": ["gguf", "image-text-to-video"],
+            "downloads": 200,
+            "summary": "desc",
+        }],
+    ):
+        feed = svc.fetch_official_feed(query="Custom-Vid", force_refresh=True)
+    hit = next(x for x in feed if x["repo_id"] == "acme/Custom-Vid-GGUF")
+    assert hit["capability"] == "video_gen"
+    assert hit["io_modalities"]["outputs"] == ["视频"]
+
+    # 4. 独立 DiT 仓库文件树解析：text_encoders/qwen3vl 归类为配套编码器，不顶替主权重 unet/MiniMax-H3-FL2VA
+    fake_h3_files = [
+        {"path": "text_encoders/qwen3vl_32b_minimax_h3-Q4_K_M.gguf", "size": 2 * (1024 ** 3), "sha256": "s_te"},
+        {"path": "unet/MiniMax-H3-FL2VA-Q4_K_M.gguf", "size": 8 * (1024 ** 3), "sha256": "s_main"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", fake_h3_files)):
+        inspected = svc.inspect_repo_variants("Abiray/MiniMax-H3-GGUF", source="modelscope")
+    assert inspected["capability"] == "video_gen"
+    assert inspected["io_modalities"]["outputs"] == ["视频"]
+    assert inspected["te"] and "text_encoders/" in inspected["te"]["path"]
+    assert len(inspected["variants"]) == 1
+    assert "MiniMax-H3-FL2VA-Q4_K_M.gguf" in inspected["variants"][0]["display_file"]
+
+    # 5. 已安装清单中的历史误标 chat 自动自愈为 video_gen；用户手动修改为 chat 时则予以尊重
+    h3_local = tmp_path / "minimax_h3_fl2va_pruned-Q4_K.gguf"
+    h3_local.write_bytes(b"FAKE_GGUF")
+    assert resolve_dynamic_capability(
+        "unsloth/MiniMax-H3-GGUF minimax_h3_fl2va_pruned-Q4_K",
+        main_meta={"diffusion_layout": "standalone_dit", "has_5d_video_tensors": False},
+    ) == "video_gen"
+    svc._save_installed_raw([
+        {
+            "id": "unsloth/MiniMax-H3-GGUF:Q4_K",
+            "title": "MiniMax-H3-GGUF (Q4_K)",
+            "repo_id": "unsloth/MiniMax-H3-GGUF",
+            "source": "modelscope",
+            "capability": "chat",
+            "quant": "Q4_K",
+            "model_path": str(h3_local),
+            "shard_paths": [str(h3_local)],
+            "size_bytes": 9,
+            "managed": True,
+        }
+    ])
+    healed = svc.list_installed_models()
+    assert healed[0]["capability"] == "video_gen"
+
+    # 手动覆盖后不再自动改写
+    assert svc.update_installed_model_capability("unsloth/MiniMax-H3-GGUF:Q4_K", "chat") is True
+    assert svc.list_installed_models()[0]["capability"] == "chat"
+
+
+
 
 
 

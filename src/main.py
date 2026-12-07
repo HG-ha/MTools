@@ -486,10 +486,10 @@ def _should_show_official_group(config_service: ConfigService) -> bool:
 def _show_official_group_notice(page: ft.Page, config_service: ConfigService) -> None:
     """首次打开或升级后提示官方群、无官网、不收费。"""
 
-    def show_notice() -> None:
-        import time
+    async def show_notice() -> None:
+        import asyncio
 
-        time.sleep(1.5)
+        await asyncio.sleep(1.5)
         if not _should_show_official_group(config_service):
             return
 
@@ -531,7 +531,7 @@ def _show_official_group_notice(page: ft.Page, config_service: ConfigService) ->
         )
         page.show_dialog(dialog)
 
-    threading.Thread(target=show_notice, daemon=True).start()
+    page.run_task(show_notice)
 
 
 def _check_desktop_shortcut(page: ft.Page, config_service: ConfigService) -> None:
@@ -541,18 +541,18 @@ def _check_desktop_shortcut(page: ft.Page, config_service: ConfigService) -> Non
         page: Flet页面对象
         config_service: 配置服务实例
     """
-    import threading
+    import asyncio
     import time
     from utils.file_utils import check_desktop_shortcut, create_desktop_shortcut
     
-    def check_shortcut_task():
+    async def check_shortcut_task():
         try:
             # 等待界面完全加载
-            time.sleep(2)
+            await asyncio.sleep(2)
             
             # 检查桌面是否有快捷方式
             # 注意: check_desktop_shortcut() 在非 Windows 或开发环境下也会返回 True
-            has_shortcut = check_desktop_shortcut()
+            has_shortcut = await asyncio.to_thread(check_desktop_shortcut)
             
             # 如果返回 True（有快捷方式或不需要检查），则不提示
             if has_shortcut:
@@ -662,7 +662,7 @@ def _check_desktop_shortcut(page: ft.Page, config_service: ConfigService) -> Non
                 
                 page.show_dialog(dialog)
             
-            # 直接调用显示对话框（已经在后台线程中）
+            # 在 Flet 事件循环中显示对话框
             show_shortcut_dialog()
 
         except Exception as e:
@@ -670,9 +670,7 @@ def _check_desktop_shortcut(page: ft.Page, config_service: ConfigService) -> Non
             logger.error(f"检查桌面快捷方式失败: {e}")
             logger.error(f"错误详情: {traceback.format_exc()}")
     
-    # 在后台线程中执行检查
-    thread = threading.Thread(target=check_shortcut_task, daemon=True)
-    thread.start()
+    page.run_task(check_shortcut_task)
 
 
 def _check_macos_applications(page: ft.Page, config_service: ConfigService) -> None:

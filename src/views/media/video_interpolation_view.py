@@ -523,7 +523,7 @@ class VideoInterpolationView(ModelToolView):
 
     def _on_ffmpeg_installed(self) -> None:
         """FFmpeg安装成功回调。"""
-        # 重新构建UI
+        # 重新构建UI并补齐模型管理绑定
         self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
@@ -531,6 +531,13 @@ class VideoInterpolationView(ModelToolView):
             bottom=PADDING_MEDIUM
         )
         self._build_ui()
+        attach_model_management(self, "interpolation")
+        if hasattr(self, "_model_selectors"):
+            self._model_selectors.extend([
+                self.fps_multiplier_radio, self.custom_multiplier_field, self.scene_detect_switch,
+                self.quality_slider, self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
+            ])
+        self._refresh_device_hint_async()
         try:
             self._page.update()
         except Exception:
@@ -547,26 +554,43 @@ class VideoInterpolationView(ModelToolView):
         hint = getattr(self, "_cached_device_hint", None)
         return f"{base}\n{hint}" if hint else base
 
+    async def _probe_device_hint_task(self) -> None:
+        """在 Flet 事件循环中调度后台设备探测，避免在原始线程里跨线程操作 UI 控件。"""
+        import asyncio
+
+        def _resolve_hint() -> str:
+            from utils.onnx_helper import get_device_display_name, get_primary_provider
+            use_gpu = bool(self.config_service.get_config_value("gpu_acceleration", True))
+            gpu_id = int(self.config_service.get_config_value("gpu_device_id", 0))
+            dev_label = get_device_display_name(gpu_device_id=gpu_id, use_gpu=use_gpu)
+            provider = get_primary_provider() if use_gpu else "CPU"
+            dml_tip = "（DirectML 占用显示在任务管理器 GPU 的 Compute/Copy 图表而非 3D）" if provider == "DirectML" else ""
+            return f"推理设备: {dev_label}{dml_tip}"
+
+        try:
+            hint = await asyncio.to_thread(_resolve_hint)
+            if self.is_destroyed:
+                return
+            self._cached_device_hint = hint
+            if hasattr(self, "model_info_text"):
+                self.model_info_text.value = self._get_model_info_text()
+                try:
+                    self.model_info_text.update()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
     def _refresh_device_hint_async(self) -> None:
         """后台解析当前推理设备提示，避免在 Windows 首屏同步加载 ONNX / DirectML DLL。"""
-        import threading
-
-        def _probe() -> None:
+        if self.is_destroyed or not hasattr(self, "model_info_text"):
+            return
+        run_task = getattr(self._page, "run_task", None)
+        if callable(run_task):
             try:
-                from utils.onnx_helper import get_device_display_name, get_primary_provider
-                use_gpu = bool(self.config_service.get_config_value("gpu_acceleration", True))
-                gpu_id = int(self.config_service.get_config_value("gpu_device_id", 0))
-                dev_label = get_device_display_name(gpu_device_id=gpu_id, use_gpu=use_gpu)
-                provider = get_primary_provider() if use_gpu else "CPU"
-                dml_tip = "（DirectML 占用显示在任务管理器 GPU 的 Compute/Copy 图表而非 3D）" if provider == "DirectML" else ""
-                self._cached_device_hint = f"推理设备: {dev_label}{dml_tip}"
-                if not self.is_destroyed and hasattr(self, "model_info_text") and getattr(self.model_info_text, "page", None) is not None:
-                    self.model_info_text.value = self._get_model_info_text()
-                    self.model_info_text.update()
+                run_task(self._probe_device_hint_task)
             except Exception:
                 pass
-
-        threading.Thread(target=_probe, name="RifeDeviceHintProbe", daemon=True).start()
 
     def _on_model_select(self, e: ft.ControlEvent) -> None:
         """模型选择变化事件。"""
@@ -586,7 +610,7 @@ class VideoInterpolationView(ModelToolView):
             self.model_info_text.value = self._get_model_info_text()
             self._update_process_button()
 
-    async def _on_select_files(self) -> None:
+    async def _on_select_files(self, e: Optional[ft.ControlEvent] = None) -> None:
         """选择文件按钮点击事件。"""
         files = await pick_files(
             self._page,
@@ -608,7 +632,7 @@ class VideoInterpolationView(ModelToolView):
             self._update_file_list()
             self._update_process_button()
     
-    async def _on_select_folder(self) -> None:
+    async def _on_select_folder(self, e: Optional[ft.ControlEvent] = None) -> None:
         """选择文件夹按钮点击事件。"""
         folder_path = await get_directory_path(self._page, dialog_title="选择包含视频文件的文件夹")
         if folder_path:
@@ -786,11 +810,11 @@ class VideoInterpolationView(ModelToolView):
         except Exception:
             pass
     
-    async def _on_browse_output(self) -> None:
+    async def _on_browse_output(self, e: Optional[ft.ControlEvent] = None) -> None:
         """浏览输出目录。"""
         folder_path = await get_directory_path(self._page, dialog_title="选择输出目录")
         if folder_path:
-            self.custom_output_dir.value = folder_path
+            self.output_dir_field.value = folder_path
             self._page.update()
     
     def _get_multiplier_hint(self, multiplier: float) -> str:
@@ -1215,6 +1239,7 @@ class VideoInterpolationView(ModelToolView):
         
         if added_count > 0:
             self._update_file_list()
+            self._update_process_button()
             self._show_snackbar(f"已添加 {added_count} 个文件", ft.Colors.GREEN)
         elif skipped_count > 0:
             self._show_snackbar("视频插帧不支持该格式", ft.Colors.ORANGE)
