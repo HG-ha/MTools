@@ -2792,6 +2792,140 @@ def test_standalone_dit_flux3_companion_pairing_and_sd_log_buffering(tmp_path):
     assert _extract_sd_root_error(["[E] first err", "[I] ggml: ggml_metal_free: deallocating"]) == "[E] first err"
 
 
+def test_visual_workflow_pipeline_folder_watcher_and_mcp_local_ai(tmp_path):
+    """验证可视化工具流水线（零裸 JSON）、目录监控真实落盘触发与 mtools_local_ai MCP 参数自省/音频调用。"""
+    import json
+    from unittest.mock import patch
+    from PIL import Image
+
+    import mcp_server.app  # noqa: F401
+    from mcp_server.handlers import call_handler
+    from mcp_server.runtime import init_runtime
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_engine_service import LocalAiEngineService
+    from services.platform_productivity_service import FolderWatcherService
+    from services.workflow_service import (
+        WorkflowService,
+        describe_workflow_steps,
+        get_pipeline_tool_catalog,
+        get_tool_param_form_specs,
+    )
+    from views.others.folder_watcher_view import FolderWatcherView
+    from views.others.workflow_view import WorkflowView
+
+    cfg = _TempConfig(tmp_path)
+    init_runtime(cfg)
+
+    # 1. 可视化工具目录与表单参数生成（自动剔除 input_path / output_path，中文友好标签）
+    catalog = get_pipeline_tool_catalog()
+    assert len(catalog) >= 35
+    cat_ids = {c["tool_id"] for c in catalog}
+    assert {"image.compress", "image.resize", "image.format", "video.compress", "audio.format", "others.pdf_tool"} <= cat_ids
+    assert "others.workflow" not in cat_ids
+
+    fmt_specs = get_tool_param_form_specs("image.format")
+    spec_names = [s["name"] for s in fmt_specs]
+    assert "input_path" not in spec_names and "output_path" not in spec_names
+    tf_spec = next(s for s in fmt_specs if s["name"] == "target_format")
+    assert tf_spec["control"] == "select" and any(k == "webp" for k, _ in tf_spec["options"])
+
+    # 2. WorkflowView 与 FolderWatcherView 全可视化交互与零 Flutter 布局违规
+    shown_dialogs = []
+    page = _fake_page()
+    page.show_dialog = lambda d: shown_dialogs.append(d)
+
+    wf_view = WorkflowView(page, cfg)
+    assert not hasattr(wf_view, "steps_json_field")
+    assert len(wf_view.steps) == 3
+    assert "去除" in describe_workflow_steps(wf_view.steps) or "EXIF" in describe_workflow_steps(wf_view.steps)
+
+    wf_view.builder.add_or_replace_tool("image.watermark")
+    assert len(wf_view.steps) == 4 and wf_view.steps[-1]["tool_id"] == "image.watermark"
+    wf_view.builder._move_step(3, -1)
+    assert wf_view.steps[2]["tool_id"] == "image.watermark"
+    wf_view.builder._remove_step(2)
+    assert len(wf_view.steps) == 3
+
+    wf_view.builder._open_tool_picker_dialog(replace_index=None)
+    assert len(shown_dialogs) == 1
+    assert _walk_layout_violations(shown_dialogs[-1].content) == []
+    assert _walk_layout_violations(wf_view) == []
+
+    # 3. 目录监控：可视化编辑器弹窗 + 新文件落盘真实自动运行流水线并落盘到 out_dir（无中间垃圾残留）
+    watch_dir = tmp_path / "watch_in"
+    out_dir = tmp_path / "watch_out"
+    watch_dir.mkdir()
+    fw_view = FolderWatcherView(page, cfg)
+    assert "执行流程" in (fw_view.preset_preview_txt.value or "")
+    fw_view._on_open_visual_pipeline_editor()
+    assert len(shown_dialogs) == 2
+    assert _walk_layout_violations(shown_dialogs[-1].content) == []
+    assert _walk_layout_violations(fw_view) == []
+
+    watcher = FolderWatcherService(cfg)
+    watcher.add_rule("截图转WebP", str(watch_dir), str(out_dir), "图片发布优化", ["png"])
+    sample_png = watch_dir / "shot1.png"
+    Image.new("RGB", (400, 300), (80, 140, 220)).save(sample_png)
+    triggered = watcher.scan_once()
+    assert triggered == 1
+    produced = list(out_dir.glob("*.webp"))
+    assert len(produced) == 1 and produced[0].stat().st_size > 0
+    assert not list(out_dir.glob(".wf_stage_*"))
+
+    # 4. 验证 MCP mtools_local_ai 支持 model_api_spec 与带自定义采样率/格式/时长的 generate_audio
+    gguf_svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService.instance(cfg)
+    m_dir = cfg.get_data_dir() / "models" / "gguf" / "mcp_test"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    m_file = m_dir / "music.gguf"
+    m_file.write_bytes(b"FAKE")
+    gguf_svc._save_installed_raw([
+        {
+            "id": "mcp/music:Q4_K_M",
+            "title": "YuE2-MCP",
+            "repo_id": "mcp/music",
+            "capability": "music_gen",
+            "quant": "Q4_K_M",
+            "model_path": str(m_file),
+            "size_bytes": 512,
+            "managed": True,
+        }
+    ])
+
+    spec_resp = json.loads(call_handler("mtools_local_ai", action="model_api_spec", model_id="mcp/music:Q4_K_M"))
+    assert spec_resp["ok"] is True
+    assert spec_resp["endpoint"] == "/v1/audio/music"
+    assert any(p["name"] == "sample_rate" for p in spec_resp["supported_parameters"])
+
+    seen_mcp_aud: dict = {}
+
+    def _fake_aud(rec, prompt, **kw):
+        seen_mcp_aud.update(kw)
+        out_f = tmp_path / "mcp_out.mp3"
+        out_f.write_bytes(b"MP3")
+        return {"audio_path": str(out_f), "duration_s": 25.0, "sample_rate": 44100, "channels": 2, "format": "mp3", "cloned": False, "elapsed_s": 0.5}
+
+    with patch.object(eng, "generate_audio", side_effect=_fake_aud):
+        aud_resp = json.loads(
+            call_handler(
+                "mtools_local_ai",
+                action="generate_audio",
+                model_id="mcp/music:Q4_K_M",
+                prompt="[verse] hello mcp",
+                duration_seconds=25.0,
+                sample_rate=44100,
+                audio_format="mp3",
+                channels=2,
+            )
+        )
+    assert aud_resp["ok"] is True
+    assert seen_mcp_aud["duration_seconds"] == 25.0
+    assert seen_mcp_aud["target_sample_rate"] == 44100
+    assert seen_mcp_aud["audio_format"] == "mp3"
+    assert seen_mcp_aud["channels"] == 2
+
+
+
 
 
 

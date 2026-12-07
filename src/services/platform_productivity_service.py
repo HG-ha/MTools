@@ -581,8 +581,9 @@ class FolderWatcherService:
         preset_name: str,
         extensions: list[str],
         enabled: bool = True,
+        custom_steps: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
-        rule = {
+        rule: dict[str, Any] = {
             "id": str(int(time.time() * 1000)),
             "name": name.strip() or "未命名监控规则",
             "watch_dir": str(Path(watch_dir.strip())),
@@ -591,6 +592,8 @@ class FolderWatcherService:
             "extensions": [("." + e.lower().lstrip(".")) for e in extensions if e.strip()],
             "enabled": bool(enabled),
         }
+        if custom_steps:
+            rule["steps"] = list(custom_steps)
         self.rules.append(rule)
         self._save_rules()
         return rule
@@ -651,7 +654,7 @@ class FolderWatcherService:
             wdir = Path(rule["watch_dir"])
             if not wdir.is_dir():
                 continue
-            steps = presets.get(rule["preset_name"])
+            steps = rule.get("steps") or presets.get(rule["preset_name"])
             if not steps:
                 continue
             exts = set(rule.get("extensions") or [])
@@ -671,8 +674,9 @@ class FolderWatcherService:
                     continue
                 self._seen[key] = sig
                 try:
-                    res = self.workflow_service.run_pipeline([fp], steps, out_dir)
-                    self._log(f"规则「{rule['name']}」处理 {fp.name} 完成 (输出 {len(res.get('outputs', []))} 个文件)")
+                    res = self.workflow_service.run_workflow(steps, [fp], output_dir=out_dir)
+                    out_list = res.get("output_files") or res.get("outputs") or []
+                    self._log(f"规则「{rule['name']}」处理 {fp.name} 完成 (输出 {len(out_list)} 个文件)")
                     triggered += 1
                 except Exception as exc:
                     self._log(f"规则「{rule['name']}」处理 {fp.name} 失败: {exc}")

@@ -34,11 +34,13 @@ def register(mcp) -> None:
             Literal[
                 "status",
                 "list_installed",
+                "model_api_spec",
                 "search_official",
                 "inspect_repo",
                 "download_model",
                 "download_status",
                 "pause_download",
+                "resume_download",
                 "import_gguf",
                 "delete_model",
                 "check_model_updates",
@@ -59,8 +61,9 @@ def register(mcp) -> None:
             Field(
                 description=(
                     "操作：status 查看引擎与开放 API 状态 / list_installed 查看本地已装模型 / "
+                    "model_api_spec 查询指定已装模型支持的全部参数、GGUF特征与调用示例 / "
                     "search_official 搜索官方 GGUF 列表 / inspect_repo 探测仓库量化档位与硬件适配 / "
-                    "download_model 下载量化模型 / download_status 查看下载进度 / pause_download 暂停下载 / "
+                    "download_model 下载量化模型 / download_status 查看下载进度 / pause_download 暂停下载 / resume_download 断点续传下载 / "
                     "import_gguf 零拷贝导入本地 GGUF / delete_model 删除已装模型 / check_model_updates 检查权重更新 / "
                     "load_model 加载模型 / unload_model 释放内存 / "
                     "chat 对话、深度思考、看图问答、文档阅读与 SVG 生成 / "
@@ -91,14 +94,20 @@ def register(mcp) -> None:
         category: Annotated[str, Field(default="all", description="模型类别：all / chat / vision / svg / image_gen / video_gen / tts / music_gen")] = "all",
         width: Annotated[int, Field(default=0, description="生图/生视频宽度（0 表示自动：生图 512，生视频 480）")] = 0,
         height: Annotated[int, Field(default=0, description="生图/生视频高度（0 表示自动：生图 512，生视频 272）")] = 0,
-        duration_seconds: Annotated[float, Field(default=0.0, description="generate_video 视频时长（秒，如 1.0 / 2.0 / 3.0；优先于 video_frames）")] = 0.0,
+        duration_seconds: Annotated[float, Field(default=0.0, description="generate_video 视频秒数或 generate_audio 音乐生成秒数（3~180秒）")] = 0.0,
         video_frames: Annotated[int, Field(default=9, description="generate_video 生成帧数（未指定 duration_seconds 时生效，自动对齐模型因果步长）")] = 9,
         fps: Annotated[int, Field(default=0, description="generate_video 帧率（0 表示自动匹配模型原生帧率，如 16 或 24）")] = 0,
-        steps: Annotated[int, Field(default=0, description="采样步数（0 表示自动：生图 6，生视频 10）")] = 0,
+        steps: Annotated[int, Field(default=0, description="采样步数（0 表示自动：生图 8，生视频 10）")] = 0,
         cfg_scale: Annotated[float, Field(default=0.0, description="CFG 引导系数（0 表示使用模型最优默认）")] = 0.0,
+        sampling_method: Annotated[str, Field(default="", description="生图/生视频扩散采样器（如 euler / euler_a / dpm++2m / heun / lcm，留空自动匹配）")] = "",
+        strength: Annotated[float, Field(default=0.72, description="图生图重绘强度 0.05~1.0")] = 0.72,
+        sample_rate: Annotated[int, Field(default=0, description="generate_audio 目标采样率 Hz（0=原生，或 16000/24000/44100/48000 及任意 8000~192000）")] = 0,
+        audio_format: Annotated[str, Field(default="wav", description="generate_audio 导出格式：wav / mp3 / flac / m4a")] = "wav",
+        channels: Annotated[int, Field(default=0, description="generate_audio 输出声道：0=原生 / 1=单声道 / 2=立体声")] = 0,
+        speed: Annotated[float, Field(default=1.0, description="generate_audio 保调语速倍率 0.5~2.0")] = 1.0,
         seed: Annotated[int, Field(default=-1, description="随机种子（-1 表示随机）")] = -1,
         temperature: Annotated[float, Field(default=-1.0, description="采样温度（<0 表示使用模型启动参数默认）")] = -1.0,
-        max_tokens: Annotated[int, Field(default=0, description="最大生成 Token 数（0 表示自动）")] = 0,
+        max_tokens: Annotated[int, Field(default=-1, description="最大生成 Token 数（chat/configure_launch_params 时 0 表示自动不限，>0 为显式上限，-1 表示保持默认）")] = -1,
         enable_thinking: Annotated[bool, Field(default=True, description="是否开启推理模型深度思考链")] = True,
         web_search: Annotated[bool, Field(default=False, description="chat 时是否开启实时联网网页搜索增强")] = False,
         enable_agent: Annotated[bool, Field(default=True, description="chat 时是否启用内置 Agent 工具编排（对话与多模态模型默认开启）")] = True,
@@ -250,6 +259,8 @@ def register(mcp) -> None:
                 lp_updates: dict[str, Any] = {}
                 if ctx_size >= 0:
                     lp_updates["ctx_size"] = 0 if ctx_size == 0 else max(256, int(ctx_size))
+                if max_tokens >= 0:
+                    lp_updates["max_tokens"] = 0 if max_tokens == 0 else max(64, int(max_tokens))
                 if device_mode.strip().lower() in ("auto", "gpu", "cpu", "custom"):
                     dm = device_mode.strip().lower()
                     lp_updates["device_mode"] = dm
@@ -305,6 +316,10 @@ def register(mcp) -> None:
                     items = [m for m in items if m.get("capability") == category]
                 return ok({"models": items, "count": len(items)})
 
+            if action == "model_api_spec":
+                spec = api_srv.get_model_api_spec(model_id.strip())
+                return ok(spec)
+
             if action == "search_official":
                 repos = gguf_svc.fetch_official_feed(category=category, query=query)
                 return ok({"repos": repos, "count": len(repos)})
@@ -359,6 +374,14 @@ def register(mcp) -> None:
                     return ok({"message": "已暂停全部下载任务"})
                 gguf_svc.pause_download(model_id.strip())
                 return ok({"model_id": model_id.strip(), "message": "已暂停下载（保留断点续传进度）"})
+
+            if action == "resume_download":
+                if not model_id.strip():
+                    return fail("resume_download 需要提供 model_id")
+                resumed = gguf_svc.resume_download(model_id.strip())
+                if resumed is None:
+                    return fail(f"未找到可续传的下载任务: {model_id}")
+                return ok(_serialize_download_task(resumed))
 
             if action == "import_gguf":
                 raw_p = (model_path or image_path or doc_path).strip()
@@ -453,7 +476,7 @@ def register(mcp) -> None:
                     user_msg["docs"] = [doc_path.strip()]
                 lp = eng_svc.get_launch_params(str(target_rec.get("id") or ""))
                 eff_temp = float(temperature) if temperature >= 0.0 else float(lp.get("temperature", 0.7))
-                eff_max_tok = int(max_tokens) if max_tokens > 0 else 2048
+                eff_max_tok = int(max_tokens) if max_tokens >= 0 else int(lp.get("max_tokens", 4096))
                 if enable_agent and str(target_rec.get("capability") or "chat") not in ("svg",):
                     from services.local_ai_agent_harness import LocalAgentHarness
 
@@ -462,6 +485,7 @@ def register(mcp) -> None:
                         [user_msg],
                         session_id=f"mcp_{int(time.time())}",
                         temperature=eff_temp,
+                        max_tokens=eff_max_tok,
                         enable_thinking=enable_thinking,
                     )
                 else:
@@ -485,7 +509,9 @@ def register(mcp) -> None:
                     "height": eff_h,
                     "steps": eff_steps,
                     "seed": seed,
+                    "sampling_method": sampling_method.strip(),
                     "init_image": Path(image_path.strip()) if image_path.strip() else None,
+                    "strength": float(strength),
                 }
                 if cfg_scale > 0:
                     kw_img["cfg_scale"] = float(cfg_scale)
@@ -507,6 +533,7 @@ def register(mcp) -> None:
                     "fps": max(0, int(fps)),
                     "steps": eff_steps,
                     "seed": seed,
+                    "sampling_method": sampling_method.strip(),
                     "init_image": Path(image_path.strip()) if image_path.strip() else None,
                 }
                 if cfg_scale > 0:
@@ -526,6 +553,13 @@ def register(mcp) -> None:
                     speaker_text=speaker_text.strip(),
                     music_tags=music_tags.strip(),
                     max_tokens=max(0, int(max_tokens)),
+                    duration_seconds=max(0.0, float(duration_seconds)),
+                    target_sample_rate=max(0, int(sample_rate)),
+                    audio_format=audio_format.strip() or "wav",
+                    channels=max(0, int(channels)),
+                    speed=float(speed),
+                    temperature=float(temperature) if temperature >= 0.0 else None,
+                    seed=int(seed),
                 )
                 return ok({"model": target_rec["title"], "model_id": target_rec["id"], **res})
 
