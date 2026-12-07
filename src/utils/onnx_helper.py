@@ -329,11 +329,23 @@ def create_session_options(
     else:
         sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
     
-    # 模型缓存
+    # 模型缓存：若磁盘已存在最新 .optimized.onnx 则由加载方直接复用；否则首次写出优化图（跳过带外部 .data 权重的分片模型）
     if enable_model_cache and model_path:
-        cache_path = model_path.with_suffix('.optimized.onnx')
-        sess_options.optimized_model_filepath = str(cache_path)
-    
+        has_ext_data = (
+            Path(f"{model_path}.data").is_file()
+            or model_path.with_suffix(".onnx.data").is_file()
+            or model_path.with_suffix(".data").is_file()
+        )
+        if not has_ext_data:
+            cache_path = model_path.with_suffix('.optimized.onnx')
+            try:
+                if cache_path.is_file() and cache_path.stat().st_size > 128 and cache_path.stat().st_mtime >= model_path.stat().st_mtime:
+                    sess_options.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
+                else:
+                    sess_options.optimized_model_filepath = str(cache_path)
+            except OSError:
+                pass
+
     return sess_options
 
 
@@ -344,6 +356,8 @@ def create_provider_options(
     config_service: Optional['ConfigService'] = None,
     allowed_providers: Optional[tuple[str, ...]] = None,
     allow_darwin_gpu: bool = False,
+    enable_model_cache: Optional[bool] = None,
+    model_path: Optional[Path] = None,
 ) -> List[Union[str, Tuple[str, dict]]]:
     """创建统一的Execution Provider配置。
     
@@ -401,10 +415,23 @@ def create_provider_options(
             providers.append('DmlExecutionProvider')
         # 3. CoreML (macOS Apple Silicon Metal GPU)
         elif 'CoreMLExecutionProvider' in available_providers:
-            providers.append(('CoreMLExecutionProvider', {
+            cml_opts = {
                 'ModelFormat': 'MLProgram',
                 'MLComputeUnits': 'CPUAndGPU',
-            }))
+            }
+            eff_cache = (
+                enable_model_cache
+                if enable_model_cache is not None
+                else (config_service.get_config_value("onnx_enable_model_cache", True) if config_service is not None else True)
+            )
+            if eff_cache and model_path is not None:
+                try:
+                    cml_cache_dir = model_path.parent / ".coreml_cache" / model_path.stem
+                    cml_cache_dir.mkdir(parents=True, exist_ok=True)
+                    cml_opts['ModelCacheDirectory'] = str(cml_cache_dir)
+                except OSError:
+                    pass
+            providers.append(('CoreMLExecutionProvider', cml_opts))
         # 4. ROCm (AMD) - 支持 device_id
         elif 'ROCMExecutionProvider' in available_providers:
             providers.append(('ROCMExecutionProvider', {
@@ -573,6 +600,8 @@ def create_onnx_session_config(
         gpu_memory_limit=gpu_memory_limit,
         config_service=config_service,
         allow_darwin_gpu=allow_darwin_gpu,
+        enable_model_cache=enable_model_cache,
+        model_path=model_path,
     )
     
     return sess_options, providers
@@ -650,7 +679,22 @@ def create_onnx_session(
     
     # 创建会话
     # 注意：确保模型路径使用 UTF-8 编码，避免 Windows GBK 编码问题
-    model_path_str = str(model_path)
+    # 若已开启磁盘模型缓存且存在有效的 .optimized.onnx，下次启动直接加载优化后模型免去重复图融合
+    eff_enable_cache = (
+        enable_model_cache
+        if enable_model_cache is not None
+        else (config_service.get_config_value("onnx_enable_model_cache", False) if config_service is not None else False)
+    )
+    load_target = model_path
+    if eff_enable_cache:
+        opt_candidate = model_path.with_suffix(".optimized.onnx")
+        try:
+            if opt_candidate.is_file() and opt_candidate.stat().st_size > 128 and opt_candidate.stat().st_mtime >= model_path.stat().st_mtime:
+                load_target = opt_candidate
+        except OSError:
+            pass
+
+    model_path_str = str(load_target)
     try:
         # 尝试用 UTF-8 编码模型路径（用于 Windows GBK 环境）
         model_path_str.encode('utf-8')

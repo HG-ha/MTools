@@ -249,13 +249,13 @@ class ConfigService:
             "background_image": None,
             "background_image_fit": "cover",
             **DEFAULT_COMPONENT_OPACITIES,
-            "gpu_acceleration": platform.system() != "Darwin",
+            "gpu_acceleration": platform.system() != "Darwin" or "arm" in (platform.machine() or "").lower(),
             "gpu_memory_limit": 8192,
             "gpu_device_id": 0,
             "gpu_enable_memory_arena": False,
             "onnx_cpu_threads": 0,
             "onnx_execution_mode": "sequential",
-            "onnx_enable_model_cache": False,
+            "onnx_enable_model_cache": platform.system() == "Darwin" and "arm" in (platform.machine() or "").lower(),
         }
 
     @staticmethod
@@ -294,6 +294,20 @@ class ConfigService:
         # font_family: 必须是字符串
         if not isinstance(config.get("font_family"), str) or not config["font_family"]:
             config["font_family"] = "System"
+
+        # Apple Silicon macOS 旧版配置曾默认锁定 gpu_acceleration=False；若用户未手动改动过则自动升级开启 Metal/CoreML 加速
+        if (
+            platform.system() == "Darwin"
+            and "arm" in (platform.machine() or "").lower()
+            and not config.get("gpu_acceleration_user_set")
+        ):
+            config["gpu_acceleration"] = True
+        if (
+            platform.system() == "Darwin"
+            and "arm" in (platform.machine() or "").lower()
+            and not config.get("onnx_model_cache_user_set")
+        ):
+            config["onnx_enable_model_cache"] = True
 
         # window 尺寸: 必须是正数或 None
         for key in ("window_width", "window_height"):

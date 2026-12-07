@@ -142,3 +142,44 @@ class ExtensionStoreTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, '处理任务'):
                 store.start('ffmpeg')
             self.assertFalse(store.jobs)
+
+    def test_update_preserves_rollback_backup_and_allows_instant_bidirectional_swap(self):
+        import json
+
+        # 初始安装 b8001
+        self.populate(self.store.root / 'llama_cpp', 'llama_cpp', b'bin-b8001')
+        (self.store.root / 'llama_cpp' / 'manifest.json').write_text(
+            json.dumps({'tag': 'b8001', 'backend': 'metal'}), encoding='utf-8'
+        )
+        self.store._version = self.version
+        info_v1 = self.store.inspect('llama_cpp')
+        self.assertEqual(info_v1.installed_tag, 'b8001')
+        self.assertFalse(info_v1.can_rollback)
+
+        # 更新至 b8050 -> 自动将 b8001 保留至 .rollback/llama_cpp
+        def install_v2(key, staging, progress):
+            cand = staging / 'tools' / key
+            self.populate(cand, key, b'bin-b8050')
+            (cand / 'manifest.json').write_text(json.dumps({'tag': 'b8050', 'backend': 'metal'}), encoding='utf-8')
+            return True, 'done'
+
+        self.store._install = install_v2
+        job = self.store.start('llama_cpp')
+        self.wait(job)
+        self.assertEqual(job.state, 'complete')
+
+        info_v2 = self.store.inspect('llama_cpp')
+        self.assertEqual(info_v2.installed_tag, 'b8050')
+        self.assertTrue(info_v2.can_rollback)
+        self.assertEqual(info_v2.rollback_tag, 'b8001')
+
+        # 离线秒级回退至 b8001，同时 b8050 互换至备份槽，支持再次切回
+        rb_info = self.store.rollback('llama_cpp')
+        self.assertEqual(rb_info.installed_tag, 'b8001')
+        self.assertTrue(all(p.read_bytes() == b'bin-b8001' for p in self.store.binaries('llama_cpp')))
+        self.assertTrue(rb_info.can_rollback)
+        self.assertEqual(rb_info.rollback_tag, 'b8050')
+
+        # 删除扩展时连同回退备份一并清理干净
+        self.store.delete('llama_cpp')
+        self.assertFalse(self.store.rollback_dir('llama_cpp').exists())

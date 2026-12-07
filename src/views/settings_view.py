@@ -206,8 +206,11 @@ class SettingsView(ft.Container):
 
         def storage_and_performance():
             return ft.ResponsiveRow([
-                ft.Column([section(self._build_data_dir_section), section(self._build_output_settings_section)],
-                          spacing=8, col={"xs": 12, "lg": 6}),
+                ft.Column([
+                    section(self._build_data_dir_section),
+                    section(self._build_output_settings_section),
+                    section(self._build_storage_cleanup_section),
+                ], spacing=8, col={"xs": 12, "lg": 6}),
                 ft.Column([section(self._build_gpu_acceleration_section), section(self._build_performance_optimization_section)],
                           spacing=8, col={"xs": 12, "lg": 6}),
             ], breakpoints={"xs": 0, "lg": 880}, spacing=24, run_spacing=12,
@@ -912,6 +915,388 @@ class SettingsView(ft.Container):
     def _on_add_sequence_change(self, e: ft.ControlEvent) -> None:
         """文件已存在时添加序号选项变更。"""
         self.config_service.set_config_value("output_add_sequence", e.control.value)
+
+    @staticmethod
+    def _format_storage_size(num_bytes: int) -> str:
+        """格式化字节数为易读容量字符串。"""
+        val = max(0, int(num_bytes))
+        if val < 1024:
+            return f"{val} B"
+        if val < 1024 * 1024:
+            return f"{val / 1024:.1f} KB"
+        if val < 1024 * 1024 * 1024:
+            return f"{val / (1024 * 1024):.2f} MB"
+        return f"{val / (1024 * 1024 * 1024):.2f} GB"
+
+    def scan_storage_usage(self) -> dict:
+        """扫描当前数据目录的分类占用与可安全清理项（跳过活跃/暂停中的下载任务）。"""
+        import os
+        import re
+
+        data_dir = self.config_service.get_data_dir()
+        models_dir = (
+            self.config_service.get_models_dir()
+            if hasattr(self.config_service, "get_models_dir")
+            else (data_dir / "models")
+        )
+        temp_dir = (
+            self.config_service.get_temp_dir()
+            if hasattr(self.config_service, "get_temp_dir")
+            else (data_dir / "temp")
+        )
+        tools_dir = data_dir / "tools"
+        output_dir = (
+            self.config_service.get_output_dir()
+            if hasattr(self.config_service, "get_output_dir")
+            else (data_dir / "output")
+        )
+        local_ai_dir = data_dir / "local_ai"
+
+        protected_part_dirs: set[Path] = set()
+        has_active_store_job = False
+        try:
+            from services.gguf_model_service import GgufModelService
+            gguf_svc = GgufModelService.instance(self.config_service)
+            for model_id, task in list(gguf_svc.tasks.items()):
+                if task.state in ("queued", "downloading", "paused"):
+                    repo_id = model_id.rsplit(":", 1)[0]
+                    slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
+                    protected_part_dirs.add((gguf_svc.models_root / slug).resolve())
+        except Exception:
+            pass
+
+        try:
+            from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
+            from services.extension_store import get_extension_store
+            ms = get_model_store(self.config_service)
+            es = get_extension_store(self.config_service)
+            if any(j.state in ACTIVE_DOWNLOAD_STATES for j in [*ms.jobs.copy().values(), *es.jobs.copy().values()]):
+                has_active_store_job = True
+        except Exception:
+            pass
+
+        def _dir_size(root: Path) -> int:
+            total = 0
+            try:
+                for dirpath, _, filenames in os.walk(root):
+                    for fn in filenames:
+                        fp = Path(dirpath) / fn
+                        try:
+                            if not fp.is_symlink():
+                                total += fp.stat().st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            return total
+
+        formal_models_bytes = 0
+        model_cache_bytes = 0
+        temp_bytes = 0
+        temp_items: list[tuple[Path, int]] = []
+        model_cache_items: list[tuple[Path, int]] = []
+
+        if models_dir.is_dir():
+            for dirpath, dirnames, filenames in os.walk(models_dir, topdown=True):
+                cur_dir = Path(dirpath)
+                if ".coreml_cache" in dirnames:
+                    dirnames.remove(".coreml_cache")
+                    cml_dir = cur_dir / ".coreml_cache"
+                    sz = _dir_size(cml_dir)
+                    model_cache_bytes += sz
+                    model_cache_items.append((cml_dir, sz))
+
+                resolved_cur = cur_dir.resolve()
+                is_protected_dir = any(
+                    resolved_cur == pdir or pdir in resolved_cur.parents
+                    for pdir in protected_part_dirs
+                )
+
+                for fn in filenames:
+                    if fn == ".DS_Store":
+                        continue
+                    fp = cur_dir / fn
+                    try:
+                        if fp.is_symlink():
+                            continue
+                        sz = fp.stat().st_size
+                    except OSError:
+                        continue
+
+                    lower_fn = fn.lower()
+                    if lower_fn.endswith(".optimized.onnx") or ".cml_fused_" in lower_fn:
+                        model_cache_bytes += sz
+                        model_cache_items.append((fp, sz))
+                    elif lower_fn.endswith((".part", ".tmp", ".download")):
+                        if not is_protected_dir and not has_active_store_job:
+                            temp_bytes += sz
+                            temp_items.append((fp, sz))
+                        else:
+                            formal_models_bytes += sz
+                    else:
+                        formal_models_bytes += sz
+
+        if temp_dir.is_dir():
+            try:
+                for child in temp_dir.iterdir():
+                    if child.name == ".DS_Store":
+                        continue
+                    try:
+                        sz = _dir_size(child) if child.is_dir() and not child.is_symlink() else child.stat().st_size
+                    except OSError:
+                        continue
+                    temp_bytes += sz
+                    temp_items.append((child, sz))
+            except OSError:
+                pass
+
+        tools_bytes = 0
+        if tools_dir.is_dir():
+            for dirpath, _, filenames in os.walk(tools_dir):
+                cur_dir = Path(dirpath)
+                for fn in filenames:
+                    if fn == ".DS_Store":
+                        continue
+                    fp = cur_dir / fn
+                    try:
+                        if fp.is_symlink():
+                            continue
+                        sz = fp.stat().st_size
+                    except OSError:
+                        continue
+                    if fn.lower().endswith((".part", ".tmp", ".download")) and not has_active_store_job:
+                        temp_bytes += sz
+                        temp_items.append((fp, sz))
+                    else:
+                        tools_bytes += sz
+
+        output_bytes = _dir_size(output_dir) if output_dir.is_dir() else 0
+        local_ai_bytes = _dir_size(local_ai_dir) if local_ai_dir.is_dir() else 0
+
+        return {
+            "data_dir": data_dir,
+            "formal_models_bytes": formal_models_bytes,
+            "tools_bytes": tools_bytes,
+            "output_bytes": output_bytes,
+            "local_ai_bytes": local_ai_bytes,
+            "temp_bytes": temp_bytes,
+            "model_cache_bytes": model_cache_bytes,
+            "reclaimable_bytes": temp_bytes + model_cache_bytes,
+            "temp_items": temp_items,
+            "model_cache_items": model_cache_items,
+        }
+
+    def cleanup_storage_caches(
+        self,
+        *,
+        clean_temp: bool = True,
+        clean_model_cache: bool = True,
+    ) -> dict:
+        """执行安全的缓存与残留清理，绝不触碰已安装模型、活跃/暂停续传分片、对话记录与输出目录。"""
+        import shutil
+
+        before = self.scan_storage_usage()
+        targets: list[tuple[Path, int]] = []
+        if clean_temp:
+            targets.extend(before["temp_items"])
+        if clean_model_cache:
+            targets.extend(before["model_cache_items"])
+
+        freed_bytes = 0
+        removed_count = 0
+        for path, est_size in targets:
+            try:
+                if path.is_dir() and not path.is_symlink():
+                    shutil.rmtree(path, ignore_errors=True)
+                elif path.exists() or path.is_symlink():
+                    path.unlink(missing_ok=True)
+                if not path.exists():
+                    freed_bytes += est_size
+                    removed_count += 1
+            except OSError:
+                pass
+
+        try:
+            temp_dir_restore = (
+                self.config_service.get_temp_dir()
+                if hasattr(self.config_service, "get_temp_dir")
+                else (before["data_dir"] / "temp")
+            )
+            temp_dir_restore.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+
+        after = self.scan_storage_usage()
+        return {
+            "freed_bytes": freed_bytes,
+            "removed_count": removed_count,
+            "after": after,
+        }
+
+    def _apply_storage_stats_to_ui(self, stats: dict) -> None:
+        if not hasattr(self, "storage_summary_text"):
+            return
+        fmt = self._format_storage_size
+        reclaim = stats["reclaimable_bytes"]
+        self.storage_reclaimable_badge.value = (
+            f"可释放缓存 {fmt(reclaim)}" if reclaim > 0 else "当前无冗余缓存"
+        )
+        self.storage_reclaimable_badge.color = (
+            ft.Colors.PRIMARY if reclaim > 0 else ft.Colors.ON_SURFACE_VARIANT
+        )
+        self.storage_summary_text.value = (
+            f"可清理明细：临时文件与中断残留分片 {fmt(stats['temp_bytes'])} · "
+            f"模型编译与优化缓存 {fmt(stats['model_cache_bytes'])}\n"
+            f"常驻数据占用：正式模型 {fmt(stats['formal_models_bytes'])} · "
+            f"扩展组件 {fmt(stats['tools_bytes'])} · "
+            f"对话与生成产物 {fmt(stats['local_ai_bytes'])} · "
+            f"输出目录 {fmt(stats['output_bytes'])}"
+        )
+        has_any_cache = reclaim > 0
+        if hasattr(self, "clean_all_cache_btn"):
+            self.clean_all_cache_btn.disabled = not has_any_cache
+        if hasattr(self, "clean_temp_cache_btn"):
+            self.clean_temp_cache_btn.disabled = stats["temp_bytes"] <= 0
+        if hasattr(self, "clean_model_cache_btn"):
+            self.clean_model_cache_btn.disabled = stats["model_cache_bytes"] <= 0
+        page = getattr(self, "_saved_page", self._page)
+        if page:
+            try:
+                page.update()
+            except Exception:
+                pass
+
+    def _refresh_storage_stats_async(self, _e=None) -> None:
+        import threading
+
+        if hasattr(self, "storage_reclaimable_badge"):
+            self.storage_reclaimable_badge.value = "正在统计..."
+
+        def _worker():
+            try:
+                stats = self.scan_storage_usage()
+                self._apply_storage_stats_to_ui(stats)
+            except Exception as ex:
+                logger.warning("统计存储空间失败: %s", ex)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _run_storage_cleanup_async(self, *, clean_temp: bool, clean_model_cache: bool, label: str) -> None:
+        import threading
+
+        for attr in ("clean_all_cache_btn", "clean_temp_cache_btn", "clean_model_cache_btn"):
+            btn = getattr(self, attr, None)
+            if btn is not None:
+                btn.disabled = True
+        page = getattr(self, "_saved_page", self._page)
+        if page:
+            try:
+                page.update()
+            except Exception:
+                pass
+
+        def _worker():
+            try:
+                res = self.cleanup_storage_caches(clean_temp=clean_temp, clean_model_cache=clean_model_cache)
+                self._apply_storage_stats_to_ui(res["after"])
+                if res["removed_count"] > 0:
+                    freed_txt = self._format_storage_size(res["freed_bytes"])
+                    self._show_snackbar(
+                        f"{label}完成：已清理 {res['removed_count']} 项，释放 {freed_txt}",
+                        ft.Colors.GREEN,
+                    )
+                else:
+                    self._show_snackbar("当前没有需要清理的缓存项", ft.Colors.BLUE)
+            except Exception as ex:
+                logger.error("清理缓存失败: %s", ex)
+                self._show_snackbar(f"清理失败: {ex}", ft.Colors.RED)
+                self._refresh_storage_stats_async()
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_open_output_dir_click(self, _e: ft.ControlEvent) -> None:
+        """打开输出文件目录。"""
+        import subprocess
+        output_dir = self.config_service.get_output_dir()
+        try:
+            system = platform.system()
+            if system == "Windows":
+                subprocess.run(["explorer", str(output_dir)])
+            elif system == "Darwin":
+                subprocess.run(["open", str(output_dir)])
+            else:
+                subprocess.run(["xdg-open", str(output_dir)])
+        except Exception as ex:
+            self._show_snackbar(f"打开输出目录失败: {ex}", ft.Colors.RED)
+
+    def _build_storage_cleanup_section(self) -> ft.Container:
+        """构建空间占用统计与安全缓存清理面板。"""
+        self.storage_reclaimable_badge = ft.Text(
+            "正在统计...",
+            size=12,
+            weight=ft.FontWeight.W_500,
+            color=ft.Colors.ON_SURFACE_VARIANT,
+        )
+        self.storage_summary_text = ft.Text(
+            "正在扫描数据目录各分区占用...",
+            size=12,
+            color=ft.Colors.ON_SURFACE_VARIANT,
+            selectable=True,
+        )
+        self.clean_all_cache_btn = ft.FilledTonalButton(
+            content="一键清理全部缓存",
+            icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
+            on_click=lambda _: self._run_storage_cleanup_async(
+                clean_temp=True, clean_model_cache=True, label="全部缓存清理"
+            ),
+        )
+        self.clean_temp_cache_btn = ft.OutlinedButton(
+            content="仅清临时与残留分片",
+            icon=ft.Icons.DELETE_SWEEP_OUTLINED,
+            on_click=lambda _: self._run_storage_cleanup_async(
+                clean_temp=True, clean_model_cache=False, label="临时与残留分片清理"
+            ),
+        )
+        self.clean_model_cache_btn = ft.OutlinedButton(
+            content="清理模型编译缓存",
+            icon=ft.Icons.AUTO_FIX_HIGH_OUTLINED,
+            on_click=lambda _: self._run_storage_cleanup_async(
+                clean_temp=False, clean_model_cache=True, label="模型编译缓存清理"
+            ),
+        )
+        refresh_btn = ft.OutlinedButton(
+            content="刷新统计",
+            icon=ft.Icons.REFRESH_ROUNDED,
+            on_click=self._refresh_storage_stats_async,
+        )
+        open_output_btn = ft.OutlinedButton(
+            content="打开输出目录",
+            icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+            on_click=self._on_open_output_dir_click,
+        )
+
+        self._refresh_storage_stats_async()
+
+        return ft.Container(ft.Column([
+            ft.Divider(height=12, color=ft.Colors.OUTLINE_VARIANT),
+            ft.Row([
+                ft.Text("空间占用与缓存清理", size=16, weight=ft.FontWeight.W_600),
+                self.storage_reclaimable_badge,
+            ], spacing=10, wrap=True),
+            self.storage_summary_text,
+            ft.Row([
+                self.clean_all_cache_btn,
+                self.clean_temp_cache_btn,
+                self.clean_model_cache_btn,
+                refresh_btn,
+                open_output_btn,
+            ], spacing=8, run_spacing=6, wrap=True),
+            ft.Text(
+                "仅清理 temp 临时文件、已中断废弃的 .part/.tmp 分片与模型编译缓存（.coreml_cache / .optimized.onnx），不会删除已安装模型、暂停中的下载任务、对话记录或输出目录文件。",
+                size=11,
+                color=ft.Colors.ON_SURFACE_VARIANT,
+            ),
+        ], spacing=6))
     
     def _get_gpu_device_options(self) -> list:
         """获取可用的GPU设备选项列表。
@@ -1670,6 +2055,8 @@ class SettingsView(ft.Container):
         startup_registered = False
         try:
             startup_registered = self.auto_start_service.is_enabled()
+            if self.auto_start_service.supported() and bool(get("auto_start", False)) != bool(startup_registered):
+                self.config_service.set_config_value("auto_start", bool(startup_registered))
         except OSError as exc:
             logger.warning("读取开机自启动状态失败: %s", exc)
         self.auto_start_switch = ft.Switch(
@@ -2021,13 +2408,17 @@ class SettingsView(ft.Container):
 
         import platform as _platform
         _is_macos = _platform.system() == "Darwin"
-        gpu_enabled = self.config_service.get_config_value("gpu_acceleration", not _is_macos)
+        _is_apple_silicon = _is_macos and "arm" in (_platform.machine() or "").lower()
+        gpu_enabled = self.config_service.get_config_value(
+            "gpu_acceleration",
+            (not _is_macos) or _is_apple_silicon,
+        )
         gpu_memory_limit = self.config_service.get_config_value("gpu_memory_limit", 8192)
         gpu_device_id = self.config_service.get_config_value("gpu_device_id", 0)
         enable_memory_arena = self.config_service.get_config_value("gpu_enable_memory_arena", False)
 
-        # GPU开关（macOS 上禁用）
-        if _is_macos:
+        # GPU开关（Intel Mac 禁用，Apple Silicon 支持 Metal / CoreML / VideoToolbox 全链路加速）
+        if _is_macos and not _is_apple_silicon:
             gpu_enabled = False
             self.gpu_acceleration_switch = ft.Switch(
                 label="启用GPU加速",
@@ -2035,9 +2426,20 @@ class SettingsView(ft.Container):
                 disabled=True,
             )
             status_text = ft.Text(
-                "macOS 当前使用 CPU 推理。",
+                "Intel macOS 当前使用 CPU 推理。",
                 size=12,
                 color=ft.Colors.ON_SURFACE_VARIANT,
+            )
+        elif _is_apple_silicon:
+            self.gpu_acceleration_switch = ft.Switch(
+                label="启用GPU加速",
+                value=bool(gpu_enabled),
+                on_change=self._on_gpu_acceleration_change,
+            )
+            status_text = ft.Text(
+                "检测到 GPU 加速支持: Apple Metal / CoreML（本地大模型、图像/视频超分、插帧与硬编解码统一生效）",
+                size=12,
+                color=ft.Colors.GREEN,
             )
         else:
             self.gpu_acceleration_switch = ft.Switch(
@@ -2217,7 +2619,8 @@ class SettingsView(ft.Container):
         # 获取当前配置
         cpu_threads = self.config_service.get_config_value("onnx_cpu_threads", 0)
         execution_mode = self.config_service.get_config_value("onnx_execution_mode", "sequential")
-        enable_model_cache = self.config_service.get_config_value("onnx_enable_model_cache", False)
+        _default_model_cache = platform.system() == "Darwin" and "arm" in (platform.machine() or "").lower()
+        enable_model_cache = self.config_service.get_config_value("onnx_enable_model_cache", _default_model_cache)
         
         # CPU线程数设置
         self.cpu_threads_value_text = ft.Text(
@@ -2244,14 +2647,20 @@ class SettingsView(ft.Container):
             value=execution_mode, on_change=self._on_execution_mode_change,
         )
         self.model_cache_switch = ft.Switch(
-            label="将优化后的模型缓存到磁盘", value=enable_model_cache, on_change=self._on_model_cache_change,
+            label="将编译与优化后的模型缓存到磁盘", value=enable_model_cache, on_change=self._on_model_cache_change,
+        )
+        cache_hint = (
+            "缓存在对应模型同级目录（macOS Apple Silicon Metal 编译缓存位于 .coreml_cache/，ONNX 图优化缓存为 .optimized.onnx），首次运行生成，后续启动直接加载复用。"
+            if platform.system() == "Darwin"
+            else "缓存在对应模型同级目录（生成 .optimized.onnx 图优化缓存），首次运行写入磁盘，后续启动直接加载复用。"
         )
         return ft.Container(ft.Column([
-            ft.Text("CPU 推理", size=16, weight=ft.FontWeight.W_600),
+            ft.Text("CPU 推理与模型编译缓存", size=16, weight=ft.FontWeight.W_600),
             ft.Row([ft.Text("执行模式", size=13, width=100), self.execution_mode_radio], wrap=True),
             ft.Row([ft.Text("推理线程数", size=13, width=100), self.cpu_threads_slider, self.cpu_threads_value_text]),
             ft.Text("线程数为 0 时自动检测。并行执行会增加内存占用。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
             self.model_cache_switch,
+            ft.Text(cache_hint, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
         ], spacing=4))
 
     def _on_gpu_acceleration_change(self, e: ft.ControlEvent) -> None:
@@ -2261,10 +2670,12 @@ class SettingsView(ft.Container):
             e: 控件事件对象
         """
         enabled = e.control.value
+        self.config_service.set_config_value("gpu_acceleration_user_set", True)
         if self.config_service.set_config_value("gpu_acceleration", enabled):
             status = "已启用" if enabled else "已禁用"
-            self._show_snackbar(f"GPU加速{status}，下次处理时生效", ft.Colors.GREEN)
-            self._update_gpu_controls_state(enabled)
+            self._show_snackbar(f"GPU加速{status}，下次处理或加载模型时生效", ft.Colors.GREEN)
+            if hasattr(self, "gpu_advanced_container"):
+                self._update_gpu_controls_state(enabled)
         else:
             self._show_snackbar("GPU加速设置更新失败", ft.Colors.RED)
     
@@ -2358,10 +2769,11 @@ class SettingsView(ft.Container):
             e: 控件事件对象
         """
         enabled = e.control.value
+        self.config_service.set_config_value("onnx_model_cache_user_set", True)
         if self.config_service.set_config_value("onnx_enable_model_cache", enabled):
             status = "已启用" if enabled else "已禁用"
-            hint = "（首次处理时写入磁盘）" if enabled else ""
-            self._show_snackbar(f"模型缓存优化{status}{hint}", ft.Colors.GREEN)
+            hint = "（首次推理生成缓存，后续启动直接复用）" if enabled else ""
+            self._show_snackbar(f"模型编译与优化缓存{status}{hint}", ft.Colors.GREEN)
         else:
             self._show_snackbar("模型缓存设置更新失败", ft.Colors.RED)
 
@@ -3368,6 +3780,8 @@ class SettingsView(ft.Container):
         if update:
             self.data_dir_text.update()
             self.models_dir_text.update()
+        if hasattr(self, "storage_summary_text"):
+            self._refresh_storage_stats_async()
 
     def _storage_change_available(self):
         from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store

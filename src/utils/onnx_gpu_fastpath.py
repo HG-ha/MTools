@@ -182,6 +182,7 @@ def build_coreml_shaped_session(
     *,
     cache_dir: Path | None = None,
     cpu_threads: int = 0,
+    enable_disk_cache: bool = True,
 ):
     """Build a static-shape Apple Silicon Metal (`CoreMLExecutionProvider` MLProgram) session."""
     import onnxruntime as ort
@@ -201,17 +202,18 @@ def build_coreml_shaped_session(
     for sym_name, fixed_val in dim_overrides:
         opts.add_free_dimension_override_by_name(sym_name, int(fixed_val))
 
-    base_cache = cache_dir or (model_path.parent / ".coreml_cache")
-    target_cache = base_cache / f"{effective_model.stem}_{shape_sig}"
     cml_opts: dict[str, str] = {
         "ModelFormat": "MLProgram",
         "MLComputeUnits": "CPUAndGPU",
     }
-    try:
-        target_cache.mkdir(parents=True, exist_ok=True)
-        cml_opts["ModelCacheDirectory"] = str(target_cache)
-    except OSError:
-        pass
+    if enable_disk_cache:
+        base_cache = cache_dir or (model_path.parent / ".coreml_cache")
+        target_cache = base_cache / f"{effective_model.stem}_{shape_sig}"
+        try:
+            target_cache.mkdir(parents=True, exist_ok=True)
+            cml_opts["ModelCacheDirectory"] = str(target_cache)
+        except OSError:
+            pass
 
     return ort.InferenceSession(
         str(effective_model),

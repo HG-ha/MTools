@@ -53,6 +53,9 @@ class _TempConfig:
     def get_data_dir(self) -> Path:
         return self.data_dir
 
+    def get_models_dir(self) -> Path:
+        return self.data_dir / "models"
+
     def get_temp_dir(self) -> Path:
         return self.temp_dir
 
@@ -1018,5 +1021,1791 @@ def test_mcp_local_ai_and_media_enhance_interpolation_completeness(tmp_path: Pat
     assert any(c.get("model_name") == "rife49_fast" and c.get("scene_detect") is False and abs(c.get("fps", 0) - 30.0) < 0.01 for c in interp_calls)
     assert any(c.get("unloaded") is True for c in interp_calls)
     assert vid_interp_out.is_file() and vid_interp_out.stat().st_size > 0
+
+
+def _build_synthetic_gguf_bytes(kv_items: list[tuple[str, Any]], tensors: list[tuple[str, tuple[int, ...]]]) -> bytes:
+    import struct
+
+    buf = bytearray(b"GGUF")
+    buf.extend(struct.pack("<IQQ", 3, len(tensors), len(kv_items)))
+
+    def _pack_str(s: str) -> bytes:
+        b = s.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    for k, val in kv_items:
+        buf.extend(_pack_str(k))
+        if isinstance(val, bool):
+            buf.extend(struct.pack("<I?", 7, val))
+        elif isinstance(val, int):
+            buf.extend(struct.pack("<II", 4, val))
+        elif isinstance(val, str):
+            buf.extend(struct.pack("<I", 8))
+            buf.extend(_pack_str(val))
+        elif isinstance(val, list):
+            buf.extend(struct.pack("<IIQ", 9, 8, len(val)))
+            for item in val:
+                buf.extend(_pack_str(str(item)))
+
+    for tname, dims in tensors:
+        buf.extend(_pack_str(tname))
+        buf.extend(struct.pack("<I", len(dims)))
+        for d in dims:
+            buf.extend(struct.pack("<Q", d))
+        buf.extend(struct.pack("<IQ", 0, 0))
+
+    return bytes(buf)
+
+
+def test_dynamic_gguf_header_adaptation_seconds_video_and_scroll_size_probe(tmp_path: Path) -> None:
+    from services.gguf_model_service import inspect_gguf_file
+    from services.local_ai_engine_service import resolve_video_timing
+
+    cfg = _TempConfig(tmp_path)
+    gguf_svc = GgufModelService.instance(cfg)
+
+    # 1. 完全不在预设列表中的未知音频克隆模型：通过二进制 GGUF 头识别为 tts 而非误判为 vision
+    tts_dir = tmp_path / "mystery_audio_lab"
+    tts_dir.mkdir()
+    main_tts = tts_dir / "unknown_backbone_v9_q4_k_m.gguf"
+    mm_tts = tts_dir / "mmproj-unknown-f16.gguf"
+    main_tts.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "llama"), ("llama.context_length", 3072)],
+            [("token_embd.weight", (1024, 32000))],
+        )
+    )
+    mm_tts.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [
+                ("general.architecture", "clip"),
+                ("general.type", "mmproj"),
+                ("clip.has_audio_encoder", True),
+                ("general.languages", ["zh", "en", "ja"]),
+            ],
+            [("voice.warm_female.ref", (80, 120)), ("a.blk.0.weight", (512, 512))],
+        )
+    )
+    rec_tts = gguf_svc.import_local_gguf(main_tts)
+    assert rec_tts["capability"] == "tts"
+    assert rec_tts["gguf_meta"]["context_length"] == 3072
+    assert rec_tts["gguf_meta"]["languages"] == ["zh", "en", "ja"]
+    assert "warm_female" in rec_tts["gguf_meta"]["embedded_voices"]
+
+    # 2. 完全未知命名的 3D 视频扩散模型 + 同目录自定义命名 VAE 与 T5 编码器：靠 5D 张量与头信息全自动识别配对
+    vid_dir = tmp_path / "custom_cinema_studio"
+    vid_dir.mkdir()
+    main_vid = vid_dir / "supernova_motion_q4_k.gguf"
+    aux_vae = vid_dir / "cinema_decoder_f16.gguf"
+    aux_te = vid_dir / "prompt_encoder_q4.gguf"
+    main_vid.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "supernova_dit")],
+            [("patch_embedding.weight", (2, 2, 2, 16, 1536)), ("blocks.0.attn.weight", (1536, 1536))],
+        )
+    )
+    aux_vae.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "pig")],
+            [("decoder.conv1.weight", (3, 3, 3, 16, 384))],
+        )
+    )
+    aux_te.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "t5encoder")],
+            [("enc.blk.0.attn_q.weight", (4096, 4096))],
+        )
+    )
+    rec_vid = gguf_svc.import_local_gguf(main_vid)
+    assert rec_vid["capability"] == "video_gen"
+    assert rec_vid["vae_path"] == str(aux_vae.resolve())
+    assert rec_vid["te_path"] == str(aux_te.resolve())
+    assert rec_vid["te_kind"] == "t5xxl"
+    assert rec_vid["gguf_meta"]["diffusion_layout"] == "standalone_dit"
+
+    # 3. 未知命名的引导蒸馏生图模型：自动识别 guidance 张量标记
+    img_dir = tmp_path / "custom_art"
+    img_dir.mkdir()
+    main_img = img_dir / "my_finetune_q8_0.gguf"
+    main_img.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "custom_flow")],
+            [("double_blocks.0.img_attn", (3072, 3072)), ("guidance_in.in_layer.weight", (256, 3072))],
+        )
+    )
+    meta_img = inspect_gguf_file(main_img)
+    assert meta_img["diffusion_layout"] == "standalone_dit"
+    assert meta_img["has_guidance_embed"] is True
+    rec_img = gguf_svc.import_local_gguf(main_img)
+    assert rec_img["capability"] == "image_gen"
+
+    # 4. 视频按秒数动态换算帧数与原生帧率（Wan 16fps 4k+1 vs LTX 24fps 8k+1）
+    assert resolve_video_timing(rec_vid, duration_seconds=0.5) == (9, 16, 0.56)
+    assert resolve_video_timing(rec_vid, duration_seconds=1.0) == (17, 16, 1.06)
+    assert resolve_video_timing(rec_vid, duration_seconds=2.0) == (33, 16, 2.06)
+    ltx_rec = {"id": "custom/ltxv:Q4", "model_path": str(main_vid), "gguf_meta": {"_probed": True, "architecture": "ltxv"}}
+    assert resolve_video_timing(ltx_rec, duration_seconds=2.0) == (49, 24, 2.04)
+
+    # 5. 验证 UI 自定义秒数控件与模型广场全列表滚动视口优先自动体积探测（突破原 10 条硬上限）
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    view._selected_model_id = rec_vid["id"]
+    view._sync_composer_for_capability()
+    assert view.video_gen_bar.visible is True
+    view.video_frames_dropdown.value = "custom"
+    view._on_video_duration_change()
+    assert view.video_custom_sec_tf.visible is True
+    assert _walk_layout_violations(view) == []
+
+    fake_repos = [
+        {"repo_id": f"org/model-{i:02d}-GGUF", "source": "modelscope", "capability": "chat", "rec_bytes": 0}
+        for i in range(18)
+    ]
+    probe_order: list[str] = []
+    batch_callbacks = 0
+
+    def _fake_inspect(rid: str, *, source: str = "modelscope"):
+        probe_order.append(rid)
+        idx_num = int(rid.split("-")[1])
+        return {"repo_id": rid, "source": source, "capability": "chat", "variants": [{"total_bytes": (idx_num + 1) * (1024 ** 3)}]}
+
+    def _on_batch():
+        nonlocal batch_callbacks
+        batch_callbacks += 1
+
+    with patch.object(gguf_svc, "inspect_repo_variants", side_effect=_fake_inspect):
+        gguf_svc.enrich_repos_with_sizes(fake_repos, start_index=12, batch_size=5, on_updated=_on_batch)
+
+    assert all(r["rec_bytes"] > 0 for r in fake_repos), "全部 18 个模型都应自动获取体积，不再卡在前 10 个"
+    # 滚动到第 12 项附近时，第 12~16 项必须在第 0 项之前优先探测完成
+    assert set(probe_order[:5]) == {f"org/model-{i:02d}-GGUF" for i in range(12, 17)}
+    assert batch_callbacks >= 3
+
+    # 6. 验证计算设备策略：默认跟随全局设置 (gpu_acceleration / gpu_device_id / onnx_cpu_threads)，同时支持强制覆盖
+    eng = view.engine_service
+    cfg.set_config_value("gpu_acceleration", False)
+    cfg.set_config_value("onnx_cpu_threads", 6)
+    p_cpu_from_global = eng.resolve_compute_policy()
+    assert p_cpu_from_global["follows_global"] is True
+    assert p_cpu_from_global["llama_use_gpu"] is False
+    assert p_cpu_from_global["sd_use_gpu"] is False
+    assert p_cpu_from_global["effective_ngl"] == 0
+    assert p_cpu_from_global["effective_threads"] == 6
+
+    cfg.set_config_value("gpu_acceleration", True)
+    p_gpu_from_global = eng.resolve_compute_policy()
+    assert p_gpu_from_global["use_gpu"] is True
+    assert p_gpu_from_global["effective_ngl"] == 999
+
+    # 强制纯 CPU 覆盖全局 GPU=True
+    eng.save_global_launch_params({"device_mode": "cpu", "n_gpu_layers": 0})
+    p_forced_cpu = eng.resolve_compute_policy()
+    assert p_forced_cpu["use_gpu"] is False and p_forced_cpu["effective_ngl"] == 0
+
+    # 强制显卡加速覆盖全局 GPU=False
+    cfg.set_config_value("gpu_acceleration", False)
+    eng.save_global_launch_params({"device_mode": "gpu", "n_gpu_layers": -1})
+    p_forced_gpu = eng.resolve_compute_policy()
+    assert p_forced_gpu["use_gpu"] is True
+
+    # 7. 验证动态上下文长度：支持 0 (自动按模型原生上限)、128K/256K/1M、自定义 k/m 简写与按模型真实 context_length 生成档位
+    from services.local_ai_engine_service import format_ctx_label, parse_ctx_size_input
+
+    assert parse_ctx_size_input("0") == 0
+    assert parse_ctx_size_input("native") == 0
+    assert parse_ctx_size_input("96k") == 98304
+    assert parse_ctx_size_input("256K") == 262144
+    assert parse_ctx_size_input("1m") == 1048576
+    assert format_ctx_label(40960) == "40K"
+    assert format_ctx_label(262144) == "256K"
+    assert format_ctx_label(1048576) == "1M"
+
+    view.param_ctx_dropdown.value = "custom"
+    view._on_ctx_preset_change()
+    assert view.param_ctx_custom_tf.visible is True
+    view.param_ctx_custom_tf.value = "192k"
+    view._on_save_launch_params()
+    assert eng.get_launch_params()["ctx_size"] == 196608
+    assert _walk_layout_violations(view) == []
+
+    # 8. 验证右上角模型选择器仅在「对话创作」显示，且作为对话级设置随历史对话独立记忆与自动切换
+    view._switch_to_mode("market")
+    assert view.model_dropdown.visible is False
+    view._switch_to_mode("installed")
+    assert view.model_dropdown.visible is False
+    view._switch_to_mode("server")
+    assert view.model_dropdown.visible is False
+    view._switch_to_mode("studio")
+    assert view.model_dropdown.visible is True
+
+    # 对话 1 绑定生图模型并写入一条消息
+    sess_img = view._current_session()
+    view.model_dropdown.value = rec_img["id"]
+    view._on_model_select(None)
+    sess_img["messages"].append({"role": "user", "content": "画一座灯塔"})
+    assert sess_img["model_id"] == rec_img["id"]
+    assert view.image_gen_bar.visible is True
+
+    # 新建对话 2 并切换为语音克隆模型
+    view._on_new_session()
+    sess_tts = view._current_session()
+    assert sess_tts["id"] != sess_img["id"]
+    view.model_dropdown.value = rec_tts["id"]
+    view._on_model_select(None)
+    assert sess_tts["model_id"] == rec_tts["id"]
+    assert view.tts_bar.visible is True and view.image_gen_bar.visible is False
+
+    # 切回对话 1：自动恢复生图模型与生图工具栏；再切回对话 2：自动恢复语音模型与语音工具栏
+    view._select_session(sess_img["id"])
+    assert view._selected_model_id == rec_img["id"]
+    assert view.model_dropdown.value == rec_img["id"]
+    assert view.image_gen_bar.visible is True and view.tts_bar.visible is False
+
+    view._select_session(sess_tts["id"])
+    assert view._selected_model_id == rec_tts["id"]
+    assert view.model_dropdown.value == rec_tts["id"]
+    assert view.tts_bar.visible is True and view.image_gen_bar.visible is False
+
+    # 9. 验证删除对话时的产物与缩略图缓存清理逻辑（清理 ai_studio 专属产物与 .preview.png，绝不误删用户外部原图）
+    out_studio = Path(cfg.get_output_dir()) / "ai_studio"
+    out_studio.mkdir(parents=True, exist_ok=True)
+    gen_vid_file = out_studio / "vid_test_1.mp4"
+    gen_vid_prev = out_studio / "vid_test_1.preview.png"
+    user_ext_photo = tmp_path / "my_family_photo.jpg"
+    gen_vid_file.write_bytes(b"MP4_DATA")
+    gen_vid_prev.write_bytes(b"PNG_CACHE")
+    user_ext_photo.write_bytes(b"USER_ORIGINAL")
+
+    sess_img["messages"].append({"role": "user", "content": "参考图", "images": [str(user_ext_photo)]})
+    sess_img["messages"].append({"role": "assistant", "content": "", "video_path": str(gen_vid_file)})
+
+    view._delete_session(sess_img["id"], delete_artifacts=True)
+    assert not gen_vid_file.exists(), "ai_studio 内的生成视频应随对话一并清理"
+    assert not gen_vid_prev.exists(), ".preview.png 预览缓存应自动清理"
+    assert user_ext_photo.exists(), "用户自己的外部原图绝不可被删除"
+
+
+def test_model_cache_reuse_and_storage_cleanup(tmp_path: Path):
+    """验证 ONNX 模型优化缓存的跨次复用与 SettingsView 空间清理安全性。"""
+    import time
+    from utils.onnx_helper import create_onnx_session, create_session_options
+    from services.gguf_model_service import GgufDownloadTask, GgufModelService
+    from views.settings_view import SettingsView
+
+    GgufModelService._instance = None
+    cfg = _TempConfig(tmp_path)
+    cfg.set_config_value("onnx_enable_model_cache", True)
+
+    # 1. 验证 .optimized.onnx 首次写入与二次复用（不再每次重写覆盖）
+    onnx_dir = cfg.get_models_dir() / "image_enhance" / "demo"
+    onnx_dir.mkdir(parents=True, exist_ok=True)
+    raw_model = onnx_dir / "sr.onnx"
+    raw_model.write_bytes(b"X" * 256)
+    opt_model = onnx_dir / "sr.optimized.onnx"
+
+    opts_first = create_session_options(enable_model_cache=True, model_path=raw_model)
+    assert opts_first.optimized_model_filepath == str(opt_model)
+
+    # 模拟首次加载后 ORT 已生成 .optimized.onnx
+    time.sleep(0.02)
+    opt_model.write_bytes(b"O" * 512)
+    opts_second = create_session_options(enable_model_cache=True, model_path=raw_model)
+    assert opts_second.optimized_model_filepath == ""
+
+    loaded_paths: list[str] = []
+
+    class _DummyOrtSession:
+        def __init__(self, path_str, sess_options=None, providers=None):
+            loaded_paths.append(path_str)
+
+    with patch("onnxruntime.InferenceSession", side_effect=_DummyOrtSession):
+        create_onnx_session(model_path=raw_model, config_service=cfg, enable_model_cache=True)
+    assert loaded_paths == [str(opt_model)], "存在新鲜 .optimized.onnx 时应直接加载优化后文件复用"
+
+    # 2. 构造完整数据目录（含正式模型、CoreML 编译缓存、孤儿 .part、暂停中续传 .part、temp 与 output）
+    cml_cache = onnx_dir / ".coreml_cache" / "sr_h256_w256"
+    cml_cache.mkdir(parents=True, exist_ok=True)
+    (cml_cache / "model.mil").write_bytes(b"M" * 1024)
+    fused_onnx = onnx_dir / ".sr.cml_fused_v1.onnx"
+    fused_onnx.write_bytes(b"F" * 300)
+
+    gguf_svc = GgufModelService.instance(cfg)
+    orphan_dir = gguf_svc.models_root / "author__orphan-model"
+    orphan_dir.mkdir(parents=True, exist_ok=True)
+    orphan_part = orphan_dir / "weights.gguf.part"
+    orphan_part.write_bytes(b"P" * 2048)
+
+    paused_dir = gguf_svc.models_root / "author__paused-model"
+    paused_dir.mkdir(parents=True, exist_ok=True)
+    paused_part = paused_dir / "resumable.gguf.part"
+    paused_part.write_bytes(b"R" * 4096)
+    gguf_svc.tasks["author/paused-model:Q4_K_M"] = GgufDownloadTask(
+        task_id="t1",
+        model_id="author/paused-model:Q4_K_M",
+        title="paused",
+        state="paused",
+        total_bytes=8192,
+    )
+
+    temp_file = cfg.get_temp_dir() / "frame_buf_01.png"
+    temp_file.write_bytes(b"T" * 600)
+    out_file = cfg.get_output_dir() / "final_video.mp4"
+    out_file.write_bytes(b"V" * 1500)
+
+    # 实例化轻量 SettingsView 绑定调用扫描与清理
+    sv = object.__new__(SettingsView)
+    sv.config_service = cfg
+    sv._page = None
+    sv._saved_page = None
+
+    stats = sv.scan_storage_usage()
+    assert stats["temp_bytes"] == 2048 + 600
+    assert stats["model_cache_bytes"] == 512 + 1024 + 300
+    assert stats["output_bytes"] == 1500
+    assert stats["formal_models_bytes"] >= 256 + 4096
+
+    # 先仅清理临时与残留分片：孤儿 .part 和 temp 消失，编译缓存与暂停中 .part 完好保留
+    res_temp = sv.cleanup_storage_caches(clean_temp=True, clean_model_cache=False)
+    assert res_temp["freed_bytes"] == 2648
+    assert not orphan_part.exists()
+    assert not temp_file.exists()
+    assert paused_part.exists(), "暂停待续传的下载分片绝不可被误删"
+    assert opt_model.exists() and cml_cache.exists()
+
+    # 再清理模型编译缓存：.coreml_cache / .optimized.onnx / .cml_fused_v1.onnx 清理，正式模型与输出保留
+    res_cache = sv.cleanup_storage_caches(clean_temp=False, clean_model_cache=True)
+    assert res_cache["freed_bytes"] == 512 + 1024 + 300
+    assert not opt_model.exists()
+    assert not cml_cache.exists()
+    assert not fused_onnx.exists()
+    assert raw_model.exists(), "正式模型权重必须完好保留"
+    assert out_file.exists(), "用户输出目录文件必须完好保留"
+
+
+def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path):
+    """验证热加载连续对话不闪准备条、切页不断流、顶栏等高以及真实输入输出模态校准。"""
+    from services.gguf_model_service import _is_auxiliary_repo, resolve_model_io_modalities
+
+    GgufModelService._instance = None
+    LocalAiEngineService._instance = None
+    cfg = _TempConfig(tmp_path)
+
+    # 1. 验证仓库名称与文件树多模态校准（无 mmproj 的 Qwen4/Gemma 量化仓库不再误标视觉；过滤 DFlash/LoRA）
+    assert infer_repo_capability("someone/Qwen4_35B_A3B", ["image-text-to-text"]) == "chat"
+    assert infer_repo_capability("Qwen/Qwen2.5-VL-7B-Instruct-GGUF") == "vision"
+    assert _is_auxiliary_repo("dzannotti/dzannotti-Qwen4-35B-A3B-DFlash2") is True
+    assert _is_auxiliary_repo("user/Qwen4-35B-A3B-hereti-trial29-lora") is True
+
+    io_text_only = resolve_model_io_modalities(
+        {"repo_id": "someone/Qwen4_35B_A3B", "capability": "vision", "has_mmproj": False, "_size_probed": True}
+    )
+    assert io_text_only["inputs"] == ["文字"] and io_text_only["outputs"] == ["文字"]
+
+    io_vlm = resolve_model_io_modalities(
+        {"repo_id": "unsloth/Qwen3.5-0.8B-GGUF", "capability": "vision", "has_mmproj": True, "_size_probed": True}
+    )
+    assert io_vlm["inputs"] == ["文字", "图片", "视频"] and io_vlm["outputs"] == ["文字"]
+
+    io_t2v = resolve_model_io_modalities({"repo_id": "calcuis/wan-1.3b-gguf", "title": "wan2.1_t2v_1.3b", "capability": "video_gen"})
+    assert io_t2v["inputs"] == ["文字"] and io_t2v["outputs"] == ["视频"]
+
+    io_clone = resolve_model_io_modalities({"repo_id": "ggml-org/chatterbox-GGUF", "capability": "tts"})
+    io_kokoro = resolve_model_io_modalities({"repo_id": "ggml-org/Kokoro-82M-GGUF", "capability": "tts"})
+    assert io_clone["inputs"] == ["文字", "语音"] and io_clone["outputs"] == ["语音"]
+    assert io_kokoro["inputs"] == ["文字"] and io_kokoro["outputs"] == ["语音"]
+
+    # 2. 验证顶栏固定 36px 等高、已常驻模型连续对话免“准备模型”加载条、切页返回保留实时流式卡片
+    gguf_svc = GgufModelService.instance(cfg)
+    eng_svc = LocalAiEngineService.instance(cfg)
+    chat_gguf = tmp_path / "Qwen3-Fast.gguf"
+    chat_gguf.write_bytes(b"GGUF_MOCK")
+    rec = gguf_svc.import_local_gguf(chat_gguf, capability="chat")
+
+    page = MagicMock()
+    page.theme_mode = ft.ThemeMode.DARK
+    page.session = None
+    view = LocalAiView(page, cfg)
+    top_bar_ctrl = view.content.controls[0]
+    assert top_bar_ctrl.height == 36
+
+    # 模拟模型已在后台常驻运行
+    mock_proc = MagicMock()
+    mock_proc.poll.return_value = None
+    eng_svc._llama_proc = mock_proc
+    eng_svc._llama_port = 18999
+    eng_svc._loaded_model = dict(rec)
+
+    stream_gate = threading.Event()
+    chunk_pushed = threading.Event()
+    load_calls = 0
+
+    def _fake_load(r, **kw):
+        nonlocal load_calls
+        load_calls += 1
+        return {"mode": "chat"}
+
+    def _fake_stream(msgs, *, on_chunk=None, **kw):
+        if on_chunk:
+            on_chunk({"thinking": "先梳理要点", "answer": "", "ttft_ms": 18.0, "tps": 42.0})
+            on_chunk({"thinking": "先梳理要点", "answer": "第一段实时流式内容", "ttft_ms": 18.0, "tps": 45.0})
+            chunk_pushed.set()
+        stream_gate.wait(timeout=3.0)
+        return {
+            "thinking": "先梳理要点",
+            "answer": "第一段实时流式内容，完整结束。",
+            "svg_code": "",
+            "ttft_ms": 18.0,
+            "tps": 45.0,
+            "tokens": 20,
+        }
+
+    with (
+        patch.object(view, "_ensure_engine_installed_blocking"),
+        patch.object(eng_svc, "load_model", side_effect=_fake_load),
+        patch.object(eng_svc, "stream_chat_completion", side_effect=_fake_stream),
+    ):
+        view.prompt_input.value = "连续追问第二轮"
+        view._on_send_click(None)
+
+        # 热态追问：进度条初始即隐藏，绝不触发重新加载模型
+        live_card = view._active_live_state["card"]
+        live_col = live_card.content
+        assert live_col.controls[1].visible is False
+        assert chunk_pushed.wait(timeout=2.0)
+        assert load_calls == 0
+        assert live_col.controls[-1].value == "第一段实时流式内容"
+
+        # 流式过程中切换至「模型广场」再切回「对话创作」，实时回复卡片不丢失、不断流
+        view._switch_to_mode("market")
+        assert top_bar_ctrl.height == 36
+        view._switch_to_mode("studio")
+        assert view.messages_col.controls[-1] is live_card
+        assert live_col.controls[-1].value == "第一段实时流式内容"
+
+        stream_gate.set()
+        for _ in range(40):
+            if not view._is_generating:
+                break
+            time.sleep(0.03)
+
+    assert view._is_generating is False
+    assert view._active_live_state is None
+    assert view._current_session()["messages"][-1]["content"] == "第一段实时流式内容，完整结束。"
+    eng_svc._llama_proc = None
+    eng_svc._loaded_model = None
+
+
+def test_local_agent_harness_mtools_dispatch_loop_guards_confirm_and_mcp(tmp_path: Path) -> None:
+    import json as _json
+    from PIL import Image
+
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_agent_harness import (
+        AGENT_CORE_TOOLS,
+        LocalAgentHarness,
+        build_cua_driver_mcp_preset,
+        detect_tail_repetition,
+        extract_inline_tool_calls,
+        repair_llm_json,
+    )
+    from services.local_ai_engine_service import LocalAiEngineService
+    from views.ai.local_ai_view import LocalAiView
+
+    # 1. 容错 JSON 修复、内联双协议工具提取与流式复读截断检测
+    assert repair_llm_json("```json\n{\"tool_id\": \"image.compress\", \"quality\": 80,}\n```") == {
+        "tool_id": "image.compress",
+        "quality": 80,
+    }
+    cleaned_qwen, calls_qwen = extract_inline_tool_calls(
+        '让我先搜一下工具。\n<tool_call>\n{"name": "mtools_search", "arguments": {"query": "压缩"}}\n</tool_call>'
+    )
+    assert cleaned_qwen == "让我先搜一下工具。"
+    assert len(calls_qwen) == 1 and calls_qwen[0]["function"]["name"] == "mtools_search"
+
+    cleaned_dsml, calls_dsml = extract_inline_tool_calls(
+        '好的\n<｜DSML｜function_calls><｜DSML｜invoke name="fs_read_file">'
+        '<｜DSML｜parameter name="path">notes.md</｜DSML｜parameter>'
+        '<｜DSML｜parameter name="limit_lines">20</｜DSML｜parameter>'
+        "</｜DSML｜invoke></｜DSML｜function_calls>"
+    )
+    assert cleaned_dsml == "好的"
+    assert len(calls_dsml) == 1
+    assert calls_dsml[0]["function"]["name"] == "fs_read_file"
+    assert _json.loads(calls_dsml[0]["function"]["arguments"]) == {"path": "notes.md", "limit_lines": 20}
+
+    repeated_tail = "正常开头说明。\n" + "".join(
+        f"#### 2.{i} 创建配置文件 config.yaml 并写入默认监听端口参数与日志级别设置说明段落内容补充文本。\n"
+        for i in range(1, 7)
+    )
+    trimmed = detect_tail_repetition(repeated_tail, min_unit=40, max_unit=200, repeats=4)
+    assert trimmed is not None and len(trimmed) < len(repeated_tail)
+
+    # 2. 核心 Tools Schema 字节级稳定校验（8 个固定原语）
+    assert len(AGENT_CORE_TOOLS) == 8
+    frozen_schema_bytes = _json.dumps(AGENT_CORE_TOOLS, sort_keys=True, ensure_ascii=False)
+
+    cfg = _TempConfig(tmp_path)
+    eng_svc = LocalAiEngineService(cfg)
+    harness = LocalAgentHarness(eng_svc, cfg)
+
+    src_img = tmp_path / "sample_input.png"
+    Image.new("RGB", (64, 64), color=(60, 120, 210)).save(src_img)
+
+    # 3. 验证渐进式工具发现 (mtools_search -> 幂等重复跳过 -> mtools_invoke 真实压缩图片 -> 沙箱写文件 -> 审批执行 Python)
+    scripted_rounds = [
+        # Round 1: 搜索压缩工具 + 重复搜索同参数（验证幂等去重）
+        {
+            "thinking": "先查图片压缩的 tool_id",
+            "answer": "",
+            "tool_calls": [
+                {"id": "c1", "type": "function", "function": {"name": "mtools_search", "arguments": '{"query": "image.compress"}'}},
+                {"id": "c2", "type": "function", "function": {"name": "mtools_search", "arguments": '{"query": "image.compress"}'}},
+            ],
+            "tokens": 25,
+        },
+        # Round 2: 调用真实 MTools 图片压缩 + 写入会话专属沙箱报告（自动放行）
+        {
+            "thinking": "",
+            "answer": (
+                '<tool_call>'
+                + _json.dumps({
+                    "name": "mtools_invoke",
+                    "arguments": {"tool_id": "image.compress", "params": {"file_path": str(src_img), "quality": 75}},
+                }, ensure_ascii=False)
+                + "</tool_call>\n"
+                + '<tool_call>{"name": "fs_write_or_patch", "arguments": {"path": "summary.md", "content": "# 处理记录\\n已完成压缩\\n"}}</tool_call>'
+            ),
+            "tool_calls": [],
+            "tokens": 35,
+        },
+        # Round 3: 请求执行高危 Python 脚本生成 CSV（触发气泡内确认 -> allow_session）
+        {
+            "thinking": "",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "id": "c5",
+                    "type": "function",
+                    "function": {
+                        "name": "exec_command",
+                        "arguments": _json.dumps({
+                            "kind": "python",
+                            "code": "from pathlib import Path\nPath('stats.csv').write_text('k,v\\nok,1\\n', encoding='utf-8')\nprint('CSV_READY')",
+                        }),
+                    },
+                }
+            ],
+            "tokens": 30,
+        },
+        # Round 4: 同一会话第二次执行 Python（验证 allow_session 免二次弹窗）
+        {
+            "thinking": "",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "id": "c6",
+                    "type": "function",
+                    "function": {"name": "exec_command", "arguments": '{"kind": "python", "code": "print(21 * 2)"}'},
+                }
+            ],
+            "tokens": 18,
+        },
+        # Round 5: 汇总输出最终自然语言回复
+        {
+            "thinking": "",
+            "answer": "图片已压缩完成，并生成了统计表 stats.csv（计算结果 42）。",
+            "tool_calls": [],
+            "tokens": 22,
+        },
+    ]
+    call_idx = 0
+    confirm_prompts: list[str] = []
+
+    def _mock_stream(msgs, *, tools=None, **kw):
+        nonlocal call_idx
+        if tools is not None:
+            assert _json.dumps(tools, sort_keys=True, ensure_ascii=False) == frozen_schema_bytes
+        out = dict(scripted_rounds[call_idx])
+        call_idx += 1
+        out.setdefault("svg_code", "")
+        out.setdefault("ttft_ms", 12.0)
+        out.setdefault("tps", 50.0)
+        return out
+
+    def _auto_approve_session(ticket):
+        confirm_prompts.append(f"{ticket.tool_name}:{ticket.category_key}")
+        harness.broker.resolve(ticket.ticket_id, "allow_session")
+
+    with patch.object(eng_svc, "stream_chat_completion", side_effect=_mock_stream):
+        turn_res = harness.run_turn(
+            [{"role": "user", "content": "帮我压缩这张图并生成一份统计 CSV"}],
+            session_id="sess_agent_1",
+            on_confirm_request=_auto_approve_session,
+        )
+
+    assert "图片已压缩完成" in turn_res["answer"]
+    steps = turn_res["agent_steps"]
+    assert len(steps) == 6
+    assert steps[0]["status"] == "ok"
+    assert steps[1]["status"] == "skipped"  # 第二次重复只读搜索自动防抖跳过
+    assert steps[2]["status"] == "ok" and "已生成" in steps[2]["detail"]
+    assert steps[3]["status"] == "ok"
+    assert steps[4]["status"] == "ok"
+    assert steps[5]["status"] == "ok"
+    assert confirm_prompts == ["exec_command:exec:python"]  # 第二次同会话 Python 未重复弹窗
+    assert len(turn_res["artifacts"]["images"]) == 1
+    assert Path(turn_res["artifacts"]["images"][0]).is_file()
+    assert any(p.endswith("stats.csv") for p in turn_res["artifacts"]["files"])
+
+    # 4. 验证用户拒绝外部文件修改时的安全拦截
+    ext_file = tmp_path / "outside_secret.txt"
+    ext_file.write_text("KEEP_ME", encoding="utf-8")
+    deny_rounds = [
+        {
+            "thinking": "",
+            "answer": "",
+            "tool_calls": [
+                {
+                    "id": "d1",
+                    "type": "function",
+                    "function": {
+                        "name": "fs_write_or_patch",
+                        "arguments": _json.dumps({"path": str(ext_file), "content": "OVERWRITTEN"}),
+                    },
+                }
+            ],
+            "tokens": 15,
+        },
+        {"thinking": "", "answer": "好的，已按你的意愿取消修改外部文件。", "tool_calls": [], "tokens": 12},
+    ]
+    d_idx = 0
+
+    def _mock_deny_stream(msgs, **kw):
+        nonlocal d_idx
+        r = dict(deny_rounds[d_idx])
+        d_idx += 1
+        r.setdefault("svg_code", "")
+        return r
+
+    with patch.object(eng_svc, "stream_chat_completion", side_effect=_mock_deny_stream):
+        deny_res = harness.run_turn(
+            [{"role": "user", "content": "修改外部文件"}],
+            session_id="sess_deny",
+            on_confirm_request=lambda t: harness.broker.resolve(t.ticket_id, "deny"),
+        )
+    assert deny_res["agent_steps"][0]["status"] == "denied"
+    assert ext_file.read_text(encoding="utf-8") == "KEEP_ME"
+
+    # 5. 验证外部 MCP 管理、Cua Driver 预设与 UI 完整渲染无布局违规
+    preset = build_cua_driver_mcp_preset()
+    assert preset["id"] == "cua-driver" and preset["args"] == ["mcp"]
+    harness.external_mcp.upsert_server({**preset, "enabled": True})
+    with (
+        patch.object(
+            harness.external_mcp,
+            "list_tools",
+            return_value=[{"name": "list_windows", "description": "List desktop windows", "input_schema": {"type": "object"}}],
+        ),
+        patch.object(
+            harness.external_mcp,
+            "call_tool",
+            return_value={"ok": True, "server": "cua-driver", "tool": "list_windows", "output": "MTools (Flet)"},
+        ),
+    ):
+        disc = harness._exec_mcp_discover({"server": "cua-driver"})
+        assert disc["ok"] is True and disc["total_tools"] == 1
+        # list_windows 属于只读前缀，免确认直通
+        tier, *_ = harness._classify_call_risk("mcp_call", {"server": "cua-driver", "tool": "list_windows"}, "s1")
+        assert tier == "read"
+        # click 属于副作用动作，默认需确认
+        tier_click, *_ = harness._classify_call_risk("mcp_call", {"server": "cua-driver", "tool": "click"}, "s1")
+        assert tier_click == "confirm"
+        mcp_out = harness._exec_mcp_call({"server": "cua-driver", "tool": "list_windows", "arguments": {}})
+        assert mcp_out["ok"] is True and "MTools" in mcp_out["output"]
+
+    gguf_svc = GgufModelService.instance(cfg)
+    dummy_gguf = tmp_path / "Qwen3-Agent.gguf"
+    dummy_gguf.write_bytes(b"GGUF_WEIGHTS")
+    gguf_svc.import_local_gguf(dummy_gguf, capability="chat")
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    assert not hasattr(view, "agent_chip")  # 对话模型默认直走 Agent，底部不再保留多余开关
+
+    # 渲染带步骤轨迹与生成文件卡片的历史气泡，以及切换至服务设置页做全树布局走查
+    view._current_session()["messages"].append({
+        "role": "assistant",
+        "model": "Qwen3-Agent",
+        "content": turn_res["answer"],
+        "agent_steps": turn_res["agent_steps"],
+        "image_path": turn_res["artifacts"]["images"][0],
+        "agent_files": turn_res["artifacts"]["files"],
+    })
+    view._render_current_conversation()
+    assert _walk_layout_violations(view) == []
+
+    view._switch_to_mode("server")
+    view._on_add_cua_driver_mcp(None)
+    assert any(s["id"] == "cua-driver" for s in view.agent_harness.external_mcp.list_servers())
+    assert _walk_layout_violations(view) == []
+
+
+def test_unfinished_download_persistence_orphan_part_recovery_and_market_search_box(tmp_path: Path) -> None:
+    import json as _json
+
+    from services.gguf_model_service import GgufModelService
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    models_root = cfg.get_data_dir() / "models" / "gguf"
+
+    # 1. 模拟磁盘上存在一个持久化未完成任务 + 一个历史孤立 .gguf.part 分片
+    slug_persisted = "Qwen__Qwen3-4B-GGUF"
+    part_persisted = models_root / slug_persisted / "Qwen3-4B-Q4_K_M.gguf.part"
+    part_persisted.parent.mkdir(parents=True, exist_ok=True)
+    part_persisted.write_bytes(b"P" * (2 * 1024 * 1024))
+    (models_root / "download_tasks.json").write_text(
+        _json.dumps([
+            {
+                "task_id": "t_persisted",
+                "model_id": "Qwen/Qwen3-4B-GGUF:Q4_K_M",
+                "title": "Qwen3-4B-GGUF (Q4_K_M)",
+                "state": "paused",
+                "downloaded_bytes": 2 * 1024 * 1024,
+                "total_bytes": 10 * 1024 * 1024,
+                "repo_id": "Qwen/Qwen3-4B-GGUF",
+                "quant": "Q4_K_M",
+                "source": "modelscope",
+                "capability": "chat",
+                "variant": {
+                    "quant": "Q4_K_M",
+                    "total_bytes": 10 * 1024 * 1024,
+                    "files": [{"path": "Qwen3-4B-Q4_K_M.gguf", "size": 10 * 1024 * 1024}],
+                },
+                "part_files": [str(part_persisted)],
+            }
+        ], ensure_ascii=False),
+        encoding="utf-8",
+    )
+
+    slug_orphan = "markldn__Unlimited-SVG-GGUF"
+    part_orphan = models_root / slug_orphan / "Unlimited-SVG-Q8_0.gguf.part"
+    part_orphan.parent.mkdir(parents=True, exist_ok=True)
+    part_orphan.write_bytes(b"O" * (1024 * 1024))
+
+    svc = GgufModelService.instance(cfg)
+    unfinished = svc.list_unfinished_tasks()
+    unfinished_ids = {t.model_id for t in unfinished}
+    assert "Qwen/Qwen3-4B-GGUF:Q4_K_M" in unfinished_ids
+    assert "markldn/Unlimited-SVG-GGUF:Q8_0" in unfinished_ids
+
+    # 2. 验证「对话创作」顶栏提示胶囊可见、点击直达「我的模型」展示下载管理卡片
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    assert view.top_dl_pill_btn.visible is True
+    assert "2 项下载待续传" in view._top_dl_txt.value
+
+    view.top_dl_pill_btn.on_click(None)
+    assert view._active_mode == "installed"
+    assert view.installed_list_col.visible is True
+    assert view.installed_empty_box.visible is False
+    assert _walk_layout_violations(view) == []
+
+    # 3. 验证模型广场 34px 等高搜索框焦点态与清空交互无任何布局违规
+    view._switch_to_mode("market")
+    assert view.market_search_box.height == 34
+    view._set_market_search_focus(True)
+    view.market_search_tf.value = "qwen"
+    view._on_market_search_change(None)
+    assert view._clear_search_btn.visible is True
+    if view._search_debounce_timer is not None:
+        view._search_debounce_timer.cancel()
+    view._set_market_search_focus(False)
+    assert _walk_layout_violations(view) == []
+
+    # 4. 验证清理缓存彻底删除 .part 临时文件与空目录
+    view._switch_to_mode("installed")
+    view._on_discard_download("markldn/Unlimited-SVG-GGUF:Q8_0")
+    assert not part_orphan.exists()
+    assert not part_orphan.parent.exists()
+    view._on_discard_download("Qwen/Qwen3-4B-GGUF:Q4_K_M")
+    assert not part_persisted.exists()
+    assert svc.list_unfinished_tasks() == []
+    assert view.top_dl_pill_btn.visible is False
+
+
+def test_shared_ngram_split_pairing_and_accurate_load_error_diagnosis(tmp_path: Path) -> None:
+    import pytest
+
+    from services.gguf_model_service import GgufModelService, check_missing_gguf_shards
+    from services.local_ai_engine_service import EngineUpgradeRequiredError, LocalAiEngineService
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService(cfg)
+
+    # 1. 验证类似 ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF 的共享 ngram 词表自动补齐为第 2 分卷，且不把 ngram 当成独立模型
+    fake_remote_files = [
+        {"path": "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00001-of-00002.gguf", "size": 13_000_000_000, "sha256": "s1"},
+        {"path": "mmproj-Qwen4-35B-A3B-BF16.gguf", "size": 900_000_000, "sha256": "m1"},
+        {"path": "ngram/Qwen4-35B-A3B-ngram-BF16.gguf", "size": 40_000_000_000, "sha256": "nb"},
+        {"path": "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf", "size": 21_000_000_000, "sha256": "nq"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", fake_remote_files)):
+        detail = svc.inspect_repo_variants("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF")
+
+    assert len(detail["variants"]) == 1
+    v0 = detail["variants"][0]
+    assert v0["quant"] == "IQ2_S"
+    assert len(v0["files"]) == 2
+    assert v0["files"][1]["path"] == "ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf"
+    assert v0["files"][1]["save_as"] == "Qwen4-35B-A3B-GSQ-RCO-IQ2_S-00002-of-00002.gguf"
+
+    # 2. 验证缺失第 2 分卷时精准报错提示「补全分卷」，绝不误触发 EngineUpgradeRequiredError 弹窗
+    incomplete_dir = cfg.get_data_dir() / "models" / "gguf" / "ISTA-DASLab__Qwen4"
+    incomplete_dir.mkdir(parents=True, exist_ok=True)
+    shard1 = incomplete_dir / "Qwen4-IQ2_S-00001-of-00002.gguf"
+    shard1.write_bytes(b"SHARD1_ONLY")
+    assert check_missing_gguf_shards(str(shard1)) == ["Qwen4-IQ2_S-00002-of-00002.gguf"]
+
+    svc._save_installed_raw([
+        {
+            "id": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF:IQ2_S",
+            "title": "Qwen4-35B-A3B-GSQ-RCO-GGUF (IQ2_S)",
+            "repo_id": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+            "source": "modelscope",
+            "capability": "vision",
+            "quant": "IQ2_S",
+            "model_path": str(shard1),
+            "shard_paths": [str(shard1)],
+            "size_bytes": shard1.stat().st_size,
+            "managed": True,
+        }
+    ])
+    models = svc.list_installed_models()
+    assert models[0]["missing_shards"] == ["Qwen4-IQ2_S-00002-of-00002.gguf"]
+
+    with pytest.raises(RuntimeError) as exc_info:
+        eng.load_model(models[0])
+    assert not isinstance(exc_info.value, EngineUpgradeRequiredError)
+    assert "补全分卷" in str(exc_info.value)
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    view._switch_to_mode("installed")
+    assert _walk_layout_violations(view) == []
+
+
+def test_decoupled_ple_engram_pairing_and_root_error_extraction(tmp_path: Path) -> None:
+    import pytest
+
+    from services.gguf_model_service import GgufModelService, check_missing_gguf_shards
+    from services.local_ai_engine_service import LocalAiEngineService, _extract_llama_root_error
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService(cfg)
+
+    # 1. 验证类似 montherland/Qwen4_35B_A3B_GGUF 的独立 ple-* 词表文件绝不作为独立 Q4_0 模型推荐，而是自动配对至主模型的 ple 槽位
+    montherland_files = [
+        {"path": "Qwen4-35B-A3.1B-Q2_K.gguf", "size": 13_154_842_432, "sha256": "main_q2"},
+        {"path": "mmproj-Qwen4-35B-A3.1B-F16.gguf", "size": 899_283_616, "sha256": "mm_f16"},
+        {"path": "ple-Qwen4-35B-A3.1B-Q4_0.gguf", "size": 11_520_258_208, "sha256": "ple_q4"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", montherland_files)):
+        m_detail = svc.inspect_repo_variants("montherland/Qwen4_35B_A3B_GGUF")
+
+    assert [v["quant"] for v in m_detail["variants"]] == ["Q2_K"]
+    mv = m_detail["variants"][0]
+    assert mv["ple"] is not None
+    assert mv["ple"]["path"] == "ple-Qwen4-35B-A3.1B-Q4_0.gguf"
+    assert mv["total_bytes"] == 13_154_842_432 + 899_283_616 + 11_520_258_208
+    assert mv["resident_bytes"] == 13_154_842_432 + 899_283_616
+
+    # 2. 验证类似 dealignai 的完整单文件一体包 (>= 19.5 GB) 不会强行重复绑定可选 engram/ 目录，同时过滤 mtp/dflash/imatrix
+    dealign_files = [
+        {"path": "Qwen4-35B-A3B-IQ2_XXS.gguf", "size": 22_410_000_000, "sha256": "all_in_one"},
+        {"path": "engram/Qwen4-35B-A3B-engram-IQ4_NL.gguf", "size": 11_520_000_000, "sha256": "eng4"},
+        {"path": "mtp-Qwen4-35B-A3B-Q8_0.gguf", "size": 2_030_000_000, "sha256": "mtp8"},
+        {"path": "dflash2/Qwen4-35B-A3B-Dflash2-Q8_0.gguf", "size": 430_000_000, "sha256": "df8"},
+        {"path": "Qwen4-35B-A3B-imatrix.gguf", "size": 390_000_000, "sha256": "im"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("huggingface", dealign_files)):
+        d_detail = svc.inspect_repo_variants("dealignai/Qwen4-35B-A3B-UNCENSORED-GGUF", source="huggingface")
+    assert [v["quant"] for v in d_detail["variants"]] == ["IQ2_XXS"]
+    assert d_detail["variants"][0]["ple"] is None
+
+    # 3. 验证历史误把 ple-Qwen4-*.gguf 当主模型安装的记录能被立即识别为「缺少主权重」并阻止裸跑
+    repo_dir = cfg.get_data_dir() / "models" / "gguf" / "montherland__Qwen4_35B_A3B_GGUF"
+    repo_dir.mkdir(parents=True, exist_ok=True)
+    ple_only = repo_dir / "ple-Qwen4-35B-A3.1B-Q4_0.gguf"
+    ple_only.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "qwen4exp")],
+            [("per_layer_token_embd.weight", (2048, 4096))],
+        )
+    )
+    missing = check_missing_gguf_shards(str(ple_only))
+    assert any("主模型权重" in s for s in missing)
+
+    svc._save_installed_raw([
+        {
+            "id": "montherland/Qwen4_35B_A3B_GGUF:Q4_0",
+            "title": "Qwen4_35B_A3B_GGUF (Q4_0)",
+            "repo_id": "montherland/Qwen4_35B_A3B_GGUF",
+            "source": "modelscope",
+            "capability": "vision",
+            "quant": "Q4_0",
+            "model_path": str(ple_only),
+            "shard_paths": [str(ple_only)],
+            "size_bytes": ple_only.stat().st_size,
+            "managed": True,
+        }
+    ])
+    inst = svc.list_installed_models()
+    assert any("主模型权重" in s for s in inst[0]["missing_shards"])
+    with pytest.raises(RuntimeError, match="附属词表分片"):
+        eng.load_model(inst[0])
+
+    # 4. 验证 llama-server 标准错误流剥离退出包装噪音、精准保留根因报错
+    sample_stderr = [
+        "0.00.038.692 I srv    load_model: loading model '/tmp/ple-Qwen4-35B-A3.1B-Q4_0.gguf'",
+        "0.00.038.976 E llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen4exp.context_length",
+        "0.00.038.978 E llama_model_load_from_file_impl: failed to load model",
+        "0.00.039.023 E common_fit_params: encountered an error while trying to fit params to free device memory: failed to load model",
+        "0.00.039.125 E llama_model_load: error loading model: error loading model hyperparameters: key not found in model: qwen4exp.context_length",
+        "0.00.039.126 E cmn  common_init_: failed to load model '/tmp/ple-Qwen4-35B-A3.1B-Q4_0.gguf'",
+        "0.00.039.127 E srv    load_model: failed to load model, '/tmp/ple-Qwen4-35B-A3.1B-Q4_0.gguf'",
+        "0.00.039.130 I srv    operator(): operator(): cleaning up before exit...",
+        "0.00.039.243 E srv  server_run_i: exiting due to model loading error",
+    ]
+    extracted = _extract_llama_root_error(sample_stderr)
+    assert "qwen4exp.context_length" in extracted
+    assert "cleaning up before exit" not in extracted
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    view._switch_to_mode("installed")
+    assert _walk_layout_violations(view) == []
+
+
+def test_download_progress_ticks_update_leaf_controls_without_rebuilding_buttons(tmp_path: Path) -> None:
+    import flet as ft
+
+    from services.gguf_model_service import GgufDownloadTask, GgufModelService
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+
+    m_dir = cfg.get_data_dir() / "models" / "gguf" / "demo"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    m_path = m_dir / "demo-q4_k_m.gguf"
+    m_path.write_bytes(b"DEMO")
+    svc._save_installed_raw([
+        {
+            "id": "demo/model:Q4_K_M",
+            "title": "demo (Q4_K_M)",
+            "repo_id": "demo/model",
+            "source": "modelscope",
+            "capability": "chat",
+            "quant": "Q4_K_M",
+            "model_path": str(m_path),
+            "shard_paths": [str(m_path)],
+            "size_bytes": 1_000_000_000,
+            "managed": True,
+        }
+    ])
+
+    task = GgufDownloadTask(
+        task_id="t1",
+        model_id="Qwen/Qwen3.5-4B-GGUF:Q4_K_M",
+        title="Qwen3.5-4B-GGUF (Q4_K_M)",
+        state="downloading",
+        progress=0.05,
+        downloaded_bytes=150_000_000,
+        total_bytes=3_000_000_000,
+        speed_mbps=12.5,
+        repo_id="Qwen/Qwen3.5-4B-GGUF",
+        quant="Q4_K_M",
+        source="modelscope",
+        capability="chat",
+    )
+    svc.tasks[task.model_id] = task
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    view._switch_to_mode("installed")
+    initial_card_ids = [id(c) for c in view.installed_list_col.controls]
+    assert len(initial_card_ids) >= 3
+
+    full_updates = 0
+    leaf_batches: list[list[ft.Control]] = []
+    orig_safe_update = view._safe_update
+    orig_safe_many = view._safe_update_many
+
+    def _spy_full(ctrl=None):
+        nonlocal full_updates
+        full_updates += 1
+        return orig_safe_update(ctrl)
+
+    def _spy_many(ctrls):
+        leaf_batches.append(list(ctrls))
+        return orig_safe_many(ctrls)
+
+    view._safe_update = _spy_full  # type: ignore[method-assign]
+    view._safe_update_many = _spy_many  # type: ignore[method-assign]
+
+    # 连续触发 15 次下载进度跳动：绝不允许整页 _safe_update 或替换任何按钮/卡片实例
+    for step in range(1, 16):
+        task.progress = round(0.05 + step * 0.05, 3)
+        task.downloaded_bytes = int(3_000_000_000 * task.progress)
+        task.speed_mbps = round(10.0 + step * 0.5, 1)
+        view._on_global_download_task_update(task)
+
+    assert full_updates == 0
+    assert [id(c) for c in view.installed_list_col.controls] == initial_card_ids
+    assert len(leaf_batches) == 15
+    for batch in leaf_batches:
+        assert all(isinstance(c, (ft.Text, ft.ProgressBar)) for c in batch)
+
+    ref = view._installed_dl_refs[task.model_id]
+    assert "80%" in ref["pill_txt"].value
+    assert ref["bar"].value == 0.8
+    assert "80%" in view._top_dl_txt.value
+
+    # 当状态发生真实结构迁移（downloading -> paused）时，执行一次卡片结构刷新切换为「继续下载」按钮
+    task.state = "paused"
+    view._on_global_download_task_update(task)
+    assert full_updates == 1
+    assert _walk_layout_violations(view) == []
+
+
+def test_market_and_installed_size_fit_and_edition_consistency(tmp_path: Path) -> None:
+    import flet as ft
+
+    from services.gguf_model_service import GgufModelService, evaluate_model_fit_detail
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    hw_24g = {
+        "ram_gb": 24.0,
+        "vram_gb": 16.8,
+        "gpu_name": "Apple 芯片统一内存",
+        "device_summary": "Apple 芯片 · 24 GB 统一内存",
+        "fast_budget_gb": 16.8,
+        "hybrid_budget_gb": 18.7,
+        "recommend_max_file_gb": 13.9,
+    }
+
+    # 1. 验证 19.6 GB > 18.7 GB 安全上限（但 < 24 GB 物理内存）时的文案自洽，绝不再出现「需 19.6 GB，超出本机容量 24 GB」
+    err_fit = evaluate_model_fit_detail(int(16.3 * (1024 ** 3)), hw_24g)
+    assert err_fit["tone"] == "error"
+    assert "18.7 GB" in err_fit["reason"]
+    assert "总内存 24 GB" in err_fit["reason"]
+
+    # 2. 验证带共享 ngram/PLE 词表的 4 档版本体积严格递增、标题与描述绝不倒挂，且左右两侧卡片流畅度标签 100% 一致
+    gsq_files = [
+        {"path": "Qwen4-GSQ-IQ2_S-00001-of-00002.gguf", "size": int(12.43 * (1024 ** 3)), "sha256": "a"},
+        {"path": "Qwen4-GSQ-IQ2_M-00001-of-00002.gguf", "size": int(13.44 * (1024 ** 3)), "sha256": "b"},
+        {"path": "Qwen4-GSQ-IQ3_XXS-00001-of-00002.gguf", "size": int(14.44 * (1024 ** 3)), "sha256": "c"},
+        {"path": "Qwen4-GSQ-IQ3_S-00001-of-00002.gguf", "size": int(15.44 * (1024 ** 3)), "sha256": "d"},
+        {"path": "mmproj-F16.gguf", "size": int(0.84 * (1024 ** 3)), "sha256": "m"},
+        {"path": "ngram/Qwen4-ngram-Q8_0.gguf", "size": int(20.30 * (1024 ** 3)), "sha256": "n"},
+    ]
+    strata_aux_only = [
+        {"path": "Qwen4-35B-A3B-PLE-Q4.gguf", "size": int(10.73 * (1024 ** 3)), "sha256": "p"},
+    ]
+    with patch.object(svc, "hardware_info", return_value=hw_24g):
+        with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", gsq_files)):
+            gsq_detail = svc.inspect_repo_variants("ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF")
+        with patch.object(svc, "_list_remote_repo_files", return_value=("huggingface", strata_aux_only)):
+            strata_detail = svc.inspect_repo_variants("strata-engine/Qwen4-35B-A3B-Strata", source="huggingface")
+
+        assert strata_detail["variants"] == []
+        vs = gsq_detail["variants"]
+        assert [v["quant"] for v in vs] == ["IQ2_S", "IQ2_M", "IQ3_XXS", "IQ3_S"]
+        assert [v["total_bytes"] for v in vs] == sorted(v["total_bytes"] for v in vs)
+        assert vs[0]["fit_label"] == "本机流畅"
+
+        # 安装带独立 ple_path 的完整模型，验证「我的模型」同样识别为「本机流畅」而非按 24GB 总文件误判「带不动」
+        m_dir = cfg.get_data_dir() / "models" / "gguf" / "montherland"
+        m_dir.mkdir(parents=True, exist_ok=True)
+        main_p = m_dir / "Qwen4-Q2_K.gguf"
+        ple_p = m_dir / "ple-Qwen4-Q4_0.gguf"
+        main_p.write_bytes(b"M" * 64)
+        ple_p.write_bytes(b"P" * 64)
+        with patch.object(Path, "stat") as orig_stat:
+            pass  # 使用真实文件配合合理 size_bytes 验证辅助拆分函数
+        from views.ai.local_ai_view import _split_installed_resident_and_mmap_bytes
+
+        rec_sample = {
+            "id": "montherland/Qwen4:Q2_K",
+            "title": "Qwen4 (Q2_K)",
+            "repo_id": "montherland/Qwen4",
+            "capability": "vision",
+            "quant": "Q2_K",
+            "model_path": str(main_p),
+            "ple_path": str(ple_p),
+            "size_bytes": 128,
+        }
+        res_b, mmap_b = _split_installed_resident_and_mmap_bytes(rec_sample)
+        assert res_b == 64 and mmap_b == 64
+
+        page = _fake_page()
+        view = LocalAiView(page, cfg)
+        view._market_repos = [
+            {
+                "repo_id": "ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF",
+                "source": "modelscope",
+                "title": "Qwen4-35B-A3B-GSQ-RCO",
+                "capability": "vision",
+                "summary": "test",
+            },
+            {
+                "repo_id": "strata-engine/Qwen4-35B-A3B-Strata",
+                "source": "huggingface",
+                "title": "Qwen4-35B-A3B-Strata",
+                "capability": "chat",
+                "summary": "aux only",
+            },
+        ]
+        view._selected_repo = view._market_repos[0]
+        view._inspected_repo_data = gsq_detail
+        view._render_variant_details()
+        view._render_market_repo_list()
+
+        def _collect_texts(ctrl) -> list[str]:
+            out: list[str] = []
+            if isinstance(ctrl, ft.Text) and ctrl.value:
+                out.append(str(ctrl.value))
+            c = getattr(ctrl, "content", None)
+            if c is not None:
+                out.extend(_collect_texts(c))
+            for ch in getattr(ctrl, "controls", None) or []:
+                out.extend(_collect_texts(ch))
+            return out
+
+        left_card_0_texts = " | ".join(_collect_texts(view.repo_list_col.controls[0]))
+        left_card_1_texts = " | ".join(_collect_texts(view.repo_list_col.controls[1]))
+        right_card_0_texts = " | ".join(_collect_texts(view.variant_detail_col.controls[2]))
+        right_card_1_texts = " | ".join(_collect_texts(view.variant_detail_col.controls[3]))
+        right_card_2_texts = " | ".join(_collect_texts(view.variant_detail_col.controls[4]))
+
+        # 左右两侧首推流畅度与体积完全一致
+        assert "本机流畅" in left_card_0_texts and "带不动" not in left_card_0_texts
+        assert "常驻 13.27 GB · 下载 33.57 GB" in left_card_0_texts
+        assert "本机流畅" in right_card_0_texts and "常驻权重 13.27 GB + 磁盘按需词表 20.30 GB" in right_card_0_texts
+        assert "超轻省内存版" in right_card_0_texts
+
+        # 后续体积更大的版本绝不倒挂声称「占用内存更少」或「极限压缩体积」
+        assert "占用内存更少" not in right_card_1_texts and "极限压缩体积" not in right_card_1_texts
+        assert "占用内存更少" not in right_card_2_texts and "极限压缩体积" not in right_card_2_texts
+
+        # 仅含附属 PLE 词表的残缺仓库明确显示「不可独立运行」，绝不误标「本机流畅」
+        assert "不可独立运行" in left_card_1_texts and "本机流畅" not in left_card_1_texts
+        assert _walk_layout_violations(view) == []
+
+
+def test_output_tokens_custom_media_resolutions_and_malformed_tool_json_guard(tmp_path: Path) -> None:
+    import json
+
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_agent_harness import LocalAgentHarness
+    from services.local_ai_engine_service import (
+        LocalAiEngineService,
+        format_max_tokens_label,
+        parse_max_tokens_input,
+    )
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService(cfg)
+    harness = LocalAgentHarness(eng, cfg)
+
+    # 1. 验证 Output Tokens 解析与格式化
+    assert parse_max_tokens_input("8k") == 8192
+    assert parse_max_tokens_input("6000") == 6000
+    assert parse_max_tokens_input("0") == 0
+    assert parse_max_tokens_input("auto") == 0
+    assert format_max_tokens_label(4096) == "4K"
+    assert format_max_tokens_label(0) == "自动"
+
+    # 2. 验证低比特模型生成未闭合引号的半截 tool_calls JSON 时，Agent 循环自动修复合法化，绝不抛 Unterminated string
+    seen_round_msgs: list[list[dict]] = []
+    seen_max_toks: list[int] = []
+
+    def _fake_stream(messages, **kwargs):
+        seen_round_msgs.append([dict(m) for m in messages])
+        seen_max_toks.append(int(kwargs.get("max_tokens", 0)))
+        if len(seen_round_msgs) == 1:
+            return {
+                "thinking": "",
+                "answer": "",
+                "tool_calls": [
+                    {
+                        "id": "call_broken_1",
+                        "type": "function",
+                        "function": {
+                            "name": "mtools_search",
+                            "arguments": '{"query": "compress image without closing quote and broken tail...',
+                        },
+                    }
+                ],
+                "svg_code": "",
+                "ttft_ms": 10.0,
+                "tps": 20.0,
+                "tokens": 25,
+            }
+        return {
+            "thinking": "",
+            "answer": "已完成检索并正常回复。",
+            "tool_calls": [],
+            "svg_code": "",
+            "ttft_ms": 10.0,
+            "tps": 20.0,
+            "tokens": 12,
+        }
+
+    with patch.object(eng, "stream_chat_completion", side_effect=_fake_stream):
+        turn_res = harness.run_turn(
+            [{"role": "user", "content": "测试半截 JSON"}],
+            session_id="s_json_guard",
+            max_tokens=8192,
+        )
+    assert turn_res["answer"] == "已完成检索并正常回复。"
+    assert seen_max_toks == [8192, 8192]
+    round2_assistant_msg = next(m for m in seen_round_msgs[1] if m.get("role") == "assistant" and m.get("tool_calls"))
+    # 写回上下文的 arguments 必须是合法 JSON 字符串，不再携带未闭合双引号
+    assert json.loads(round2_assistant_msg["tool_calls"][0]["function"]["arguments"]) == {}
+
+    # 3. 验证对话栏 Output Tokens 快捷胶囊 + 生图/生视频分辨率与自定义宽高/步数控件
+    m_dir = cfg.get_data_dir() / "models" / "gguf" / "media"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    p_chat = m_dir / "chat.gguf"
+    p_img = m_dir / "img.gguf"
+    p_vid = m_dir / "vid.gguf"
+    for p in (p_chat, p_img, p_vid):
+        p.write_bytes(b"TEST")
+    svc._save_installed_raw([
+        {"id": "t/chat:Q4", "title": "chat", "repo_id": "t/chat", "capability": "chat", "quant": "Q4", "model_path": str(p_chat), "size_bytes": 100, "managed": True},
+        {"id": "t/img:Q4", "title": "img", "repo_id": "t/img", "capability": "image_gen", "quant": "Q4", "model_path": str(p_img), "size_bytes": 100, "managed": True},
+        {"id": "t/vid:Q4", "title": "vid", "repo_id": "t/vid", "capability": "video_gen", "quant": "Q4", "model_path": str(p_vid), "size_bytes": 100, "managed": True},
+    ])
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    assert view.max_tokens_menu.visible is True
+    assert view._max_tokens_label.value == "输出 4K"
+
+    view._on_quick_select_max_tokens(16384)
+    assert view._max_tokens_label.value == "输出 16K"
+    assert eng.get_launch_params()["max_tokens"] == 16384
+    assert view.param_max_tokens_dropdown.value == "16384"
+
+    view._on_quick_select_max_tokens(0)
+    assert view._max_tokens_label.value == "输出 自动"
+    assert eng.get_launch_params()["max_tokens"] == 0
+
+    # 切换到图片生成模型：测试标准分辨率列表与自定义宽高/步数展开
+    view._selected_model_id = "t/img:Q4"
+    view._sync_composer_for_capability()
+    assert view.image_gen_bar.visible is True
+    assert view.max_tokens_menu.visible is False
+    assert any(o.key == "1280x720" for o in view.aspect_dropdown.options)
+    view.aspect_dropdown.value = "custom"
+    view._on_img_resolution_change()
+    assert view.img_custom_w_tf.visible is True and view.img_custom_h_tf.visible is True
+    view.steps_dropdown.value = "custom"
+    view._on_img_steps_change()
+    assert view.img_custom_steps_tf.visible is True
+    assert _walk_layout_violations(view) == []
+
+    # 切换到视频生成模型：测试视频分辨率列表与自定义宽高展开
+    view._selected_model_id = "t/vid:Q4"
+    view._sync_composer_for_capability()
+    assert view.video_gen_bar.visible is True
+    assert any(o.key == "1280x720" for o in view.video_aspect_dropdown.options)
+    view.video_aspect_dropdown.value = "custom"
+    view._on_vid_resolution_change()
+    assert view.vid_custom_w_tf.visible is True and view.vid_custom_h_tf.visible is True
+    assert _walk_layout_violations(view) == []
+
+
+def test_audio_tts_and_music_custom_specs_and_postprocess(tmp_path):
+    """验证语音生成与音乐创作支持显式/自定义采样率、导出格式、保调语速与音乐时长步长换算。"""
+    import array
+    import sys
+    import wave
+    from unittest.mock import patch
+
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_engine_service import LocalAiEngineService
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService(cfg.get_data_dir())
+    eng = LocalAiEngineService(cfg)
+
+    # 1. 验证 atempo 滤镜链与无 FFmpeg 时的标准库 WAV 重采样/声道转换兜底
+    assert eng._build_atempo_filter(1.25) == "atempo=1.2500"
+    assert eng._build_atempo_filter(2.5) == "atempo=2.0,atempo=1.2500"
+    assert eng._build_atempo_filter(0.4) == "atempo=0.5,atempo=0.8000"
+
+    src_wav = tmp_path / "raw_24k_mono.wav"
+    dst_wav = tmp_path / "out_48k_stereo.wav"
+    pcm = array.array("h", [int((i % 200 - 100) * 120) for i in range(2400)])
+    with wave.open(str(src_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(24000)
+        wf.writeframes(pcm.tobytes())
+
+    out_sr, out_ch, out_dur = eng._resample_wav_stdlib(
+        src_wav,
+        dst_wav,
+        target_sr=48000,
+        target_channels=2,
+    )
+    assert out_sr == 48000
+    assert out_ch == 2
+    assert abs(out_dur - 0.1) < 0.02
+    with wave.open(str(dst_wav), "rb") as wf_check:
+        assert wf_check.getframerate() == 48000
+        assert wf_check.getnchannels() == 2
+
+    # 2. 验证音乐生成按自定义秒数换算 -n codec tokens (30s -> 1500 tokens) + 采样率转换
+    bin_dir = tmp_path / "fake_llama_bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    llama_srv = bin_dir / ("llama-server.exe" if sys.platform == "win32" else "llama-server")
+    llama_tts = bin_dir / ("llama-tts.exe" if sys.platform == "win32" else "llama-tts")
+    llama_srv.write_bytes(b"FAKE")
+    llama_tts.write_bytes(b"FAKE")
+
+    m_dir = cfg.get_data_dir() / "models" / "gguf" / "audio"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    p_tts = m_dir / "tts.gguf"
+    p_music = m_dir / "music.gguf"
+    p_tts.write_bytes(b"FAKE_GGUF")
+    p_music.write_bytes(b"FAKE_GGUF")
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeTtsProc:
+        def __init__(self, cmd):
+            captured_cmds.append(list(cmd))
+            out_idx = cmd.index("--output") + 1
+            out_file = Path(cmd[out_idx])
+            shutil.copy2(src_wav, out_file)
+            self.stdin = None
+            self.stdout = io.BytesIO(b"tts ok\n")
+            self.stderr = None
+            self.pid = 999991
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    import io
+    import shutil
+    from pathlib import Path
+
+    music_rec = {
+        "id": "t/music:Q4",
+        "title": "YuE2-Music",
+        "repo_id": "t/music",
+        "capability": "music_gen",
+        "quant": "Q4",
+        "model_path": str(p_music),
+        "size_bytes": 100,
+        "managed": True,
+    }
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=llama_srv),
+        patch.object(eng, "_resolve_ffmpeg_tools", return_value=(None, None)),
+        patch("services.local_ai_engine_service.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeTtsProc(cmd)),
+    ):
+        res_music = eng.generate_audio(
+            music_rec,
+            "[verse] hello world",
+            duration_seconds=30.0,
+            target_sample_rate=44100,
+            channels=2,
+            audio_format="wav",
+        )
+    assert len(captured_cmds) >= 1
+    cmd0 = captured_cmds[0]
+    n_idx = cmd0.index("-n") + 1
+    assert cmd0[n_idx] == "1500"
+    assert res_music["sample_rate"] == 44100
+    assert res_music["channels"] == 2
+    assert res_music["format"] == "wav"
+
+    # 3. 验证前端 TTS / Music 工具栏控件、内嵌音色提示与零布局冲突
+    svc._save_installed_raw([
+        {
+            "id": "t/tts:Q4",
+            "title": "Kokoro-TTS",
+            "repo_id": "t/tts",
+            "capability": "tts",
+            "quant": "Q4",
+            "model_path": str(p_tts),
+            "size_bytes": 100,
+            "managed": True,
+            "gguf_meta": {"embedded_voices": ["af_heart", "zf_xiaobei"]},
+        },
+        music_rec,
+    ])
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    view._selected_model_id = "t/tts:Q4"
+    view._sync_composer_for_capability()
+    assert view.tts_bar.visible is True
+    assert view.music_bar.visible is False
+    assert "af_heart" in (view.tts_voice_tf.hint_text or "")
+    assert {o.key for o in view.tts_format_dropdown.options} >= {"wav", "mp3", "flac", "m4a"}
+    view.tts_sr_dropdown.value = "custom"
+    view._on_tts_sr_change()
+    assert view.tts_custom_sr_tf.visible is True
+    view.tts_speed_dropdown.value = "custom"
+    view._on_tts_speed_change()
+    assert view.tts_custom_speed_tf.visible is True
+    assert _walk_layout_violations(view) == []
+
+    view._selected_model_id = "t/music:Q4"
+    view._sync_composer_for_capability()
+    assert view.music_bar.visible is True
+    assert view.tts_bar.visible is False
+    assert {o.key for o in view.music_format_dropdown.options} >= {"wav", "mp3", "flac", "m4a"}
+    view.music_dur_dropdown.value = "custom"
+    view._on_music_dur_change()
+    assert view.music_custom_dur_tf.visible is True
+    view.music_sr_dropdown.value = "custom"
+    view._on_music_sr_change()
+    assert view.music_custom_sr_tf.visible is True
+    assert _walk_layout_violations(view) == []
+
+
+def test_api_gateway_custom_params_docs_and_model_introspection(tmp_path):
+    """验证开放 API 网关全量自定义参数透传、/docs 离线文档、/v1/models/{id} 按模型参数内省与应用内弹窗。"""
+    import base64
+    from unittest.mock import patch
+    from urllib.parse import quote
+    import httpx
+
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_api_server import LocalAiApiServer
+    from services.local_ai_engine_service import LocalAiEngineService
+    from views.ai.local_ai_view import LocalAiView
+
+    cfg = _TempConfig(tmp_path)
+    gguf_svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService.instance(cfg)
+    srv = LocalAiApiServer(cfg)
+
+    m_dir = cfg.get_data_dir() / "models" / "gguf" / "api_test"
+    m_dir.mkdir(parents=True, exist_ok=True)
+    f_flux = m_dir / "flux-dev.gguf"
+    f_tts = m_dir / "kokoro-tts.gguf"
+    f_music = m_dir / "yue2-music.gguf"
+    for fp in (f_flux, f_tts, f_music):
+        fp.write_bytes(b"FAKE")
+
+    gguf_svc._save_installed_raw([
+        {
+            "id": "demo/flux-dev:Q4_K_M",
+            "title": "Flux-Dev",
+            "repo_id": "demo/flux-dev",
+            "capability": "image_gen",
+            "quant": "Q4_K_M",
+            "model_path": str(f_flux),
+            "size_bytes": 1024,
+            "managed": True,
+            "gguf_meta": {"architecture": "flux", "has_guidance_embed": True},
+        },
+        {
+            "id": "demo/kokoro-tts:Q8_0",
+            "title": "Kokoro-TTS",
+            "repo_id": "demo/kokoro-tts",
+            "capability": "tts",
+            "quant": "Q8_0",
+            "model_path": str(f_tts),
+            "size_bytes": 1024,
+            "managed": True,
+            "gguf_meta": {"embedded_voices": ["af_heart", "zf_xiaobei"], "languages": ["zh", "en"]},
+        },
+        {
+            "id": "demo/yue2:Q4_K_M",
+            "title": "YuE2-3B",
+            "repo_id": "demo/yue2",
+            "capability": "music_gen",
+            "quant": "Q4_K_M",
+            "model_path": str(f_music),
+            "size_bytes": 1024,
+            "managed": True,
+            "gguf_meta": {"context_length": 24576},
+        },
+    ])
+
+    base_v1 = srv.start(port=0)
+    gateway_root = base_v1[:-3]
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            # 1. /docs 与 /openapi.json 可离线访问且内嵌全部已装模型
+            r_docs = client.get(f"{gateway_root}/docs")
+            assert r_docs.status_code == 200
+            assert "Flux-Dev" in r_docs.text and "Kokoro-TTS" in r_docs.text and "YuE2-3B" in r_docs.text
+
+            r_oa = client.get(f"{gateway_root}/openapi.json")
+            assert r_oa.status_code == 200
+            assert "demo/flux-dev:Q4_K_M" in r_oa.json()["x-installed-models"]
+
+            # 2. /v1/models/{id} 与 /api/show 按模型动态返回专属参数与 GGUF 特征
+            enc_flux = quote("demo/flux-dev:Q4_K_M", safe="")
+            r_flux_spec = client.get(f"{base_v1}/models/{enc_flux}")
+            assert r_flux_spec.status_code == 200
+            flux_spec = r_flux_spec.json()
+            assert flux_spec["endpoint"] == "/v1/images/generations"
+            param_names = {p["name"] for p in flux_spec["supported_parameters"]}
+            assert {"width / height", "steps", "cfg_scale", "sampling_method", "negative_prompt", "init_image", "strength"} <= param_names
+            cfg_param = next(p for p in flux_spec["supported_parameters"] if p["name"] == "cfg_scale")
+            assert "1.0" in str(cfg_param["default"])
+
+            r_show_tts = client.post(f"{gateway_root}/api/show", json={"model": "Kokoro-TTS"})
+            assert r_show_tts.status_code == 200
+            tts_spec = r_show_tts.json()
+            voice_param = next(p for p in tts_spec["supported_parameters"] if p["name"] == "voice")
+            assert "af_heart" in str(voice_param["range"])
+
+            # 3. 验证生图接口完整透传自定义宽高、CFG、采样器、负向提示词、种子与 Base64 init_image
+            fake_out_img = tmp_path / "gen_out.png"
+            fake_out_img.write_bytes(b"\x89PNG\r\n\x1a\nFAKEPNG")
+            seen_img_kwargs: dict = {}
+
+            def _spy_gen_img(rec, prompt, **kw):
+                seen_img_kwargs.update(kw)
+                seen_img_kwargs["init_exists"] = bool(kw.get("init_image") and kw["init_image"].is_file())
+                return {"image_path": str(fake_out_img), "width": kw["width"], "height": kw["height"], "steps": kw["steps"], "seed": 12345}
+
+            tiny_b64 = "data:image/png;base64," + base64.b64encode(b"\x89PNG\r\n\x1a\nTINY").decode("ascii")
+            with patch.object(eng, "generate_image", side_effect=_spy_gen_img):
+                r_ig = client.post(
+                    f"{base_v1}/images/generations",
+                    json={
+                        "model": "Flux-Dev",
+                        "prompt": "cyberpunk alley",
+                        "negative_prompt": "blurry",
+                        "width": 1344,
+                        "height": 768,
+                        "steps": 24,
+                        "cfg_scale": 1.2,
+                        "sampling_method": "heun",
+                        "seed": 12345,
+                        "init_image": tiny_b64,
+                        "strength": 0.55,
+                        "response_format": "path",
+                    },
+                )
+            assert r_ig.status_code == 200
+            assert seen_img_kwargs["width"] == 1344 and seen_img_kwargs["height"] == 768
+            assert seen_img_kwargs["steps"] == 24 and abs(seen_img_kwargs["cfg_scale"] - 1.2) < 1e-6
+            assert seen_img_kwargs["negative_prompt"] == "blurry"
+            assert seen_img_kwargs["sampling_method"] == "heun"
+            assert seen_img_kwargs["seed"] == 12345
+            assert seen_img_kwargs["init_exists"] is True
+            assert abs(seen_img_kwargs["strength"] - 0.55) < 1e-6
+
+            # 4. 验证音乐/语音接口完整透传采样率、格式、时长、声道、语速与温度
+            fake_flac = tmp_path / "song.flac"
+            fake_flac.write_bytes(b"fLaC_FAKE_AUDIO")
+            seen_aud_kwargs: dict = {}
+
+            def _spy_gen_aud(rec, prompt, **kw):
+                seen_aud_kwargs.update(kw)
+                return {
+                    "audio_path": str(fake_flac),
+                    "duration_s": 45.0,
+                    "sample_rate": 48000,
+                    "channels": 2,
+                    "format": "flac",
+                    "speed": 1.0,
+                    "cloned": False,
+                    "elapsed_s": 1.2,
+                }
+
+            with patch.object(eng, "generate_audio", side_effect=_spy_gen_aud):
+                r_aud = client.post(
+                    f"{base_v1}/audio/music",
+                    json={
+                        "model": "YuE2-3B",
+                        "prompt": "[verse] night sky",
+                        "music_tags": "ambient piano",
+                        "duration": 45,
+                        "sample_rate": 48000,
+                        "channels": 2,
+                        "response_format": "flac",
+                        "temperature": 0.85,
+                        "seed": 77,
+                    },
+                )
+            assert r_aud.status_code == 200
+            assert r_aud.headers.get("content-type") == "audio/flac"
+            assert r_aud.headers.get("x-sample-rate") == "48000"
+            assert seen_aud_kwargs["duration_seconds"] == 45.0
+            assert seen_aud_kwargs["target_sample_rate"] == 48000
+            assert seen_aud_kwargs["channels"] == 2
+            assert seen_aud_kwargs["audio_format"] == "flac"
+            assert abs(seen_aud_kwargs["temperature"] - 0.85) < 1e-6
+            assert seen_aud_kwargs["seed"] == 77
+    finally:
+        srv.stop()
+
+    # 5. 验证应用内「API 文档与模型参数」弹窗与整视图无任何 Flutter 布局冲突
+    shown_dialogs = []
+    page = _fake_page()
+    page.show_dialog = lambda d: shown_dialogs.append(d)
+    view = LocalAiView(page, cfg)
+    view._render_installed_list()
+    assert _walk_layout_violations(view) == []
+    view._open_api_docs_dialog(model_id="demo/flux-dev:Q4_K_M")
+    assert len(shown_dialogs) == 1
+    assert _walk_layout_violations(shown_dialogs[0].content) == []
+
+
+def test_standalone_dit_flux3_companion_pairing_and_sd_log_buffering(tmp_path):
+    """验证 unsloth/flux-3-image-klein-GGUF 等独立 DiT 自动配对跨仓 VAE/编码器、生图不误退 -m 且日志无半截重复。"""
+    import io
+    import sys
+    from unittest.mock import patch
+
+    from services.gguf_model_service import GgufModelService, resolve_external_diffusion_companions
+    from services.local_ai_engine_service import LocalAiEngineService, _extract_sd_root_error
+
+    # 1. 跨仓共享组件解析准确命中 Flux.3 (Qwen3-VL-4B-Instruct + Flux2 VAE)
+    comp = resolve_external_diffusion_companions("unsloth/flux-3-image-klein-GGUF", "flux-3-image-klein-Q4_K_M.gguf")
+    assert comp["te_kind"] == "llm"
+    assert "Qwen3VL-4B-Instruct" in comp["te"]["path"]
+    assert "flux2-vae.safetensors" in comp["vae"]["path"]
+    assert "mmproj-Qwen3VL-4B-Instruct" in comp["llm_vision"]["path"]
+
+    cfg = _TempConfig(tmp_path)
+    gguf_svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService(cfg)
+
+    # 2. 已安装独立 DiT 模型在 _shared_aux 已有或下载完成后自动绑定持久化 vae_path / te_path
+    dit_dir = gguf_svc.models_root / "unsloth__flux-3-image-klein-GGUF"
+    dit_dir.mkdir(parents=True, exist_ok=True)
+    dit_file = dit_dir / "flux-3-image-klein-Q4_K_M.gguf"
+    dit_file.write_bytes(b"FAKE_DIT")
+
+    shared_dir = gguf_svc.models_root / "_shared_aux"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    fake_vae = shared_dir / "flux2-vae.safetensors"
+    fake_te = shared_dir / "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+    fake_vis = shared_dir / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+    fake_vae.write_bytes(b"V" * 2048)
+    fake_te.write_bytes(b"T" * 2048)
+    fake_vis.write_bytes(b"M" * 2048)
+
+    rec = {
+        "id": "unsloth/flux-3-image-klein-GGUF:Q4_K_M",
+        "title": "flux-3-image-klein-GGUF (Q4_K_M)",
+        "repo_id": "unsloth/flux-3-image-klein-GGUF",
+        "capability": "image_gen",
+        "quant": "Q4_K_M",
+        "model_path": str(dit_file),
+        "vae_path": "",
+        "te_path": "",
+        "te_kind": "",
+        "gguf_meta": {"architecture": "flux", "diffusion_layout": "standalone_dit"},
+        "size_bytes": 2048,
+        "managed": True,
+    }
+    gguf_svc._save_installed_raw([rec])
+
+    patched_comp = {
+        "vae": {**comp["vae"], "size": 2048},
+        "te": {**comp["te"], "size": 2048},
+        "llm_vision": {**comp["llm_vision"], "size": 2048},
+        "te_kind": "llm",
+    }
+    ref_img = tmp_path / "ref.png"
+    ref_img.write_bytes(b"PNG")
+
+    sd_bin = tmp_path / ("sd-cli.exe" if sys.platform == "win32" else "sd-cli")
+    sd_bin.write_bytes(b"FAKE_SD")
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeFailingSdProc:
+        def __init__(self, cmd):
+            captured_cmds.append(list(cmd))
+            long_log = (
+                "[I] Detected model family: Flux.3 Image Klein\n"
+                "[E] simulated out of memory during high-res decode at 2560x2560 resolution\n"
+                "[I] ggml: ggml_metal_free: deallocating\n"
+            ).encode("utf-8")
+            self.stdin = None
+            self.stdout = io.BytesIO(long_log)
+            self.stderr = None
+            self.pid = 999992
+
+        def wait(self, timeout=None):
+            return 1
+
+        def poll(self):
+            return 1
+
+    with (
+        patch("services.gguf_model_service.resolve_external_diffusion_companions", return_value=patched_comp),
+        patch.object(eng, "_resolve_engine_binary", return_value=sd_bin),
+        patch("services.local_ai_engine_service.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeFailingSdProc(cmd)),
+    ):
+        try:
+            eng.generate_image(rec, "hand-drawn seaside station", width=1344, height=768, steps=16, init_image=ref_img)
+            assert False, "expected RuntimeError"
+        except RuntimeError as exc:
+            msg = str(exc)
+            # 验证长行不会被 64/128 字节切碎成多段半截重复，且剔除了 ggml_metal_free 噪音
+            assert msg.count("simulated out of memory") == 1
+            assert "ggml_metal_free" not in msg
+
+    # 验证确认是 standalone_dit 时只跑一次 --diffusion-model（绝不误回退 -m），且自动附带 --vae / --llm / --llm_vision / -r
+    assert len(captured_cmds) == 1
+    cmd0 = captured_cmds[0]
+    assert "--diffusion-model" in cmd0 and "-m" not in cmd0
+    assert "--vae" in cmd0 and str(fake_vae) in cmd0
+    assert "--llm" in cmd0 and str(fake_te) in cmd0
+    assert "--llm_vision" in cmd0 and str(fake_vis) in cmd0
+    assert "-r" in cmd0 and str(ref_img) in cmd0
+
+    saved_rec = gguf_svc.get_installed_model("unsloth/flux-3-image-klein-GGUF:Q4_K_M")
+    assert saved_rec is not None
+    assert saved_rec["vae_path"] == str(fake_vae)
+    assert saved_rec["te_path"] == str(fake_te)
+    assert _extract_sd_root_error(["[E] first err", "[I] ggml: ggml_metal_free: deallocating"]) == "[E] first err"
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 

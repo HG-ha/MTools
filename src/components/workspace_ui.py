@@ -943,12 +943,18 @@ def workspace_text_field(*args, **kwargs) -> ft.TextField:
             # Flutter TextField requires minLines/maxLines to be unset when expands=True.
             kwargs.pop("min_lines", None)
             kwargs.pop("max_lines", None)
+    kwargs.setdefault("text_size", 13)
+    if kwargs.get("hint_text") and "hint_style" not in kwargs:
+        hint_sz = min(12, int(kwargs.get("text_size") or 13))
+        kwargs["hint_style"] = ft.TextStyle(
+            size=hint_sz,
+            color=ft.Colors.with_opacity(0.6, ft.Colors.ON_SURFACE_VARIANT),
+        )
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
         kwargs.setdefault("fill_color", ft.Colors.SURFACE_CONTAINER_HIGH)
         kwargs.setdefault("hover_color", ft.Colors.SURFACE_CONTAINER_HIGHEST)
-        kwargs.setdefault("text_size", 13)
         if kwargs.get("height") is None and not kwargs.get("multiline", False):
             kwargs.setdefault("dense", True)
             if kwargs.get("label"):

@@ -91,7 +91,9 @@ def register(mcp) -> None:
         category: Annotated[str, Field(default="all", description="模型类别：all / chat / vision / svg / image_gen / video_gen / tts / music_gen")] = "all",
         width: Annotated[int, Field(default=0, description="生图/生视频宽度（0 表示自动：生图 512，生视频 480）")] = 0,
         height: Annotated[int, Field(default=0, description="生图/生视频高度（0 表示自动：生图 512，生视频 272）")] = 0,
-        video_frames: Annotated[int, Field(default=9, description="generate_video 生成帧数（Wan2.1 推荐 4k+1，如 9 / 17 / 33）")] = 9,
+        duration_seconds: Annotated[float, Field(default=0.0, description="generate_video 视频时长（秒，如 1.0 / 2.0 / 3.0；优先于 video_frames）")] = 0.0,
+        video_frames: Annotated[int, Field(default=9, description="generate_video 生成帧数（未指定 duration_seconds 时生效，自动对齐模型因果步长）")] = 9,
+        fps: Annotated[int, Field(default=0, description="generate_video 帧率（0 表示自动匹配模型原生帧率，如 16 或 24）")] = 0,
         steps: Annotated[int, Field(default=0, description="采样步数（0 表示自动：生图 6，生视频 10）")] = 0,
         cfg_scale: Annotated[float, Field(default=0.0, description="CFG 引导系数（0 表示使用模型最优默认）")] = 0.0,
         seed: Annotated[int, Field(default=-1, description="随机种子（-1 表示随机）")] = -1,
@@ -99,7 +101,9 @@ def register(mcp) -> None:
         max_tokens: Annotated[int, Field(default=0, description="最大生成 Token 数（0 表示自动）")] = 0,
         enable_thinking: Annotated[bool, Field(default=True, description="是否开启推理模型深度思考链")] = True,
         web_search: Annotated[bool, Field(default=False, description="chat 时是否开启实时联网网页搜索增强")] = False,
-        ctx_size: Annotated[int, Field(default=0, description="上下文窗口大小（如 4096 / 8192 / 16384；0 表示不修改）")] = 0,
+        enable_agent: Annotated[bool, Field(default=True, description="chat 时是否启用内置 Agent 工具编排（对话与多模态模型默认开启）")] = True,
+        ctx_size: Annotated[int, Field(default=-1, description="上下文窗口大小（0 表示自动按模型原生上限，>0 如 131072/262144，-1 表示不修改）")] = -1,
+        device_mode: Annotated[str, Field(default="", description="计算设备模式：auto 跟随全局设置 / gpu 强制显卡 / cpu 强制纯CPU / custom 自定义层数")] = "",
         n_gpu_layers: Annotated[int, Field(default=-999, description="GPU 卸载层数（-1 全量卸载，0 纯 CPU，-999 表示不修改）")] = -999,
         threads: Annotated[int, Field(default=-1, description="CPU 线程数（0 自动，-1 表示不修改）")] = -1,
         parallel: Annotated[int, Field(default=0, description="并发槽位数（>=1，0 表示不修改）")] = 0,
@@ -161,6 +165,7 @@ def register(mcp) -> None:
                         "config": api_srv.get_config(),
                     },
                     "launch_params": eng_svc.get_launch_params(model_id.strip()),
+                    "compute_policy": eng_svc.resolve_compute_policy(model_id.strip()),
                     "loaded_model": eng_svc.loaded_model,
                     "installed_count": len(gguf_svc.list_installed_models()),
                     "disk_usage_bytes": gguf_svc.total_disk_usage_bytes(),
@@ -243,10 +248,19 @@ def register(mcp) -> None:
 
             if action == "configure_launch_params":
                 lp_updates: dict[str, Any] = {}
-                if ctx_size > 0:
-                    lp_updates["ctx_size"] = int(ctx_size)
+                if ctx_size >= 0:
+                    lp_updates["ctx_size"] = 0 if ctx_size == 0 else max(256, int(ctx_size))
+                if device_mode.strip().lower() in ("auto", "gpu", "cpu", "custom"):
+                    dm = device_mode.strip().lower()
+                    lp_updates["device_mode"] = dm
+                    if dm == "cpu" and n_gpu_layers == -999:
+                        lp_updates["n_gpu_layers"] = 0
+                    elif dm in ("auto", "gpu") and n_gpu_layers == -999:
+                        lp_updates["n_gpu_layers"] = -1
                 if n_gpu_layers != -999:
                     lp_updates["n_gpu_layers"] = int(n_gpu_layers)
+                    if not device_mode.strip():
+                        lp_updates["device_mode"] = "cpu" if int(n_gpu_layers) == 0 else ("custom" if int(n_gpu_layers) > 0 else "auto")
                 if threads >= 0:
                     lp_updates["threads"] = int(threads)
                 if parallel > 0:
@@ -421,7 +435,7 @@ def register(mcp) -> None:
                 )
 
             if action == "load_model":
-                info = eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size > 0 else None)
+                info = eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
                 return ok({"loaded": target_rec["id"], **info})
 
             if action == "chat":
@@ -429,7 +443,7 @@ def register(mcp) -> None:
                     return fail("chat 需要提供 prompt、image_path 或 doc_path")
                 from services.local_ai_engine_service import format_web_search_prompt, search_web_context
 
-                eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size > 0 else None)
+                eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
                 sources = search_web_context(prompt.strip()) if (web_search and prompt.strip()) else []
                 final_prompt = format_web_search_prompt(prompt.strip(), sources) if sources else prompt
                 user_msg: dict[str, Any] = {"role": "user", "content": final_prompt}
@@ -440,12 +454,23 @@ def register(mcp) -> None:
                 lp = eng_svc.get_launch_params(str(target_rec.get("id") or ""))
                 eff_temp = float(temperature) if temperature >= 0.0 else float(lp.get("temperature", 0.7))
                 eff_max_tok = int(max_tokens) if max_tokens > 0 else 2048
-                res = eng_svc.stream_chat_completion(
-                    [user_msg],
-                    temperature=eff_temp,
-                    max_tokens=eff_max_tok,
-                    enable_thinking=enable_thinking,
-                )
+                if enable_agent and str(target_rec.get("capability") or "chat") not in ("svg",):
+                    from services.local_ai_agent_harness import LocalAgentHarness
+
+                    harness = LocalAgentHarness(eng_svc, cfg)
+                    res = harness.run_turn(
+                        [user_msg],
+                        session_id=f"mcp_{int(time.time())}",
+                        temperature=eff_temp,
+                        enable_thinking=enable_thinking,
+                    )
+                else:
+                    res = eng_svc.stream_chat_completion(
+                        [user_msg],
+                        temperature=eff_temp,
+                        max_tokens=eff_max_tok,
+                        enable_thinking=enable_thinking,
+                    )
                 return ok({"model": target_rec["title"], "model_id": target_rec["id"], "sources": sources, **res})
 
             if action == "generate_image":
@@ -477,7 +502,9 @@ def register(mcp) -> None:
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,
                     "height": eff_h,
-                    "video_frames": max(1, int(video_frames or 9)),
+                    "duration_seconds": float(duration_seconds) if duration_seconds > 0 else 0.0,
+                    "video_frames": 0 if duration_seconds > 0 else max(1, int(video_frames or 9)),
+                    "fps": max(0, int(fps)),
                     "steps": eff_steps,
                     "seed": seed,
                     "init_image": Path(image_path.strip()) if image_path.strip() else None,

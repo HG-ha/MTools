@@ -382,12 +382,17 @@ class CustomTitleBar(ft.Container):
             size=13,
             weight=ft.FontWeight.W_500,
             color=ft.Colors.ON_SURFACE,
+            visible=False,
         )
         title_controls.append(self.title_text)
 
         drag_area: ft.WindowDragArea = ft.WindowDragArea(
             content=ft.GestureDetector(
-                content=ft.Row(controls=title_controls, spacing=0),
+                content=ft.Container(
+                    content=ft.Row(controls=title_controls, spacing=0),
+                    expand=True,
+                    alignment=ft.Alignment.CENTER_LEFT,
+                ),
                 on_double_tap=self._toggle_maximize,
             ),
             expand=True,

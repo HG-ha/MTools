@@ -93,6 +93,41 @@ def encode_image_for_vlm(image_path: Path, *, max_side: int = 1536) -> str:
     return f"data:image/jpeg;base64,{b64}"
 
 
+def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_side: int = 896) -> list[str]:
+    """从本地视频均匀抽样关键帧并编码为 JPEG Data URI，供多模态视觉模型理解视频画面。"""
+    uris: list[str] = []
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(video_path))
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        indices = (
+            [int(round(i * (total - 1) / max(1, max_frames - 1))) for i in range(min(max_frames, total))]
+            if total > 1
+            else [0]
+        )
+        for idx in indices:
+            if idx > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                continue
+            rgb_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            im = Image.fromarray(rgb_arr)
+            w, h = im.size
+            if max(w, h) > max_side:
+                scale = max_side / float(max(w, h))
+                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            buf = io.BytesIO()
+            im.save(buf, format="JPEG", quality=85)
+            uris.append(f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}")
+            buf.close()
+        cap.release()
+    except Exception:
+        pass
+    return uris
+
+
 def extract_document_text(file_path: Path, *, max_chars: int = 18000) -> str:
     """提取本地附件 (.pdf / .docx / 代码 / 文本) 的纯文本供本地大模型阅读问答。"""
     p = Path(file_path)
@@ -266,6 +301,238 @@ def _terminate_proc_tree(proc: Optional[subprocess.Popen]) -> None:
                     pass
 
 
+def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
+    """按需解析并补全任意本地/非预设 GGUF 模型的二进制头元数据与同目录附属编码器路径。"""
+    from services.gguf_model_service import inspect_gguf_file
+
+    mp = Path(str(model_record.get("model_path") or ""))
+    cached = model_record.get("gguf_meta")
+    if isinstance(cached, dict):
+        if cached.get("_probed"):
+            return cached
+        if model_record.get("managed") and ("context_length" in cached or cached.get("architecture")):
+            cached = {"_probed": True, "valid_gguf": True, **cached}
+            model_record["gguf_meta"] = cached
+            return cached
+
+    main_meta = inspect_gguf_file(mp) if mp.is_file() else {}
+    mmp_str = str(model_record.get("mmproj_path") or "").strip()
+    mm_meta = inspect_gguf_file(Path(mmp_str)) if (mmp_str and Path(mmp_str).is_file()) else {}
+
+    # 若旧记录或手动挂载模型缺少同目录附属权重路径，动态扫描同目录自动补齐
+    if mp.is_file() and mp.parent.is_dir():
+        for sib in sorted(p for p in mp.parent.glob("*.gguf") if p.is_file() and p != mp):
+            s_low = sib.name.lower()
+            s_meta = inspect_gguf_file(sib)
+            role = s_meta.get("aux_role") or ""
+            if not model_record.get("mmproj_path") and (role.startswith("mmproj") or "mmproj" in s_low):
+                model_record["mmproj_path"] = str(sib)
+                mm_meta = s_meta
+            elif not model_record.get("vae_path") and (role == "vae" or "vae" in s_low or s_low.startswith(("ae-", "ae_", "ae."))):
+                model_record["vae_path"] = str(sib)
+            elif not model_record.get("clip_vision_path") and (role == "clip_vision" or "clip_vision" in s_low or "clip-vision" in s_low):
+                model_record["clip_vision_path"] = str(sib)
+            elif not model_record.get("clip_l_path") and (role == "clip_l" or "clip_l" in s_low or "clip-l" in s_low):
+                model_record["clip_l_path"] = str(sib)
+            elif not model_record.get("clip_g_path") and (role == "clip_g" or "clip_g" in s_low or "clip-g" in s_low):
+                model_record["clip_g_path"] = str(sib)
+            elif not model_record.get("te_path") and (
+                role == "t5xxl"
+                or any(k in s_low for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "mistral-small"))
+            ):
+                model_record["te_path"] = str(sib)
+                model_record["te_kind"] = "llm" if any(k in s_low for k in ("qwen", "mistral", "llama")) and role != "t5xxl" else "t5xxl"
+
+    merged = {
+        "_probed": True,
+        "valid_gguf": bool(main_meta.get("valid_gguf")),
+        "architecture": str(main_meta.get("architecture") or (cached or {}).get("architecture") or ""),
+        "context_length": int(main_meta.get("context_length") or (cached or {}).get("context_length") or 0),
+        "has_chat_template": bool(main_meta.get("has_chat_template", True if not main_meta.get("valid_gguf") else False)),
+        "supports_thinking_kwarg": bool(main_meta.get("supports_thinking_kwarg", False)),
+        "diffusion_layout": str(main_meta.get("diffusion_layout") or (cached or {}).get("diffusion_layout") or ""),
+        "has_guidance_embed": bool(main_meta.get("has_guidance_embed", False)),
+        "languages": list(mm_meta.get("languages") or main_meta.get("languages") or []),
+        "embedded_voices": list(mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or []),
+        "sampling_top_k": int(main_meta.get("sampling_top_k") or (cached or {}).get("sampling_top_k") or 0),
+        "sampling_top_p": float(main_meta.get("sampling_top_p") or (cached or {}).get("sampling_top_p") or 0.0),
+        "sampling_min_p": float(main_meta.get("sampling_min_p") or (cached or {}).get("sampling_min_p") or 0.0),
+    }
+    model_record["gguf_meta"] = merged
+    return merged
+
+
+def resolve_video_timing(
+    model_record: dict[str, Any],
+    *,
+    duration_seconds: float = 0.0,
+    video_frames: int = 0,
+    fps: int = 0,
+) -> tuple[int, int, float]:
+    """将用户设定的秒数动态换算为当前视频模型架构合法的因果 VAE 帧数与原生帧率。"""
+    meta = _enrich_record_gguf_meta(model_record)
+    arch = str(meta.get("architecture") or "").lower()
+    low_name = f"{model_record.get('id', '')} {Path(str(model_record.get('model_path') or '')).name}".lower()
+
+    if arch in ("ltxv", "ltx") or "ltx" in low_name:
+        native_fps, stride = 24, 8
+    elif arch == "mochi" or "mochi" in low_name:
+        native_fps, stride = 24, 6
+    elif arch in ("cogvideo", "cogvideox") or "cogvideo" in low_name:
+        native_fps, stride = (8 if "2b" in low_name else 16), 4
+    else:
+        # Wan2.1 / Wan2.2 / HunyuanVideo 等主流 3D 因果 VAE 视频架构原生 16fps、步长 4 (4k+1)
+        native_fps, stride = 16, 4
+
+    eff_fps = int(fps) if int(fps or 0) > 0 else native_fps
+    if float(duration_seconds or 0.0) > 0:
+        raw_frames = max(stride + 1, int(round(float(duration_seconds) * eff_fps)))
+        k = max(1, int(round((raw_frames - 1) / float(stride))))
+        eff_frames = k * stride + 1
+    else:
+        req = max(1, int(video_frames or 17))
+        if req > 1 and (req - 1) % stride != 0:
+            k = max(1, int(round((req - 1) / float(stride))))
+            eff_frames = k * stride + 1
+        else:
+            eff_frames = req
+
+    actual_seconds = round(eff_frames / float(eff_fps), 2)
+    return eff_frames, eff_fps, actual_seconds
+
+
+def format_ctx_label(tokens: int) -> str:
+    """将上下文 token 数格式化为易读标签（如 40960 -> 40K, 262144 -> 256K, 1048576 -> 1M）。"""
+    t = int(tokens or 0)
+    if t <= 0:
+        return "原生上限"
+    if t >= 1048576 and t % 1048576 == 0:
+        return f"{t // 1048576}M"
+    if t >= 1024 and t % 1024 == 0:
+        return f"{t // 1024}K"
+    if t >= 1024:
+        return f"{round(t / 1024.0, 1):g}K"
+    return str(t)
+
+
+def parse_ctx_size_input(raw: Any, *, default: int = 8192) -> int:
+    """解析用户输入的上下文长度：支持 0/auto/native（按模型原生上限）、128k/256K/1M 简写及精确整数。"""
+    if isinstance(raw, int):
+        return 0 if raw <= 0 else max(256, raw)
+    s = str(raw or "").strip().lower().replace(",", "").replace("_", "")
+    if not s:
+        return default
+    if s in ("0", "auto", "native", "max", "model"):
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km]?)", s)
+    if not m:
+        raise ValueError(f"无效的上下文长度: {raw}（示例：128k、262144、1m 或 0）")
+    num = float(m.group(1))
+    unit = m.group(2)
+    if num <= 0:
+        return 0
+    if unit == "k":
+        return max(256, int(round(num * 1024)))
+    if unit == "m":
+        return max(256, int(round(num * 1048576)))
+    return max(256, int(round(num)))
+
+
+def format_max_tokens_label(tokens: int) -> str:
+    """将单次最大输出 token 数格式化为紧凑标签（0/-1 显示为『自动』，4096 显示为『4K』）。"""
+    t = int(tokens or 0)
+    if t <= 0:
+        return "自动"
+    if t >= 1024 and t % 1024 == 0:
+        return f"{t // 1024}K"
+    if t >= 1024:
+        return f"{round(t / 1024.0, 1):g}K"
+    return str(t)
+
+
+def parse_max_tokens_input(raw: Any, *, default: int = 4096) -> int:
+    """解析用户输入的单次最大输出长度 (Output Tokens)：支持 0/-1/auto（不限，填满上下文余量）、4k/16K 简写及精确整数。"""
+    if isinstance(raw, int):
+        return 0 if raw <= 0 else max(64, raw)
+    s = str(raw or "").strip().lower().replace(",", "").replace("_", "")
+    if not s:
+        return default
+    if s in ("0", "-1", "auto", "max", "unlimited", "不限", "自动"):
+        return 0
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([km]?)", s)
+    if not m:
+        raise ValueError(f"无效的最大输出长度: {raw}（示例：4096、8k、16k 或 0 表示自动不限）")
+    num = float(m.group(1))
+    unit = m.group(2)
+    if num <= 0:
+        return 0
+    if unit == "k":
+        return max(64, int(round(num * 1024)))
+    if unit == "m":
+        return max(64, int(round(num * 1048576)))
+    return max(64, int(round(num)))
+
+
+def _extract_llama_root_error(lines: list[str]) -> str:
+    """从 llama-server 标准错误流中剥离末尾重复的退出包装日志，精准提取第一现场根因报错行。"""
+    if not lines:
+        return ""
+    wrapper_noise = (
+        "cleaning up before exit",
+        "exiting due to model loading error",
+        "llama_model_load_from_file_impl: failed to load model",
+        "common_init_: failed to load model",
+        "load_model: failed to load model,",
+        "encountered an error while trying to fit params",
+    )
+    meaningful: list[str] = []
+    seen_norm: set[str] = set()
+    for raw in lines:
+        s = raw.strip()
+        if not s:
+            continue
+        low = s.lower()
+        if any(w in low for w in wrapper_noise):
+            continue
+        # 去掉前导毫秒时间戳后去重（llama-server 试探显存失败重试时会打印两遍相同根因）
+        norm = re.sub(r"^\d+\.\d+\.\d+\.\d+\s+", "", s)
+        if (" e " in f" {low[:24]} " or "error" in low or "failed" in low or "invalid" in low or "out of memory" in low):
+            if norm not in seen_norm:
+                seen_norm.add(norm)
+                meaningful.append(norm)
+    if meaningful:
+        return "\n".join(meaningful[-4:])[:380]
+    filtered = [re.sub(r"^\d+\.\d+\.\d+\.\d+\s+", "", x.strip()) for x in lines if x.strip()]
+    return "\n".join(filtered[-4:])[:380]
+
+
+def _extract_sd_root_error(lines: list[str]) -> str:
+    """从 sd-cli 输出中提取真实 [E] 错误行，剔除尾部的 ggml_metal_free 释放日志与初始化噪音。"""
+    noise_markers = (
+        "ggml_metal_free:",
+        "ggml_metal_library_",
+        "ggml_metal_device_init:",
+        "ggml_metal_rsets_init:",
+    )
+    err_lines: list[str] = []
+    other_lines: list[str] = []
+    seen: set[str] = set()
+    for raw in lines:
+        s = raw.strip()
+        if not s or s in seen:
+            continue
+        low = s.lower()
+        if any(m in low for m in noise_markers):
+            continue
+        seen.add(s)
+        if "[e]" in low or "error" in low or "failed" in low:
+            err_lines.append(s)
+        else:
+            other_lines.append(s)
+    chosen = err_lines[-4:] if err_lines else other_lines[-5:]
+    return "\n".join(chosen)[:420]
+
+
 class LocalAiEngineService:
     """全局单例本地 AI 推理与创作会话管理服务。"""
 
@@ -306,6 +573,8 @@ class LocalAiEngineService:
 
     DEFAULT_LAUNCH_PARAMS: dict[str, Any] = {
         "ctx_size": 8192,
+        "max_tokens": 4096,
+        "device_mode": "auto",
         "n_gpu_layers": -1,
         "threads": 0,
         "parallel": 1,
@@ -315,6 +584,64 @@ class LocalAiEngineService:
         "extra_args": "",
         "keep_alive_minutes": 15,
     }
+
+    def resolve_compute_policy(self, model_id: str = "") -> dict[str, Any]:
+        """统一解析本地大模型的 CPU/GPU 计算策略：默认跟随全局「设置 -> GPU加速」与显卡编号，亦支持强制指定。"""
+        lp = self.get_launch_params(model_id)
+        ext_store = get_extension_store(self.config_service)
+        llama_bk = ext_store.get_backend_preference("llama_cpp")
+        sd_bk = ext_store.get_backend_preference("sd_cpp")
+
+        default_gpu = sys.platform != "darwin" or "arm" in (os.uname().machine if hasattr(os, "uname") else "").lower()
+        global_gpu_on = bool(self.config_service.get_config_value("gpu_acceleration", default_gpu))
+        global_gpu_id = max(0, int(self.config_service.get_config_value("gpu_device_id", 0) or 0))
+        global_cpu_threads = max(0, int(self.config_service.get_config_value("onnx_cpu_threads", 0) or 0))
+
+        raw_mode = str(lp.get("device_mode") or "").strip().lower()
+        raw_ngl = int(lp.get("n_gpu_layers", -1))
+        if raw_mode not in ("auto", "gpu", "cpu", "custom"):
+            if raw_ngl == 0:
+                mode = "cpu"
+            elif raw_ngl > 0:
+                mode = "custom"
+            else:
+                mode = "auto"
+        else:
+            mode = raw_mode
+            if mode == "auto" and raw_ngl == 0:
+                mode = "cpu"
+            elif mode == "auto" and raw_ngl > 0:
+                mode = "custom"
+
+        if mode == "cpu" or (mode == "auto" and not global_gpu_on):
+            use_gpu = False
+            eff_ngl = 0
+        elif mode == "custom" and raw_ngl > 0:
+            use_gpu = True
+            eff_ngl = raw_ngl
+        else:
+            use_gpu = True
+            eff_ngl = 999
+
+        local_threads = max(0, int(lp.get("threads", 0) or 0))
+        eff_threads = local_threads if local_threads > 0 else global_cpu_threads
+
+        llama_use_gpu = use_gpu and llama_bk != "cpu"
+        sd_use_gpu = use_gpu and sd_bk != "cpu"
+
+        return {
+            "device_mode": mode,
+            "follows_global": mode == "auto",
+            "global_gpu_acceleration": global_gpu_on,
+            "gpu_device_id": global_gpu_id,
+            "use_gpu": use_gpu,
+            "llama_use_gpu": llama_use_gpu,
+            "sd_use_gpu": sd_use_gpu,
+            "effective_ngl": eff_ngl if llama_use_gpu else 0,
+            "effective_threads": eff_threads,
+            "llama_backend": llama_bk,
+            "sd_backend": sd_bk,
+        }
 
     def get_launch_params(self, model_id: str = "") -> dict[str, Any]:
         saved = self.config_service.get_config_value("local_ai_launch_params", {}) or {}
@@ -396,10 +723,94 @@ class LocalAiEngineService:
 
     def save_sessions(self, sessions: list[dict[str, Any]]) -> None:
         trimmed = sessions[:40]
+        if len(sessions) > 40:
+            # 自动清理超出 40 条上限被淘汰旧会话的预览缩略图缓存
+            self.cleanup_removed_sessions(sessions[40:], trimmed, delete_artifacts=False)
         p = self._sessions_file
         tmp = p.with_suffix(".tmp")
         tmp.write_text(json.dumps(trimmed, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(p)
+
+    def list_session_managed_artifacts(
+        self,
+        removed_sessions: list[dict[str, Any]],
+        remaining_sessions: list[dict[str, Any]],
+    ) -> tuple[list[Path], list[Path]]:
+        """统计待删对话在 ai_studio 输出目录中产生的独立产物与预览缓存（绝不包含用户外部原文件）。"""
+        out_root = (Path(self.config_service.get_output_dir()) / "ai_studio").resolve()
+        still_used: set[Path] = set()
+        for sess in remaining_sessions:
+            for msg in sess.get("messages") or []:
+                for k in ("image_path", "video_path", "audio_path"):
+                    raw = str(msg.get(k) or "").strip()
+                    if raw:
+                        try:
+                            still_used.add(Path(raw).resolve())
+                        except Exception:
+                            pass
+
+        media_files: list[Path] = []
+        cache_files: list[Path] = []
+        seen: set[Path] = set()
+        for sess in removed_sessions:
+            for msg in sess.get("messages") or []:
+                for k in ("image_path", "video_path", "audio_path"):
+                    raw = str(msg.get(k) or "").strip()
+                    if not raw:
+                        continue
+                    try:
+                        fp = Path(raw).resolve()
+                    except Exception:
+                        continue
+                    if fp in still_used or fp in seen:
+                        continue
+                    # 严格限定仅管理 ai_studio 专属输出目录内的生成文件，绝不误删用户外部原图/原视频
+                    if fp.is_relative_to(out_root):
+                        seen.add(fp)
+                        if fp.is_file():
+                            media_files.append(fp)
+                        prev = fp.with_suffix(".preview.png")
+                        if prev.is_file() and prev not in seen:
+                            seen.add(prev)
+                            cache_files.append(prev)
+        return media_files, cache_files
+
+    def cleanup_removed_sessions(
+        self,
+        removed_sessions: list[dict[str, Any]],
+        remaining_sessions: list[dict[str, Any]],
+        *,
+        delete_artifacts: bool = True,
+    ) -> dict[str, int]:
+        """清理被删除对话的缩略图缓存，并按需一并删除该对话生成的本地图片/视频/音频产物。"""
+        media_files, cache_files = self.list_session_managed_artifacts(removed_sessions, remaining_sessions)
+        freed_bytes = 0
+        deleted_count = 0
+        targets = [*cache_files, *(media_files if delete_artifacts else [])]
+        for p in targets:
+            try:
+                if p.is_file():
+                    freed_bytes += p.stat().st_size
+                    p.unlink(missing_ok=True)
+                    deleted_count += 1
+            except Exception:
+                pass
+        if delete_artifacts:
+            ws_root = Path(self.config_service.get_data_dir()) / "ai_studio" / "workspace"
+            for sess in removed_sessions:
+                sid = re.sub(r"[^A-Za-z0-9._-]+", "_", str(sess.get("id") or ""))[:32]
+                if sid:
+                    ws_dir = ws_root / sid
+                    if ws_dir.is_dir():
+                        try:
+                            for fp in ws_dir.rglob("*"):
+                                if fp.is_file():
+                                    freed_bytes += fp.stat().st_size
+                                    deleted_count += 1
+                            shutil.rmtree(ws_dir, ignore_errors=True)
+                        except Exception:
+                            pass
+        return {"deleted_files": deleted_count, "freed_bytes": freed_bytes}
 
     # ── 引擎状态与生命周期管理 ──
 
@@ -474,6 +885,20 @@ class LocalAiEngineService:
         if not model_path.is_file():
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
 
+        from services.gguf_model_service import _SHARD_RE, _is_ple_or_ngram_gguf, check_missing_gguf_shards
+
+        missing_shards = check_missing_gguf_shards(str(model_path), model_record)
+        if missing_shards:
+            if any("主模型权重" in s for s in missing_shards):
+                raise RuntimeError(
+                    f"当前仅下载了该模型的附属词表分片 ({model_path.name})，缺少主模型权重文件。"
+                    "请前往「我的模型」点击该模型右侧的「补全分卷」（已下载的词表与视觉组件会自动保留复用，仅补充下载主模型权重）。"
+                )
+            raise RuntimeError(
+                f"该模型为多分卷模型，本地尚缺少分卷文件：{', '.join(missing_shards)}（例如仓库独立存放的共享词表分卷）。"
+                "请前往「我的模型」点击该模型右侧的「补全分卷」继续下载剩余分片（已下载的文件会自动保留复用，无需重下）。"
+            )
+
         if cap in ("image_gen", "video_gen"):
             self._resolve_engine_binary("sd_cpp")
             self.unload_model()
@@ -492,18 +917,39 @@ class LocalAiEngineService:
             return {"mode": cap, "status": "已就绪（合成完成后自动释放内存）"}
 
         mid = str(model_record.get("id") or "")
+        meta = _enrich_record_gguf_meta(model_record)
         lp = self.get_launch_params(mid)
+        comp = self.resolve_compute_policy(mid)
+        has_user_ctx_override = (ctx_size is not None) or ("ctx_size" in self.get_model_override(mid))
         eff_ctx = int(ctx_size) if ctx_size is not None else int(lp.get("ctx_size", 8192))
-        ngl = int(lp.get("n_gpu_layers", -1))
-        threads = int(lp.get("threads", 0))
+        native_ctx = int(meta.get("context_length") or 0)
+        if eff_ctx > 0 and native_ctx > 0 and not has_user_ctx_override and eff_ctx > native_ctx:
+            eff_ctx = native_ctx
+        ctx_arg = "0" if eff_ctx <= 0 else str(max(256, eff_ctx))
+        eff_ngl = int(comp["effective_ngl"])
+        llama_use_gpu = bool(comp["llama_use_gpu"])
+        gpu_dev_id = int(comp["gpu_device_id"])
+        threads = int(comp["effective_threads"])
         parallel = int(lp.get("parallel", 1))
-        flash_attn = bool(lp.get("flash_attn", True))
+        flash_attn = bool(lp.get("flash_attn", True)) and llama_use_gpu
         kv_type = str(lp.get("kv_cache_type") or "f16").lower()
         extra_args_str = str(lp.get("extra_args") or "").strip()
+        use_jinja = bool(meta.get("has_chat_template", True))
+        arch_low = str(meta.get("architecture") or "").lower()
 
-        target_sig = (mid, eff_ctx, ngl, threads, parallel, flash_attn, kv_type, extra_args_str)
+        ple_path = str(model_record.get("ple_path") or "").strip()
+        if ple_path and not Path(ple_path).is_file():
+            sib_cand = model_path.parent / Path(ple_path).name
+            ple_path = str(sib_cand) if sib_cand.is_file() else ""
+        if not ple_path and arch_low == "qwen4exp" and not _SHARD_RE.match(model_path.name) and model_path.parent.is_dir():
+            for sib in sorted(model_path.parent.glob("*.gguf")):
+                if sib != model_path and sib.is_file() and _is_ple_or_ngram_gguf(sib.name):
+                    ple_path = str(sib)
+                    break
 
-        # 若当前已加载同一模型且启动参数完全一致，直接复用并刷新保活时间
+        target_sig = (mid, eff_ctx, llama_use_gpu, eff_ngl, gpu_dev_id, threads, parallel, flash_attn, kv_type, extra_args_str, use_jinja, ple_path)
+
+        # 若当前已加载同一模型且启动参数与计算设备完全一致，直接复用并刷新保活时间
         with self._lock:
             if (
                 self.is_llama_running
@@ -517,17 +963,21 @@ class LocalAiEngineService:
         self.unload_model()
 
         port = _pick_free_port()
-        ngl_val = "999" if ngl < 0 else str(ngl)
         cmd = [
             str(llama_bin),
             "-m", str(model_path),
             "--host", "127.0.0.1",
             "--port", str(port),
-            "-ngl", ngl_val,
-            "-c", str(max(1024, eff_ctx)),
+            "-ngl", str(eff_ngl),
+            "-c", ctx_arg,
             "-fa", "on" if flash_attn else "off",
-            "--jinja",
         ]
+        if not llama_use_gpu:
+            cmd.extend(["--device", "none"])
+        elif gpu_dev_id > 0 and sys.platform != "darwin":
+            cmd.extend(["-sm", "none", "-mg", str(gpu_dev_id)])
+        if use_jinja:
+            cmd.append("--jinja")
         if threads > 0:
             cmd.extend(["-t", str(threads)])
         if parallel > 1:
@@ -537,6 +987,11 @@ class LocalAiEngineService:
         mmproj = str(model_record.get("mmproj_path") or "").strip()
         if mmproj and Path(mmproj).is_file():
             cmd.extend(["--mmproj", mmproj])
+        if ple_path and Path(ple_path).is_file():
+            cmd.extend(["--ple", ple_path])
+        if (ple_path and Path(ple_path).is_file()) or arch_low == "qwen4exp":
+            if not any(flag in extra_args_str for flag in ("--load-mode", "-lm ", "--lazy-mode", "-lzm", "--override-tensor", "-ot ")):
+                cmd.extend(["--load-mode", "mmap", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU"])
         if extra_args_str:
             try:
                 cmd.extend(shlex.split(extra_args_str))
@@ -580,15 +1035,36 @@ class LocalAiEngineService:
         with httpx.Client(timeout=1.5) as client:
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    err_log = "\n".join(list(self._stderr_tail)[-10:])
+                    time.sleep(0.03)
+                    tail_lines = list(self._stderr_tail)
+                    full_err = "\n".join(tail_lines)
+                    root_err = _extract_llama_root_error(tail_lines)
                     _terminate_proc_tree(proc)
-                    low_err = err_log.lower()
-                    if any(k in low_err for k in ("unknown model architecture", "arch not supported", "error loading model")):
-                        raise EngineUpgradeRequiredError(
-                            "llama_cpp",
-                            f"当前模型架构较新，现有 llama.cpp 引擎尚不支持，请点击一键更新引擎后再试。\n详情：{err_log[-220:]}",
+                    low_err = full_err.lower()
+                    if "failed to load gguf split" in low_err or ("no such file or directory" in low_err and "-of-" in low_err):
+                        raise RuntimeError(
+                            f"加载分卷模型失败（缺少关联分卷文件），请前往「我的模型」点击「补全分卷」补齐缺失分片。\n详情：{root_err}"
                         )
-                    raise RuntimeError(f"启动 llama-server 失败:\n{err_log[-300:] or '进程异常退出'}")
+                    if "error loading model hyperparameters" in low_err and ".context_length" in low_err:
+                        raise RuntimeError(
+                            "该 GGUF 文件缺少主模型超参数（通常是独立拆分的 PLE/Engram 词表分片或附属组件，而非主模型权重文件）。"
+                            f"请前往「我的模型」点击「补全分卷」补充下载主模型权重。\n详情：{root_err}"
+                        )
+                    if any(k in low_err for k in ("unknown model architecture", "arch not supported", "unsupported model")):
+                        store = get_extension_store(self.config_service)
+                        try:
+                            info = store.check_updates(force=False).get("llama_cpp") or store.inspect("llama_cpp")
+                        except Exception:
+                            info = store.inspect("llama_cpp")
+                        if getattr(info, "update_available", False) or not getattr(info, "installed_tag", ""):
+                            raise EngineUpgradeRequiredError(
+                                "llama_cpp",
+                                f"当前模型架构较新，现有 llama.cpp 引擎尚不支持，请点击「更新」升级引擎后再试。\n详情：{root_err}",
+                            )
+                        raise RuntimeError(
+                            f"本机 llama.cpp 引擎已是最新官方版 ({info.installed_tag})，但该模型使用的实验架构尚未被官方引擎支持。\n详情：{root_err}"
+                        )
+                    raise RuntimeError(f"启动模型引擎失败:\n{root_err or '进程异常退出（请检查可用内存或启动参数）'}")
                 try:
                     r = client.get(health_url)
                     if r.status_code == 200:
@@ -613,30 +1089,60 @@ class LocalAiEngineService:
         messages: list[dict[str, Any]],
         *,
         temperature: float = 0.7,
-        max_tokens: int = 2048,
+        max_tokens: int = 4096,
         enable_thinking: bool = True,
+        tools: Optional[list[dict[str, Any]]] = None,
         cancel_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
+        from services.local_ai_agent_harness import detect_tail_repetition, repair_llm_json
+
         base = self.api_base_url
         if not base:
             raise RuntimeError("尚未加载对话模型，请先在上方选择或下载一款模型")
 
-        # 组装标准 OpenAI 多模态消息结构
+        loaded_rec = self._loaded_model or {}
+        loaded_meta = _enrich_record_gguf_meta(loaded_rec) if loaded_rec else {}
+        loaded_arch = str(loaded_meta.get("architecture") or "").lower()
+        loaded_low = f"{loaded_rec.get('id', '')} {loaded_rec.get('title', '')}".lower()
+        is_qwen_think_family = ("qwen3" in loaded_arch or "qwen3" in loaded_low or "qwen4" in loaded_low)
+
+        # 组装标准 OpenAI 多模态与 Tool-Call 消息结构
         wire_messages: list[dict[str, Any]] = []
         for idx, m in enumerate(messages):
             role = m.get("role", "user")
+            if role == "tool":
+                wire_messages.append({
+                    "role": "tool",
+                    "tool_call_id": str(m.get("tool_call_id") or ""),
+                    "name": str(m.get("name") or ""),
+                    "content": str(m.get("content") or ""),
+                })
+                continue
+            if role == "assistant" and m.get("tool_calls"):
+                wire_messages.append({
+                    "role": "assistant",
+                    "content": str(m.get("content") or ""),
+                    "tool_calls": list(m["tool_calls"]),
+                })
+                continue
+
             raw_content = m.get("content")
             if isinstance(raw_content, list):
                 wire_messages.append({"role": role, "content": raw_content})
                 continue
             text = str(raw_content or "")
-            if idx == len(messages) - 1 and role == "user" and not enable_thinking:
-                # 兼容 Qwen3/3.5/4 非思考开关指令
+            if idx == len(messages) - 1 and role == "user" and not enable_thinking and is_qwen_think_family:
+                # 仅对支持 /no_think 软指令的 Qwen3+ 架构附加，避免污染其他非预设模型提示词
                 if "/no_think" not in text:
                     text = f"{text}\n/no_think"
 
-            img_paths = [Path(p) for p in (m.get("images") or []) if Path(p).is_file()]
+            _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            all_media = [Path(p) for p in (m.get("images") or []) if Path(p).is_file()]
+            vid_paths = [Path(p) for p in (m.get("videos") or []) if Path(p).is_file()] + [
+                p for p in all_media if p.suffix.lower() in _video_exts
+            ]
+            img_paths = [p for p in all_media if p.suffix.lower() not in _video_exts]
             doc_paths = [Path(p) for p in (m.get("docs") or []) if Path(p).is_file()]
             if doc_paths:
                 doc_blocks = []
@@ -647,92 +1153,194 @@ class LocalAiEngineService:
                         doc_blocks.append(f"【文档 {dp.name} 解析失败: {exc}】")
                 text = "\n\n".join(doc_blocks) + ("\n\n" + text if text else "")
 
-            if img_paths:
+            if img_paths or vid_paths:
                 parts: list[dict[str, Any]] = [
                     {"type": "image_url", "image_url": {"url": encode_image_for_vlm(ip)}}
                     for ip in img_paths
                 ]
-                parts.append({"type": "text", "text": text or "请详细分析这张图片。"})
+                for vp in vid_paths:
+                    for frame_uri in extract_video_frames_for_vlm(vp):
+                        parts.append({"type": "image_url", "image_url": {"url": frame_uri}})
+                default_q = "请详细分析这段视频画面。" if vid_paths and not img_paths else "请详细分析这张图片。"
+                parts.append({"type": "text", "text": text or default_q})
                 wire_messages.append({"role": role, "content": parts})
             else:
                 wire_messages.append({"role": role, "content": text})
 
-        payload = {
-            "model": (self._loaded_model or {}).get("title", "local-gguf"),
+        eff_max_tokens = -1 if int(max_tokens or 0) <= 0 else max(64, int(max_tokens))
+        quant_up = str(loaded_rec.get("quant") or "").upper()
+        is_low_bit_quant = any(tag in quant_up for tag in ("IQ1", "IQ2", "Q2"))
+        eff_top_k = int(loaded_meta.get("sampling_top_k") or 0) or (20 if is_low_bit_quant else 40)
+        eff_top_p = float(loaded_meta.get("sampling_top_p") or 0.0) or 0.95
+        eff_min_p = float(loaded_meta.get("sampling_min_p") or 0.0) or (0.02 if is_low_bit_quant else 0.01)
+
+        payload: dict[str, Any] = {
+            "model": loaded_rec.get("title", "local-gguf"),
             "messages": wire_messages,
             "temperature": float(temperature),
-            "max_tokens": int(max_tokens),
+            "max_tokens": eff_max_tokens,
+            "top_k": eff_top_k,
+            "top_p": eff_top_p,
+            "min_p": eff_min_p,
             "stream": True,
+            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
         }
+        if tools:
+            payload["tools"] = tools
+            payload["tool_choice"] = "auto"
 
         t0 = time.perf_counter()
         ttft_ms = 0.0
         token_chunks = 0
         reasoning_buf: list[str] = []
         content_buf: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
 
         with self._lock:
             self._active_generations += 1
             self._last_active_ts = time.monotonic()
         try:
             with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=120.0, write=15.0, pool=5.0)) as client:
-                with client.stream("POST", f"{base}/chat/completions", json=payload) as resp:
-                    if resp.status_code >= 400:
-                        err_body = resp.read().decode("utf-8", errors="replace")[:400]
-                        raise RuntimeError(f"本地推理请求异常 ({resp.status_code}): {err_body}")
-                    for raw_line in resp.iter_lines():
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        line = raw_line.strip()
-                        if not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            pkt = json.loads(data_str)
-                        except Exception:
-                            continue
-                        choices = pkt.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = choices[0].get("delta") or {}
-                        r_tok = delta.get("reasoning_content") or ""
-                        c_tok = delta.get("content") or ""
-                        if not r_tok and not c_tok:
-                            continue
-                        if ttft_ms == 0.0:
-                            ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                        token_chunks += 1
-                        if r_tok:
-                            reasoning_buf.append(r_tok)
-                        if c_tok:
-                            content_buf.append(c_tok)
+                def _stream_once(req_payload: dict[str, Any]) -> tuple[int, str]:
+                    nonlocal ttft_ms, token_chunks
+                    reasoning_buf.clear()
+                    content_buf.clear()
+                    tool_calls_acc.clear()
+                    with client.stream("POST", f"{base}/chat/completions", json=req_payload) as resp:
+                        if resp.status_code >= 400:
+                            return resp.status_code, resp.read().decode("utf-8", errors="replace")[:400]
+                        for raw_line in resp.iter_lines():
+                            if cancel_event and cancel_event.is_set():
+                                break
+                            line = raw_line.strip()
+                            if not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                pkt = json.loads(data_str)
+                            except Exception:
+                                continue
+                            choices = pkt.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = choices[0].get("delta") or {}
+                            r_tok = delta.get("reasoning_content") or ""
+                            c_tok = delta.get("content") or ""
+                            tc_deltas = delta.get("tool_calls") or []
+                            if not r_tok and not c_tok and not tc_deltas:
+                                continue
+                            if ttft_ms == 0.0:
+                                ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                            token_chunks += 1
+                            if r_tok:
+                                reasoning_buf.append(r_tok)
+                            if c_tok:
+                                content_buf.append(c_tok)
+                            for tc_d in tc_deltas:
+                                if not isinstance(tc_d, dict):
+                                    continue
+                                tc_idx = int(tc_d.get("index") or 0)
+                                slot = tool_calls_acc.setdefault(
+                                    tc_idx,
+                                    {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                                )
+                                if tc_d.get("id"):
+                                    slot["id"] = str(tc_d["id"])
+                                fn_d = tc_d.get("function") or {}
+                                if fn_d.get("name"):
+                                    slot["function"]["name"] += str(fn_d["name"])
+                                if fn_d.get("arguments"):
+                                    slot["function"]["arguments"] += str(fn_d["arguments"])
 
-                        joined_content = "".join(content_buf)
-                        inline_think, clean_ans = split_think_and_answer(joined_content)
-                        full_think = ("\n".join(filter(None, ["".join(reasoning_buf).strip(), inline_think]))).strip()
-                        elapsed = max(0.05, time.perf_counter() - t0)
-                        tps = round(token_chunks / elapsed, 1)
-                        if on_chunk:
-                            on_chunk({
-                                "thinking": full_think,
-                                "answer": clean_ans if ("<think>" in joined_content) else joined_content,
-                                "ttft_ms": ttft_ms,
-                                "tps": tps,
-                            })
+                            joined_content = "".join(content_buf)
+                            # 小模型流式末尾死循环复读实时截断保护
+                            if c_tok and (token_chunks % 36 == 0) and len(joined_content) >= 480:
+                                trimmed = detect_tail_repetition(joined_content)
+                                if trimmed is not None:
+                                    content_buf.clear()
+                                    content_buf.append(trimmed)
+                                    break
+
+                            inline_think, clean_ans = split_think_and_answer(joined_content)
+                            full_think = ("\n".join(filter(None, ["".join(reasoning_buf).strip(), inline_think]))).strip()
+                            elapsed = max(0.05, time.perf_counter() - t0)
+                            tps = round(token_chunks / elapsed, 1)
+                            if on_chunk and (r_tok or c_tok):
+                                on_chunk({
+                                    "thinking": full_think,
+                                    "answer": clean_ans if ("<think>" in joined_content) else joined_content,
+                                    "ttft_ms": ttft_ms,
+                                    "tps": tps,
+                                })
+                        return 200, ""
+
+                st_code, err_body = _stream_once(payload)
+                if st_code >= 400 and "chat_template_kwargs" in payload:
+                    fallback_payload = dict(payload)
+                    fallback_payload.pop("chat_template_kwargs", None)
+                    st_code, err_body = _stream_once(fallback_payload)
+                if st_code >= 400 and "tools" in payload:
+                    # 兼容社区无原生 tools Jinja 宏的 GGUF 模板：自动降级为 <tool_call> 文本协议
+                    xml_payload = dict(payload)
+                    xml_payload.pop("chat_template_kwargs", None)
+                    xml_tools = xml_payload.pop("tools", [])
+                    xml_payload.pop("tool_choice", None)
+                    compact_defs = json.dumps(
+                        [{"name": t["function"]["name"], "description": t["function"]["description"], "parameters": t["function"]["parameters"]} for t in xml_tools],
+                        ensure_ascii=False,
+                    )
+                    xml_instruction = (
+                        f"\n\n【工具调用格式】需要调用工具时，请严格输出：\n"
+                        f'<tool_call>{{"name": "工具名", "arguments": {{...}}}}</tool_call>\n'
+                        f"可用工具列表：{compact_defs}"
+                    )
+                    flat_msgs: list[dict[str, Any]] = []
+                    for wm in wire_messages:
+                        if wm["role"] == "system" and not flat_msgs:
+                            flat_msgs.append({"role": "system", "content": str(wm.get("content") or "") + xml_instruction})
+                        elif wm["role"] == "assistant" and wm.get("tool_calls"):
+                            tc_lines = [
+                                f"<tool_call>{json.dumps({'name': c['function']['name'], 'arguments': repair_llm_json(c['function'].get('arguments'))}, ensure_ascii=False)}</tool_call>"
+                                for c in wm["tool_calls"]
+                            ]
+                            flat_msgs.append({"role": "assistant", "content": ((wm.get("content") or "") + "\n" + "\n".join(tc_lines)).strip()})
+                        elif wm["role"] == "tool":
+                            flat_msgs.append({"role": "user", "content": f"【工具 {wm.get('name')} 返回结果】\n{wm.get('content')}"})
+                        else:
+                            flat_msgs.append(wm)
+                    if not flat_msgs or flat_msgs[0]["role"] != "system":
+                        flat_msgs.insert(0, {"role": "system", "content": xml_instruction.strip()})
+                    xml_payload["messages"] = flat_msgs
+                    st_code, err_body = _stream_once(xml_payload)
+                if st_code >= 400:
+                    raise RuntimeError(f"本地推理请求异常 ({st_code}): {err_body}")
         finally:
             with self._lock:
                 self._active_generations = max(0, self._active_generations - 1)
 
         joined_final = "".join(content_buf)
+        trimmed_final = detect_tail_repetition(joined_final)
+        if trimmed_final is not None:
+            joined_final = trimmed_final
         inline_think, clean_ans = split_think_and_answer(joined_final)
         final_think = ("\n".join(filter(None, ["".join(reasoning_buf).strip(), inline_think]))).strip()
         final_ans = clean_ans if ("<think>" in joined_final) else joined_final
+        final_tool_calls = [
+            {
+                "id": slot["id"] or f"call_{idx}_{uuid.uuid4().hex[:6]}",
+                "type": "function",
+                "function": slot["function"],
+            }
+            for idx, slot in sorted(tool_calls_acc.items())
+            if slot["function"]["name"]
+        ]
         elapsed = max(0.05, time.perf_counter() - t0)
         return {
             "thinking": final_think,
             "answer": final_ans,
+            "tool_calls": final_tool_calls,
             "svg_code": extract_svg_block(final_ans),
             "ttft_ms": ttft_ms,
             "tps": round(token_chunks / elapsed, 1),
@@ -750,8 +1358,9 @@ class LocalAiEngineService:
         width: int = 768,
         height: int = 768,
         steps: int = 8,
-        cfg_scale: float = 1.5,
+        cfg_scale: Optional[float] = None,
         seed: int = -1,
+        sampling_method: str = "",
         init_image: Optional[Path] = None,
         strength: float = 0.72,
         cancel_event: Optional[threading.Event] = None,
@@ -762,26 +1371,76 @@ class LocalAiEngineService:
         if not model_path.is_file():
             raise FileNotFoundError(f"生图模型文件不存在: {model_path}")
 
+        width = max(128, min(2560, int(round(int(width) / 16.0)) * 16))
+        height = max(128, min(2560, int(round(int(height) / 16.0)) * 16))
+        steps = max(1, min(150, int(steps)))
+
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
         out_path = out_dir / f"gen_{int(time.time())}_{actual_seed}.png"
 
-        # 识别 Flux / Z-Image 等 DiT 架构及配套 VAE / 编码器权重
-        low_name = model_path.name.lower()
+        # 对缺少配套 VAE / 文本编码器的已安装独立扩散模型（如 Flux.3 / Flux.2 / Z-Image / Flux.1），按需自动补齐并复用 _shared_aux/
+        has_init_img = bool(init_image and Path(init_image).is_file())
+        try:
+            from services.gguf_model_service import GgufModelService
+
+            model_record = GgufModelService.instance(self.config_service).ensure_diffusion_companions(
+                model_record,
+                need_vision=has_init_img,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as comp_exc:
+            raise RuntimeError(str(comp_exc)) from comp_exc
+
+        # 基于 GGUF 头张量签名与同目录/共享附属编码器动态适配任意生图架构（Flux.3 / Flux / SD3.5 / Chroma / Qwen-Image / SDXL 等）
+        meta = _enrich_record_gguf_meta(model_record)
+        arch = str(meta.get("architecture") or "").lower()
+        layout = str(meta.get("diffusion_layout") or "")
+        low_name = f"{model_record.get('id', '')} {model_path.name}".lower()
         vae_path = str(model_record.get("vae_path") or "").strip()
         te_path = str(model_record.get("te_path") or "").strip()
         te_kind = str(model_record.get("te_kind") or "llm").strip()
-        has_split_aux = bool((vae_path and Path(vae_path).is_file()) or (te_path and Path(te_path).is_file()))
-        model_flag = (
-            "--diffusion-model"
-            if (has_split_aux or any(k in low_name for k in ("flux", "z-image", "z_image", "sd3")))
-            else "-m"
+        llm_vis_path = str(model_record.get("llm_vision_path") or "").strip()
+        clip_l_path = str(model_record.get("clip_l_path") or "").strip()
+        clip_g_path = str(model_record.get("clip_g_path") or "").strip()
+        clip_vis_path = str(model_record.get("clip_vision_path") or "").strip()
+        has_split_aux = any(
+            p and Path(p).is_file()
+            for p in (vae_path, te_path, llm_vis_path, clip_l_path, clip_g_path)
         )
+        # 多组件独立扩散模型（通常 6GB+）生图前释放常驻对话模型显存，防止统一内存争抢触发 OOM
+        if has_split_aux or layout == "standalone_dit":
+            self.unload_model()
 
-        # 对 SD-Turbo / SDXL-Turbo 蒸馏模型自动匹配最优低 CFG 与采样器，避免高 CFG 过曝糊图
-        eff_cfg = 1.0 if "turbo" in low_name and "z-image" not in low_name and "z_image" not in low_name else cfg_scale
+        if layout == "bundled" and not has_split_aux:
+            model_flag = "-m"
+        elif (
+            has_split_aux
+            or layout == "standalone_dit"
+            or any(k in low_name for k in ("flux", "z-image", "z_image", "sd3", "chroma", "qwen", "lumina", "pixart", "auraflow"))
+        ):
+            model_flag = "--diffusion-model"
+        else:
+            model_flag = "-m"
+
+        # 当调用方未显式指定 cfg_scale 时，根据 GGUF 架构与引导蒸馏特征自动匹配最优 CFG，防止非预设蒸馏/Flow 模型过曝
+        is_distilled_name = any(k in low_name for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "schnell", "lcm", "lightning", "hyper"))
+        if cfg_scale is None or float(cfg_scale) <= 0:
+            if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name:
+                eff_cfg = 1.0
+            elif arch in ("sd3", "qwen_image", "lumina2", "auraflow"):
+                eff_cfg = 4.0
+            else:
+                eff_cfg = 7.0
+        else:
+            eff_cfg = float(cfg_scale)
         eff_steps = min(int(steps), 4) if ("sd_turbo" in low_name or "sd-turbo" in low_name) and int(steps) == 8 else int(steps)
+
+        comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
 
         def _build_cmd(flag: str) -> list[str]:
             c = [
@@ -796,7 +1455,17 @@ class LocalAiEngineService:
                 "-s", str(actual_seed),
                 "-o", str(out_path),
             ]
-            if "lcm" in low_name:
+            if not comp["sd_use_gpu"]:
+                c.extend(["--backend", "cpu"])
+            elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
+                bk = str(comp["sd_backend"])
+                dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
+                c.extend(["--backend", dev_tag])
+            if int(comp["effective_threads"]) > 0:
+                c.extend(["-t", str(int(comp["effective_threads"]))])
+            if sampling_method.strip():
+                c.extend(["--sampling-method", sampling_method.strip()])
+            elif "lcm" in low_name:
                 c.extend(["--sampling-method", "lcm"])
             elif "sd_turbo" in low_name or "sd-turbo" in low_name:
                 c.extend(["--sampling-method", "euler_a"])
@@ -805,16 +1474,37 @@ class LocalAiEngineService:
                     c.extend(["--vae", vae_path])
                 if te_path and Path(te_path).is_file():
                     c.extend([f"--{te_kind or 'llm'}", te_path])
+                if llm_vis_path and Path(llm_vis_path).is_file():
+                    c.extend(["--llm_vision", llm_vis_path])
+                if clip_l_path and Path(clip_l_path).is_file():
+                    c.extend(["--clip_l", clip_l_path])
+                if clip_g_path and Path(clip_g_path).is_file():
+                    c.extend(["--clip_g", clip_g_path])
+                if clip_vis_path and Path(clip_vis_path).is_file():
+                    c.extend(["--clip_vision", clip_vis_path])
             if negative_prompt.strip():
                 c.extend(["-n", negative_prompt.strip()])
-            if init_image and Path(init_image).is_file():
-                c.extend(["-i", str(init_image), "--strength", f"{strength:.2f}"])
+            if has_init_img and init_image is not None:
+                is_ref_edit_model = any(
+                    k in low_name for k in ("flux-3", "flux3", "flux_3", "flux.3", "flux-2", "flux2", "flux_2", "flux.2", "kontext")
+                )
+                if is_ref_edit_model:
+                    c.extend(["-r", str(init_image)])
+                else:
+                    c.extend(["-i", str(init_image), "--strength", f"{strength:.2f}"])
             return c
 
         t0 = time.perf_counter()
         step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
+        if has_split_aux or layout == "standalone_dit":
+            # 确认是独立 DiT 时绝不回退 -m，避免把 DiT 误作整包/YAML 解析产生误导性报错
+            flag_candidates = ["--diffusion-model"]
+        elif layout == "bundled":
+            flag_candidates = ["-m"]
+        else:
+            flag_candidates = list(dict.fromkeys([model_flag, "-m", "--diffusion-model"]))
 
-        for attempt_idx, m_flag in enumerate(dict.fromkeys([model_flag, "-m"])):
+        for attempt_idx, m_flag in enumerate(flag_candidates):
             cmd = _build_cmd(m_flag)
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
@@ -830,29 +1520,37 @@ class LocalAiEngineService:
             with self._lock:
                 self._sd_proc = proc
 
-            tail_logs: deque[str] = deque(maxlen=40)
+            tail_logs: deque[str] = deque(maxlen=60)
             try:
                 if proc.stdout is not None:
                     buf = ""
+
+                    def _consume_sd_line(line_s: str) -> None:
+                        s = line_s.strip()
+                        if not s:
+                            return
+                        tail_logs.append(s)
+                        ms = step_re.search(s)
+                        if ms and on_progress:
+                            cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                            if tot_s <= max(steps * 2, 100):
+                                on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
+
                     while True:
                         if cancel_event and cancel_event.is_set():
                             _terminate_proc_tree(proc)
                             raise InterruptedError("已取消生图任务")
-                        ch = proc.stdout.read(64)
+                        ch = proc.stdout.read(128)
                         if not ch:
+                            if buf.strip():
+                                _consume_sd_line(buf)
                             break
-                        txt = ch.decode("utf-8", errors="replace")
-                        buf += txt
-                        for seg in re.split(r"[\r\n]+", buf):
-                            if seg.strip():
-                                tail_logs.append(seg.strip())
-                                ms = step_re.search(seg)
-                                if ms and on_progress:
-                                    cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                                    if tot_s <= max(steps * 2, 100):
-                                        on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
+                        buf += ch.decode("utf-8", errors="replace")
                         if "\n" in buf or "\r" in buf:
-                            buf = re.split(r"[\r\n]+", buf)[-1]
+                            parts = re.split(r"[\r\n]+", buf)
+                            buf = parts[-1]
+                            for seg in parts[:-1]:
+                                _consume_sd_line(seg)
                 proc.wait(timeout=5.0)
             finally:
                 with self._lock:
@@ -870,9 +1568,9 @@ class LocalAiEngineService:
                     "seed": actual_seed,
                     "elapsed_s": elapsed_s,
                 }
-            if attempt_idx == 0 and m_flag != "-m":
+            if attempt_idx + 1 < len(flag_candidates):
                 continue
-            err_summary = "\n".join(list(tail_logs)[-8:])
+            err_summary = _extract_sd_root_error(list(tail_logs))
             raise RuntimeError(f"生图执行失败:\n{err_summary or '未生成输出图片'}")
 
         raise RuntimeError("生图执行失败")
@@ -887,10 +1585,13 @@ class LocalAiEngineService:
         negative_prompt: str = "",
         width: int = 832,
         height: int = 480,
+        duration_seconds: float = 0.0,
         video_frames: int = 17,
+        fps: int = 0,
         steps: int = 15,
         cfg_scale: float = 5.0,
         seed: int = -1,
+        sampling_method: str = "",
         init_image: Optional[Path] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
@@ -899,6 +1600,20 @@ class LocalAiEngineService:
         model_path = Path(str(model_record["model_path"]))
         if not model_path.is_file():
             raise FileNotFoundError(f"视频模型文件不存在: {model_path}")
+
+        width = max(128, min(1920, int(round(int(width) / 16.0)) * 16))
+        height = max(128, min(1920, int(round(int(height) / 16.0)) * 16))
+        steps = max(1, min(100, int(steps)))
+
+        meta = _enrich_record_gguf_meta(model_record)
+        arch = str(meta.get("architecture") or "").lower()
+        layout = str(meta.get("diffusion_layout") or "")
+        eff_frames, eff_fps, actual_duration_s = resolve_video_timing(
+            model_record,
+            duration_seconds=duration_seconds,
+            video_frames=video_frames,
+            fps=fps,
+        )
 
         # 为视频生成腾出充足内存
         self.unload_model()
@@ -918,31 +1633,55 @@ class LocalAiEngineService:
         vae_path = str(model_record.get("vae_path") or "").strip()
         te_path = str(model_record.get("te_path") or "").strip()
         te_kind = str(model_record.get("te_kind") or "t5xxl").strip()
-        has_split = bool((vae_path and Path(vae_path).is_file()) or (te_path and Path(te_path).is_file()))
+        clip_l_path = str(model_record.get("clip_l_path") or "").strip()
+        clip_g_path = str(model_record.get("clip_g_path") or "").strip()
+        clip_vis_path = str(model_record.get("clip_vision_path") or "").strip()
+        has_split = any(
+            p and Path(p).is_file()
+            for p in (vae_path, te_path, clip_l_path, clip_g_path)
+        )
+        use_diff_flag = (layout != "bundled") and (has_split or layout == "standalone_dit")
+
+        comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
 
         cmd = [
             str(sd_bin),
             "-M", "vid_gen",
-            "--diffusion-model" if has_split else "-m", str(model_path),
+            "--diffusion-model" if use_diff_flag else "-m", str(model_path),
             "-p", prompt,
             "-W", str(int(width)),
             "-H", str(int(height)),
-            "--video-frames", str(int(video_frames)),
+            "--video-frames", str(int(eff_frames)),
+            "--fps", str(int(eff_fps)),
             "--steps", str(int(steps)),
             "--cfg-scale", f"{cfg_scale:.2f}",
-            "--sampling-method", "euler",
+            "--sampling-method", (sampling_method.strip() or "euler"),
             "-s", str(actual_seed),
             "-o", str(out_path),
         ]
+        if not comp["sd_use_gpu"]:
+            cmd.extend(["--backend", "cpu"])
+        elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
+            bk = str(comp["sd_backend"])
+            dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
+            cmd.extend(["--backend", dev_tag])
+        if int(comp["effective_threads"]) > 0:
+            cmd.extend(["-t", str(int(comp["effective_threads"]))])
         # 512x512 以下免分块避免 3D CausalConv3D 重复重叠计算；高分辨率采用 512 分块 + 0.25 重叠兼顾显存与速度
         if int(width) * int(height) > 512 * 512:
             cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
-        if "wan" in model_path.name.lower():
+        if arch == "wan" or "wan" in model_path.name.lower():
             cmd.extend(["--flow-shift", "3.0"])
         if vae_path and Path(vae_path).is_file():
             cmd.extend(["--vae", vae_path])
         if te_path and Path(te_path).is_file():
             cmd.extend([f"--{te_kind or 't5xxl'}", te_path])
+        if clip_l_path and Path(clip_l_path).is_file():
+            cmd.extend(["--clip_l", clip_l_path])
+        if clip_g_path and Path(clip_g_path).is_file():
+            cmd.extend(["--clip_g", clip_g_path])
+        if clip_vis_path and Path(clip_vis_path).is_file():
+            cmd.extend(["--clip_vision", clip_vis_path])
         if negative_prompt.strip():
             cmd.extend(["-n", negative_prompt.strip()])
         if init_image and Path(init_image).is_file():
@@ -969,33 +1708,43 @@ class LocalAiEngineService:
         with self._lock:
             self._sd_proc = proc
 
-        tail_logs: deque[str] = deque(maxlen=50)
+        tail_logs: deque[str] = deque(maxlen=60)
         sampling_done = False
         try:
             if proc.stdout is not None:
                 buf = ""
+
+                def _consume_vid_line(line_s: str) -> None:
+                    nonlocal sampling_done
+                    s = line_s.strip()
+                    if not s:
+                        return
+                    tail_logs.append(s)
+                    ms = step_re.search(s)
+                    if ms and on_progress:
+                        cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                        if not sampling_done and tot_s == int(steps):
+                            on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
+                            if cur_s >= tot_s:
+                                sampling_done = True
+                        elif sampling_done and tot_s <= 64:
+                            on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
+
                 while True:
                     if cancel_event and cancel_event.is_set():
                         _terminate_proc_tree(proc)
                         raise InterruptedError("已取消视频生成")
-                    ch = proc.stdout.read(64)
+                    ch = proc.stdout.read(128)
                     if not ch:
+                        if buf.strip():
+                            _consume_vid_line(buf)
                         break
                     buf += ch.decode("utf-8", errors="replace")
-                    for seg in re.split(r"[\r\n]+", buf):
-                        if seg.strip():
-                            tail_logs.append(seg.strip())
-                            ms = step_re.search(seg)
-                            if ms and on_progress:
-                                cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                                if not sampling_done and tot_s == int(steps):
-                                    on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
-                                    if cur_s >= tot_s:
-                                        sampling_done = True
-                                elif sampling_done and tot_s <= 64:
-                                    on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
                     if "\n" in buf or "\r" in buf:
-                        buf = re.split(r"[\r\n]+", buf)[-1]
+                        parts = re.split(r"[\r\n]+", buf)
+                        buf = parts[-1]
+                        for seg in parts[:-1]:
+                            _consume_vid_line(seg)
             proc.wait(timeout=10.0)
         finally:
             with self._lock:
@@ -1008,13 +1757,185 @@ class LocalAiEngineService:
                 "video_path": str(out_path),
                 "width": width,
                 "height": height,
-                "frames": video_frames,
+                "frames": eff_frames,
+                "fps": eff_fps,
+                "seed": actual_seed,
+                "duration_s": actual_duration_s,
                 "elapsed_s": round(time.perf_counter() - t0, 1),
             }
-        err_summary = "\n".join(list(tail_logs)[-8:])
+        err_summary = _extract_sd_root_error(list(tail_logs))
         raise RuntimeError(f"视频生成失败:\n{err_summary or '未生成输出视频文件'}")
 
-    # ── 本地 GGUF 语音合成、零样本声音克隆与 AI 音乐生成 (llama-tts) ──
+    # ── 本地 GGUF 语音合成、零样本声音克隆与 AI 音乐生成 (llama-tts + FFmpeg 后处理) ──
+
+    def _resolve_ffmpeg_tools(self) -> tuple[Optional[Path], Optional[Path]]:
+        """定位已安装的 FFmpeg / FFprobe 可执行文件（优先使用扩展管理目录，回退系统 PATH）。"""
+        exe_sfx = ".exe" if sys.platform == "win32" else ""
+        try:
+            info = get_extension_store(self.config_service).inspect("ffmpeg")
+            if info.executable_path:
+                ff = Path(info.executable_path)
+                if ff.is_file():
+                    probe = ff.parent / f"ffprobe{exe_sfx}"
+                    return ff, (probe if probe.is_file() else None)
+        except Exception:
+            pass
+        sys_ff = shutil.which("ffmpeg")
+        sys_probe = shutil.which("ffprobe")
+        return (Path(sys_ff) if sys_ff else None), (Path(sys_probe) if sys_probe else None)
+
+    @staticmethod
+    def _build_atempo_filter(speed: float) -> str:
+        """构建保调变速的 FFmpeg atempo 滤镜链（每级严格落在 [0.5, 2.0] 安全区间）。"""
+        rem = max(0.25, min(4.0, float(speed)))
+        stages: list[str] = []
+        while rem > 2.0 + 1e-4:
+            stages.append("atempo=2.0")
+            rem /= 2.0
+        while rem < 0.5 - 1e-4:
+            stages.append("atempo=0.5")
+            rem /= 0.5
+        stages.append(f"atempo={rem:.4f}")
+        return ",".join(stages)
+
+    @staticmethod
+    def _resample_wav_stdlib(
+        src_wav: Path,
+        dst_wav: Path,
+        *,
+        target_sr: int = 0,
+        target_channels: int = 0,
+    ) -> tuple[int, int, float]:
+        """无 FFmpeg 时的纯标准库 16-bit PCM WAV 重采样与声道转换兜底。"""
+        import array
+
+        with wave.open(str(src_wav), "rb") as wf:
+            in_ch = wf.getnchannels() or 1
+            sampwidth = wf.getsampwidth() or 2
+            in_sr = wf.getframerate() or 24000
+            n_frames = wf.getnframes()
+            raw_bytes = wf.readframes(n_frames)
+
+        out_sr = target_sr if target_sr > 0 else in_sr
+        out_ch = target_channels if target_channels in (1, 2) else in_ch
+        if sampwidth != 2 or (out_sr == in_sr and out_ch == in_ch):
+            if src_wav != dst_wav:
+                shutil.copy2(src_wav, dst_wav)
+            dur = round(n_frames / float(in_sr), 2) if in_sr > 0 else 0.0
+            return in_sr, in_ch, dur
+
+        samples = array.array("h")
+        samples.frombytes(raw_bytes)
+        if sys.byteorder != "little":
+            samples.byteswap()
+
+        # 拆分为各声道独立序列
+        total_frames = len(samples) // max(1, in_ch)
+        ch_data: list[list[int]] = [
+            [samples[i * in_ch + c] for i in range(total_frames)]
+            for c in range(in_ch)
+        ]
+        if out_ch == 1 and in_ch >= 2:
+            mono = [int((ch_data[0][i] + ch_data[1][i]) // 2) for i in range(total_frames)]
+            ch_data = [mono]
+        elif out_ch == 2 and in_ch == 1:
+            ch_data = [ch_data[0], list(ch_data[0])]
+        else:
+            out_ch = len(ch_data)
+
+        if out_sr != in_sr and total_frames > 1:
+            out_frames = max(1, int(round(total_frames * (float(out_sr) / float(in_sr)))))
+            ratio = float(total_frames - 1) / float(max(1, out_frames - 1))
+            resampled: list[list[int]] = []
+            for seq in ch_data:
+                new_seq: list[int] = []
+                last_idx = total_frames - 1
+                for j in range(out_frames):
+                    pos = j * ratio
+                    idx = int(pos)
+                    if idx >= last_idx:
+                        new_seq.append(seq[last_idx])
+                    else:
+                        frac = pos - idx
+                        val = int(round(seq[idx] * (1.0 - frac) + seq[idx + 1] * frac))
+                        new_seq.append(max(-32768, min(32767, val)))
+                resampled.append(new_seq)
+            ch_data = resampled
+            total_frames = out_frames
+
+        interleaved = array.array("h", [0] * (total_frames * out_ch))
+        for c in range(out_ch):
+            seq = ch_data[c]
+            for i in range(total_frames):
+                interleaved[i * out_ch + c] = seq[i]
+        if sys.byteorder != "little":
+            interleaved.byteswap()
+
+        with wave.open(str(dst_wav), "wb") as out_wf:
+            out_wf.setnchannels(out_ch)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(out_sr)
+            out_wf.writeframes(interleaved.tobytes())
+
+        dur = round(total_frames / float(out_sr), 2) if out_sr > 0 else 0.0
+        return out_sr, out_ch, dur
+
+    @staticmethod
+    def _probe_audio_metadata(
+        audio_path: Path,
+        ffprobe_bin: Optional[Path],
+        *,
+        fallback_sr: int = 24000,
+        fallback_ch: int = 1,
+        fallback_dur: float = 0.0,
+    ) -> tuple[int, int, float]:
+        """探测最终音频产物的真实采样率、声道数与秒数。"""
+        if audio_path.suffix.lower() == ".wav":
+            try:
+                with wave.open(str(audio_path), "rb") as wf:
+                    sr = wf.getframerate() or fallback_sr
+                    ch = wf.getnchannels() or fallback_ch
+                    dur = round(wf.getnframes() / float(sr), 2) if sr > 0 else fallback_dur
+                    return sr, ch, dur
+            except Exception:
+                pass
+        if ffprobe_bin and ffprobe_bin.is_file():
+            try:
+                res = subprocess.run(
+                    [
+                        str(ffprobe_bin),
+                        "-v", "quiet",
+                        "-print_format", "json",
+                        "-show_format",
+                        "-show_streams",
+                        str(audio_path),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+                if res.returncode == 0 and res.stdout:
+                    info = json.loads(res.stdout)
+                    sr = fallback_sr
+                    ch = fallback_ch
+                    dur = fallback_dur
+                    for st in info.get("streams") or []:
+                        if st.get("codec_type") == "audio":
+                            if st.get("sample_rate"):
+                                sr = int(st["sample_rate"])
+                            if st.get("channels"):
+                                ch = int(st["channels"])
+                            if st.get("duration"):
+                                dur = round(float(st["duration"]), 2)
+                            break
+                    fmt_info = info.get("format") or {}
+                    if fmt_info.get("duration"):
+                        dur = round(float(fmt_info["duration"]), 2)
+                    return sr, ch, dur
+            except Exception:
+                pass
+        return fallback_sr, fallback_ch, fallback_dur
 
     def generate_audio(
         self,
@@ -1027,6 +1948,16 @@ class LocalAiEngineService:
         speaker_text: str = "",
         music_tags: str = "",
         max_tokens: int = 0,
+        duration_seconds: float = 0.0,
+        target_sample_rate: int = 0,
+        audio_format: str = "wav",
+        channels: int = 0,
+        speed: float = 1.0,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        repeat_penalty: Optional[float] = None,
+        seed: int = -1,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
@@ -1039,6 +1970,23 @@ class LocalAiEngineService:
         if not model_path.is_file():
             raise FileNotFoundError(f"语音/音乐模型文件不存在: {model_path}")
 
+        fmt = str(audio_format or "wav").strip().lower().lstrip(".")
+        if fmt not in ("wav", "mp3", "flac", "m4a"):
+            fmt = "wav"
+        target_sr = max(8000, min(192000, int(target_sample_rate))) if int(target_sample_rate or 0) > 0 else 0
+        target_ch = int(channels) if int(channels or 0) in (1, 2) else 0
+        spd = max(0.5, min(2.0, float(speed or 1.0)))
+
+        ffmpeg_bin, ffprobe_bin = self._resolve_ffmpeg_tools()
+        if ffmpeg_bin is None and (fmt != "wav" or abs(spd - 1.0) >= 0.02):
+            need_desc = f"导出 {fmt.upper()} 格式" if fmt != "wav" else f"{spd:g}x 保调变速"
+            raise EngineNotInstalledError(
+                "ffmpeg",
+                f"{need_desc}需要本地 FFmpeg 组件支持，请在「扩展管理」中安装 FFmpeg，或改用 WAV 原速输出",
+            )
+
+        meta = _enrich_record_gguf_meta(model_record)
+        native_ctx = int(meta.get("context_length") or 0)
         cap = str(model_record.get("capability") or "tts")
         low_id = f"{model_record.get('id', '')} {model_path.name}".lower()
 
@@ -1049,42 +1997,72 @@ class LocalAiEngineService:
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         prefix = "music" if cap == "music_gen" else ("clone" if speaker_file else "tts")
-        out_wav = out_dir / f"{prefix}_{int(time.time())}_{random.randint(1000, 9999)}.wav"
+        stem = f"{prefix}_{int(time.time())}_{random.randint(1000, 9999)}"
+        out_wav = out_dir / f"{stem}.wav"
 
         final_prompt = prompt.strip()
         if cap == "music_gen" and "[tags]" not in final_prompt.lower():
             tags_line = music_tags.strip() or "Genre: acoustic pop, warm melody, stereo studio quality, 96 BPM"
             final_prompt = f"[Tags]\n{tags_line}\n[Lyrics]\n{final_prompt}"
 
-        cmd = [str(tts_bin), "-m", str(model_path)]
+        comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
+        base_cmd = [str(tts_bin), "-m", str(model_path)]
         mmproj = str(model_record.get("mmproj_path") or "").strip()
         if mmproj and Path(mmproj).is_file():
-            cmd.extend(["-mm", mmproj])
+            base_cmd.extend(["-mm", mmproj])
 
-        cmd.extend(["-ngl", "999", "-p", final_prompt, "--output", str(out_wav)])
+        base_cmd.extend(["-ngl", str(int(comp["effective_ngl"])), "-p", final_prompt, "--output", str(out_wav)])
+        if not comp["llama_use_gpu"]:
+            base_cmd.extend(["--device", "none"])
+        elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
+            base_cmd.extend(["-sm", "none", "-mg", str(int(comp["gpu_device_id"]))])
+        if int(comp["effective_threads"]) > 0:
+            base_cmd.extend(["-t", str(int(comp["effective_threads"]))])
+        if temperature is not None and float(temperature) >= 0.0:
+            base_cmd.extend(["--temp", f"{float(temperature):.3f}"])
+        if top_p is not None and 0.0 < float(top_p) <= 1.0:
+            base_cmd.extend(["--top-p", f"{float(top_p):.3f}"])
+        if top_k is not None and int(top_k) > 0:
+            base_cmd.extend(["--top-k", str(int(top_k))])
+        if repeat_penalty is not None and float(repeat_penalty) > 0.0:
+            base_cmd.extend(["--repeat-penalty", f"{float(repeat_penalty):.3f}"])
+        if int(seed) >= 0:
+            base_cmd.extend(["-s", str(int(seed))])
 
+        opt_flags: list[str] = []
         if cap == "music_gen":
-            # YuE2 要求保留模型内置默认上下文长度 (24576)，不可人为缩减 -c；MiniMax-Music3 默认 10240 亦足够
+            # 神经音频 Codec 约 50 tokens/秒：优先显式 max_tokens，其次按用户指定秒数换算，默认 15 秒 (750 tokens)
+            if int(max_tokens or 0) > 0:
+                eff_music_tokens = int(max_tokens)
+            elif float(duration_seconds or 0.0) > 0:
+                eff_music_tokens = max(100, min(9000, int(round(float(duration_seconds) * 50.0))))
+            else:
+                eff_music_tokens = 750
             if "yue2" in low_id and not voice.strip():
-                # off 模式直接生成音频编码，显著缩短首段音乐等待时间；用户亦可显式填写 full/melody
-                cmd.extend(["--tts-voice", "off"])
+                opt_flags.extend(["--tts-voice", "off"])
             elif voice.strip():
-                cmd.extend(["--tts-voice", voice.strip()])
-            cmd.extend(["-n", str(max_tokens if max_tokens > 0 else 300)])
+                opt_flags.extend(["--tts-voice", voice.strip()])
+            if eff_music_tokens + 1536 > 4096:
+                music_ctx = min(native_ctx, eff_music_tokens + 1536) if native_ctx > 0 else (eff_music_tokens + 1536)
+                base_cmd.extend(["-c", str(max(4096, music_ctx))])
+            base_cmd.extend(["-n", str(eff_music_tokens)])
         else:
-            # 限制语音合成上下文窗口至 2048，避免模型默认超大上下文耗尽 GPU Metal/CUDA 显存缓冲
-            cmd.extend(["-c", "2048"])
+            # 按模型 GGUF 头原生 context_length 动态限定语音上下文，避免非预设模型上下文越界或超大 KV 占满显存
+            tts_ctx = min(native_ctx, 4096) if native_ctx > 0 else 2048
+            base_cmd.extend(["-c", str(max(512, tts_ctx))])
             if max_tokens > 0:
-                cmd.extend(["-n", str(max_tokens)])
+                base_cmd.extend(["-n", str(max_tokens)])
             if speaker_file and Path(speaker_file).is_file():
-                cmd.extend(["--tts-speaker-file", str(speaker_file)])
-                if speaker_text.strip() and any(k in low_id for k in ("qwen", "s2-pro", "fish", "drama")):
-                    cmd.extend(["--tts-speaker-text", speaker_text.strip()])
+                base_cmd.extend(["--tts-speaker-file", str(speaker_file)])
+                if speaker_text.strip():
+                    opt_flags.extend(["--tts-speaker-text", speaker_text.strip()])
             elif voice.strip():
-                cmd.extend(["--tts-voice", voice.strip()])
+                opt_flags.extend(["--tts-voice", voice.strip()])
 
-            if lang.strip() and any(k in low_id for k in ("qwen", "chatterbox", "lfm", "zonos")):
-                cmd.extend(["--tts-lang", lang.strip()])
+            if lang.strip():
+                supp_langs = meta.get("languages") or []
+                if not supp_langs or lang.strip().lower() in supp_langs:
+                    opt_flags.extend(["--tts-lang", lang.strip()])
 
         if on_progress:
             on_progress(
@@ -1104,40 +2082,123 @@ class LocalAiEngineService:
             popen_kwargs["start_new_session"] = True
 
         t0 = time.perf_counter()
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        with self._lock:
-            self._tts_proc = proc
-
         tail_logs: deque[str] = deque(maxlen=45)
-        try:
-            if proc.stdout is not None:
-                for raw_line in iter(proc.stdout.readline, b""):
-                    if cancel_event and cancel_event.is_set():
-                        _terminate_proc_tree(proc)
-                        raise InterruptedError("已取消音频生成")
-                    line = raw_line.decode("utf-8", errors="replace").strip()
-                    if line:
-                        tail_logs.append(line)
-            proc.wait(timeout=10.0)
-        finally:
+        cmd_variants = [base_cmd + opt_flags]
+        if opt_flags:
+            # 若非预设模型底层不支持可选 --tts-lang / --tts-speaker-text / --tts-voice，自动无感剥离重试一次
+            cmd_variants.append(base_cmd)
+
+        for attempt_cmd in cmd_variants:
+            tail_logs.clear()
+            proc = subprocess.Popen(attempt_cmd, **popen_kwargs)
             with self._lock:
-                if self._tts_proc is proc:
-                    self._tts_proc = None
-            _terminate_proc_tree(proc)
+                self._tts_proc = proc
+            try:
+                if proc.stdout is not None:
+                    for raw_line in iter(proc.stdout.readline, b""):
+                        if cancel_event and cancel_event.is_set():
+                            _terminate_proc_tree(proc)
+                            raise InterruptedError("已取消音频生成")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line:
+                            tail_logs.append(line)
+                proc.wait(timeout=10.0)
+            finally:
+                with self._lock:
+                    if self._tts_proc is proc:
+                        self._tts_proc = None
+                _terminate_proc_tree(proc)
+
+            if out_wav.is_file() and out_wav.stat().st_size > 128:
+                break
 
         if out_wav.is_file() and out_wav.stat().st_size > 128:
-            duration_s = 0.0
-            sample_rate = 24000
-            try:
-                with wave.open(str(out_wav), "rb") as wf:
-                    sample_rate = wf.getframerate() or 24000
-                    duration_s = round(wf.getnframes() / float(sample_rate), 2)
-            except Exception:
-                pass
+            native_sr, native_ch, native_dur = self._probe_audio_metadata(
+                out_wav,
+                ffprobe_bin,
+                fallback_sr=24000,
+                fallback_ch=2 if cap == "music_gen" else 1,
+            )
+            needs_post = (
+                fmt != "wav"
+                or abs(spd - 1.0) >= 0.02
+                or (target_sr > 0 and target_sr != native_sr)
+                or (target_ch in (1, 2) and target_ch != native_ch)
+            )
+            final_path = out_wav
+            final_sr, final_ch, final_dur = native_sr, native_ch, native_dur
+
+            if needs_post:
+                if on_progress:
+                    on_progress(0.85, f"正在转换音频规格（{fmt.upper()}）…")
+                if ffmpeg_bin is not None:
+                    dst_path = out_dir / f"{stem}_post.wav" if fmt == "wav" else (out_dir / f"{stem}.{fmt}")
+                    ff_cmd = [
+                        str(ffmpeg_bin),
+                        "-y",
+                        "-hide_banner",
+                        "-loglevel", "error",
+                        "-i", str(out_wav),
+                    ]
+                    if abs(spd - 1.0) >= 0.02:
+                        ff_cmd.extend(["-af", self._build_atempo_filter(spd)])
+                    if target_sr > 0:
+                        ff_cmd.extend(["-ar", str(target_sr)])
+                    if target_ch in (1, 2):
+                        ff_cmd.extend(["-ac", str(target_ch)])
+                    if fmt == "wav":
+                        ff_cmd.extend(["-c:a", "pcm_s16le"])
+                    elif fmt == "mp3":
+                        ff_cmd.extend(["-c:a", "libmp3lame", "-b:a", "320k"])
+                    elif fmt == "flac":
+                        ff_cmd.extend(["-c:a", "flac"])
+                    elif fmt == "m4a":
+                        ff_cmd.extend(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
+                    ff_cmd.append(str(dst_path))
+
+                    ff_res = subprocess.run(
+                        ff_cmd,
+                        capture_output=True,
+                        text=True,
+                        timeout=120.0,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    )
+                    if ff_res.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size <= 64:
+                        dst_path.unlink(missing_ok=True)
+                        err_txt = (ff_res.stderr or ff_res.stdout or "").strip()[-240:]
+                        raise RuntimeError(f"音频后处理转码失败 ({fmt.upper()}): {err_txt or 'FFmpeg 返回非零状态'}")
+                    if fmt == "wav":
+                        dst_path.replace(out_wav)
+                        final_path = out_wav
+                    else:
+                        out_wav.unlink(missing_ok=True)
+                        final_path = dst_path
+                    est_dur = round(native_dur / spd, 2) if native_dur > 0 else 0.0
+                    final_sr, final_ch, final_dur = self._probe_audio_metadata(
+                        final_path,
+                        ffprobe_bin,
+                        fallback_sr=target_sr or native_sr,
+                        fallback_ch=target_ch or native_ch,
+                        fallback_dur=est_dur,
+                    )
+                elif fmt == "wav":
+                    tmp_wav = out_dir / f"{stem}_post.wav"
+                    final_sr, final_ch, final_dur = self._resample_wav_stdlib(
+                        out_wav,
+                        tmp_wav,
+                        target_sr=target_sr,
+                        target_channels=target_ch,
+                    )
+                    tmp_wav.replace(out_wav)
+                    final_path = out_wav
+
             return {
-                "audio_path": str(out_wav),
-                "duration_s": duration_s,
-                "sample_rate": sample_rate,
+                "audio_path": str(final_path),
+                "duration_s": final_dur,
+                "sample_rate": final_sr,
+                "channels": final_ch,
+                "format": fmt,
+                "speed": round(spd, 2),
                 "cloned": bool(speaker_file and Path(speaker_file).is_file()),
                 "elapsed_s": round(time.perf_counter() - t0, 2),
             }
@@ -1155,7 +2216,7 @@ class LocalAiEngineService:
         if not p.is_file():
             return
         if sys.platform == "darwin":
-            if p.suffix.lower() == ".wav":
+            if p.suffix.lower() in (".wav", ".mp3", ".flac", ".m4a", ".aac", ".caf", ".aiff"):
                 subprocess.Popen(["afplay", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             else:
                 subprocess.Popen(["open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

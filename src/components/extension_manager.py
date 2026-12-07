@@ -199,6 +199,21 @@ class ExtensionManager(ft.Container):
                 else:
                     label = '重新安装' if info.managed else '安装副本' if info.state == 'external' else '安装'
                     actions.append(ft.TextButton(label, on_click=lambda _, k=key: self.start(k)))
+                if info.can_rollback:
+                    rb_lbl = f'回退 {info.rollback_tag}' if info.rollback_tag else '回退上一版'
+                    actions.append(ft.OutlinedButton(
+                        rb_lbl,
+                        icon=ft.Icons.UNDO_ROUNDED,
+                        tooltip='无需重新下载，立即离线切回更新前自动备份的上一可用版本',
+                        on_click=lambda _, k=key: self.rollback(k),
+                    ))
+                if key in AI_ENGINE_KEYS:
+                    actions.append(ft.TextButton(
+                        '历史版本',
+                        icon=ft.Icons.HISTORY_ROUNDED,
+                        tooltip='查看官方近期发布版本并切换至指定历史版本',
+                        on_click=lambda _, k=key: self.open_release_picker(k),
+                    ))
                 if info.managed:
                     actions.append(ft.IconButton(
                         ft.Icons.DELETE_OUTLINE,
@@ -232,15 +247,106 @@ class ExtensionManager(ft.Container):
         self.rows.controls = controls
         return True
 
-    def start(self, key):
+    def start(self, key, target_tag: str = ''):
         try:
-            self.store.start(key)
+            self.store.start(key, target_tag=target_tag)
             self.message.visible = False
         except Exception as exc:
             self.message.value, self.message.visible = str(exc), True
         self._signature = None
         self.render()
         self.update()
+
+    def rollback(self, key: str):
+        async def _do_rb():
+            try:
+                await asyncio.to_thread(self.store.rollback, key)
+                self.message.visible = False
+                await self._scan()
+            except Exception as exc:
+                self.message.value, self.message.visible = str(exc), True
+            self._signature = None
+            if self._alive:
+                self.render()
+                self.update()
+
+        self._page.run_task(_do_rb)
+
+    def open_release_picker(self, key: str):
+        spec = EXTENSIONS[key]
+        cur_info = self.inventory.get(key)
+        cur_tag = getattr(cur_info, 'installed_tag', '') if cur_info else ''
+        body_col = ft.Column(
+            [
+                ft.Row(
+                    [ft.ProgressRing(width=16, height=16, stroke_width=2), ft.Text('正在获取官方历史版本列表…', size=12)],
+                    spacing=8,
+                )
+            ],
+            spacing=6,
+            scroll=ft.ScrollMode.AUTO,
+            tight=True,
+        )
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text(f'{spec.name} · 选择版本', size=16, weight=ft.FontWeight.W_600),
+            content=ft.Container(body_col, width=520, height=340),
+            actions=[ft.TextButton('关闭', on_click=lambda _: self._page.pop_dialog())],
+        )
+        self._page.show_dialog(dlg)
+
+        async def _load_releases():
+            try:
+                releases = await asyncio.to_thread(self.store.list_available_ai_releases, key)
+                if not releases:
+                    body_col.controls = [ft.Text('暂无可用历史版本', size=12, color=ft.Colors.ON_SURFACE_VARIANT)]
+                else:
+                    rows: list[ft.Control] = []
+                    for idx, rel in enumerate(releases):
+                        tag = rel['tag']
+                        is_cur = bool(cur_tag and cur_tag == tag)
+                        mb_txt = f"{rel['size_bytes'] / 1048576:.1f} MB" if rel.get('size_bytes') else ''
+                        meta_parts = [p for p in (rel.get('published_at', ''), rel.get('backend', '').upper(), mb_txt) if p]
+                        badges = []
+                        if idx == 0:
+                            badges.append(status_pill('最新', tone='info'))
+                        if is_cur:
+                            badges.append(status_pill('当前已装', tone='ok'))
+                        rows.append(
+                            ft.Container(
+                                content=ft.Row(
+                                    [
+                                        ft.Column(
+                                            [
+                                                ft.Row([ft.Text(tag, size=13, weight=ft.FontWeight.W_600), *badges], spacing=6),
+                                                ft.Text(' · '.join(meta_parts), size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                            ],
+                                            spacing=2,
+                                            tight=True,
+                                            expand=True,
+                                        ),
+                                        ft.OutlinedButton(
+                                            '当前版本' if is_cur else '切换至此版',
+                                            disabled=is_cur,
+                                            on_click=lambda _, t=tag: (self._page.pop_dialog(), self.start(key, target_tag=t)),
+                                        ),
+                                    ],
+                                    spacing=8,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                                border=ft.Border.only(bottom=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
+                            )
+                        )
+                    body_col.controls = rows
+            except Exception as exc:
+                body_col.controls = [ft.Text(f'获取版本列表失败：{exc}', size=12, color=ft.Colors.ERROR)]
+            try:
+                body_col.update()
+            except Exception:
+                pass
+
+        self._page.run_task(_load_releases)
 
     def _check_updates(self, _):
         if self._checking_updates:

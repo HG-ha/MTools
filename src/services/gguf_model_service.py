@@ -20,6 +20,8 @@ from pathlib import Path
 import platform
 import re
 import shutil
+from stat import S_ISREG as stat_is_reg
+import struct
 import subprocess
 import threading
 import time
@@ -238,8 +240,23 @@ _QUANT_PATTERNS: list[tuple[str, int, str]] = [
 ]
 
 
+_EXPLICIT_VISION_NAME_MARKERS: tuple[str, ...] = (
+    "-vl", "_vl", "/vl", "vision", "ocr", "molmo", "smolvlm", "pixtral",
+    "minicpm-v", "minicpm-o", "llava", "internvl", "qwen2-vl", "qwen2.5-vl",
+    "qwen3-vl", "qwen2_vl", "qwen2_5_vl", "qwen3_vl", "-omni", "_omni", "docling",
+)
+
+
+_SEED_CAP_BY_REPO: dict[str, str] = {
+    str(r["repo_id"]).lower(): str(r["capability"])
+    for r in OFFICIAL_SEED_REPOS
+}
+
+
 def infer_repo_capability(repo_id: str, tags: Optional[list[str]] = None) -> str:
-    low = repo_id.lower()
+    low = repo_id.lower().strip()
+    if low in _SEED_CAP_BY_REPO:
+        return _SEED_CAP_BY_REPO[low]
     tset = {str(t).lower() for t in (tags or [])}
     if "svg" in low:
         return "svg"
@@ -273,16 +290,555 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[str]] = None) -> str
         )
     ) or ("text-to-image" in tset):
         return "image_gen"
-    if any(
-        k in low
-        for k in (
-            "-vl", "_vl", "vision", "ocr", "molmo", "smolvlm", "pixtral",
-            "minicpm-v", "minicpm-o", "qwen4-", "inkling-2", "gemma-4",
-            "docling", "bonsai-2",
-        )
-    ) or ("image-text-to-text" in tset):
+    # 注意：社区对 Qwen3.5 / Qwen4 / Gemma3 等纯文本量化仓库常继承上游 image-text-to-text 标签但并未打包 mmproj；
+    # 因此名称未显式声明 VL/Vision/OCR 时，默认先归为文本模型，待文件树探测到真实 mmproj 后再精准升级为多模态视觉。
+    if any(k in low for k in _EXPLICIT_VISION_NAME_MARKERS):
         return "vision"
     return "chat"
+
+
+_GGUF_SCALAR_SIZES: dict[int, int] = {
+    0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8,
+}
+_GGUF_VIDEO_ARCHS = frozenset({"wan", "ltxv", "ltx", "cogvideo", "cogvideox", "hunyuan_video", "mochi"})
+_GGUF_IMAGE_ARCHS = frozenset({
+    "flux", "flux2", "sd3", "sdxl", "sd1", "sd2", "chroma", "qwen_image",
+    "z_image", "lumina2", "pixart", "auraflow", "omnigen", "hunyuan_dit",
+})
+_GGUF_TTS_ARCHS = frozenset({
+    "outetts", "kokoro", "chatterbox", "orpheus", "zonos", "voxcpm",
+    "cosyvoice", "sparktts", "f5tts", "mimi", "dac", "snac",
+})
+
+
+def resolve_external_diffusion_companions(repo_id: str, sample_names: str = "") -> dict[str, Any]:
+    """当独立扩散模型仓库（如 unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
+    仅存放量化 DiT 权重而未随仓打包文本编码器与 VAE 时，自动匹配公开免鉴权的官方配套组件（跨模型共享缓存至 _shared_aux/）。
+    """
+    low = f"{repo_id} {sample_names}".lower()
+    # 1. FLUX.3 Image Klein (5.6B DiT + Qwen3-VL-4B-Instruct Text/Vision Encoder + Flux2 VAE)
+    if any(k in low for k in ("flux-3", "flux3", "flux_3", "flux.3")):
+        return {
+            "vae": {
+                "repo_id": "Comfy-Org/Flux-2-Klein-4B",
+                "path": "split_files/vae/flux2-vae.safetensors",
+                "size": 336211292,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                "size": 2497281664,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "llm",
+            "llm_vision": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+                "size": 453974304,
+                "source": "modelscope",
+                "shared": True,
+            },
+        }
+    # 2. FLUX.2 Klein (4B / 9B DiT + Qwen3-4B / 8B Text Encoder + Flux2 VAE)
+    if any(k in low for k in ("flux-2-klein", "flux2-klein", "flux.2-klein", "flux_2_klein")):
+        is_9b = "9b" in low
+        return {
+            "vae": {
+                "repo_id": "Comfy-Org/Flux-2-Klein-4B",
+                "path": "split_files/vae/flux2-vae.safetensors",
+                "size": 336211292,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te": (
+                {
+                    "repo_id": "Qwen/Qwen3-8B-GGUF",
+                    "path": "Qwen3-8B-Q4_K_M.gguf",
+                    "size": 5027782720,
+                    "source": "modelscope",
+                    "shared": True,
+                }
+                if is_9b
+                else {
+                    "repo_id": "Qwen/Qwen3-4B-GGUF",
+                    "path": "Qwen3-4B-Q4_K_M.gguf",
+                    "size": 2497280256,
+                    "source": "modelscope",
+                    "shared": True,
+                }
+            ),
+            "te_kind": "llm",
+        }
+    # 3. Z-Image / Z-Image-Turbo 独立量化仓库（使用 Flux1 16通道 AE + Qwen3-4B 编码器）
+    if any(k in low for k in ("z-image", "z_image")):
+        return {
+            "vae": {
+                "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
+                "path": "ae-f16.gguf",
+                "size": 167715392,
+                "source": "huggingface",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "Qwen/Qwen3-4B-GGUF",
+                "path": "Qwen3-4B-Q4_K_M.gguf",
+                "size": 2497280256,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "llm",
+        }
+    # 4. Chroma 独立量化仓库（Flux1 AE + T5-XXL）
+    if "chroma" in low:
+        return {
+            "vae": {
+                "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
+                "path": "ae-f16.gguf",
+                "size": 167715392,
+                "source": "huggingface",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "city96/t5-v1_1-xxl-encoder-gguf",
+                "path": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+                "size": 2911036704,
+                "source": "huggingface",
+                "shared": True,
+            },
+            "te_kind": "t5xxl",
+        }
+    # 5. FLUX.1 (dev / schnell / kontext) 独立量化仓库（Flux1 AE + CLIP-L + T5-XXL）
+    if any(k in low for k in ("flux.1", "flux-1", "flux1")) or ("flux" in low and not any(x in low for x in ("flux-2", "flux2", "flux.2"))):
+        return {
+            "vae": {
+                "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
+                "path": "ae-f16.gguf",
+                "size": 167715392,
+                "source": "huggingface",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "city96/t5-v1_1-xxl-encoder-gguf",
+                "path": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
+                "size": 2911036704,
+                "source": "huggingface",
+                "shared": True,
+            },
+            "te_kind": "t5xxl",
+            "clip_l": {
+                "repo_id": "comfyanonymous/flux_text_encoders",
+                "path": "clip_l.safetensors",
+                "size": 246144152,
+                "source": "huggingface",
+                "shared": True,
+            },
+        }
+    return {}
+
+
+_GGUF_HEADER_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
+_GGUF_CACHE_LOCK = threading.Lock()
+
+
+def inspect_gguf_file(file_path: Path, *, max_kv: int = 240, max_tensors: int = 72) -> dict[str, Any]:
+    """零依赖毫秒级解析任意 .gguf 二进制文件头与张量签名，动态识别架构、上下文、模板与多模态/扩散布局。"""
+    p = Path(file_path)
+    out: dict[str, Any] = {
+        "valid_gguf": False,
+        "architecture": "",
+        "gguf_type": "",
+        "name": "",
+        "tags": [],
+        "languages": [],
+        "context_length": 0,
+        "has_chat_template": False,
+        "supports_thinking_kwarg": False,
+        "has_vision_encoder": False,
+        "has_audio_encoder": False,
+        "projector_type": "",
+        "diffusion_layout": "",
+        "has_guidance_embed": False,
+        "has_5d_video_tensors": False,
+        "embedded_voices": [],
+        "aux_role": "",
+    }
+    cache_key: Optional[tuple[str, int, int, int, int]] = None
+    try:
+        st = p.stat()
+        if not stat_is_reg(st.st_mode) or st.st_size < 28:
+            return out
+        cache_key = (str(p), st.st_mtime_ns, st.st_size, max_kv, max_tensors)
+        with _GGUF_CACHE_LOCK:
+            hit = _GGUF_HEADER_CACHE.get(cache_key)
+            if hit is not None:
+                return dict(hit)
+        with p.open("rb") as f:
+            if f.read(4) != b"GGUF":
+                return out
+            ver, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+            if ver not in (1, 2, 3) or n_kv > 100_000 or n_tensors > 200_000:
+                return out
+
+            def _read_exact(n: int) -> bytes:
+                b = f.read(n)
+                if len(b) != n:
+                    raise struct.error("truncated gguf header")
+                return b
+
+            def _read_str(decode: bool = True) -> str:
+                (ln,) = struct.unpack("<Q", _read_exact(8))
+                if not decode or ln > 8_388_608:
+                    if ln > 0:
+                        f.seek(ln, 1)
+                    return ""
+                return _read_exact(ln).decode("utf-8", errors="replace")
+
+            def _skip_str_array(count: int) -> None:
+                """大块缓冲跳过 15万~25万词表/BPE 字符串数组，避免几十万次小块 read 与 UTF-8 解码。"""
+                chunk_sz = 2_097_152
+                buf = b""
+                pos = 0
+                buf_len = 0
+                rem = count
+                while rem > 0:
+                    if buf_len - pos < 8:
+                        tail = buf[pos:] if pos < buf_len else b""
+                        more = f.read(chunk_sz)
+                        if not more and len(tail) < 8:
+                            raise struct.error("truncated gguf string array")
+                        buf = tail + more
+                        pos = 0
+                        buf_len = len(buf)
+                    slen = int.from_bytes(buf[pos : pos + 8], "little")
+                    pos += 8
+                    avail = buf_len - pos
+                    if slen <= avail:
+                        pos += slen
+                    else:
+                        f.seek(slen - avail, 1)
+                        buf = b""
+                        pos = 0
+                        buf_len = 0
+                    rem -= 1
+                if pos < buf_len:
+                    f.seek(-(buf_len - pos), 1)
+
+            def _read_val(vtype: int, keep: bool = True) -> Any:
+                if vtype == 0:
+                    return struct.unpack("<B", _read_exact(1))[0]
+                if vtype == 1:
+                    return struct.unpack("<b", _read_exact(1))[0]
+                if vtype == 2:
+                    return struct.unpack("<H", _read_exact(2))[0]
+                if vtype == 3:
+                    return struct.unpack("<h", _read_exact(2))[0]
+                if vtype == 4:
+                    return struct.unpack("<I", _read_exact(4))[0]
+                if vtype == 5:
+                    return struct.unpack("<i", _read_exact(4))[0]
+                if vtype == 6:
+                    return struct.unpack("<f", _read_exact(4))[0]
+                if vtype == 7:
+                    return struct.unpack("<?", _read_exact(1))[0]
+                if vtype == 8:
+                    return _read_str(decode=keep)
+                if vtype == 9:
+                    atype, alen = struct.unpack("<IQ", _read_exact(12))
+                    if not keep or alen > 48:
+                        elem_sz = _GGUF_SCALAR_SIZES.get(atype)
+                        if elem_sz is not None:
+                            f.seek(alen * elem_sz, 1)
+                        elif atype == 8 and alen > 64:
+                            _skip_str_array(alen)
+                        else:
+                            for _ in range(alen):
+                                _read_val(atype, keep=False)
+                        return []
+                    return [_read_val(atype, keep=True) for _ in range(alen)]
+                if vtype == 10:
+                    return struct.unpack("<Q", _read_exact(8))[0]
+                if vtype == 11:
+                    return struct.unpack("<q", _read_exact(8))[0]
+                if vtype == 12:
+                    return struct.unpack("<d", _read_exact(8))[0]
+                raise ValueError(f"unsupported gguf value type: {vtype}")
+
+            meta: dict[str, Any] = {}
+            reached_tensors = True
+            for idx in range(n_kv):
+                if idx >= max_kv:
+                    # 继续跳过剩余 KV 以便采样头部张量名（上限 2048 项防极端超大头）
+                    if n_kv > 2048:
+                        reached_tensors = False
+                        break
+                    _read_str(decode=False)
+                    (vt,) = struct.unpack("<I", _read_exact(4))
+                    _read_val(vt, keep=False)
+                    continue
+                k = _read_str(decode=True)
+                (vt,) = struct.unpack("<I", _read_exact(4))
+                if vt == 9:
+                    keep_arr = k in ("general.tags", "general.languages")
+                    meta[k] = _read_val(vt, keep=keep_arr)
+                else:
+                    meta[k] = _read_val(vt, keep=True)
+
+            tensor_samples: list[tuple[str, tuple[int, ...]]] = []
+            if reached_tensors:
+                for _ in range(min(n_tensors, max_tensors)):
+                    try:
+                        tname = _read_str()
+                        (ndims,) = struct.unpack("<I", _read_exact(4))
+                        dims = struct.unpack(f"<{ndims}Q", _read_exact(8 * ndims))
+                        _read_exact(12)  # tensor_type (uint32) + offset (uint64)
+                        tensor_samples.append((tname, dims))
+                    except Exception:
+                        break
+    except Exception:
+        return out
+
+    out["valid_gguf"] = True
+    out["n_tensors"] = int(n_tensors)
+    out["n_kv"] = int(n_kv)
+    arch = str(meta.get("general.architecture") or "").strip().lower()
+    gtype = str(meta.get("general.type") or "").strip().lower()
+    gname = str(meta.get("general.name") or meta.get("general.basename") or "").strip()
+    out["architecture"] = arch
+    out["gguf_type"] = gtype
+    out["name"] = gname
+    if isinstance(meta.get("general.tags"), list):
+        out["tags"] = [str(x).lower() for x in meta["general.tags"] if x]
+    if isinstance(meta.get("general.languages"), list):
+        out["languages"] = [str(x).lower() for x in meta["general.languages"] if x]
+
+    ctx_val = meta.get(f"{arch}.context_length") if arch else None
+    if ctx_val is None:
+        for k, v in meta.items():
+            if k.endswith(".context_length") and isinstance(v, int):
+                ctx_val = v
+                break
+    out["context_length"] = int(ctx_val) if isinstance(ctx_val, int) and ctx_val > 0 else 0
+
+    raw_tpl = meta.get("tokenizer.chat_template")
+    if isinstance(raw_tpl, str) and raw_tpl.strip():
+        out["has_chat_template"] = True
+        out["supports_thinking_kwarg"] = ("enable_thinking" in raw_tpl) or ("<think>" in raw_tpl)
+
+    s_topk = meta.get("general.sampling.top_k")
+    if isinstance(s_topk, int) and s_topk > 0:
+        out["sampling_top_k"] = int(s_topk)
+    s_topp = meta.get("general.sampling.top_p")
+    if isinstance(s_topp, (int, float)) and 0.0 < float(s_topp) <= 1.0:
+        out["sampling_top_p"] = round(float(s_topp), 4)
+    s_minp = meta.get("general.sampling.min_p")
+    if isinstance(s_minp, (int, float)) and 0.0 <= float(s_minp) < 1.0:
+        out["sampling_min_p"] = round(float(s_minp), 4)
+
+    out["has_vision_encoder"] = bool(meta.get("clip.has_vision_encoder"))
+    out["has_audio_encoder"] = bool(meta.get("clip.has_audio_encoder") or meta.get("clip.has_gen_audio_encoder"))
+    out["projector_type"] = str(
+        meta.get("clip.projector_type")
+        or meta.get("clip.audio.projector_type")
+        or meta.get("clip.gen.audio.projector_type")
+        or ""
+    ).lower()
+
+    tnames = [t[0] for t in tensor_samples]
+    has_token_embd = any(t.startswith(("token_embd.", "tok_embeddings.")) for t in tnames)
+    has_first_stage = any(t.startswith(("first_stage_model.", "vae.")) for t in tnames)
+    has_cond_stage = any(t.startswith(("cond_stage_model.", "text_encoders.")) for t in tnames)
+    has_dit_blocks = any(
+        t.startswith(("double_blocks.", "single_blocks.", "joint_blocks.", "model.diffusion_model.", "patch_embedding.", "blocks.0."))
+        for t in tnames
+    )
+    out["has_guidance_embed"] = any("guidance" in t.lower() for t in tnames)
+    out["has_5d_video_tensors"] = any(len(dims) >= 5 for _, dims in tensor_samples)
+
+    voices: list[str] = []
+    for t in tnames:
+        if t.startswith("voice."):
+            parts = t.split(".")
+            if len(parts) >= 2 and parts[1] not in voices:
+                voices.append(parts[1])
+    out["embedded_voices"] = voices
+
+    fname_low = p.name.lower()
+    # 识别附属组件角色 (mmproj / ple / vae / t5xxl / clip_l / clip_g / clip_vision)
+    if gtype == "mmproj" or "mmproj" in fname_low:
+        out["aux_role"] = "mmproj_audio" if out["has_audio_encoder"] else "mmproj_vision"
+    elif _is_ple_or_ngram_gguf(fname_low) or (
+        "per_layer_token_embd.weight" in tnames
+        and int(n_tensors) <= 4
+        and out["context_length"] == 0
+    ):
+        out["aux_role"] = "ple"
+    elif arch in ("pig", "vae", "taesd") or (
+        not has_token_embd
+        and not has_dit_blocks
+        and any(t.startswith(("decoder.conv", "encoder.conv", "conv1.", "decoder.head")) for t in tnames)
+    ):
+        out["aux_role"] = "vae"
+        out["diffusion_layout"] = "vae"
+    elif arch in ("t5encoder", "t5", "umt5"):
+        out["aux_role"] = "t5xxl"
+    elif arch == "clip" and gtype != "mmproj":
+        if out["has_vision_encoder"] or "vision" in fname_low:
+            out["aux_role"] = "clip_vision"
+        elif "clip_g" in fname_low or "bigg" in fname_low:
+            out["aux_role"] = "clip_g"
+        else:
+            out["aux_role"] = "clip_l"
+    elif has_first_stage or has_cond_stage:
+        out["diffusion_layout"] = "bundled"
+    elif arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS or (has_dit_blocks and not has_token_embd):
+        out["diffusion_layout"] = "standalone_dit"
+
+    if cache_key is not None:
+        with _GGUF_CACHE_LOCK:
+            if len(_GGUF_HEADER_CACHE) >= 512:
+                _GGUF_HEADER_CACHE.clear()
+            _GGUF_HEADER_CACHE[cache_key] = dict(out)
+    return out
+
+
+def resolve_dynamic_capability(
+    repo_or_name: str,
+    *,
+    main_meta: Optional[dict[str, Any]] = None,
+    mmproj_meta: Optional[dict[str, Any]] = None,
+    has_mmproj_file: bool = False,
+) -> str:
+    """结合 GGUF 二进制头元数据与名称标签，动态推断任意非预设模型的真实模态能力。"""
+    m = main_meta or {}
+    mm = mmproj_meta or {}
+    arch = str(m.get("architecture") or "").lower()
+    all_tags = set(m.get("tags") or []) | set(mm.get("tags") or [])
+    combined_name = f"{repo_or_name} {m.get('name', '')} {mm.get('name', '')} {mm.get('projector_type', '')}".lower()
+
+    # 1. 根据 GGUF 头部 tags 与音频/视觉投影头精确判定
+    if "text-to-music" in all_tags or any(k in combined_name for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen")):
+        return "music_gen"
+    if (
+        mm.get("has_audio_encoder")
+        or arch in _GGUF_TTS_ARCHS
+        or bool(all_tags & {"text-to-speech", "voice-cloning", "speech-generation"})
+    ):
+        return "tts"
+    if (
+        arch in _GGUF_VIDEO_ARCHS
+        or bool(all_tags & {"text-to-video", "image-to-video"})
+        or (m.get("diffusion_layout") in ("bundled", "standalone_dit") and m.get("has_5d_video_tensors"))
+    ):
+        return "video_gen"
+    if (
+        arch in _GGUF_IMAGE_ARCHS
+        or "text-to-image" in all_tags
+        or m.get("diffusion_layout") in ("bundled", "standalone_dit")
+    ):
+        return "image_gen"
+    if mm.get("has_vision_encoder") or ("image-text-to-text" in all_tags and has_mmproj_file):
+        return "vision"
+
+    # 2. 当二进制头未包含特定标签（或测试桩文件）时，回退至仓库/文件名启发式
+    fallback = infer_repo_capability(combined_name, list(all_tags))
+    if fallback == "chat" and has_mmproj_file and not mm.get("has_audio_encoder"):
+        return "vision"
+    if fallback == "vision" and m.get("valid_gguf") and not has_mmproj_file and not m.get("has_vision_encoder"):
+        return "chat"
+    return fallback
+
+
+def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
+    """精准解析模型的输入模态与输出模态（如 文字/图片/视频/语音 输入 -> 文字/图片/视频/语音/音乐/SVG 输出）。
+
+    判定优先级：
+    1. 本地已安装模型：读取真实 GGUF 二进制头 + 本地是否存在配套 mmproj / clip_vision / vae 权重文件（零误判）；
+    2. 已探测文件树的远程模型：根据仓库内是否存在真实 mmproj / i2v / clip_vision 等组件文件校验；
+    3. 尚未探测文件树的远程列表项：仅在仓库名明确声明模态时标记，后台探测完成后自动校准。
+    """
+    cap = str(item.get("capability") or "chat")
+    low = " ".join(
+        str(item.get(k) or "")
+        for k in ("repo_id", "title", "id", "model_path", "remote_rel_path")
+    ).lower()
+
+    is_local = bool(item.get("model_path"))
+    verified = bool(item.get("_size_probed") or item.get("io_verified") or is_local)
+    has_mmproj = bool(item.get("has_mmproj") or item.get("mmproj"))
+    has_audio_mm = False
+    has_clip_vis = bool(item.get("clip_vision") or item.get("clip_vision_path"))
+
+    if is_local:
+        mp = Path(str(item["model_path"]))
+        mm_raw = str(item.get("mmproj_path") or "").strip()
+        mm_file = Path(mm_raw) if mm_raw else None
+        has_mmproj = bool(mm_file and mm_file.is_file())
+        cv_raw = str(item.get("clip_vision_path") or "").strip()
+        has_clip_vis = bool(cv_raw and Path(cv_raw).is_file())
+        main_meta = item.get("gguf_meta") or item.get("_gguf_meta")
+        if not isinstance(main_meta, dict) or (not main_meta.get("architecture") and "valid_gguf" not in main_meta):
+            main_meta = inspect_gguf_file(mp, max_kv=120, max_tensors=48) if mp.is_file() else {}
+        else:
+            main_meta = {"valid_gguf": True, **main_meta}
+        if has_mmproj and mm_file is not None:
+            if isinstance(item.get("gguf_meta"), dict) and "has_audio_encoder" in item["gguf_meta"]:
+                has_audio_mm = bool(item["gguf_meta"]["has_audio_encoder"])
+            elif cap == "vision" and "audio" not in mm_raw.lower() and "omni" not in low:
+                has_audio_mm = False
+            else:
+                mm_meta = inspect_gguf_file(mm_file, max_kv=80, max_tensors=16)
+                has_audio_mm = bool(mm_meta.get("has_audio_encoder"))
+        # 若本地 GGUF 为真实二进制权重但并无 mmproj 且内部无视觉编码器，修正虚标的 vision
+        if cap == "vision" and main_meta.get("valid_gguf") and not has_mmproj and not main_meta.get("has_vision_encoder"):
+            cap = "chat"
+        elif cap == "chat" and has_mmproj and not has_audio_mm:
+            cap = "vision"
+    elif item.get("_size_probed") and cap == "vision" and not has_mmproj:
+        cap = "chat"
+
+    if cap == "image_gen":
+        inputs = ["文字", "图片"]
+        outputs = ["图片"]
+    elif cap == "video_gen":
+        is_pure_t2v = ("t2v" in low) and ("i2v" not in low) and ("ti2v" not in low) and not has_clip_vis
+        inputs = ["文字"] if is_pure_t2v else ["文字", "图片"]
+        outputs = ["视频"]
+    elif cap == "tts":
+        supports_clone = any(
+            k in low
+            for k in ("chatterbox", "outetts", "voxcpm", "cosyvoice", "zonos", "f5", "spark", "qwen3-tts", "clone")
+        )
+        inputs = ["文字", "语音"] if supports_clone else ["文字"]
+        outputs = ["语音"]
+    elif cap == "music_gen":
+        inputs = ["文字"]
+        outputs = ["音乐"]
+    elif cap == "svg":
+        inputs = ["文字"]
+        outputs = ["SVG"]
+    elif cap == "vision":
+        inputs = ["文字", "图片"]
+        if any(k in low for k in ("qwen2.5-vl", "qwen3-vl", "qwen3.5", "qwen4", "minicpm-v", "minicpm-o", "internvl", "omni")):
+            inputs.append("视频")
+        if has_audio_mm or any(k in low for k in ("-omni", "_omni", "minicpm-o")):
+            inputs.append("语音")
+        outputs = ["文字"]
+    else:
+        inputs = ["文字"]
+        outputs = ["文字"]
+
+    return {
+        "capability": cap,
+        "inputs": inputs,
+        "outputs": outputs,
+        "input_label": f"{' / '.join(inputs)} 输入",
+        "output_label": f"{' / '.join(outputs)} 输出",
+        "compact_label": f"{'·'.join(inputs)} → {'·'.join(outputs)}",
+        "verified": verified,
+    }
 
 
 def extract_quant_label(filename: str) -> tuple[str, int, str]:
@@ -296,29 +852,99 @@ def extract_quant_label(filename: str) -> tuple[str, int, str]:
     return "GGUF", 50, ""
 
 
+def _is_ple_or_ngram_gguf(rel_path: str) -> bool:
+    """识别独立拆分的逐层词表/知识表分片（PLE / Engram / N-gram，需搭配主模型或 --ple 加载，不可独立运行）。"""
+    low = rel_path.replace("\\", "/").lower()
+    fname = low.rsplit("/", 1)[-1]
+    if any(seg in f"/{low}" for seg in ("/ngram/", "/engram/", "/ple/")):
+        return True
+    if fname.startswith(("ple-", "ple_", "ngram-", "ngram_", "engram-", "engram_")):
+        return True
+    if any(
+        tok in fname
+        for tok in (
+            "-ple-", "_ple_", "-ple.", "_ple.",
+            "-ngram-", "_ngram_", "-ngram.", "_ngram.",
+            "-engram-", "_engram_", "-engram.", "_engram.",
+        )
+    ):
+        return True
+    return False
+
+
+def check_missing_gguf_shards(model_path_str: str, model_record: Optional[dict[str, Any]] = None) -> list[str]:
+    """检查模型包完整性：涵盖 -00001-of-0000N.gguf 兄弟分卷、--ple 关联词表分片以及误将附属 PLE 分片当主模型的情况。"""
+    if not model_path_str:
+        return []
+    p = Path(str(model_path_str))
+    if _is_ple_or_ngram_gguf(p.name):
+        return ["主模型权重文件（当前仅下载了附属词表分片）"]
+    if p.is_file():
+        hdr = inspect_gguf_file(p)
+        if hdr.get("aux_role") == "ple":
+            return ["主模型权重文件（当前仅下载了附属词表分片）"]
+
+    missing: list[str] = []
+    m = _SHARD_RE.match(p.name)
+    if m:
+        prefix, _, total_s = m.group(1), m.group(2), m.group(3)
+        total_n = int(total_s)
+        if total_n > 1:
+            for idx in range(1, total_n + 1):
+                shard_name = f"{prefix}-{idx:05d}-of-{total_n:05d}.gguf"
+                sp = p.parent / shard_name
+                if not sp.is_file() or sp.stat().st_size <= 0:
+                    missing.append(shard_name)
+
+    if isinstance(model_record, dict):
+        expected_ple = str(model_record.get("ple_path") or model_record.get("rel_ple_path") or "").strip()
+        if expected_ple:
+            ple_p = Path(expected_ple)
+            if not ple_p.is_file() and p.parent.is_dir():
+                cand_sib = p.parent / ple_p.name
+                if not cand_sib.is_file() or cand_sib.stat().st_size <= 0:
+                    missing.append(ple_p.name)
+    return missing
+
+
 def _is_auxiliary_gguf(rel_path: str, *, repo_capability: str = "chat") -> bool:
-    """识别非独立主模型的附属权重文件（如 mmproj 视觉/语音头、VAE 解码器、文本编码器、MTP 头、LoRA）。"""
+    """识别非独立主模型的附属权重文件（如 mmproj 视觉/语音头、PLE/Engram/N-gram 词表、VAE 解码器、文本编码器、MTP 头、LoRA）。"""
     low = rel_path.replace("\\", "/").lower()
     fname = low.rsplit("/", 1)[-1]
     if low.startswith("old/"):
         return True
     if "mmproj" in fname:
         return True
+    if _is_ple_or_ngram_gguf(low):
+        return True
     if "/mtp/" in f"/{low}" or fname.startswith(("mtp-", "mtp_")) or "-mtp-" in fname or "_mtp_" in fname:
         return True
-    if any(k in fname for k in ("imatrix", "lora", "adapter")):
+    if any(k in fname for k in ("imatrix", "lora", "adapter", "dflash", "eagle", "cvec", "ggml-vocab-", "vocab_only")):
         return True
     if repo_capability in ("image_gen", "video_gen"):
-        if "vae" in fname or fname.startswith(("ae-", "ae_")):
+        if "vae" in fname or fname.startswith(("ae-", "ae_", "ae.")):
             return True
-        if any(k in fname for k in ("umt5", "t5xxl", "clip_l", "clip_g", "clip-l", "qwen_3_4b")):
+        if any(
+            k in fname
+            for k in (
+                "umt5", "t5xxl", "t5-v1_1", "t5_v1_1",
+                "clip_l", "clip_g", "clip-l", "clip-g", "clip_vision", "clip-vision",
+                "qwen_3_4b", "qwen2.5-vl", "qwen2_5_vl", "mistral-small", "mistral_small",
+            )
+        ):
             return True
     return False
 
 
 def _is_auxiliary_repo(repo_id: str) -> bool:
     low = repo_id.lower().split("/")[-1]
-    return low.startswith(("mmproj-", "mmproj_", "mtp-", "mtp_")) or low.endswith(("-mtp-gguf", "_mtp_gguf"))
+    if low.startswith(("mmproj-", "mmproj_", "mtp-", "mtp_", "ple-", "ple_")) or low.endswith(
+        ("-mtp-gguf", "_mtp_gguf", "-ple-gguf", "_ple_gguf", "-engram-gguf", "-ngram-gguf", "-imatrix")
+    ):
+        return True
+    if any(k in low for k in ("-lora", "_lora", "dflash", "-eagle", "_eagle")):
+        return True
+    return False
 
 
 def detect_hardware_budget() -> dict[str, Any]:
@@ -372,7 +998,7 @@ def detect_hardware_budget() -> dict[str, Any]:
 
 
 def evaluate_model_fit_detail(size_bytes: int, hw: dict[str, Any]) -> dict[str, Any]:
-    """根据真实模型文件总字节数返回流畅度等级、预估内存占用与通俗评估说明。"""
+    """根据常驻权重字节数返回流畅度等级、预估内存占用与前后一致的评估说明。"""
     if size_bytes <= 0:
         return {
             "tone": "neutral",
@@ -382,26 +1008,35 @@ def evaluate_model_fit_detail(size_bytes: int, hw: dict[str, Any]) -> dict[str, 
         }
     file_gb = size_bytes / (1024 ** 3)
     need_gb = round(file_gb * 1.18 + 0.35, 1)
-    ram_txt = f"{hw.get('ram_gb', 0):.0f} GB"
+    ram_gb = float(hw.get("ram_gb", 0) or 0)
+    ram_txt = f"{ram_gb:.0f} GB"
+    max_alloc_gb = round(float(hw.get("hybrid_budget_gb", 0) or ram_gb * 0.78), 1)
     if need_gb <= hw["fast_budget_gb"]:
         return {
             "tone": "ok",
             "label": "本机流畅",
             "runtime_gb": need_gb,
-            "reason": f"预计占用约 {need_gb} GB 内存，你的电脑（{ram_txt}）可流畅运行",
+            "reason": f"预计常驻约 {need_gb} GB 内存（本机安全可用上限约 {max_alloc_gb} GB），可流畅运行",
         }
-    if need_gb <= hw["hybrid_budget_gb"]:
+    if need_gb <= max_alloc_gb:
         return {
             "tone": "warn",
             "label": "可跑但偏慢",
             "runtime_gb": need_gb,
-            "reason": f"预计占用约 {need_gb} GB 内存，接近本机可用上限，建议关闭大型软件后使用",
+            "reason": f"预计常驻约 {need_gb} GB 内存，接近本机安全可用上限（约 {max_alloc_gb} GB / 总内存 {ram_txt}），建议关闭大型软件后使用",
+        }
+    if ram_gb > 0 and need_gb <= ram_gb:
+        return {
+            "tone": "error",
+            "label": "带不动（内存不足）",
+            "runtime_gb": need_gb,
+            "reason": f"预计常驻约 {need_gb} GB 内存，超出扣除系统预留后的安全上限（约 {max_alloc_gb} GB / 总内存 {ram_txt}），加载易卡顿或失败",
         }
     return {
         "tone": "error",
         "label": "带不动（内存不足）",
         "runtime_gb": need_gb,
-        "reason": f"运行至少需约 {need_gb} GB 可用内存，超出本机容量（{ram_txt}），加载易卡死或失败",
+        "reason": f"预计常驻约 {need_gb} GB 内存，超出本机物理总内存（{ram_txt}），加载易卡死或失败",
     }
 
 
@@ -422,6 +1057,12 @@ class GgufDownloadTask:
     total_bytes: int = 0
     speed_mbps: float = 0.0
     message: str = "准备下载…"
+    repo_id: str = ""
+    quant: str = ""
+    source: str = "modelscope"
+    capability: str = "chat"
+    variant: dict[str, Any] = field(default_factory=dict)
+    part_files: list[str] = field(default_factory=list)
     cancel_event: threading.Event = field(default_factory=threading.Event)
 
 
@@ -437,25 +1078,292 @@ class GgufModelService:
         with cls._inst_lock:
             svc = cls._instances.get(root)
             if svc is None:
-                svc = cls(Path(config_service.get_data_dir()))
+                svc = cls(Path(config_service.get_data_dir()), config_service=config_service)
                 cls._instances[root] = svc
+            else:
+                svc.config_service = config_service
             return svc
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(self, data_dir: Path, config_service: Any = None) -> None:
         self.data_dir = Path(data_dir)
+        self.config_service = config_service
         self.models_root = self.data_dir / "models" / "gguf"
         self.models_root.mkdir(parents=True, exist_ok=True)
         self.feed_cache_file = self.models_root / "feed_cache.json"
         self.size_cache_file = self.models_root / "repo_sizes.json"
+        self.meta_cache_file = self.models_root / "repo_meta.json"
         self.installed_file = self.models_root / "installed.json"
+        self.download_tasks_file = self.models_root / "download_tasks.json"
 
         self._lock = threading.RLock()
         self.tasks: dict[str, GgufDownloadTask] = {}
+        self._task_listeners: list[Callable[[GgufDownloadTask], None]] = []
+        self._installed_mtime_ns: int = -1
+        self._installed_cache: list[dict[str, Any]] = []
         self._hw_cache: Optional[dict[str, Any]] = None
+        self._meta_cache: dict[str, dict[str, Any]] = self._load_meta_cache()
         self._size_cache: dict[str, int] = self._load_size_cache()
+        self._restore_unfinished_downloads()
+        self._schedule_legacy_meta_backfill()
         AppLifecycleRegistry.register(f"gguf_dl:{id(self)}", self.cancel_all_downloads)
 
+    def _schedule_legacy_meta_backfill(self) -> None:
+        """后台异步为旧版 installed.json 中缺少 gguf_meta 的历史记录补齐并落盘，彻底消除首次切页读盘耗时。"""
+        raw = self._load_installed_raw()
+        if not any(isinstance(it, dict) and not isinstance(it.get("gguf_meta"), dict) for it in raw):
+            return
+
+        def _backfill() -> None:
+            try:
+                from services.local_ai_engine_service import _enrich_record_gguf_meta
+
+                items = self.list_installed_models()
+                dirty = False
+                for it in items:
+                    if not isinstance(it.get("gguf_meta"), dict) or not it["gguf_meta"].get("_probed"):
+                        _enrich_record_gguf_meta(it)
+                        dirty = True
+                if dirty:
+                    with self._lock:
+                        self._save_installed_raw(items)
+                        self._installed_cache = items
+                        self._installed_mtime_ns = self.installed_file.stat().st_mtime_ns if self.installed_file.is_file() else 0
+            except Exception:
+                pass
+
+        threading.Thread(target=_backfill, daemon=True, name="gguf-meta-backfill").start()
+
+    def add_task_listener(self, cb: Callable[[GgufDownloadTask], None]) -> None:
+        with self._lock:
+            if cb not in self._task_listeners:
+                self._task_listeners.append(cb)
+
+    def _notify_task_listeners(self, task: GgufDownloadTask) -> None:
+        with self._lock:
+            listeners = list(self._task_listeners)
+        for fn in listeners:
+            try:
+                fn(task)
+            except Exception:
+                pass
+
+    def _save_unfinished_tasks_unlocked(self) -> None:
+        rows: list[dict[str, Any]] = []
+        for t in self.tasks.values():
+            if t.state == "complete":
+                continue
+            rows.append({
+                "task_id": t.task_id,
+                "model_id": t.model_id,
+                "title": t.title,
+                "state": "paused" if t.state in ("queued", "downloading") else t.state,
+                "downloaded_bytes": int(t.downloaded_bytes),
+                "total_bytes": int(t.total_bytes),
+                "repo_id": t.repo_id,
+                "quant": t.quant,
+                "source": t.source,
+                "capability": t.capability,
+                "variant": t.variant,
+                "part_files": list(t.part_files),
+            })
+        try:
+            self.models_root.mkdir(parents=True, exist_ok=True)
+            tmp = self.download_tasks_file.with_suffix(".tmp")
+            tmp.write_text(json.dumps(rows, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.download_tasks_file)
+        except Exception:
+            pass
+
+    def _calc_variant_disk_progress(self, repo_id: str, variant: dict[str, Any]) -> tuple[int, list[str]]:
+        if not repo_id:
+            return 0, []
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
+        dest_dir = self.models_root / slug
+        if not dest_dir.is_dir():
+            return 0, []
+        got = 0
+        parts: list[str] = []
+        files_meta = list(variant.get("files") or [])
+        for sk in ("mmproj", "ple", "vae", "te", "clip_l", "clip_g", "clip_vision"):
+            if isinstance(variant.get(sk), dict):
+                files_meta.append(variant[sk])
+        for fm in files_meta:
+            fname = Path(str(fm.get("path") or "")).name
+            if not fname:
+                continue
+            fp = dest_dir / fname
+            pp = dest_dir / f"{fname}.part"
+            if fp.is_file():
+                got += fp.stat().st_size
+            elif pp.is_file():
+                got += pp.stat().st_size
+                parts.append(str(pp))
+        return got, parts
+
+    def _restore_unfinished_downloads(self) -> None:
+        installed_ids = {
+            str(x.get("id") or "")
+            for x in self._load_installed_raw()
+            if not check_missing_gguf_shards(str(x.get("model_path") or ""), x)
+        }
+        restored_part_paths: set[Path] = set()
+        if self.download_tasks_file.is_file():
+            try:
+                saved = json.loads(self.download_tasks_file.read_text(encoding="utf-8"))
+                if isinstance(saved, list):
+                    for item in saved:
+                        if not isinstance(item, dict):
+                            continue
+                        mid = str(item.get("model_id") or "").strip()
+                        if not mid or mid in installed_ids:
+                            continue
+                        rid = str(item.get("repo_id") or (mid.rsplit(":", 1)[0] if ":" in mid else "")).strip()
+                        quant = str(item.get("quant") or (mid.rsplit(":", 1)[1] if ":" in mid else "")).strip()
+                        var = item.get("variant") if isinstance(item.get("variant"), dict) else {}
+                        tot = int(item.get("total_bytes") or var.get("total_bytes") or 0)
+                        got, parts = self._calc_variant_disk_progress(rid, var) if var else (int(item.get("downloaded_bytes") or 0), [])
+                        for p_str in (item.get("part_files") or []):
+                            pp = Path(str(p_str))
+                            if pp.is_file():
+                                restored_part_paths.add(pp.resolve())
+                                if str(pp) not in parts:
+                                    parts.append(str(pp))
+                                if not var:
+                                    got = max(got, pp.stat().st_size)
+                        for p_str in parts:
+                            try:
+                                restored_part_paths.add(Path(p_str).resolve())
+                            except Exception:
+                                pass
+                        if got <= 0 and not parts:
+                            continue
+                        prog = min(0.99, got / tot) if tot > 0 else 0.0
+                        self.tasks[mid] = GgufDownloadTask(
+                            task_id=str(item.get("task_id") or uuid.uuid4().hex[:8]),
+                            model_id=mid,
+                            title=str(item.get("title") or f"{rid.split('/')[-1]} ({quant})"),
+                            state="paused",
+                            progress=prog,
+                            downloaded_bytes=got,
+                            total_bytes=tot,
+                            message="已暂停（保留断点进度，点击「继续下载」即可续传）",
+                            repo_id=rid,
+                            quant=quant,
+                            source=str(item.get("source") or "modelscope"),
+                            capability=str(item.get("capability") or infer_repo_capability(rid)),
+                            variant=var,
+                            part_files=parts,
+                        )
+            except Exception:
+                pass
+
+        # 自动扫描磁盘上历史遗留的孤立 *.gguf.part 分片，纳入下载管理以便续传或一键清理
+        if self.models_root.is_dir():
+            for sub in sorted(self.models_root.iterdir()):
+                if not sub.is_dir() or sub.name.startswith("."):
+                    continue
+                orphan_parts = [
+                    p for p in sorted(sub.glob("*.gguf.part"))
+                    if p.is_file() and p.resolve() not in restored_part_paths
+                ]
+                if not orphan_parts:
+                    continue
+                rid_guess = sub.name.replace("__", "/", 1) if "__" in sub.name else sub.name
+                for pp in orphan_parts:
+                    gguf_name = pp.name[:-5]  # 去除 .part
+                    if _is_auxiliary_gguf(gguf_name):
+                        continue
+                    quant_lbl, _, _ = extract_quant_label(gguf_name)
+                    quant_key = quant_lbl or Path(gguf_name).stem
+                    mid = f"{rid_guess}:{quant_key}"
+                    if mid in self.tasks or mid in installed_ids:
+                        continue
+                    p_bytes = pp.stat().st_size
+                    cached_meta = self.get_cached_repo_meta(rid_guess) or {}
+                    cap_guess = str(cached_meta.get("capability") or infer_repo_capability(rid_guess))
+                    seed_hit = next((r for r in OFFICIAL_SEED_REPOS if r["repo_id"].lower() == rid_guess.lower()), None)
+                    src_guess = str(seed_hit["source"]) if seed_hit else "modelscope"
+                    tot_guess = self.get_cached_repo_size(rid_guess)
+                    prog_guess = min(0.95, p_bytes / tot_guess) if tot_guess > p_bytes else 0.0
+                    self.tasks[mid] = GgufDownloadTask(
+                        task_id=uuid.uuid4().hex[:8],
+                        model_id=mid,
+                        title=f"{rid_guess.split('/')[-1]} ({quant_key})",
+                        state="paused",
+                        progress=prog_guess,
+                        downloaded_bytes=p_bytes,
+                        total_bytes=tot_guess if tot_guess >= p_bytes else 0,
+                        message="检测到未完成的下载缓存，可继续断点下载或清理",
+                        repo_id=rid_guess,
+                        quant=quant_key,
+                        source=src_guess,
+                        capability=cap_guess,
+                        variant={},
+                        part_files=[str(pp)],
+                    )
+
+    def list_unfinished_tasks(self) -> list[GgufDownloadTask]:
+        with self._lock:
+            installed_ids = {
+                str(x.get("id") or "")
+                for x in self._load_installed_raw()
+                if not check_missing_gguf_shards(str(x.get("model_path") or ""), x)
+            }
+            order = {"downloading": 0, "queued": 1, "paused": 2, "error": 3}
+            items = [
+                t for t in self.tasks.values()
+                if t.state in ("queued", "downloading", "paused", "error") and t.model_id not in installed_ids
+            ]
+            items.sort(key=lambda x: (order.get(x.state, 9), x.title.lower()))
+            return items
+
+    def _load_meta_cache(self) -> dict[str, dict[str, Any]]:
+        if not self.meta_cache_file.is_file():
+            return {}
+        try:
+            raw = json.loads(self.meta_cache_file.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return {
+                    str(k).lower(): v
+                    for k, v in raw.items()
+                    if isinstance(v, dict) and int(v.get("schema_v") or 0) >= 3
+                }
+        except Exception:
+            pass
+        return {}
+
+    def _record_repo_meta(
+        self,
+        repo_id: str,
+        capability: str,
+        has_mmproj: bool,
+        io_spec: dict[str, Any],
+        *,
+        resident_bytes: int = 0,
+        no_variants: bool = False,
+    ) -> None:
+        with self._lock:
+            self._meta_cache[repo_id.lower()] = {
+                "capability": capability,
+                "has_mmproj": bool(has_mmproj),
+                "io_modalities": io_spec,
+                "resident_bytes": int(resident_bytes or 0),
+                "no_variants": bool(no_variants),
+                "schema_v": 3,
+            }
+            try:
+                self.meta_cache_file.write_text(
+                    json.dumps(self._meta_cache, ensure_ascii=False, indent=2),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+
+    def get_cached_repo_meta(self, repo_id: str) -> Optional[dict[str, Any]]:
+        return self._meta_cache.get(repo_id.lower())
+
     def _load_size_cache(self) -> dict[str, int]:
+        seed_keys = {r["repo_id"].lower() for r in OFFICIAL_SEED_REPOS}
         out: dict[str, int] = {
             r["repo_id"].lower(): int(r["rec_bytes"])
             for r in OFFICIAL_SEED_REPOS
@@ -466,11 +1374,28 @@ class GgufModelService:
                 raw = json.loads(self.size_cache_file.read_text(encoding="utf-8"))
                 if isinstance(raw, dict):
                     for k, v in raw.items():
-                        if isinstance(v, int) and v > 0:
-                            out[str(k).lower()] = v
+                        kl = str(k).lower()
+                        c_meta = self._meta_cache.get(kl)
+                        if (
+                            isinstance(v, int)
+                            and v > 0
+                            and (kl in seed_keys or (c_meta is not None and not c_meta.get("no_variants")))
+                        ):
+                            out[kl] = v
             except Exception:
                 pass
         return out
+
+    def _clear_repo_size(self, repo_id: str) -> None:
+        with self._lock:
+            if self._size_cache.pop(repo_id.lower(), None) is not None:
+                try:
+                    self.size_cache_file.write_text(
+                        json.dumps(self._size_cache, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
 
     def _record_repo_size(self, repo_id: str, size_bytes: int) -> None:
         if size_bytes <= 0:
@@ -509,6 +1434,7 @@ class GgufModelService:
         tmp = self.installed_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
         tmp.replace(self.installed_file)
+        self._installed_mtime_ns = -1
 
     @staticmethod
     def _extract_gguf_rel_subpath(raw_path: str) -> str:
@@ -534,6 +1460,17 @@ class GgufModelService:
 
     def list_installed_models(self) -> list[dict[str, Any]]:
         with self._lock:
+            cur_mtime = self.installed_file.stat().st_mtime_ns if self.installed_file.is_file() else 0
+            if (
+                cur_mtime == self._installed_mtime_ns
+                and (not self._installed_cache or all(Path(str(x.get("model_path") or "")).is_file() for x in self._installed_cache))
+            ):
+                for cached_it in self._installed_cache:
+                    cached_it["missing_shards"] = check_missing_gguf_shards(
+                        str(cached_it.get("model_path") or ""), cached_it
+                    )
+                return list(self._installed_cache)
+
             raw = self._load_installed_raw()
             valid: list[dict[str, Any]] = []
             changed = False
@@ -563,7 +1500,15 @@ class GgufModelService:
                         if new_mm != mm:
                             item["mmproj_path"] = new_mm
                             changed = True
-                    for aux_key, rel_key in (("vae_path", "rel_vae_path"), ("te_path", "rel_te_path")):
+                    for aux_key, rel_key in (
+                        ("ple_path", "rel_ple_path"),
+                        ("vae_path", "rel_vae_path"),
+                        ("te_path", "rel_te_path"),
+                        ("llm_vision_path", "rel_llm_vision_path"),
+                        ("clip_l_path", "rel_clip_l_path"),
+                        ("clip_g_path", "rel_clip_g_path"),
+                        ("clip_vision_path", "rel_clip_vision_path"),
+                    ):
                         raw_aux = str(item.get(aux_key) or "")
                         if raw_aux or item.get(rel_key):
                             aux_res = self._resolve_stored_file(raw_aux, str(item.get(rel_key) or ""))
@@ -571,18 +1516,36 @@ class GgufModelService:
                             if new_aux != raw_aux:
                                 item[aux_key] = new_aux
                                 changed = True
+                    item["missing_shards"] = check_missing_gguf_shards(str(item.get("model_path") or ""), item)
                     valid.append(item)
                 else:
                     changed = True
             if changed:
                 self._save_installed_raw(valid)
-            return valid
+                cur_mtime = self.installed_file.stat().st_mtime_ns if self.installed_file.is_file() else 0
+            self._installed_cache = valid
+            self._installed_mtime_ns = cur_mtime
+            return list(valid)
 
     def get_installed_model(self, model_id: str) -> Optional[dict[str, Any]]:
         for m in self.list_installed_models():
             if m.get("id") == model_id:
                 return m
         return None
+
+    def update_installed_model_capability(self, model_id: str, capability: str) -> bool:
+        """允许为自定义/微调模型手动修正模态用途（如将通用 LLM 切换为 svg 矢量图标模式）。"""
+        with self._lock:
+            items = self._load_installed_raw()
+            updated = False
+            for item in items:
+                if item.get("id") == model_id:
+                    item["capability"] = capability
+                    updated = True
+                    break
+            if updated:
+                self._save_installed_raw(items)
+            return updated
 
     def total_disk_usage_bytes(self) -> int:
         total = 0
@@ -605,24 +1568,24 @@ class GgufModelService:
                 return False
             remaining = [x for x in items if x.get("id") != model_id]
             if target.get("managed", True):
-                for p_str in [
-                    *(target.get("shard_paths") or [target.get("model_path")]),
-                    target.get("mmproj_path") or "",
-                    target.get("vae_path") or "",
-                    target.get("te_path") or "",
-                ]:
+                def _record_files(rec_obj: dict[str, Any]) -> tuple[str, ...]:
+                    return (
+                        *(rec_obj.get("shard_paths") or [rec_obj.get("model_path")]),
+                        rec_obj.get("mmproj_path") or "",
+                        rec_obj.get("ple_path") or "",
+                        rec_obj.get("vae_path") or "",
+                        rec_obj.get("te_path") or "",
+                        rec_obj.get("llm_vision_path") or "",
+                        rec_obj.get("clip_l_path") or "",
+                        rec_obj.get("clip_g_path") or "",
+                        rec_obj.get("clip_vision_path") or "",
+                    )
+
+                for p_str in _record_files(target):
                     if not p_str:
                         continue
                     # 保护被其他已安装量化版本共用的 mmproj / VAE / 编码器文件
-                    still_used = any(
-                        p_str in (
-                            *(o.get("shard_paths") or [o.get("model_path")]),
-                            o.get("mmproj_path") or "",
-                            o.get("vae_path") or "",
-                            o.get("te_path") or "",
-                        )
-                        for o in remaining
-                    )
+                    still_used = any(p_str in _record_files(o) for o in remaining)
                     if not still_used:
                         p = Path(p_str)
                         if p.is_file() and p.resolve().is_relative_to(self.models_root.resolve()):
@@ -650,22 +1613,64 @@ class GgufModelService:
         if not mp.is_file() or mp.suffix.lower() != ".gguf":
             raise ValueError("请选择有效的 .gguf 模型文件")
 
+        main_meta = inspect_gguf_file(mp)
+        if main_meta.get("aux_role") == "ple" or _is_ple_or_ngram_gguf(mp.name):
+            raise ValueError(
+                f"所选文件 ({mp.name}) 为附属 PLE/Engram 词表分片，不能单独运行；请选择主模型权重 .gguf 文件（同目录下的词表与 mmproj 会自动配对挂载）。"
+            )
+
         mmp_str = ""
+        ple_str = ""
+        vae_str = ""
+        te_str = ""
+        te_kind = ""
+        clip_l_str = ""
+        clip_g_str = ""
+        clip_vis_str = ""
+
+        siblings = sorted(p for p in mp.parent.glob("*.gguf") if p.is_file() and p != mp)
         if mmproj_path:
             mmp = Path(mmproj_path).expanduser().resolve()
             if mmp.is_file():
                 mmp_str = str(mmp)
-        else:
-            # 自动探测同目录下配对的 mmproj-*.gguf
-            sibling_mmprojs = sorted(p for p in mp.parent.glob("*mmproj*.gguf") if p.is_file() and p != mp)
-            if sibling_mmprojs:
-                mmp_str = str(sibling_mmprojs[0])
 
-        cap = capability if capability != "auto" else (
-            "vision" if mmp_str else infer_repo_capability(f"{mp.parent.name}/{mp.stem}")
-        )
+        for sib in siblings:
+            s_low = sib.name.lower()
+            s_meta = inspect_gguf_file(sib)
+            role = s_meta.get("aux_role") or ""
+            if not mmp_str and (role.startswith("mmproj") or "mmproj" in s_low):
+                mmp_str = str(sib)
+            elif not ple_str and (role == "ple" or _is_ple_or_ngram_gguf(s_low)):
+                ple_str = str(sib)
+            elif not vae_str and (role == "vae" or "vae" in s_low or s_low.startswith(("ae-", "ae_", "ae."))):
+                vae_str = str(sib)
+            elif not clip_vis_str and (role == "clip_vision" or "clip_vision" in s_low or "clip-vision" in s_low):
+                clip_vis_str = str(sib)
+            elif not clip_l_str and (role == "clip_l" or "clip_l" in s_low or "clip-l" in s_low):
+                clip_l_str = str(sib)
+            elif not clip_g_str and (role == "clip_g" or "clip_g" in s_low or "clip-g" in s_low):
+                clip_g_str = str(sib)
+            elif not te_str and (
+                role == "t5xxl"
+                or any(k in s_low for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "mistral-small"))
+            ):
+                te_str = str(sib)
+                te_kind = "llm" if any(k in s_low for k in ("qwen", "mistral", "llama")) and role != "t5xxl" else "t5xxl"
+
+        mm_meta = inspect_gguf_file(Path(mmp_str)) if mmp_str else {}
+        if capability and capability != "auto":
+            cap = capability
+        else:
+            cap = resolve_dynamic_capability(
+                f"{mp.parent.name}/{mp.stem}",
+                main_meta=main_meta,
+                mmproj_meta=mm_meta,
+                has_mmproj_file=bool(mmp_str),
+            )
+
         quant, _, _ = extract_quant_label(mp.name)
-        sz = mp.stat().st_size + (Path(mmp_str).stat().st_size if mmp_str else 0)
+        aux_paths = [p for p in (mmp_str, ple_str, vae_str, te_str, clip_l_str, clip_g_str, clip_vis_str) if p]
+        sz = mp.stat().st_size + sum(Path(ap).stat().st_size for ap in aux_paths if Path(ap).is_file())
         entry_id = f"local:{mp.stem}"
 
         record = {
@@ -678,6 +1683,26 @@ class GgufModelService:
             "model_path": str(mp),
             "shard_paths": [str(mp)],
             "mmproj_path": mmp_str,
+            "ple_path": ple_str,
+            "vae_path": vae_str,
+            "te_path": te_str,
+            "te_kind": te_kind,
+            "clip_l_path": clip_l_str,
+            "clip_g_path": clip_g_str,
+            "clip_vision_path": clip_vis_str,
+            "gguf_meta": {
+                "_probed": True,
+                "valid_gguf": bool(main_meta.get("valid_gguf")),
+                "architecture": main_meta.get("architecture", ""),
+                "context_length": main_meta.get("context_length", 0),
+                "has_chat_template": main_meta.get("has_chat_template", False),
+                "supports_thinking_kwarg": main_meta.get("supports_thinking_kwarg", False),
+                "has_audio_encoder": bool(mm_meta.get("has_audio_encoder")),
+                "diffusion_layout": main_meta.get("diffusion_layout", ""),
+                "has_guidance_embed": main_meta.get("has_guidance_embed", False),
+                "languages": mm_meta.get("languages") or main_meta.get("languages") or [],
+                "embedded_voices": mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or [],
+            },
             "size_bytes": sz,
             "remote_sha256": "",
             "update_available": False,
@@ -703,7 +1728,7 @@ class GgufModelService:
             if not r.is_dir():
                 continue
             for p in r.rglob("*.gguf"):
-                if "mmproj" in p.name.lower():
+                if _is_auxiliary_gguf(p.name):
                     continue
                 m_sh = _SHARD_RE.match(p.name)
                 if m_sh and int(m_sh.group(2)) != 1:
@@ -758,6 +1783,29 @@ class GgufModelService:
             })
         return out
 
+    def get_hf_mirror_url(self) -> str:
+        """读取用户配置的国内 HuggingFace 镜像站地址（支持软件配置与系统 HF_ENDPOINT 环境变量）。"""
+        cfg_val = ""
+        if self.config_service is not None:
+            try:
+                cfg_val = str(self.config_service.get_config_value("local_ai_hf_mirror", "") or "").strip()
+            except Exception:
+                cfg_val = ""
+        env_val = str(os.environ.get("HF_ENDPOINT") or "").strip()
+        chosen = (cfg_val or env_val or "https://hf-mirror.com").rstrip("/")
+        if chosen and not chosen.startswith(("http://", "https://")):
+            chosen = f"https://{chosen}"
+        return chosen or "https://hf-mirror.com"
+
+    def _get_hf_hosts(self) -> list[str]:
+        mirror = self.get_hf_mirror_url()
+        hosts: list[str] = []
+        for h in (mirror, "https://hf-mirror.com", "https://huggingface.co"):
+            clean = h.rstrip("/")
+            if clean and clean not in hosts:
+                hosts.append(clean)
+        return hosts
+
     def _query_huggingface_gguf(self, keyword: str, *, limit: int = 20) -> list[dict[str, Any]]:
         params: dict[str, Any] = {
             "filter": "gguf",
@@ -767,7 +1815,7 @@ class GgufModelService:
         }
         if keyword and keyword.upper() != "GGUF":
             params["search"] = keyword
-        for host in ("https://huggingface.co", "https://hf-mirror.com"):
+        for host in self._get_hf_hosts():
             try:
                 r = httpx.get(
                     f"{host}/api/models",
@@ -812,19 +1860,48 @@ class GgufModelService:
         q = (query or "").strip()
         def _attach_fit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             hw = self.hardware_info()
+            seed_ids = {r["repo_id"].lower() for r in OFFICIAL_SEED_REPOS}
             for it in rows:
-                sz = int(it.get("rec_bytes") or 0) or self.get_cached_repo_size(it["repo_id"])
+                rid_low = it["repo_id"].lower()
+                c_meta = self.get_cached_repo_meta(it["repo_id"])
+                no_vars = bool(c_meta.get("no_variants")) if c_meta else False
+                if no_vars:
+                    sz = 0
+                    res_sz = 0
+                elif c_meta is not None or rid_low in seed_ids:
+                    sz = int(it.get("rec_bytes") or 0) or self.get_cached_repo_size(it["repo_id"])
+                    res_sz = int(c_meta.get("resident_bytes") or 0) if c_meta else 0
+                else:
+                    sz = 0
+                    res_sz = 0
                 it["rec_bytes"] = sz
-                fit = evaluate_model_fit_detail(sz, hw)
-                it["fit_tone"] = fit["tone"]
-                it["fit_label"] = fit["label"]
+                it["resident_bytes"] = res_sz if res_sz > 0 else sz
+                it["no_variants"] = no_vars
+                fit = evaluate_model_fit_detail(it["resident_bytes"], hw)
+                it["fit_tone"] = "neutral" if no_vars else fit["tone"]
+                it["fit_label"] = "不可独立运行" if no_vars else fit["label"]
+                if c_meta:
+                    if it.get("capability") not in ("svg", "music_gen"):
+                        it["capability"] = c_meta.get("capability") or it.get("capability", "chat")
+                    it["has_mmproj"] = bool(c_meta.get("has_mmproj"))
+                    it["io_modalities"] = c_meta.get("io_modalities") or resolve_model_io_modalities(it)
+                    it["_size_probed"] = (sz > 0) or no_vars
+                else:
+                    if rid_low not in seed_ids and it.get("capability") == "vision":
+                        # 历史 feed_cache 中被旧规则误标为 vision 的非显式 VL 仓库立即纠正
+                        it["capability"] = infer_repo_capability(it["repo_id"])
+                    it["io_modalities"] = resolve_model_io_modalities(it)
             return rows
 
         # 无搜索词时优先使用 4 小时内的新鲜缓存，避免每次切标签重复请求网络
         if not q and not force_refresh and self.feed_cache_file.is_file():
             try:
                 cached = json.loads(self.feed_cache_file.read_text(encoding="utf-8"))
-                if time.time() - float(cached.get("ts") or 0) < 14400 and cached.get("items"):
+                if (
+                    int(cached.get("schema_v") or 0) >= 3
+                    and time.time() - float(cached.get("ts") or 0) < 14400
+                    and cached.get("items")
+                ):
                     items = _attach_fit(cached["items"])
                     return [x for x in items if category == "all" or x.get("capability") == category]
             except Exception:
@@ -905,6 +1982,7 @@ class GgufModelService:
         ql_low = q.lower()
         all_items.sort(
             key=lambda x: (
+                0 if x.get("no_variants") else 1,
                 # 搜索时精确命中标题或简介的排最前，同时优先推荐本机可流畅运行的模型
                 1 if (q and (ql_low in x["repo_id"].lower() or ql_low in x.get("title", "").lower() or ql_low in x.get("summary", "").lower())) else 0,
                 1 if (not q and x["repo_id"].lower() in seed_keys and x.get("fit_tone") == "ok") else 0,
@@ -919,7 +1997,7 @@ class GgufModelService:
         if not q and all_items:
             try:
                 self.feed_cache_file.write_text(
-                    json.dumps({"ts": time.time(), "items": all_items[:60]}, ensure_ascii=False, indent=2),
+                    json.dumps({"schema_v": 3, "ts": time.time(), "items": all_items[:60]}, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
             except Exception:
@@ -949,8 +2027,8 @@ class GgufModelService:
         last_err: Exception | None = None
 
         for src in sources_order:
-            try:
-                if src == "modelscope":
+            if src == "modelscope":
+                try:
                     r = httpx.get(
                         f"https://www.modelscope.cn/api/v1/models/{repo_id}/repo/files?Recursive=true",
                         timeout=8.0,
@@ -970,11 +2048,14 @@ class GgufModelService:
                         ]
                         if parsed:
                             return "modelscope", parsed
-                else:
-                    for host in ("https://hf-mirror.com", "https://huggingface.co"):
+                except Exception as exc:
+                    last_err = exc
+            else:
+                for host in self._get_hf_hosts():
+                    try:
                         r = httpx.get(
                             f"{host}/api/models/{repo_id}/tree/main?recursive=true",
-                            timeout=7.0,
+                            timeout=6.5,
                             follow_redirects=True,
                             headers={"User-Agent": "MTools-Desktop"},
                         )
@@ -990,10 +2071,19 @@ class GgufModelService:
                             ]
                             if parsed:
                                 return "huggingface", parsed
-            except Exception as exc:
-                last_err = exc
-                continue
-        raise RuntimeError(f"无法读取仓库 {repo_id} 的模型文件列表: {last_err or '未找到模型文件'}")
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+
+        mirror_used = self.get_hf_mirror_url()
+        if source == "huggingface":
+            raise RuntimeError(
+                f"该模型仅托管于 HuggingFace（魔搭社区暂无同名同步），且当前无法连通国内镜像站 ({mirror_used}) 与 HuggingFace 官网。"
+                "请检查网络连接/系统代理，或在「服务设置」中更换可用的 HuggingFace 镜像地址。"
+            )
+        raise RuntimeError(
+            f"无法连接魔搭社区 (ModelScope) 与国内镜像站 ({mirror_used})，请检查本机网络连接或防火墙/代理设置后重试。（详情：{last_err or '未找到可用文件'}）"
+        )
 
     def inspect_repo_variants(self, repo_id: str, *, source: str = "modelscope") -> dict[str, Any]:
         resolved_source, gguf_files = self._list_remote_repo_files(repo_id, source)
@@ -1018,29 +2108,102 @@ class GgufModelService:
 
         best_vae: Optional[dict[str, Any]] = None
         best_te: Optional[dict[str, Any]] = None
+        best_llm_vis: Optional[dict[str, Any]] = None
+        best_clip_l: Optional[dict[str, Any]] = None
+        best_clip_g: Optional[dict[str, Any]] = None
+        best_clip_vis: Optional[dict[str, Any]] = None
         te_kind: str = ""
+
+        def _ensure_size(f_obj: Optional[dict[str, Any]]) -> None:
+            if f_obj is not None and int(f_obj.get("size") or 0) <= 2048:
+                f_obj["size"] = self._probe_head_size(repo_id, f_obj["path"], resolved_source)
+
+        # 动态识别仓库中是否包含扩散/视频组件（即使仓库名不在预设白名单中也能自动识别配套 VAE/编码器）
+        has_diffusion_aux = any(
+            "vae" in Path(f["path"]).name.lower()
+            or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
+            or any(k in Path(f["path"]).name.lower() for k in ("umt5", "t5xxl", "t5-v1_1", "clip_l", "clip-l"))
+            for f in gguf_files
+        )
+        if inferred_cap == "chat" and has_diffusion_aux:
+            inferred_cap = "video_gen" if any("umt5" in Path(f["path"]).name.lower() or "t2v" in Path(f["path"]).name.lower() or "i2v" in Path(f["path"]).name.lower() for f in gguf_files) else "image_gen"
+
         if inferred_cap in ("image_gen", "video_gen"):
             vaes = [
                 f for f in gguf_files
-                if "vae" in Path(f["path"]).name.lower() or Path(f["path"]).name.lower().startswith(("ae-", "ae_"))
+                if "vae" in Path(f["path"]).name.lower() or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
             ]
             if vaes:
                 best_vae = vaes[0]
-                if int(best_vae.get("size") or 0) <= 2048:
-                    best_vae["size"] = self._probe_head_size(repo_id, best_vae["path"], resolved_source)
+                _ensure_size(best_vae)
             tes = [
                 f for f in gguf_files
-                if any(k in Path(f["path"]).name.lower() for k in ("umt5", "t5xxl", "qwen_3_4b"))
+                if any(
+                    k in Path(f["path"]).name.lower()
+                    for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "mistral-small")
+                )
             ]
             if tes:
-                tes.sort(key=lambda f: (1 if "q4" in f["path"].lower() else 0), reverse=True)
+                tes.sort(key=lambda f: (2 if "q4" in f["path"].lower() else (1 if "q8" in f["path"].lower() else 0)), reverse=True)
                 best_te = tes[0]
-                if int(best_te.get("size") or 0) <= 2048:
-                    best_te["size"] = self._probe_head_size(repo_id, best_te["path"], resolved_source)
+                _ensure_size(best_te)
                 te_name_low = Path(best_te["path"]).name.lower()
-                te_kind = "llm" if "qwen" in te_name_low else "t5xxl"
+                te_kind = "llm" if any(k in te_name_low for k in ("qwen", "mistral", "llama")) else "t5xxl"
+            clip_ls = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_l", "clip-l"))]
+            if clip_ls:
+                best_clip_l = clip_ls[0]
+                _ensure_size(best_clip_l)
+            clip_gs = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_g", "clip-g"))]
+            if clip_gs:
+                best_clip_g = clip_gs[0]
+                _ensure_size(best_clip_g)
+            clip_viss = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_vision", "clip-vision"))]
+            if clip_viss:
+                best_clip_vis = clip_viss[0]
+                _ensure_size(best_clip_vis)
 
-        # 合并分卷文件 (-00001-of-0000N.gguf)，并剔除 mmproj / VAE / 编码器 / MTP 等附属文件
+            # 若仓库仅包含独立 DiT 扩散权重（如 unsloth/flux-3-image-klein-GGUF 等）而未随仓打包 VAE/编码器，自动配对跨仓共享组件
+            if best_vae is None and best_te is None:
+                sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:6])
+                ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
+                if ext_comp:
+                    best_vae = dict(ext_comp["vae"]) if ext_comp.get("vae") else None
+                    best_te = dict(ext_comp["te"]) if ext_comp.get("te") else None
+                    best_llm_vis = dict(ext_comp["llm_vision"]) if ext_comp.get("llm_vision") else None
+                    best_clip_l = dict(ext_comp["clip_l"]) if ext_comp.get("clip_l") else best_clip_l
+                    te_kind = str(ext_comp.get("te_kind") or te_kind)
+
+        # 识别独立拆分的 PLE / Engram / N-gram 词表分片（优先选用 11.5GB IQ4/Q4 或 21.7GB Q8 版本，避免误选 41GB BF16）
+        ple_candidates = [f for f in gguf_files if _is_ple_or_ngram_gguf(f["path"])]
+        best_ple: Optional[dict[str, Any]] = None
+        has_explicit_ple_file = False
+        if ple_candidates:
+            def _ple_rank(f_item: dict[str, Any]) -> int:
+                pl = f_item["path"].lower()
+                if "iq4" in pl or "q4" in pl:
+                    return 4
+                if "q5" in pl:
+                    return 3
+                if "q8" in pl:
+                    return 2
+                if "q3" in pl or "q2" in pl:
+                    return 1
+                if "bf16" in pl or "f16" in pl or "fp16" in pl:
+                    return -1
+                return 0
+
+            ple_candidates.sort(key=_ple_rank, reverse=True)
+            best_ple = dict(ple_candidates[0])
+            _ensure_size(best_ple)
+            has_explicit_ple_file = any(
+                Path(f["path"]).name.lower().startswith(("ple-", "ple_"))
+                or "-ple-" in Path(f["path"]).name.lower()
+                or "_ple_" in Path(f["path"]).name.lower()
+                or "/ple/" in f"/{f['path'].lower()}"
+                for f in ple_candidates
+            )
+
+        # 合并分卷文件 (-00001-of-0000N.gguf)，并剔除 mmproj / ple / ngram / VAE / 编码器 / MTP 等附属文件
         candidate_files = [f for f in gguf_files if not _is_auxiliary_gguf(f["path"], repo_capability=inferred_cap)]
         if inferred_cap == "video_gen":
             t2v_only = [f for f in candidate_files if "t2v" in Path(f["path"]).name.lower()]
@@ -1053,10 +2216,28 @@ class GgufModelService:
             key = m.group(1) if m else f["path"]
             groups.setdefault(key, []).append(f)
 
-        extra_aux_bytes = (
-            (int(best_mmproj.get("size") or 0) if best_mmproj else 0)
-            + (int(best_vae.get("size") or 0) if best_vae else 0)
-            + (int(best_te.get("size") or 0) if best_te else 0)
+        extra_aux_bytes = sum(
+            int(aux_obj.get("size") or 0)
+            for aux_obj in (best_mmproj, best_vae, best_te, best_llm_vis, best_clip_l, best_clip_g, best_clip_vis)
+            if aux_obj is not None
+        )
+
+        # 判断非 -00001-of-00002 命名的单文件主模型是否剥离了 PLE 词表、必须通过 --ple 挂载（如 montherland/Qwen4_35B_A3B_GGUF）
+        non_split_sizes = [
+            int(sl[0].get("size") or 0)
+            for sl in groups.values()
+            if len(sl) == 1 and not _SHARD_RE.match(sl[0]["path"]) and int(sl[0].get("size") or 0) > 2048
+        ]
+        needs_external_ple = bool(
+            best_ple is not None
+            and (
+                has_explicit_ple_file
+                or (
+                    non_split_sizes
+                    and min(non_split_sizes) < 19_500_000_000
+                    and int(best_ple.get("size") or 0) >= 4_000_000_000
+                )
+            )
         )
 
         seen_quants: set[str] = set()
@@ -1067,14 +2248,39 @@ class GgufModelService:
                 if int(s.get("size") or 0) <= 2048:
                     s["size"] = self._probe_head_size(repo_id, s["path"], resolved_source)
             first_file = shard_list[0]
+            m_sh = _SHARD_RE.match(first_file["path"])
+            variant_ple: Optional[dict[str, Any]] = None
+            if m_sh:
+                expected_shards = int(m_sh.group(3))
+                if len(shard_list) < expected_shards:
+                    if expected_shards == 2 and len(shard_list) == 1 and best_ple is not None:
+                        prefix_name = Path(m_sh.group(1)).name
+                        shard_list = [
+                            *shard_list,
+                            {
+                                **best_ple,
+                                "save_as": f"{prefix_name}-00002-of-00002.gguf",
+                                "mmap_only": True,
+                            },
+                        ]
+                    else:
+                        # 上游仓库分卷文件上传不完整且无共享分片，过滤跳过以免用户下载残缺模型
+                        continue
+            elif needs_external_ple and best_ple is not None:
+                variant_ple = best_ple
+
             fname = Path(first_file["path"]).name
             quant, score, badge = extract_quant_label(fname)
             if quant in seen_quants:
                 continue
             seen_quants.add(quant)
             model_bytes = sum(int(s.get("size") or 0) for s in shard_list)
-            total_bytes = model_bytes + extra_aux_bytes
-            fit = evaluate_model_fit_detail(total_bytes, hw)
+            ple_bytes = int(variant_ple.get("size") or 0) if variant_ple is not None else 0
+            mmap_shard_bytes = sum(int(s.get("size") or 0) for s in shard_list if s.get("mmap_only")) + ple_bytes
+            resident_bytes = sum(int(s.get("size") or 0) for s in shard_list if not s.get("mmap_only")) + extra_aux_bytes
+            total_bytes = model_bytes + extra_aux_bytes + ple_bytes
+            fit = evaluate_model_fit_detail(resident_bytes, hw)
+            fit_reason = str(fit["reason"])
             variants.append({
                 "quant": quant,
                 "score": score,
@@ -1082,44 +2288,93 @@ class GgufModelService:
                 "display_file": fname if len(shard_list) == 1 else f"{fname} (共 {len(shard_list)} 分卷)",
                 "files": shard_list,
                 "mmproj": best_mmproj,
+                "ple": variant_ple,
                 "vae": best_vae,
                 "te": best_te,
                 "te_kind": te_kind,
+                "llm_vision": best_llm_vis,
+                "clip_l": best_clip_l,
+                "clip_g": best_clip_g,
+                "clip_vision": best_clip_vis,
                 "total_bytes": total_bytes,
+                "resident_bytes": resident_bytes,
+                "mmap_bytes": mmap_shard_bytes,
                 "runtime_gb": fit["runtime_gb"],
                 "fit_tone": fit["tone"],
                 "fit_label": fit["label"],
-                "fit_reason": fit["reason"],
+                "fit_reason": fit_reason,
                 "recommended": False,
             })
 
         all_exceed = bool(variants) and all(v["fit_tone"] == "error" for v in variants)
         if all_exceed:
-            variants.sort(key=lambda v: (v["total_bytes"] if v["total_bytes"] > 0 else 10**15, -v["score"]))
-        else:
-            variants.sort(
-                key=lambda v: (
-                    2 if v["fit_tone"] == "ok" else (1 if v["fit_tone"] == "warn" else 0),
-                    v["score"],
-                    -v["total_bytes"],
-                ),
-                reverse=True,
-            )
-            if variants and variants[0]["fit_tone"] != "error":
+            variants.sort(key=lambda v: (v["resident_bytes"] if v["resident_bytes"] > 0 else 10**15, v["total_bytes"], -v["score"]))
+        elif variants:
+            ok_vars = [v for v in variants if v["fit_tone"] == "ok"]
+            warn_vars = [v for v in variants if v["fit_tone"] == "warn"]
+            err_vars = [v for v in variants if v["fit_tone"] not in ("ok", "warn")]
+            # 1) 流畅档内挑选质量评分最高的一款作为首推；其余流畅档按体积从小到大排列
+            # 2) 接近上限档 (warn) 与超出上限档 (error) 严格按内存压力从小到大递增排列，杜绝体积忽大忽小倒挂
+            if ok_vars:
+                best_ok = max(ok_vars, key=lambda v: (v["score"], -v["total_bytes"]))
+                best_ok["recommended"] = True
+                rest_ok = sorted([v for v in ok_vars if v is not best_ok], key=lambda v: (v["total_bytes"], -v["score"]))
+                ordered_ok = [best_ok, *rest_ok]
+            else:
+                ordered_ok = []
+            warn_vars.sort(key=lambda v: (v["resident_bytes"], v["total_bytes"], -v["score"]))
+            err_vars.sort(key=lambda v: (v["resident_bytes"], v["total_bytes"], -v["score"]))
+            variants = [*ordered_ok, *warn_vars, *err_vars]
+            if variants and not ok_vars and variants[0]["fit_tone"] != "error":
                 variants[0]["recommended"] = True
 
         if variants and variants[0]["total_bytes"] > 0:
             self._record_repo_size(repo_id, int(variants[0]["total_bytes"]))
+        else:
+            self._clear_repo_size(repo_id)
 
-        cap = "vision" if (best_mmproj and inferred_cap == "chat") else inferred_cap
+        mm_name_low = Path(best_mmproj["path"]).name.lower() if best_mmproj else ""
+        is_audio_mm = any(k in mm_name_low for k in ("tts", "audio", "vocoder", "spk", "chatterbox", "outetts", "yue"))
+        if inferred_cap in ("chat", "vision"):
+            if best_mmproj is not None:
+                cap = "tts" if is_audio_mm else "vision"
+            else:
+                # 仓库中不存在任何 mmproj 视觉投影文件时，llama.cpp 无法接收图片输入，自动校准回纯文本能力
+                cap = "chat"
+        else:
+            cap = inferred_cap
+
+        sample_file_names = " ".join(Path(f["path"]).name for f in candidate_files[:4])
+        io_spec = resolve_model_io_modalities({
+            "repo_id": repo_id,
+            "title": sample_file_names,
+            "capability": cap,
+            "has_mmproj": best_mmproj is not None,
+            "clip_vision": best_clip_vis,
+            "_size_probed": True,
+        })
+        rec_resident = int(variants[0].get("resident_bytes") or variants[0]["total_bytes"]) if variants else 0
+        self._record_repo_meta(
+            repo_id,
+            cap,
+            best_mmproj is not None,
+            io_spec,
+            resident_bytes=rec_resident,
+            no_variants=(len(variants) == 0),
+        )
         return {
             "repo_id": repo_id,
             "source": resolved_source,
             "capability": cap,
+            "io_modalities": io_spec,
             "mmproj": best_mmproj,
             "vae": best_vae,
             "te": best_te,
             "te_kind": te_kind,
+            "llm_vision": best_llm_vis,
+            "clip_l": best_clip_l,
+            "clip_g": best_clip_g,
+            "clip_vision": best_clip_vis,
             "all_exceed_hardware": all_exceed,
             "variants": variants,
         }
@@ -1128,49 +2383,115 @@ class GgufModelService:
         self,
         repos: list[dict[str, Any]],
         *,
-        max_probe: int = 12,
+        start_index: int = 0,
+        max_probe: int = 0,
+        batch_size: int = 6,
+        cancel_check: Optional[Callable[[], bool]] = None,
         on_updated: Optional[Callable[[], None]] = None,
     ) -> None:
-        """并发补全列表中尚未缓存真实体积的模型卡片，并刷新硬件流畅度评估标签。"""
+        """按当前滚动视口优先顺序分批并发探测全列表模型体积，每完成一批实时回调刷新界面。"""
+        if not repos:
+            return
         hw = self.hardware_info()
-        need_probe = [r for r in repos[:max_probe] if int(r.get("rec_bytes") or 0) <= 0][:10]
+        idx = max(0, min(int(start_index), len(repos) - 1))
+        ordered = repos[idx:] + repos[:idx]
+        seed_ids = {r["repo_id"].lower() for r in OFFICIAL_SEED_REPOS}
+        need_probe = [
+            r for r in ordered
+            if not r.get("_size_probed") and (
+                int(r.get("rec_bytes") or 0) <= 0
+                or (r["repo_id"].lower() not in seed_ids and self.get_cached_repo_meta(r["repo_id"]) is None)
+            )
+        ]
+        if max_probe > 0:
+            need_probe = need_probe[:max_probe]
         if not need_probe:
             return
 
         def _probe_one(item: dict[str, Any]) -> bool:
+            if callable(cancel_check) and cancel_check():
+                return False
+            rid = item["repo_id"]
+            cached_sz = self.get_cached_repo_size(rid)
+            cached_meta = self.get_cached_repo_meta(rid)
+            if cached_meta is not None and cached_meta.get("no_variants"):
+                item["rec_bytes"] = 0
+                item["resident_bytes"] = 0
+                item["no_variants"] = True
+                item["fit_tone"] = "neutral"
+                item["fit_label"] = "不可独立运行"
+                item["_size_probed"] = True
+                return True
+            if cached_sz > 0 and (cached_meta is not None or rid.lower() in seed_ids):
+                item["rec_bytes"] = cached_sz
+                eval_sz = int(cached_meta.get("resident_bytes") or 0) if cached_meta else 0
+                item["resident_bytes"] = eval_sz if eval_sz > 0 else cached_sz
+                item["no_variants"] = False
+                fit = evaluate_model_fit_detail(item["resident_bytes"], hw)
+                item["fit_tone"] = fit["tone"]
+                item["fit_label"] = fit["label"]
+                if cached_meta:
+                    if item.get("capability") not in ("svg", "music_gen"):
+                        item["capability"] = cached_meta.get("capability") or item.get("capability", "chat")
+                    item["has_mmproj"] = bool(cached_meta.get("has_mmproj"))
+                    item["io_modalities"] = cached_meta.get("io_modalities") or resolve_model_io_modalities(item)
+                item["_size_probed"] = True
+                return True
             try:
-                info = self.inspect_repo_variants(item["repo_id"], source=item.get("source", "modelscope"))
+                info = self.inspect_repo_variants(rid, source=item.get("source", "modelscope"))
+                item["_size_probed"] = True
+                if info.get("capability") and item.get("capability") not in ("svg", "music_gen"):
+                    item["capability"] = info["capability"]
+                item["has_mmproj"] = bool(info.get("mmproj"))
+                item["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(item)
                 vs = info.get("variants") or []
                 if vs and vs[0]["total_bytes"] > 0:
                     sz = int(vs[0]["total_bytes"])
+                    res_sz = int(vs[0].get("resident_bytes") or sz)
                     item["rec_bytes"] = sz
-                    fit = evaluate_model_fit_detail(sz, hw)
+                    item["resident_bytes"] = res_sz
+                    item["no_variants"] = False
+                    fit = evaluate_model_fit_detail(res_sz, hw)
                     item["fit_tone"] = fit["tone"]
                     item["fit_label"] = fit["label"]
                     return True
+                item["rec_bytes"] = 0
+                item["resident_bytes"] = 0
+                item["no_variants"] = True
+                item["fit_tone"] = "neutral"
+                item["fit_label"] = "不可独立运行"
+                return True
             except Exception:
-                pass
-            return False
+                item["_size_probed"] = True
+                return True
 
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            results = list(pool.map(_probe_one, need_probe))
-        if any(results) and callable(on_updated):
+        step = max(1, int(batch_size))
+        for offset in range(0, len(need_probe), step):
+            if callable(cancel_check) and cancel_check():
+                break
+            chunk = need_probe[offset : offset + step]
             try:
-                on_updated()
-            except Exception:
-                pass
+                with ThreadPoolExecutor(max_workers=min(4, len(chunk))) as pool:
+                    results = list(pool.map(_probe_one, chunk))
+            except RuntimeError:
+                break
+            if any(results) and callable(on_updated):
+                if callable(cancel_check) and cancel_check():
+                    break
+                try:
+                    on_updated()
+                except Exception:
+                    pass
 
     # ── HTTP Range 断点续传下载与上游修订检测 ──
 
-    @staticmethod
-    def _build_download_urls(repo_id: str, rel_path: str, source: str) -> list[str]:
+    def _build_download_urls(self, repo_id: str, rel_path: str, source: str) -> list[str]:
         encoded_path = "/".join(quote(seg, safe="") for seg in rel_path.split("/"))
         ms_url = f"https://www.modelscope.cn/models/{repo_id}/resolve/master/{encoded_path}"
-        hf_mirror = f"https://hf-mirror.com/{repo_id}/resolve/main/{encoded_path}"
-        hf_direct = f"https://huggingface.co/{repo_id}/resolve/main/{encoded_path}"
+        hf_urls = [f"{host}/{repo_id}/resolve/main/{encoded_path}" for host in self._get_hf_hosts()]
         if source == "modelscope":
-            return [ms_url, hf_mirror, hf_direct]
-        return [hf_mirror, ms_url, hf_direct]
+            return [ms_url, *hf_urls]
+        return [hf_urls[0], ms_url, *hf_urls[1:]]
 
     def start_variant_download(
         self,
@@ -1192,64 +2513,132 @@ class GgufModelService:
                 model_id=model_id,
                 title=f"{repo_id.split('/')[-1]} ({quant})",
                 total_bytes=int(variant.get("total_bytes") or 0),
+                repo_id=repo_id,
+                quant=quant,
+                source=source,
+                capability=capability,
+                variant=dict(variant),
             )
             self.tasks[model_id] = task
+            self._save_unfinished_tasks_unlocked()
 
         def _worker() -> None:
             slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
             dest_dir = self.models_root / slug
             dest_dir.mkdir(parents=True, exist_ok=True)
+            shared_dir = self.models_root / "_shared_aux"
+
+            def _dir_for(fm: dict[str, Any]) -> Path:
+                if fm.get("shared"):
+                    shared_dir.mkdir(parents=True, exist_ok=True)
+                    return shared_dir
+                return dest_dir
 
             all_files = list(variant["files"])
-            mmproj_info = variant.get("mmproj")
-            vae_info = variant.get("vae")
-            te_info = variant.get("te")
             te_kind = str(variant.get("te_kind") or "")
             aux_slots: list[tuple[str, dict[str, Any]]] = []
-            if mmproj_info:
-                aux_slots.append(("mmproj", mmproj_info))
-            if vae_info:
-                aux_slots.append(("vae", vae_info))
-            if te_info:
-                aux_slots.append(("te", te_info))
+            for slot_key in ("mmproj", "ple", "vae", "te", "llm_vision", "clip_l", "clip_g", "clip_vision"):
+                slot_obj = variant.get(slot_key)
+                if slot_obj:
+                    aux_slots.append((slot_key, slot_obj))
             for _, info_obj in aux_slots:
                 all_files.append(info_obj)
 
+            task.part_files = [str(_dir_for(fm) / f"{Path(str(fm['path'])).name}.part") for fm in all_files]
             task.state = "downloading"
             last_notify = 0.0
+            last_persist = 0.0
 
             def _emit(force: bool = False) -> None:
-                nonlocal last_notify
+                nonlocal last_notify, last_persist
                 now = time.monotonic()
-                if on_update and (force or (now - last_notify) >= 0.18):
+                if force or (now - last_persist) >= 3.0:
+                    last_persist = now
+                    with self._lock:
+                        self._save_unfinished_tasks_unlocked()
+                if force or (now - last_notify) >= 0.18:
                     last_notify = now
-                    try:
-                        on_update(task)
-                    except Exception:
-                        pass
+                    if on_update:
+                        try:
+                            on_update(task)
+                        except Exception:
+                            pass
+                    self._notify_task_listeners(task)
 
             try:
+                existing_at: list[int] = []
+                for fm in all_files:
+                    f_dir = _dir_for(fm)
+                    rf_name = Path(str(fm["path"])).name
+                    exp_b = int(fm.get("size") or 0)
+                    sa_name = str(fm.get("save_as") or "").strip()
+                    ff = f_dir / rf_name
+                    af = (f_dir / sa_name) if (sa_name and sa_name != rf_name) else None
+                    pf = f_dir / f"{rf_name}.part"
+                    if ff.is_file() and (exp_b <= 0 or ff.stat().st_size == exp_b):
+                        existing_at.append(ff.stat().st_size)
+                    elif af is not None and af.is_file() and (exp_b <= 0 or af.stat().st_size == exp_b):
+                        existing_at.append(af.stat().st_size)
+                    elif pf.is_file():
+                        existing_at.append(pf.stat().st_size)
+                    else:
+                        existing_at.append(0)
+                suffix_ready = [sum(existing_at[i + 1:]) for i in range(len(all_files))]
+
                 completed_prior = 0
                 final_paths: list[Path] = []
                 for idx, f_meta in enumerate(all_files):
+                    later_ready = suffix_ready[idx]
                     if task.cancel_event.is_set():
                         raise InterruptedError()
+                    f_dir = _dir_for(f_meta)
                     rel_path = str(f_meta["path"])
                     expected_sz = int(f_meta.get("size") or 0)
-                    fname = Path(rel_path).name
-                    final_file = dest_dir / fname
-                    part_file = dest_dir / f"{fname}.part"
+                    raw_fname = Path(rel_path).name
+                    save_as_name = str(f_meta.get("save_as") or "").strip()
+                    fname = raw_fname
+                    final_file = f_dir / raw_fname
+                    alias_file = (f_dir / save_as_name) if (save_as_name and save_as_name != raw_fname) else None
+                    part_file = f_dir / f"{raw_fname}.part"
+
+                    def _ensure_alias_link(src_p: Path, dst_p: Optional[Path]) -> Path:
+                        if dst_p is None or dst_p == src_p:
+                            return src_p
+                        if dst_p.is_file() and (expected_sz <= 0 or dst_p.stat().st_size == expected_sz):
+                            return dst_p
+                        dst_p.unlink(missing_ok=True)
+                        try:
+                            dst_p.symlink_to(src_p.name)
+                            return dst_p
+                        except OSError:
+                            try:
+                                os.link(src_p, dst_p)
+                                return dst_p
+                            except OSError:
+                                src_p.replace(dst_p)
+                                return dst_p
 
                     if final_file.is_file() and (expected_sz <= 0 or final_file.stat().st_size == expected_sz):
-                        completed_prior += final_file.stat().st_size
-                        final_paths.append(final_file)
-                        task.downloaded_bytes = completed_prior
+                        linked_target = _ensure_alias_link(final_file, alias_file)
+                        completed_prior += linked_target.stat().st_size
+                        final_paths.append(linked_target)
+                        task.downloaded_bytes = completed_prior + later_ready
                         if task.total_bytes > 0:
-                            task.progress = min(0.99, completed_prior / task.total_bytes)
+                            task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
+                        _emit()
+                        continue
+                    if alias_file is not None and alias_file.is_file() and (expected_sz <= 0 or alias_file.stat().st_size == expected_sz):
+                        completed_prior += alias_file.stat().st_size
+                        final_paths.append(alias_file)
+                        task.downloaded_bytes = completed_prior + later_ready
+                        if task.total_bytes > 0:
+                            task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
                         _emit()
                         continue
 
-                    urls = self._build_download_urls(repo_id, rel_path, source)
+                    f_repo_id = str(f_meta.get("repo_id") or repo_id)
+                    f_source = str(f_meta.get("source") or source)
+                    urls = self._build_download_urls(f_repo_id, rel_path, f_source)
                     file_ok = False
                     last_err: Exception | None = None
                     for cand_url in urls:
@@ -1282,7 +2671,7 @@ class GgufModelService:
                                             n = len(chunk)
                                             cur_file_bytes += n
                                             bytes_window += n
-                                            task.downloaded_bytes = completed_prior + cur_file_bytes
+                                            task.downloaded_bytes = completed_prior + cur_file_bytes + later_ready
                                             if task.total_bytes > 0:
                                                 task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
                                             dt = time.monotonic() - t_window
@@ -1309,9 +2698,13 @@ class GgufModelService:
                             continue
 
                     if not file_ok:
-                        raise RuntimeError(str(last_err or "所有镜像源均无法下载该文件"))
-                    completed_prior += final_file.stat().st_size
-                    final_paths.append(final_file)
+                        raise RuntimeError(
+                            f"魔搭社区与 HuggingFace 国内镜像 ({self.get_hf_mirror_url()}) 均无法下载该文件，请检查网络/代理或在「服务设置」更换 HF 镜像站后点击「继续下载」（断点进度已保留）。"
+                            + (f" 详情：{last_err}" if last_err else "")
+                        )
+                    linked_final = _ensure_alias_link(final_file, alias_file)
+                    completed_prior += linked_final.stat().st_size
+                    final_paths.append(linked_final)
 
                 shard_count = len(variant["files"])
                 main_shards = [str(p) for p in final_paths[:shard_count]]
@@ -1321,8 +2714,22 @@ class GgufModelService:
                         aux_saved[slot_name] = final_paths[shard_count + slot_idx]
 
                 mmproj_saved = str(aux_saved["mmproj"]) if "mmproj" in aux_saved else ""
+                ple_saved = str(aux_saved["ple"]) if "ple" in aux_saved else ""
                 vae_saved = str(aux_saved["vae"]) if "vae" in aux_saved else ""
                 te_saved = str(aux_saved["te"]) if "te" in aux_saved else ""
+                llm_vis_saved = str(aux_saved["llm_vision"]) if "llm_vision" in aux_saved else ""
+                clip_l_saved = str(aux_saved["clip_l"]) if "clip_l" in aux_saved else ""
+                clip_g_saved = str(aux_saved["clip_g"]) if "clip_g" in aux_saved else ""
+                clip_vis_saved = str(aux_saved["clip_vision"]) if "clip_vision" in aux_saved else ""
+
+                main_meta = inspect_gguf_file(Path(main_shards[0]))
+                mm_meta = inspect_gguf_file(Path(mmproj_saved)) if mmproj_saved else {}
+                final_cap = resolve_dynamic_capability(
+                    repo_id,
+                    main_meta=main_meta,
+                    mmproj_meta=mm_meta,
+                    has_mmproj_file=bool(mmproj_saved),
+                ) if capability in ("", "auto", "chat") else capability
 
                 def _rel_or_empty(p_str: str) -> str:
                     if not p_str:
@@ -1337,18 +2744,38 @@ class GgufModelService:
                     "title": f"{repo_id.split('/')[-1]} ({quant})",
                     "repo_id": repo_id,
                     "source": source,
-                    "capability": "vision" if mmproj_saved and capability == "chat" else capability,
+                    "capability": final_cap,
                     "quant": quant,
                     "model_path": main_shards[0],
                     "rel_model_path": _rel_or_empty(main_shards[0]),
                     "shard_paths": main_shards,
                     "mmproj_path": mmproj_saved,
                     "rel_mmproj_path": _rel_or_empty(mmproj_saved),
+                    "ple_path": ple_saved,
+                    "rel_ple_path": _rel_or_empty(ple_saved),
                     "vae_path": vae_saved,
                     "rel_vae_path": _rel_or_empty(vae_saved),
                     "te_path": te_saved,
                     "rel_te_path": _rel_or_empty(te_saved),
                     "te_kind": te_kind,
+                    "llm_vision_path": llm_vis_saved,
+                    "rel_llm_vision_path": _rel_or_empty(llm_vis_saved),
+                    "clip_l_path": clip_l_saved,
+                    "rel_clip_l_path": _rel_or_empty(clip_l_saved),
+                    "clip_g_path": clip_g_saved,
+                    "rel_clip_g_path": _rel_or_empty(clip_g_saved),
+                    "clip_vision_path": clip_vis_saved,
+                    "rel_clip_vision_path": _rel_or_empty(clip_vis_saved),
+                    "gguf_meta": {
+                        "architecture": main_meta.get("architecture", ""),
+                        "context_length": main_meta.get("context_length", 0),
+                        "has_chat_template": main_meta.get("has_chat_template", False),
+                        "supports_thinking_kwarg": main_meta.get("supports_thinking_kwarg", False),
+                        "diffusion_layout": main_meta.get("diffusion_layout", ""),
+                        "has_guidance_embed": main_meta.get("has_guidance_embed", False),
+                        "languages": mm_meta.get("languages") or main_meta.get("languages") or [],
+                        "embedded_voices": mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or [],
+                    },
                     "size_bytes": completed_prior,
                     "remote_sha256": str(variant["files"][0].get("sha256") or ""),
                     "remote_rel_path": str(variant["files"][0].get("path") or ""),
@@ -1357,7 +2784,14 @@ class GgufModelService:
                     "installed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 }
                 with self._lock:
-                    items = [x for x in self._load_installed_raw() if x.get("id") != model_id]
+                    items = [
+                        x for x in self._load_installed_raw()
+                        if x.get("id") != model_id
+                        and not (
+                            x.get("repo_id") == repo_id
+                            and _is_ple_or_ngram_gguf(Path(str(x.get("model_path") or "")).name)
+                        )
+                    ]
                     items.insert(0, record)
                     self._save_installed_raw(items)
 
@@ -1382,6 +2816,131 @@ class GgufModelService:
             t = self.tasks.get(model_id)
             if t and t.state in ("queued", "downloading"):
                 t.cancel_event.set()
+
+    def resume_download(
+        self,
+        model_id: str,
+        *,
+        on_update: Optional[Callable[[GgufDownloadTask], None]] = None,
+    ) -> Optional[GgufDownloadTask]:
+        """从「我的模型」一键恢复任意已暂停或未完成的断点下载任务（若缺少远程分片清单则自动联网补齐）。"""
+        with self._lock:
+            old = self.tasks.get(model_id)
+            if old is None:
+                return None
+            if old.state in ("queued", "downloading"):
+                return old
+            if old.variant and old.variant.get("files") and old.repo_id:
+                return self.start_variant_download(
+                    old.repo_id,
+                    old.variant,
+                    source=old.source or "modelscope",
+                    capability=old.capability or "chat",
+                    on_update=on_update,
+                )
+            old.cancel_event = threading.Event()
+            old.state = "queued"
+            old.message = "正在校验远程分片信息准备续传…"
+
+        self._notify_task_listeners(old)
+
+        def _resolve_and_start() -> None:
+            try:
+                detail = self.inspect_repo_variants(old.repo_id, source=old.source or "modelscope")
+                variants = list(detail.get("variants") or [])
+                q_up = (old.quant or "").upper()
+                chosen = next((v for v in variants if str(v.get("quant") or "").upper() == q_up), None)
+                if chosen is None and old.part_files:
+                    part_stem = Path(old.part_files[0]).name[:-5].lower()
+                    chosen = next(
+                        (v for v in variants if any(Path(str(f.get("path") or "")).name.lower() == part_stem for f in (v.get("files") or []))),
+                        None,
+                    )
+                if chosen is None and variants:
+                    chosen = variants[0]
+                if chosen is None:
+                    raise RuntimeError(f"未能在仓库 {old.repo_id} 中定位对应量化版本")
+                with self._lock:
+                    old.state = "paused"
+                self.start_variant_download(
+                    old.repo_id,
+                    chosen,
+                    source=str(detail.get("source") or old.source or "modelscope"),
+                    capability=str(detail.get("capability") or old.capability or "chat"),
+                    on_update=on_update,
+                )
+            except Exception as exc:
+                with self._lock:
+                    old.state = "error"
+                    old.message = f"获取续传信息失败: {exc}"
+                    self._save_unfinished_tasks_unlocked()
+                if on_update:
+                    try:
+                        on_update(old)
+                    except Exception:
+                        pass
+                self._notify_task_listeners(old)
+
+        threading.Thread(target=_resolve_and_start, daemon=True, name="gguf-dl-resume").start()
+        return old
+
+    def discard_download(self, model_id: str) -> bool:
+        """取消下载任务并彻底清理磁盘上的 .part 临时分片缓存。"""
+        with self._lock:
+            t = self.tasks.get(model_id)
+            if t is None:
+                return False
+            t.cancel_event.set()
+
+        # 等待下载线程退出文件写入句柄
+        deadline = time.monotonic() + 1.2
+        while t.state in ("queued", "downloading") and time.monotonic() < deadline:
+            time.sleep(0.05)
+
+        with self._lock:
+            installed = self._load_installed_raw()
+            used_files: set[Path] = set()
+            for it in installed:
+                for k in ("model_path", "mmproj_path", "ple_path", "vae_path", "te_path", "clip_l_path", "clip_g_path", "clip_vision_path"):
+                    if it.get(k):
+                        used_files.add(Path(str(it[k])).resolve())
+                for sp in (it.get("shard_paths") or []):
+                    if sp:
+                        used_files.add(Path(str(sp)).resolve())
+
+            candidate_Write_paths: list[Path] = [Path(p) for p in (t.part_files or []) if p]
+            if t.repo_id:
+                slug = re.sub(r"[^A-Za-z0-9._-]+", "__", t.repo_id)
+                dest_dir = self.models_root / slug
+                if dest_dir.is_dir() and dest_dir.resolve().is_relative_to(self.models_root.resolve()):
+                    for fm in list((t.variant or {}).get("files") or []):
+                        fn = Path(str(fm.get("path") or "")).name
+                        if fn:
+                            candidate_Write_paths.append(dest_dir / f"{fn}.part")
+                            shard_fp = dest_dir / fn
+                            if shard_fp.is_file() and shard_fp.resolve() not in used_files:
+                                candidate_Write_paths.append(shard_fp)
+
+            touched_dirs: set[Path] = set()
+            for cp in candidate_Write_paths:
+                try:
+                    if cp.is_file() and cp.resolve().is_relative_to(self.models_root.resolve()):
+                        touched_dirs.add(cp.parent)
+                        cp.unlink(missing_ok=True)
+                except Exception:
+                    pass
+
+            for d in touched_dirs:
+                try:
+                    if d.is_dir() and d != self.models_root and not any(d.iterdir()):
+                        d.rmdir()
+                except Exception:
+                    pass
+
+            self.tasks.pop(model_id, None)
+            self._save_unfinished_tasks_unlocked()
+        self._notify_task_listeners(t)
+        return True
 
     def cancel_all_downloads(self) -> None:
         with self._lock:
@@ -1416,3 +2975,189 @@ class GgufModelService:
         with self._lock:
             self._save_installed_raw(items)
         return updated_flags
+
+    def ensure_diffusion_companions(
+        self,
+        model_record: dict[str, Any],
+        *,
+        need_vision: bool = False,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        """为已安装的独立扩散模型（如 unsloth/flux-3-image-klein-GGUF 等）按需自动补齐并绑定跨仓共享的 VAE 与文本编码器。"""
+        rec = dict(model_record or {})
+        model_path_str = str(rec.get("model_path") or "")
+        if not model_path_str or not Path(model_path_str).is_file():
+            return rec
+
+        meta = dict(rec.get("gguf_meta") or {})
+        if not meta.get("diffusion_layout"):
+            inspected = inspect_gguf_file(Path(model_path_str))
+            meta.update(inspected)
+            rec["gguf_meta"] = meta
+        if str(meta.get("diffusion_layout") or "") == "bundled":
+            return rec
+
+        repo_id = str(rec.get("repo_id") or "")
+        ext_comp = resolve_external_diffusion_companions(repo_id, Path(model_path_str).name)
+        if not ext_comp:
+            return rec
+
+        slot_defs: list[tuple[str, str, str, dict[str, Any]]] = []
+        for slot_key, path_field, rel_field in (
+            ("vae", "vae_path", "rel_vae_path"),
+            ("te", "te_path", "rel_te_path"),
+            ("clip_l", "clip_l_path", "rel_clip_l_path"),
+            ("llm_vision", "llm_vision_path", "rel_llm_vision_path"),
+        ):
+            if slot_key == "llm_vision" and not need_vision:
+                # 仅在上传了参考图进行图像编辑时才按需拉取视觉投影头，文生图免额外下载
+                cur_vis = str(rec.get(path_field) or "")
+                if cur_vis and Path(cur_vis).is_file():
+                    continue
+                cand_shared = self.models_root / "_shared_aux" / Path(str((ext_comp.get(slot_key) or {}).get("path") or "x")).name
+                if ext_comp.get(slot_key) and cand_shared.is_file():
+                    rec[path_field] = str(cand_shared)
+                    rec[rel_field] = cand_shared.relative_to(self.models_root).as_posix()
+                continue
+            comp_info = ext_comp.get(slot_key)
+            if not comp_info:
+                continue
+            cur_p = str(rec.get(path_field) or "").strip()
+            if cur_p and Path(cur_p).is_file() and Path(cur_p).stat().st_size > 1024:
+                continue
+            slot_defs.append((slot_key, path_field, rel_field, dict(comp_info)))
+
+        if ext_comp.get("te_kind") and not rec.get("te_kind"):
+            rec["te_kind"] = str(ext_comp["te_kind"])
+
+        if not slot_defs:
+            return rec
+
+        shared_dir = self.models_root / "_shared_aux"
+        shared_dir.mkdir(parents=True, exist_ok=True)
+        sib_dir = Path(model_path_str).parent
+
+        # 先检查本地 _shared_aux/ 或同目录是否已有现成文件可零流量秒绑
+        to_download: list[tuple[str, str, str, dict[str, Any], Path]] = []
+        changed_local = False
+        for slot_key, path_field, rel_field, comp_info in slot_defs:
+            fname = Path(str(comp_info["path"])).name
+            exp_sz = int(comp_info.get("size") or 0)
+            found_p: Optional[Path] = None
+            for cand_dir in (sib_dir, shared_dir):
+                cp = cand_dir / fname
+                if cp.is_file() and (exp_sz <= 0 or cp.stat().st_size == exp_sz):
+                    found_p = cp
+                    break
+            if found_p is not None:
+                rec[path_field] = str(found_p)
+                try:
+                    rec[rel_field] = found_p.relative_to(self.models_root).as_posix()
+                except ValueError:
+                    rec[rel_field] = ""
+                changed_local = True
+            else:
+                to_download.append((slot_key, path_field, rel_field, comp_info, shared_dir / fname))
+
+        if to_download:
+            total_b = sum(max(1, int(it[3].get("size") or 0)) for it in to_download)
+            done_prior = 0
+            for idx, (slot_key, path_field, rel_field, comp_info, dst_file) in enumerate(to_download):
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("已取消配套编码器下载")
+                fname = dst_file.name
+                exp_sz = int(comp_info.get("size") or 0)
+                part_file = shared_dir / f"{fname}.part"
+                urls = self._build_download_urls(
+                    str(comp_info["repo_id"]),
+                    str(comp_info["path"]),
+                    str(comp_info.get("source") or "modelscope"),
+                )
+                ok = False
+                last_err: Optional[Exception] = None
+                for cand_url in urls:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消配套编码器下载")
+                    offset = part_file.stat().st_size if part_file.is_file() else 0
+                    headers = {"User-Agent": "MTools-Desktop"}
+                    if offset > 0:
+                        headers["Range"] = f"bytes={offset}-"
+                    try:
+                        with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                            with client.stream("GET", cand_url) as resp:
+                                if resp.status_code == 416 and exp_sz > 0 and offset >= exp_sz:
+                                    part_file.replace(dst_file)
+                                    ok = True
+                                    break
+                                if resp.status_code not in (200, 206):
+                                    continue
+                                mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
+                                if mode == "wb":
+                                    offset = 0
+                                cur_b = offset
+                                t_win = time.monotonic()
+                                win_b = 0
+                                spd = 0.0
+                                last_ui = 0.0
+                                with part_file.open(mode) as fh:
+                                    for chunk in resp.iter_bytes(131072):
+                                        if cancel_event and cancel_event.is_set():
+                                            raise InterruptedError("已取消配套编码器下载")
+                                        fh.write(chunk)
+                                        n = len(chunk)
+                                        cur_b += n
+                                        win_b += n
+                                        now = time.monotonic()
+                                        if now - t_win >= 0.4:
+                                            spd = round((win_b / 1048576.0) / (now - t_win), 1)
+                                            t_win = now
+                                            win_b = 0
+                                        if on_progress and (now - last_ui >= 0.15):
+                                            last_ui = now
+                                            overall = done_prior + cur_b
+                                            ratio = min(0.95, max(0.02, overall / float(total_b)))
+                                            pct = int(ratio * 100)
+                                            spd_txt = f" · {spd} MB/s" if spd > 0 else ""
+                                            on_progress(
+                                                ratio * 0.45,
+                                                f"首次使用自动配齐配套编码器/VAE [{idx + 1}/{len(to_download)}] {fname} ({pct}%{spd_txt})…",
+                                            )
+                        got_sz = part_file.stat().st_size if part_file.is_file() else 0
+                        if got_sz == 0 or (exp_sz > 0 and got_sz != exp_sz):
+                            raise RuntimeError("连接中断，再次点击生成即可接着上次进度续传")
+                        part_file.replace(dst_file)
+                        ok = True
+                        break
+                    except InterruptedError:
+                        raise
+                    except Exception as exc:
+                        last_err = exc
+                        continue
+                if not ok:
+                    raise RuntimeError(
+                        f"自动下载该扩散模型所需的配套组件 {fname} 失败（断点进度已保留，再次点击生成即可续传）。"
+                        + (f" 详情：{last_err}" if last_err else "")
+                    )
+                done_prior += dst_file.stat().st_size
+                rec[path_field] = str(dst_file)
+                rec[rel_field] = dst_file.relative_to(self.models_root).as_posix()
+                changed_local = True
+
+        if changed_local and rec.get("id"):
+            with self._lock:
+                items = self._load_installed_raw()
+                for it in items:
+                    if it.get("id") == rec["id"]:
+                        for k in (
+                            "vae_path", "rel_vae_path",
+                            "te_path", "rel_te_path", "te_kind",
+                            "llm_vision_path", "rel_llm_vision_path",
+                            "clip_l_path", "rel_clip_l_path",
+                            "gguf_meta",
+                        ):
+                            if rec.get(k):
+                                it[k] = rec[k]
+                        break
+                self._save_installed_raw(items)
+        return rec

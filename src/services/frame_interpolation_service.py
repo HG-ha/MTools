@@ -205,6 +205,7 @@ class FrameInterpolationService:
             self._model_path,
             overrides,
             cpu_threads=getattr(self, "_cpu_threads", 0),
+            enable_disk_cache=bool(self.config_service.get_config_value("onnx_enable_model_cache", True)) if self.config_service else True,
         )
         cache[key] = sess
         return sess

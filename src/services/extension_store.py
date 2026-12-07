@@ -72,6 +72,8 @@ class ExtensionInfo:
     installed_tag: str = ''
     latest_tag: str = ''
     update_available: bool = False
+    can_rollback: bool = False
+    rollback_tag: str = ''
 
 
 class _InstallConfig:
@@ -240,6 +242,7 @@ class ExtensionStore:
         self._queue = Queue()
         self._worker = None
         self._latest_tags: dict[str, str] = {}
+        self._target_tags: dict[str, str] = {}
         self._last_update_check_ts: float = 0.0
 
     @classmethod
@@ -288,14 +291,29 @@ class ExtensionStore:
             return [root / 'shared' / 'Release' / 'cjpeg.exe']
         return [root / 'pngquant' / 'pngquant.exe' if windows else root / 'pngquant']
 
-    def _read_manifest(self, key: str) -> dict[str, Any]:
-        mf = self.root / key / 'manifest.json'
+    def _read_manifest(self, key: str, directory: Path | None = None) -> dict[str, Any]:
+        base = Path(directory) if directory is not None else (self.root / key)
+        mf = base / 'manifest.json'
         if mf.is_file():
             try:
                 return json.loads(mf.read_text(encoding='utf-8'))
             except Exception:
                 return {}
         return {}
+
+    def rollback_dir(self, key: str) -> Path:
+        return self.root / '.rollback' / key
+
+    def _inspect_rollback(self, key: str) -> tuple[bool, str]:
+        rb_dir = self.rollback_dir(key)
+        if not rb_dir.is_dir() or rb_dir.is_symlink():
+            return False, ''
+        bins = self.binaries(key, rb_dir)
+        if not bins or not all(p.is_file() for p in bins):
+            return False, ''
+        mf = self._read_manifest(key, rb_dir)
+        tag = str(mf.get('tag') or '').strip()
+        return True, (tag or '上一可用版')
 
     @staticmethod
     def _version(path, key):
@@ -350,11 +368,14 @@ class ExtensionStore:
             managed = False
 
         latest_tag = self._latest_tags.get(key, '')
+        can_rb, rb_tag = self._inspect_rollback(key)
         if not any(p and p.is_file() for p in paths):
             return ExtensionInfo(
                 'missing',
                 message=f'尚未安装（最新官方版 {latest_tag}）' if latest_tag else '尚未安装',
                 latest_tag=latest_tag,
+                can_rollback=can_rb,
+                rollback_tag=rb_tag,
             )
         try:
             if not all(p and p.is_file() for p in paths):
@@ -378,17 +399,27 @@ class ExtensionStore:
                 installed_tag=inst_tag,
                 latest_tag=latest_tag,
                 update_available=upd_avail,
+                can_rollback=can_rb,
+                rollback_tag=rb_tag,
             )
         except (OSError, ValueError, subprocess.SubprocessError, RuntimeError) as exc:
-            return ExtensionInfo('broken', str(paths[0] or ''), message=str(exc), managed=managed, latest_tag=latest_tag)
+            return ExtensionInfo(
+                'broken',
+                str(paths[0] or ''),
+                message=str(exc),
+                managed=managed,
+                latest_tag=latest_tag,
+                can_rollback=can_rb,
+                rollback_tag=rb_tag,
+            )
 
     def scan(self):
         return {key: self.inspect(key) for key in EXTENSIONS}
 
     # ── 官方 GitHub Release 版本自动检测与加速下载 ──
 
-    def _fetch_github_releases(self, repo: str, *, timeout: float = 8.0) -> list[dict[str, Any]]:
-        api_url = f'https://api.github.com/repos/{repo}/releases?per_page=6'
+    def _fetch_github_releases(self, repo: str, *, per_page: int = 12, timeout: float = 8.0) -> list[dict[str, Any]]:
+        api_url = f'https://api.github.com/repos/{repo}/releases?per_page={max(1, int(per_page))}'
         headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'MTools-Desktop'}
         try:
             with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
@@ -419,25 +450,50 @@ class ExtensionStore:
             pass
         raise RuntimeError(f'无法连接 GitHub 获取 {repo} 最新版本，请检查网络或开启 GitHub 加速')
 
-    def resolve_latest_ai_release(self, key: str, *, backend: str | None = None) -> dict[str, Any]:
+    def list_available_ai_releases(self, key: str, *, backend: str | None = None, limit: int = 12) -> list[dict[str, Any]]:
         spec = EXTENSIONS[key]
         pref = backend or self.get_backend_preference(key)
-        releases = self._fetch_github_releases(spec.github_repo)
+        releases = self._fetch_github_releases(spec.github_repo, per_page=max(6, limit))
+        matched: list[dict[str, Any]] = []
         for rel in releases:
             if rel.get('draft'):
                 continue
             asset, eff_bk = select_ai_engine_asset(key, rel.get('assets') or [], backend=pref)
-            if asset is not None:
-                tag = str(rel.get('tag_name') or '').strip()
-                if tag:
-                    self._latest_tags[key] = tag
-                return {
-                    'tag': tag,
-                    'backend': eff_bk,
-                    'asset_name': str(asset['name']),
-                    'download_url': str(asset['browser_download_url']),
-                    'size_bytes': int(asset.get('size') or 0),
-                }
+            if asset is None:
+                continue
+            tag = str(rel.get('tag_name') or '').strip()
+            if not tag:
+                continue
+            pub_raw = str(rel.get('published_at') or '')[:10]
+            matched.append({
+                'tag': tag,
+                'published_at': pub_raw,
+                'backend': eff_bk,
+                'asset_name': str(asset['name']),
+                'download_url': str(asset['browser_download_url']),
+                'size_bytes': int(asset.get('size') or 0),
+            })
+        if matched and matched[0]['tag']:
+            self._latest_tags[key] = matched[0]['tag']
+        return matched
+
+    def resolve_latest_ai_release(
+        self,
+        key: str,
+        *,
+        backend: str | None = None,
+        target_tag: str = '',
+    ) -> dict[str, Any]:
+        spec = EXTENSIONS[key]
+        avail = self.list_available_ai_releases(key, backend=backend, limit=15)
+        want = (target_tag or '').strip()
+        if want:
+            hit = next((r for r in avail if r['tag'].lower() == want.lower()), None)
+            if hit is not None:
+                return hit
+            raise RuntimeError(f'未在近期官方版本中找到 {want} 的适配预编译包')
+        if avail:
+            return avail[0]
         raise RuntimeError(f'未在 {spec.github_repo} 官方 Release 中找到适配当前系统架构的预编译包')
 
     def check_updates(self, *, force: bool = False) -> dict[str, ExtensionInfo]:
@@ -476,14 +532,18 @@ class ExtensionStore:
             except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
                 continue
 
-    def start(self, key):
+    def start(self, key, *, target_tag: str = ''):
         if not self.supported(key):
             raise ValueError('此平台无需安装该扩展')
         with self._lock:
             if key in self.jobs and self.jobs[key].state in ACTIVE_DOWNLOAD_STATES:
                 return self.jobs[key]
             self._ensure_idle(key)
-            job = DownloadJob(message='排队等待安装…')
+            if target_tag:
+                self._target_tags[key] = str(target_tag).strip()
+            else:
+                self._target_tags.pop(key, None)
+            job = DownloadJob(message=f'准备切换至 {target_tag}…' if target_tag else '排队等待安装…')
             self.jobs[key] = job
             self._queue.put((key, job))
             if self._worker is None or not self._worker.is_alive():
@@ -534,8 +594,9 @@ class ExtensionStore:
         raise RuntimeError(f'下载失败: {last_exc}')
 
     def _install_ai_engine(self, key: str, staging: Path, progress: Callable[[float, str], None]) -> tuple[bool, str]:
-        progress(0.03, '正在查询官方最新构建版本…')
-        rel = self.resolve_latest_ai_release(key)
+        wanted_tag = self._target_tags.pop(key, '')
+        progress(0.03, f'正在定位官方版本 {wanted_tag}…' if wanted_tag else '正在查询官方最新构建版本…')
+        rel = self.resolve_latest_ai_release(key, target_tag=wanted_tag)
         asset_name = rel['asset_name']
         archive_path = staging / asset_name
         self._download_with_fallback(rel['download_url'], archive_path, progress, rel['tag'])
@@ -624,6 +685,10 @@ class ExtensionStore:
                         destination = self.root / key
                         if destination.is_symlink():
                             raise RuntimeError('安装目录是外部目录的链接，请先更改存储位置')
+                        had_valid_prev = (
+                            destination.is_dir()
+                            and all(p.is_file() for p in self.binaries(key, destination))
+                        )
                         backup = Path(tmp) / 'previous'
                         if destination.exists():
                             destination.replace(backup)
@@ -633,6 +698,15 @@ class ExtensionStore:
                             if backup.exists():
                                 backup.replace(destination)
                             raise
+                        if had_valid_prev and backup.is_dir():
+                            try:
+                                rb_target = self.rollback_dir(key)
+                                rb_target.parent.mkdir(parents=True, exist_ok=True)
+                                if rb_target.exists():
+                                    shutil.rmtree(rb_target, ignore_errors=True)
+                                backup.replace(rb_target)
+                            except Exception:
+                                pass
                         job.state, job.progress, job.message = 'complete', 1, '安装完成'
             except InterruptedError:
                 job.state, job.message = 'cancelled', '已取消，原有扩展保留'
@@ -640,6 +714,40 @@ class ExtensionStore:
                 job.state, job.message = 'error', str(exc)
             finally:
                 self._queue.task_done()
+
+    def rollback(self, key: str) -> ExtensionInfo:
+        """秒级离线回退至更新前自动保留的上一可用版本（并双向互换以便随时切回）。"""
+        if key not in EXTENSIONS:
+            raise ValueError('未知扩展')
+        with self._lock:
+            if key in self.jobs and self.jobs[key].state in ACTIVE_DOWNLOAD_STATES:
+                raise RuntimeError('请先取消正在进行的安装任务')
+            self._ensure_idle(key)
+            rb_dir = self.rollback_dir(key)
+            if not rb_dir.is_dir() or rb_dir.is_symlink():
+                raise RuntimeError('暂无本地备份的上一版本，可使用「历史版本」从官方源选择旧版安装')
+            for binary in self.binaries(key, rb_dir):
+                self._version(binary, key)
+
+            destination = self.root / key
+            if destination.is_symlink():
+                raise RuntimeError('安装目录是外部目录的链接，不支持在此回退')
+
+            cur_valid = destination.is_dir() and all(p.is_file() for p in self.binaries(key, destination))
+            with tempfile.TemporaryDirectory(prefix='.rb-swap-', dir=self.root) as swap_tmp:
+                swap_hold = Path(swap_tmp) / 'current'
+                if destination.exists():
+                    destination.replace(swap_hold)
+                try:
+                    rb_dir.replace(destination)
+                except Exception:
+                    if swap_hold.exists():
+                        swap_hold.replace(destination)
+                    raise
+                if cur_valid and swap_hold.is_dir():
+                    swap_hold.replace(rb_dir)
+            self.jobs.pop(key, None)
+            return self.inspect(key)
 
     def delete(self, key):
         if key not in EXTENSIONS:
@@ -653,6 +761,9 @@ class ExtensionStore:
                 raise RuntimeError('外部扩展目录不能在此卸载')
             if path.exists():
                 shutil.rmtree(path)
+            rb_dir = self.rollback_dir(key)
+            if rb_dir.exists() and not rb_dir.is_symlink():
+                shutil.rmtree(rb_dir, ignore_errors=True)
             self.jobs.pop(key, None)
 
 
