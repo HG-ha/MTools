@@ -92,7 +92,9 @@ class VideoInterpolationView(ModelToolView):
         )
         
         # 构建界面
+        self._cached_device_hint: Optional[str] = None
         self._build_ui()
+        self._refresh_device_hint_async()
         attach_model_management(self, "interpolation")
         if hasattr(self, "_model_selectors"):
             self._model_selectors.extend([
@@ -535,20 +537,36 @@ class VideoInterpolationView(ModelToolView):
             pass
     
     def _get_model_info_text(self) -> str:
-        """获取模型信息文本（附带当前实际启用的推理加速后端提示）。"""
-        from utils.onnx_helper import get_device_display_name, get_primary_provider
-        use_gpu = bool(self.config_service.get_config_value("gpu_acceleration", True))
-        gpu_id = int(self.config_service.get_config_value("gpu_device_id", 0))
-        dev_label = get_device_display_name(gpu_device_id=gpu_id, use_gpu=use_gpu)
-        provider = get_primary_provider() if use_gpu else "CPU"
-        dml_tip = "（DirectML 占用显示在任务管理器 GPU 的 Compute/Copy 图表而非 3D）" if provider == "DirectML" else ""
-        return (
+        """获取模型信息文本（不在首屏 UI 线程同步导入 onnxruntime 或调用 WMI，避免 Windows 首次进入卡顿）。"""
+        base = (
             f"{self.current_model.quality} | {self.current_model.performance}\n"
             f"优化场景: {self.current_model.optimized_for} | "
             f"精度: {self.current_model.precision.upper()} | "
-            f"显存: {self.current_model.vram_usage}\n"
-            f"推理设备: {dev_label}{dml_tip}"
+            f"显存: {self.current_model.vram_usage}"
         )
+        hint = getattr(self, "_cached_device_hint", None)
+        return f"{base}\n{hint}" if hint else base
+
+    def _refresh_device_hint_async(self) -> None:
+        """后台解析当前推理设备提示，避免在 Windows 首屏同步加载 ONNX / DirectML DLL。"""
+        import threading
+
+        def _probe() -> None:
+            try:
+                from utils.onnx_helper import get_device_display_name, get_primary_provider
+                use_gpu = bool(self.config_service.get_config_value("gpu_acceleration", True))
+                gpu_id = int(self.config_service.get_config_value("gpu_device_id", 0))
+                dev_label = get_device_display_name(gpu_device_id=gpu_id, use_gpu=use_gpu)
+                provider = get_primary_provider() if use_gpu else "CPU"
+                dml_tip = "（DirectML 占用显示在任务管理器 GPU 的 Compute/Copy 图表而非 3D）" if provider == "DirectML" else ""
+                self._cached_device_hint = f"推理设备: {dev_label}{dml_tip}"
+                if not self.is_destroyed and hasattr(self, "model_info_text") and getattr(self.model_info_text, "page", None) is not None:
+                    self.model_info_text.value = self._get_model_info_text()
+                    self.model_info_text.update()
+            except Exception:
+                pass
+
+        threading.Thread(target=_probe, name="RifeDeviceHintProbe", daemon=True).start()
 
     def _on_model_select(self, e: ft.ControlEvent) -> None:
         """模型选择变化事件。"""
@@ -577,10 +595,15 @@ class VideoInterpolationView(ModelToolView):
             allow_multiple=True,
         )
         if files:
+            import asyncio
+            new_paths = []
             for file in files:
                 file_path = Path(file.path)
                 if file_path not in self.selected_files:
                     self.selected_files.append(file_path)
+                    new_paths.append(file_path)
+            if new_paths:
+                await asyncio.to_thread(lambda: [self.ffmpeg_service.safe_probe(str(p)) for p in new_paths])
             
             self._update_file_list()
             self._update_process_button()
@@ -589,14 +612,18 @@ class VideoInterpolationView(ModelToolView):
         """选择文件夹按钮点击事件。"""
         folder_path = await get_directory_path(self._page, dialog_title="选择包含视频文件的文件夹")
         if folder_path:
+            import asyncio
             folder = Path(folder_path)
             video_extensions = {".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm"}
-            
+            new_paths = []
             # 查找所有视频文件
             for ext in video_extensions:
                 for video_file in folder.glob(f"*{ext}"):
                     if video_file.is_file() and video_file not in self.selected_files:
                         self.selected_files.append(video_file)
+                        new_paths.append(video_file)
+            if new_paths:
+                await asyncio.to_thread(lambda: [self.ffmpeg_service.safe_probe(str(p)) for p in new_paths])
             
             self._update_file_list()
             self._update_process_button()
@@ -1201,8 +1228,10 @@ class VideoInterpolationView(ModelToolView):
     async def prepare_models(self):
         import asyncio
         if self.interpolator is None:
+            self.show_model_progress("正在加载模型与初始化显卡加速（首次运行需编译着色器，请稍候）…")
             self.interpolator = FrameInterpolationService(model_name=self.current_model_key, config_service=self.config_service)
             await asyncio.to_thread(self.interpolator.load_model, self._get_model_path())
+            await asyncio.to_thread(self.interpolator.warmup)
 
     def _dispose_tool(self) -> None:
         """清理资源。"""

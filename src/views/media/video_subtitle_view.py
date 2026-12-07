@@ -1298,9 +1298,10 @@ class VideoSubtitleView(ModelToolView):
         else:
             self.font_preview_text.value = "字幕实时预览 Subtitle Preview 123"
 
-        if update_ui and getattr(self, "page", None) is not None:
+        if update_ui:
             try:
-                self.font_preview.update()
+                if self.page is not None:
+                    self.font_preview.update()
             except Exception:
                 pass
 

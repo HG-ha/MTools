@@ -163,3 +163,81 @@ def test_issue_18_ass_color_to_hex():
     assert VideoSubtitleView._ass_color_to_hex("&H00FFFF") == "#FFFF00"
     assert VideoSubtitleView._ass_color_to_hex("&HFF0000") == "#0000FF"
     assert VideoSubtitleView._ass_color_to_hex("&H0000FF") == "#FF0000"
+
+
+def test_windows_first_run_video_freeze_prevention(tmp_path: Path):
+    import threading
+    from fractions import Fraction
+    import numpy as np
+    from services.ffmpeg_service import FFmpegService
+    from services import video_native
+    from utils import onnx_helper
+
+    # 1. Windows 禁用进程内 PyAV d3d11va/dxva2 硬件解码，避免与 Flutter D3D11 + DirectML D3D12 争抢驱动锁
+    with patch("sys.platform", "win32"):
+        fake_av = type("FakeAV", (), {"codec": type("C", (), {"hwaccel": type("H", (), {"hwdevices_available": staticmethod(lambda: ["d3d11va", "dxva2", "cuda"])})})})
+        assert video_native._decoder_device(fake_av, "h264_nvenc") is None
+        assert video_native._decoder_device(fake_av, "libx264") is None
+
+    # 2. CUDA Provider 即使在大显存配置下也必须使用 HEURISTIC，避免首次推理 EXHAUSTIVE 穷举卡死
+    fake_ort = type("FakeOrt", (), {"get_available_providers": staticmethod(lambda: ["CUDAExecutionProvider", "CPUExecutionProvider"])})
+    with patch("platform.system", return_value="Windows"), \
+         patch("utils.onnx_helper._get_ort", return_value=fake_ort), \
+         patch("utils.onnx_helper._validate_cuda_device_id", return_value=0), \
+         patch("utils.inference_memory.cuda_memory_limit", return_value=8192):
+        provs = onnx_helper.create_provider_options(use_gpu=True, gpu_device_id=0, gpu_memory_limit=8192)
+        cuda_entry = next(p for p in provs if isinstance(p, tuple) and p[0] == "CUDAExecutionProvider")
+        assert cuda_entry[1]["cudnn_conv_algo_search"] == "HEURISTIC"
+
+    # 3. PyAV try_native_export 必须在单一固定解码线程内完成首帧与后续帧解码，严禁跨线程消费解码上下文
+    try:
+        import av
+        sample_mp4 = tmp_path / "sample.mp4"
+        out_mp4 = tmp_path / "out.mp4"
+        with av.open(str(sample_mp4), "w") as container:
+            st = container.add_stream("mpeg4", rate=10)
+            st.width, st.height, st.pix_fmt = 64, 48, "yuv420p"
+            for i in range(4):
+                arr = np.full((48, 64, 3), i * 40, dtype=np.uint8)
+                vf = av.VideoFrame.from_ndarray(arr, format="bgr24")
+                for pkt in st.encode(vf):
+                    container.mux(pkt)
+            for pkt in st.encode():
+                container.mux(pkt)
+
+        decode_thread_ids: list[int] = []
+        orig_demux = video_native._demux_and_decode_events
+
+        def _tracked_demux(*args, **kwargs):
+            for item in orig_demux(*args, **kwargs):
+                decode_thread_ids.append(threading.get_ident())
+                yield item
+
+        with patch("services.video_native._demux_and_decode_events", side_effect=_tracked_demux):
+            cnt = video_native.try_native_export(
+                sample_mp4, out_mp4, 0, Fraction(10, 1),
+                lambda frames, _fps: (f for f in frames),
+                width=64, height=48, rotation=0, sar=Fraction(1, 1),
+                codec_options=("mpeg4", {"q:v": "4"}), audio_codec="aac",
+                use_gpu=False, total=4, progress=None, max_frames=0,
+            )
+        assert cnt == 4
+        assert len(decode_thread_ids) == 4
+        assert len(set(decode_thread_ids)) == 1
+        assert decode_thread_ids[0] != threading.get_ident()
+    except ImportError:
+        pass
+
+    # 4. FFmpegService.safe_probe 缓存命中验证，避免拖动倍率滑块或选文件时在 UI 线程反复拉起 ffprobe
+    ff = FFmpegService()
+    dummy_vid = tmp_path / "probe_target.mp4"
+    dummy_vid.write_bytes(b"0123456789")
+    FFmpegService.invalidate_probe_cache()
+    with patch.object(ff, "get_ffprobe_path", return_value="ffprobe"), \
+         patch("subprocess.run") as mock_run:
+        mock_run.return_value = type("R", (), {"returncode": 0, "stdout": b'{"streams":[{"codec_type":"video","width":1280,"height":720}]}'})()
+        r1 = ff.safe_probe(str(dummy_vid))
+        r2 = ff.safe_probe(str(dummy_vid))
+        assert r1 == r2
+        assert mock_run.call_count == 1
+

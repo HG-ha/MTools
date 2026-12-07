@@ -69,8 +69,12 @@ def supports_file_drop() -> bool:
     return is_windows_10_or_later() or is_macos()
 
 
+_CACHED_GPU_DEVICES: Optional[List[Dict[str, str]]] = None
+_GPU_DEVICES_LOCK = __import__("threading").Lock()
+
+
 def get_gpu_devices() -> List[Dict[str, str]]:
-    """获取系统中所有 GPU 设备信息。
+    """获取系统中所有 GPU 设备信息（带进程级缓存，避免重复拉起 WMI / PowerShell 阻塞 UI）。
     
     跨平台支持 Windows、macOS、Linux。
     
@@ -80,16 +84,25 @@ def get_gpu_devices() -> List[Dict[str, str]]:
         - name: 设备名称
         - vendor: 厂商（NVIDIA/AMD/Intel/Apple 等）
     """
-    gpus = []
-    
-    if is_windows():
-        gpus = _get_gpu_devices_windows()
-    elif is_macos():
-        gpus = _get_gpu_devices_macos()
-    elif is_linux():
-        gpus = _get_gpu_devices_linux()
-    
-    return gpus if gpus else [{"index": 0, "name": "Unknown GPU", "vendor": "Unknown"}]
+    global _CACHED_GPU_DEVICES
+    if _CACHED_GPU_DEVICES is not None:
+        return [dict(g) for g in _CACHED_GPU_DEVICES]
+
+    with _GPU_DEVICES_LOCK:
+        if _CACHED_GPU_DEVICES is not None:
+            return [dict(g) for g in _CACHED_GPU_DEVICES]
+
+        gpus: List[Dict[str, str]] = []
+        if is_windows():
+            gpus = _get_gpu_devices_windows()
+        elif is_macos():
+            gpus = _get_gpu_devices_macos()
+        elif is_linux():
+            gpus = _get_gpu_devices_linux()
+
+        resolved = gpus if gpus else [{"index": 0, "name": "Unknown GPU", "vendor": "Unknown"}]
+        _CACHED_GPU_DEVICES = resolved
+        return [dict(g) for g in resolved]
 
 
 def get_cuda_devices() -> List[Dict[str, str]]:
@@ -180,42 +193,81 @@ def _is_virtual_adapter(name: str) -> bool:
 
 
 def _get_gpu_devices_windows() -> List[Dict[str, str]]:
-    """Windows 平台获取 GPU 设备信息（排除虚拟适配器）。"""
+    """Windows 平台获取 GPU 设备信息（优先零开销注册表与显式 CoInitialize WMI，避免冷启动 PowerShell 卡死 UI）。"""
     gpus = []
     all_adapters = []
-    
-    # 方法1: 使用 WMI (需要 wmi 库)
+
+    # 方法1: 直接读取 Windows 显示适配器注册表类（纯内存 <1ms，无 COM 线程套间冲突与杀软扫描延迟）
     try:
-        import wmi
-        c = wmi.WMI()
-        for gpu in c.Win32_VideoController():
-            name = gpu.Name or "Unknown GPU"
-            all_adapters.append({
-                "name": name,
-                "vendor": _detect_vendor(name, gpu.AdapterCompatibility or ""),
-            })
-    except ImportError:
-        pass
+        import winreg
+        display_cls = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, display_cls) as root_key:
+            sub_count = winreg.QueryInfoKey(root_key)[0]
+            for i in range(sub_count):
+                sub_name = winreg.EnumKey(root_key, i)
+                if not sub_name.isdigit():
+                    continue
+                try:
+                    with winreg.OpenKey(root_key, sub_name) as sub_key:
+                        desc, _ = winreg.QueryValueEx(sub_key, "DriverDesc")
+                        try:
+                            provider, _ = winreg.QueryValueEx(sub_key, "ProviderName")
+                        except OSError:
+                            provider = ""
+                        if desc:
+                            all_adapters.append({
+                                "name": str(desc),
+                                "vendor": _detect_vendor(str(desc), str(provider)),
+                            })
+                except OSError:
+                    continue
     except Exception:
         pass
-    
-    # 方法2: 使用 PowerShell 作为备用方案
+
+    # 方法2: 使用 WMI（子线程中必须显式 CoInitialize，否则 COM 未初始化会抛异常回退 PowerShell）
+    if not all_adapters:
+        co_inited = False
+        try:
+            try:
+                import pythoncom
+                pythoncom.CoInitialize()
+                co_inited = True
+            except Exception:
+                pass
+            import wmi
+            c = wmi.WMI()
+            for gpu in c.Win32_VideoController():
+                name = gpu.Name or "Unknown GPU"
+                all_adapters.append({
+                    "name": name,
+                    "vendor": _detect_vendor(name, gpu.AdapterCompatibility or ""),
+                })
+        except Exception:
+            pass
+        finally:
+            if co_inited:
+                try:
+                    import pythoncom
+                    pythoncom.CoUninitialize()
+                except Exception:
+                    pass
+
+    # 方法3: 使用 PowerShell (-NoProfile) 作为最后兜底
     if not all_adapters:
         try:
             result = subprocess.run(
                 [
-                    "powershell", "-Command",
-                    "Get-WmiObject Win32_VideoController | Select-Object Name, AdapterCompatibility | ConvertTo-Json"
+                    "powershell", "-NoProfile", "-NonInteractive", "-Command",
+                    "Get-CimInstance Win32_VideoController | Select-Object Name, AdapterCompatibility | ConvertTo-Json"
                 ],
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=4,
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
             )
             if result.returncode == 0 and result.stdout.strip():
                 import json
                 data = json.loads(result.stdout)
-                # 单个设备时返回的是 dict，多个设备时是 list
                 if isinstance(data, dict):
                     data = [data]
                 for gpu in data:

@@ -77,9 +77,12 @@ class FFmpegService:
     
     # 进程级探测缓存：避免每次打开媒体工具都反复拉起 ffmpeg -version / -encoders / 试编码子进程
     _PROBE_CACHE_LOCK = threading.RLock()
+    _GPU_DETECT_INFLIGHT_LOCK = threading.Lock()
+    _PREWARM_STARTED: bool = False
     _AVAILABILITY_CACHE: Dict[Tuple[str, bool], Tuple[bool, str]] = {}
     _GPU_ENCODERS_CACHE: Dict[str, dict] = {}
     _ENCODER_USABLE_GLOBAL_CACHE: Dict[Tuple[str, str], bool] = {}
+    _SAFE_PROBE_CACHE: Dict[Tuple[str, int, int], dict] = {}
 
     def __init__(self, config_service=None) -> None:
         """初始化FFmpeg服务。
@@ -102,13 +105,28 @@ class FFmpegService:
             cls._AVAILABILITY_CACHE.clear()
             cls._GPU_ENCODERS_CACHE.clear()
             cls._ENCODER_USABLE_GLOBAL_CACHE.clear()
+            cls._SAFE_PROBE_CACHE.clear()
+            cls._PREWARM_STARTED = False
 
     def prewarm_probes_async(self) -> None:
-        """后台预热 FFmpeg 可用性与 GPU 编码器探测，避免首次打开视频工具卡顿。"""
+        """后台单实例预热 FFmpeg 可用性与 GPU 编码器探测，防止多处同时并发拉起数十个试编码子进程。"""
+        with self._PROBE_CACHE_LOCK:
+            if FFmpegService._PREWARM_STARTED:
+                return
+            FFmpegService._PREWARM_STARTED = True
+
         def _warm() -> None:
             try:
                 ok, _ = self.is_ffmpeg_available()
                 if ok:
+                    ffprobe_path = self.get_ffprobe_path()
+                    if ffprobe_path:
+                        subprocess.run(
+                            [ffprobe_path, "-version"],
+                            capture_output=True,
+                            timeout=4,
+                            creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
+                        )
                     self.detect_gpu_encoders()
             except Exception:
                 pass
@@ -683,6 +701,18 @@ class FFmpegService:
         ffprobe_path = self.get_ffprobe_path()
         if not ffprobe_path:
             return None
+
+        cache_key = None
+        try:
+            p = Path(file_path)
+            st = p.stat()
+            cache_key = (str(p), int(st.st_mtime_ns), int(st.st_size))
+            with self._PROBE_CACHE_LOCK:
+                cached = self._SAFE_PROBE_CACHE.get(cache_key)
+                if cached is not None:
+                    return dict(cached)
+        except OSError:
+            cache_key = None
             
         try:
             # 构建命令
@@ -723,7 +753,13 @@ class FFmpegService:
                     json_str = stdout_data.decode('utf-8', errors='ignore')
             
             import json
-            return json.loads(json_str)
+            parsed = json.loads(json_str)
+            if cache_key is not None and isinstance(parsed, dict):
+                with self._PROBE_CACHE_LOCK:
+                    if len(self._SAFE_PROBE_CACHE) >= 256:
+                        self._SAFE_PROBE_CACHE.pop(next(iter(self._SAFE_PROBE_CACHE)), None)
+                    self._SAFE_PROBE_CACHE[cache_key] = parsed
+            return parsed
             
         except Exception:
             return None
@@ -1046,64 +1082,84 @@ class FFmpegService:
                 cached = self._GPU_ENCODERS_CACHE.get(ffmpeg_path)
                 if cached is not None:
                     return dict(cached)
-        
-        try:
-            # 获取FFmpeg支持的编码器列表
-            result = subprocess.run(
-                [ffmpeg_path, "-encoders"],
-                capture_output=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=5,
-                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
-            )
-            
-            if result.returncode != 0:
-                return {"available": False, "encoders": []}
-            
-            output = result.stdout
-            listed_encoders = []
-            
-            # 检测NVIDIA编码器
-            if "h264_nvenc" in output:
-                listed_encoders.append("h264_nvenc")
-            if "hevc_nvenc" in output:
-                listed_encoders.append("hevc_nvenc")
-            
-            # 检测AMD编码器
-            if "h264_amf" in output:
-                listed_encoders.append("h264_amf")
-            if "hevc_amf" in output:
-                listed_encoders.append("hevc_amf")
-            if "av1_amf" in output:
-                listed_encoders.append("av1_amf")
-            
-            # 检测Intel编码器（QSV）
-            if "h264_qsv" in output:
-                listed_encoders.append("h264_qsv")
-            if "hevc_qsv" in output:
-                listed_encoders.append("hevc_qsv")
-            
-            # 检测 macOS VideoToolbox 编码器
-            if "h264_videotoolbox" in output:
-                listed_encoders.append("h264_videotoolbox")
-            if "hevc_videotoolbox" in output:
-                listed_encoders.append("hevc_videotoolbox")
 
-            # 关键：仅“列出”不代表可用（NVENC 很常见：encoders 有但驱动/硬件不可用，启动会直接失败）
-            available_encoders = [e for e in listed_encoders if self.is_encoder_usable(e)]
-            
-            info = {
-                "available": len(available_encoders) > 0,
-                "encoders": available_encoders,
-                "preferred": available_encoders[0] if available_encoders else None,
-                "listed_encoders": listed_encoders,
-            }
-            with self._PROBE_CACHE_LOCK:
-                self._GPU_ENCODERS_CACHE[ffmpeg_path] = info
-            return dict(info)
-        except Exception:
-            return {"available": False, "encoders": []}
+        # 使用单飞互斥锁串行化首次探测，防止后台预热与用户首次点击同时拉起多组 NVENC/AMF/QSV 子进程争抢显卡驱动锁
+        with self._GPU_DETECT_INFLIGHT_LOCK:
+            if not force_refresh:
+                with self._PROBE_CACHE_LOCK:
+                    cached = self._GPU_ENCODERS_CACHE.get(ffmpeg_path)
+                    if cached is not None:
+                        return dict(cached)
+
+            try:
+                result = subprocess.run(
+                    [ffmpeg_path, "-encoders"],
+                    capture_output=True,
+                    encoding='utf-8',
+                    errors='replace',
+                    timeout=5,
+                    creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
+                )
+
+                if result.returncode != 0:
+                    return {"available": False, "encoders": []}
+
+                output = result.stdout
+                listed_encoders = []
+
+                if "h264_nvenc" in output:
+                    listed_encoders.append("h264_nvenc")
+                if "hevc_nvenc" in output:
+                    listed_encoders.append("hevc_nvenc")
+                if "h264_amf" in output:
+                    listed_encoders.append("h264_amf")
+                if "hevc_amf" in output:
+                    listed_encoders.append("hevc_amf")
+                if "av1_amf" in output:
+                    listed_encoders.append("av1_amf")
+                if "h264_qsv" in output:
+                    listed_encoders.append("h264_qsv")
+                if "hevc_qsv" in output:
+                    listed_encoders.append("hevc_qsv")
+                if "h264_videotoolbox" in output:
+                    listed_encoders.append("h264_videotoolbox")
+                if "hevc_videotoolbox" in output:
+                    listed_encoders.append("hevc_videotoolbox")
+
+                # 在 Windows / Linux 下结合已识别物理显卡厂商过滤无关编码器（避免无 Intel 核显或核显休眠时 QSV 试编码卡顿 10s+）
+                candidate_encoders = list(listed_encoders)
+                if platform.system() in ("Windows", "Linux") and candidate_encoders:
+                    try:
+                        from utils.platform_utils import get_gpu_devices
+                        vendors = {str(g.get("vendor", "")).upper() for g in get_gpu_devices()}
+                        if vendors and "UNKNOWN" not in vendors:
+                            filtered = []
+                            for enc in candidate_encoders:
+                                if enc.endswith("_nvenc") and "NVIDIA" not in vendors:
+                                    continue
+                                if enc.endswith("_amf") and "AMD" not in vendors:
+                                    continue
+                                if enc.endswith("_qsv") and "INTEL" not in vendors:
+                                    continue
+                                filtered.append(enc)
+                            if filtered:
+                                candidate_encoders = filtered
+                    except Exception:
+                        pass
+
+                available_encoders = [e for e in candidate_encoders if self.is_encoder_usable(e)]
+
+                info = {
+                    "available": len(available_encoders) > 0,
+                    "encoders": available_encoders,
+                    "preferred": available_encoders[0] if available_encoders else None,
+                    "listed_encoders": listed_encoders,
+                }
+                with self._PROBE_CACHE_LOCK:
+                    self._GPU_ENCODERS_CACHE[ffmpeg_path] = info
+                return dict(info)
+            except Exception:
+                return {"available": False, "encoders": []}
 
     def is_encoder_usable(self, encoder: str) -> bool:
         """判断某个视频编码器是否“真正可用”。
@@ -1162,7 +1218,7 @@ class FFmpegService:
                 capture_output=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=10,  # 增加超时时间，GPU 初始化可能较慢
+                timeout=4,  # 控制单编码器验证超时，避免休眠核显长时间阻塞
                 creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0,
             )
             ok = result.returncode == 0

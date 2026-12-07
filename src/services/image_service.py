@@ -2171,6 +2171,24 @@ class BackgroundRemover:
             # 忽略析构时的任何错误（包括日志管理器错误）
             pass
     
+    def warmup(self) -> None:
+        """在后台线程中用极小张量预热显卡着色器/算子编译，避免 Windows 首次进入视频管线时并发卡死。"""
+        if not self.using_gpu or getattr(self, "_coreml_enabled", False) or self.sess is None:
+            return
+        try:
+            import onnxruntime as ort
+            if not isinstance(self.sess, ort.InferenceSession):
+                return
+            sym = getattr(self, "_symbolic_input_shape", [])
+            if len(sym) >= 4 and isinstance(sym[-2], int) and isinstance(sym[-1], int):
+                wh_h, wh_w = int(sym[-2]), int(sym[-1])
+            else:
+                wh_h = wh_w = 64
+            dummy = np.zeros((1, 3, wh_h, wh_w), dtype=np.float32)
+            self.sess.run([self.output_name], {self.input_name: dummy})
+        except Exception as exc:
+            logger.debug(f"ImageEnhancer 首次着色器预热跳过: {exc}")
+
     def unload_model(self) -> None:
         """卸载模型并释放内存。"""
         try:
@@ -2513,6 +2531,24 @@ class ImageEnhancer:
             # 忽略析构时的任何错误（包括日志管理器错误）
             pass
     
+    def warmup(self) -> None:
+        """在后台线程中用极小张量预热显卡着色器/算子编译，避免 Windows 首次进入视频管线时并发卡死。"""
+        if not self.using_gpu or getattr(self, "_coreml_enabled", False) or self.sess is None:
+            return
+        try:
+            import onnxruntime as ort
+            if not isinstance(self.sess, ort.InferenceSession):
+                return
+            sym = getattr(self, "_symbolic_input_shape", [])
+            if len(sym) >= 4 and isinstance(sym[-2], int) and isinstance(sym[-1], int):
+                wh_h, wh_w = int(sym[-2]), int(sym[-1])
+            else:
+                wh_h = wh_w = 64
+            dummy = np.zeros((1, 3, wh_h, wh_w), dtype=np.float32)
+            self.sess.run([self.output_name], {self.input_name: dummy})
+        except Exception as exc:
+            logger.debug(f"ImageEnhancer 首次着色器预热跳过: {exc}")
+
     def unload_model(self) -> None:
         """卸载模型并释放内存。"""
         try:
@@ -2950,7 +2986,14 @@ class ImageEnhancer:
         shape = self.sess.get_inputs()[0].shape
         dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
         use_coreml = getattr(self, "_coreml_enabled", False)
-        batch_size = 1 if (not self.using_gpu or use_coreml or shape[0] == 1) else max(1, min(8, 4096 // self.tile_size))
+        is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
+        if not self.using_gpu or use_coreml or shape[0] == 1:
+            batch_size = 1
+        elif is_dml:
+            # Windows DirectML 单次提交 8 张 512x512 4x 超分图块极易超过 WDDM 2 秒 TDR 阈值导致桌面与界面假死
+            batch_size = 1 if self.tile_size >= 512 else 2
+        else:
+            batch_size = max(1, min(8, 4096 // self.tile_size))
         direct_pixel_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
         checked_shape = None
         frame_idx = 0
@@ -3010,7 +3053,13 @@ class ImageEnhancer:
         shape = self.sess.get_inputs()[0].shape
         dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
         use_coreml = getattr(self, "_coreml_enabled", False)
-        batch_size = 1 if (not self.using_gpu or use_coreml or shape[0] == 1) else max(2, min(8, 4096 // self.tile_size))
+        is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
+        if not self.using_gpu or use_coreml or shape[0] == 1:
+            batch_size = 1
+        elif is_dml:
+            batch_size = 1 if self.tile_size >= 512 else 2
+        else:
+            batch_size = max(2, min(8, 4096 // self.tile_size))
         direct_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
 
         result_np = None
@@ -3147,7 +3196,11 @@ class ImageEnhancer:
                 # 小tile(512): 最多16帧
                 # 中tile(1024): 最多8帧
                 # 大tile(2048): 最多4帧
-                max_batch = max(4, min(16, 8192 // self.tile_size))
+                is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
+                if is_dml:
+                    max_batch = 1 if self.tile_size >= 512 else 2
+                else:
+                    max_batch = max(4, min(16, 8192 // self.tile_size))
                 batch_size = min(num_frames, max_batch)
                 processed_tiles = self._process_tiles_batch(tiles_to_process, batch_size=batch_size)
                 

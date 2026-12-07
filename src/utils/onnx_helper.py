@@ -407,7 +407,8 @@ def create_provider_options(
                 'device_id': valid_device_id,
                 'arena_extend_strategy': 'kSameAsRequested',
                 'gpu_mem_limit': memory_limit * 1024 * 1024,
-                'cudnn_conv_algo_search': 'DEFAULT' if memory_limit >= 3072 else 'HEURISTIC',
+                # ONNX Runtime 中 'DEFAULT' 实际映射为 EXHAUSTIVE 穷举搜索，首次运行会在每层卷积上耗时数十秒并占满显存导致 Windows 卡死
+                'cudnn_conv_algo_search': 'HEURISTIC',
                 'do_copy_in_default_stream': True,
             }))
         # 2. DirectML (Windows 通用 GPU)

@@ -170,6 +170,23 @@ class FrameInterpolationService:
             logger.error(f"加载 RIFE 模型失败: {e}")
             raise RuntimeError(f"模型加载失败: {e}")
     
+    def warmup(self) -> None:
+        """在后台线程中用 64x64 极小帧预热显卡着色器/算子编译，避免 Windows 首次插帧时与编解码并发卡死。"""
+        if self.sess is None or getattr(self, "_coreml_enabled", False):
+            return
+        try:
+            import onnxruntime as ort
+            if not isinstance(self.sess, ort.InferenceSession):
+                return
+            first_prov = self.sess.get_providers()[0]
+            prov_name = first_prov[0] if isinstance(first_prov, tuple) else first_prov
+            if prov_name == "CPUExecutionProvider":
+                return
+            dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+            self.interpolate(dummy, dummy, timestep=0.5)
+        except Exception as exc:
+            logger.debug(f"RIFE 首次着色器预热跳过: {exc}")
+
     def unload_model(self) -> None:
         """卸载模型并释放内存。"""
         if hasattr(self, "_coreml_sessions") and self._coreml_sessions:

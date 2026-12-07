@@ -113,7 +113,8 @@ def model_action(process):
                 view.release_models()
             if not view._disposed:
                 button.disabled = not view.has_input()
-                if view.progress_text.value == "正在准备模型…" or (view.progress_text.value or "").startswith("下载 "):
+                cur_prog = view.progress_text.value or ""
+                if cur_prog == "正在准备模型…" or cur_prog.startswith(("下载 ", "正在加载模型")):
                     view.progress_text.visible = False
                     view.progress_bar.visible = False
                 view._page.update()
@@ -133,11 +134,19 @@ class ModelToolView(ft.Container):
         return bool(self.selected_files)
 
     def show_model_progress(self, message):
+        already_visible = bool(self.progress_text.visible and self.progress_bar.visible and self.progress_bar.value is None)
         self.progress_text.value = message
         self.progress_text.visible = self.progress_bar.visible = True
         self.progress_bar.value = None
         if hasattr(self, "progress_container"):
             self.progress_container.visible = True
+        if already_visible:
+            try:
+                if self.progress_text.page is not None:
+                    self._page.update(self.progress_text)
+                    return
+            except Exception:
+                pass
         self._page.update()
 
     async def confirm_download(self, specs):

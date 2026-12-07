@@ -23,13 +23,16 @@ class TimedFrame:
 
 
 def _decoder_device(av, encoder):
+    # Windows 下进程内已同时承载 Flutter ANGLE (D3D11) UI 渲染与 ONNX DirectML (D3D12) / CUDA 推理，
+    # 若再在进程内启用 PyAV d3d11va/dxva2/cuvid 硬件解码，极易在首次初始化时与图形驱动锁发生跨线程死锁；
+    # Windows 统一使用多线程 C 原生软解，将 GPU 队列完整留给超分/插帧推理与编码。
+    if sys.platform == "win32":
+        return None
     devices = av.codec.hwaccel.hwdevices_available()
     if sys.platform == "darwin":
         candidates = ["videotoolbox"]
     elif encoder and encoder.endswith("_nvenc"):
         candidates = ["cuda"]
-    elif sys.platform == "win32":
-        candidates = ["d3d11va", "dxva2"]
     else:
         candidates = ["vaapi"]
     return next((av.codec.hwaccel.HWAccel(name) for name in candidates if name in devices), None)
@@ -245,7 +248,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             accel = _decoder_device(av, codec) if use_gpu else None
             src = stack.enter_context(av.open(str(source), hwaccel=accel))
             video = src.streams[stream_index]
-            video.thread_type = "SLICE"
+            video.thread_type = "SLICE" if accel is not None else "AUTO"
             video.codec_context.thread_count = codec_threads
             audio = next(iter(src.streams.audio), None)
             dst = stack.enter_context(av.open(str(pending), "w"))
@@ -280,27 +283,13 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                     out_audio.layout = layout
                     out_audio.bit_rate = 192_000
             dst.start_encoding()
-            event_iter = _demux_and_decode_events(
-                av, src, video, audio,
-                fps=fps, rotation=rotation, limit=max_frames,
-                copy_audio=audio_codec == "copy",
-            )
-            initial_audio = []
-            first_video = None
-            for kind, payload in event_iter:
-                if kind == "video":
-                    first_video = payload
-                    break
-                initial_audio.append((kind, payload))
         except (av.FFmpegError, ValueError, NotImplementedError) as exc:
             logger.debug(f"进程内编解码初始化失败，使用 FFmpeg 视频管道：{exc}")
             return None
 
-        if first_video is None:
-            event_iter.close()
-            raise ValueError("未处理到任何视频帧")
-
         stop_event = threading.Event()
+        first_ready = threading.Event()
+        first_box: list = [None]
         # Bound in-flight uncompressed video frames (10 frames per stage) while allowing tiny audio packets to flow freely
         decode_sem = threading.BoundedSemaphore(10)
         encode_sem = threading.BoundedSemaphore(10)
@@ -309,9 +298,6 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
         dec_err: list = [None]
         enc_err: list = [None]
         durations = {}
-
-        for item in initial_audio:
-            encode_queue.put(item)
 
         def _acquire_interruptible(sem: threading.BoundedSemaphore, err_holder: list | None = None) -> bool:
             while not stop_event.is_set():
@@ -322,8 +308,24 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             return False
 
         def _decoder_loop():
+            # 始终在单一固定解码线程内完整消费 AVFormatContext / AVCodecContext，严禁跨线程切换解码上下文
+            event_iter = None
             try:
+                event_iter = _demux_and_decode_events(
+                    av, src, video, audio,
+                    fps=fps, rotation=rotation, limit=max_frames,
+                    copy_audio=audio_codec == "copy",
+                )
                 for kind, payload in event_iter:
+                    if stop_event.is_set():
+                        break
+                    if not first_ready.is_set():
+                        if kind == "video":
+                            first_box[0] = payload
+                            first_ready.set()
+                            continue
+                        encode_queue.put((kind, payload))
+                        continue
                     if kind == "video":
                         if not _acquire_interruptible(decode_sem):
                             break
@@ -335,10 +337,12 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 dec_err[0] = exc
                 decode_queue.put(("_eof", None))
             finally:
-                try:
-                    event_iter.close()
-                except Exception:
-                    pass
+                first_ready.set()
+                if event_iter is not None:
+                    try:
+                        event_iter.close()
+                    except Exception:
+                        pass
 
         def mux_video(packets):
             for packet in packets:
@@ -388,8 +392,22 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 stop_event.set()
 
         decoder_thread = threading.Thread(target=_decoder_loop, name="video-native-decode", daemon=True)
-        encoder_thread = threading.Thread(target=_encoder_loop, name="video-native-encode", daemon=True)
         decoder_thread.start()
+        first_ready.wait()
+        if dec_err[0] is not None:
+            stop_event.set()
+            decoder_thread.join(timeout=2.0)
+            if isinstance(dec_err[0], (av.FFmpegError, NotImplementedError)):
+                logger.debug(f"进程内首帧解码失败，回退 FFmpeg 视频管道：{dec_err[0]}")
+                return None
+            raise dec_err[0]
+        first_video = first_box[0]
+        if first_video is None:
+            stop_event.set()
+            decoder_thread.join(timeout=2.0)
+            raise ValueError("未处理到任何视频帧")
+
+        encoder_thread = threading.Thread(target=_encoder_loop, name="video-native-encode", daemon=True)
         encoder_thread.start()
 
         frames = _AsyncTransformFrames(

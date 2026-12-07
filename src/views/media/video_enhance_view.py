@@ -605,10 +605,15 @@ class VideoEnhanceView(ModelToolView):
             allow_multiple=True,
         )
         if result:
+            import asyncio
+            new_paths = []
             for file in result:
                 file_path = Path(file.path)
                 if file_path not in self.selected_files:
                     self.selected_files.append(file_path)
+                    new_paths.append(file_path)
+            if new_paths:
+                await asyncio.to_thread(lambda: [self.ffmpeg_service.safe_probe(str(p)) for p in new_paths])
             
             self._update_file_list()
             self._update_process_button()
@@ -617,12 +622,17 @@ class VideoEnhanceView(ModelToolView):
         """选择文件夹按钮点击事件。"""
         result = await get_directory_path(self._page, dialog_title="选择包含视频的文件夹")
         if result:
+            import asyncio
             folder_path = Path(result)
             video_extensions = {".mp4", ".mkv", ".mov", ".avi", ".wmv", ".flv", ".webm", ".m4v", ".3gp", ".ts", ".m2ts"}
+            new_paths = []
             for file_path in folder_path.rglob("*"):
                 if file_path.is_file() and file_path.suffix.lower() in video_extensions:
                     if file_path not in self.selected_files:
                         self.selected_files.append(file_path)
+                        new_paths.append(file_path)
+            if new_paths:
+                await asyncio.to_thread(lambda: [self.ffmpeg_service.safe_probe(str(p)) for p in new_paths])
             
             self._update_file_list()
             self._update_process_button()
@@ -1108,8 +1118,11 @@ class VideoEnhanceView(ModelToolView):
             return
         if self.enhancer is None or isinstance(self.enhancer, Anime4KEnhancer):
             from services.image_service import make_image_enhancer
+            self.show_model_progress("正在加载模型与初始化显卡加速（首次运行需编译着色器，请稍候）…")
             self.enhancer = await asyncio.to_thread(make_image_enhancer, self.config_service, self._get_model_path(), self.current_model)
             self.enhancer.set_scale(self.scale_slider.value)
+            if hasattr(self.enhancer, "warmup"):
+                await asyncio.to_thread(self.enhancer.warmup)
 
     def _dispose_tool(self) -> None:
         """清理资源，停止所有后台任务。"""
