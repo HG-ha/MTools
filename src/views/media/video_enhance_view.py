@@ -836,6 +836,7 @@ class VideoEnhanceView(ModelToolView):
         output_dir = self._current_output_dir
         self._pending_progress = None
         self._resource_error = None
+        self._last_file_error = None
         total_files = len(self.selected_files)
         files_snapshot = list(self.selected_files)
         
@@ -872,6 +873,7 @@ class VideoEnhanceView(ModelToolView):
                     self._release_sessions()
                     break
                 except Exception as ex:
+                    self._last_file_error = str(ex)
                     logger.error(f"处理失败 {file_path.name}: {ex}")
             
             return success_count
@@ -943,8 +945,13 @@ class VideoEnhanceView(ModelToolView):
             return False
         except Exception as exc:
             from utils import parse_onnx_error
-            if isinstance(exc, MemoryError) or parse_onnx_error(exc)["type"] == "gpu_memory":
+            parsed = parse_onnx_error(exc)
+            if isinstance(exc, MemoryError) or parsed["type"] == "gpu_memory":
                 raise MemoryError("超分内存或显存不足，已释放模型并停止任务，请降低输入分辨率后重试。") from exc
+            if parsed["type"] in ("cuda_not_available", "gpu_not_supported"):
+                self._last_file_error = f"{parsed['message']}（若为 V100/P40 等 TCC 计算卡请安装 CUDA_FULL 版本）"
+            else:
+                self._last_file_error = str(exc)
             logger.error(f"增强失败 {input_path.name}: {exc}")
             return False
 
@@ -970,7 +977,8 @@ class VideoEnhanceView(ModelToolView):
         elif self._resource_error:
             self.progress_text.value = self._resource_error
         elif success_count < total:
-            self.progress_text.value = f"增强完成 {success_count}/{total}，失败 {total - success_count} 个文件"
+            detail = f"：{self._last_file_error}" if getattr(self, "_last_file_error", None) else ""
+            self.progress_text.value = f"增强完成 {success_count}/{total}，失败 {total - success_count} 个文件{detail}"
         else:
             self.progress_text.value = f"处理完成! 成功: {success_count}/{total}"
         

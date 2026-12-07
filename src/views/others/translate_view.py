@@ -24,7 +24,12 @@ from constants import (
     PADDING_SMALL,
 )
 from services.translate_service import TranslateService, SUPPORTED_LANGUAGES
-from services.ai_subtitle_fix_service import AISubtitleFixService
+from services.ai_subtitle_fix_service import (
+    AISubtitleFixService,
+    apply_glossary_placeholder_post,
+    apply_glossary_placeholder_pre,
+    parse_glossary_text,
+)
 from utils import logger
 
 if TYPE_CHECKING:
@@ -67,6 +72,7 @@ class TranslateView(ft.Container):
             api_key=self.config_service.get_config_value("ai_translate_api_key", ""),
             model=self.config_service.get_config_value("ai_translate_model", ""),
         )
+        self._sync_glossary_to_service()
         
         self.is_translating: bool = False
         
@@ -179,14 +185,23 @@ class TranslateView(ft.Container):
             value=True,
             scale=0.82,
         )
+        self.glossary_btn: ft.OutlinedButton = ft.OutlinedButton(
+            content=self._get_glossary_btn_label(),
+            icon=ft.Icons.MENU_BOOK_OUTLINED,
+            tooltip="配置自定义术语词典（如 Alice = 艾丽丝），在 Bing 与 AI 翻译中均生效",
+            on_click=self._open_glossary_dialog,
+        )
         lang_row: ft.Row = ft.Row(
             controls=[
                 self.source_lang_dropdown,
                 swap_btn,
                 self.target_lang_dropdown,
+                self.glossary_btn,
                 ft.Row([self.auto_switch, ft.Text("智能互译 & 自动翻译", size=12)], spacing=4, tight=True),
             ],
             spacing=PADDING_SMALL,
+            run_spacing=PADDING_SMALL,
+            wrap=True,
             alignment=ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
@@ -436,15 +451,18 @@ class TranslateView(ft.Container):
             target_lang = self.target_lang_dropdown.value
             
             if engine == "bing":
-                # Bing 翻译（异步，直接 await）
-                result = await self.bing_service.translate(text, target_lang, source_lang)
+                # Bing 翻译（异步，支持自定义术语词典占位保护）
+                active_glossary = self._get_active_glossary()
+                pre_text, replacements = apply_glossary_placeholder_pre(text, active_glossary)
+                result = await self.bing_service.translate(pre_text, target_lang, source_lang)
                 
                 if result["code"] == 200:
-                    translated = result["data"]["text"]
+                    translated = apply_glossary_placeholder_post(result["data"]["text"], replacements)
                 else:
                     raise ValueError(result["message"])
             else:
                 # AI 翻译（同步方法，用 asyncio.to_thread 在线程池中执行）
+                self._sync_glossary_to_service()
                 ai_target = self._convert_lang_code(target_lang)
                 ai_source = self._convert_lang_code(source_lang) if source_lang else "auto"
                 translated = await asyncio.to_thread(
@@ -466,6 +484,79 @@ class TranslateView(ft.Container):
             self.progress_ring.visible = False
             self._safe_update()
     
+    def _get_active_glossary(self) -> list[tuple[str, str]]:
+        if not bool(self.config_service.get_config_value("translation_glossary_enabled", True)):
+            return []
+        raw = self.config_service.get_config_value("translation_glossary_text", "") or ""
+        return parse_glossary_text(raw)
+
+    def _sync_glossary_to_service(self) -> None:
+        self.ai_service.set_glossary(self._get_active_glossary())
+
+    def _get_glossary_btn_label(self) -> str:
+        enabled = bool(self.config_service.get_config_value("translation_glossary_enabled", True))
+        entries = parse_glossary_text(self.config_service.get_config_value("translation_glossary_text", "") or "")
+        if not entries:
+            return "术语词典"
+        return f"术语词典 ({len(entries)})" if enabled else f"术语词典 (已停用 {len(entries)})"
+
+    def _open_glossary_dialog(self, e=None) -> None:
+        """打开自定义翻译术语词典配置弹窗。"""
+        enabled_sw = ft.Switch(
+            label="启用自定义术语词典（同时作用于文本翻译与视频字幕 AI 翻译）",
+            value=bool(self.config_service.get_config_value("translation_glossary_enabled", True)),
+        )
+        glossary_field = workspace_text_field(
+            label="词典规则（每行一条：原文 = 期望译文）",
+            hint_text="例如：\nAlice = 艾丽丝\nMTools = 妙具工具箱\nTransformer -> 变换器模型",
+            value=self.config_service.get_config_value("translation_glossary_text", "") or "",
+            multiline=True,
+            min_lines=8,
+            max_lines=14,
+            width=480,
+        )
+
+        def _close(_e=None) -> None:
+            self._page.pop_dialog()
+
+        def _save(_e=None) -> None:
+            raw_val = glossary_field.value or ""
+            self.config_service.set_config_value("translation_glossary_enabled", bool(enabled_sw.value))
+            self.config_service.set_config_value("translation_glossary_text", raw_val)
+            self._sync_glossary_to_service()
+            self.glossary_btn.content = self._get_glossary_btn_label()
+            self._page.pop_dialog()
+            cnt = len(parse_glossary_text(raw_val))
+            self._show_message(f"已保存术语词典（共 {cnt} 条有效规则）")
+            self._safe_update()
+
+        dlg = ft.AlertDialog(
+            modal=True,
+            title=ft.Text("翻译术语词典", size=16, weight=ft.FontWeight.W_600),
+            content=ft.Container(
+                width=500,
+                content=ft.Column(
+                    controls=[
+                        enabled_sw,
+                        ft.Text(
+                            "支持 `=`、`->`、`:` 分隔原文与期望译文，以 `#` 开头的行为注释。",
+                            size=12,
+                            color=ft.Colors.ON_SURFACE_VARIANT,
+                        ),
+                        glossary_field,
+                    ],
+                    tight=True,
+                    spacing=8,
+                ),
+            ),
+            actions=[
+                ft.TextButton("取消", on_click=_close),
+                ft.FilledButton("保存词典", on_click=_save),
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+        )
+        self._page.show_dialog(dlg)
+
     def _convert_lang_code(self, code: str) -> str:
         """转换语言代码为 AI 服务支持的格式。"""
         mapping = {

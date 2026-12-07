@@ -47,14 +47,36 @@ class ExifGpsView(ft.Container):
     def _build_ui(self) -> None:
         header = tool_header(
             "EXIF 与 GPS",
-            "批量偏移相机时差/写入版权作者，提取照片 GPS 经纬度并支持 WGS84 / 高德火星 / 百度坐标互转",
+            "为无 EXIF 图片新增或修改拍摄时间、相机品牌型号、GPS 地理坐标与版权，支持 WGS84 / 高德 / 百度坐标互转",
             self._on_back_click,
         )
 
         self.img_input = workspace_text_field(label="照片路径（支持拖入多张，逗号分隔）", expand=True, dense=True)
-        self.offset_hours = workspace_text_field(label="时间偏移 (小时)", value="8", width=140, dense=True)
-        self.artist_input = workspace_text_field(label="作者 (Artist)", value="", width=145, dense=True)
-        self.copyright_input = workspace_text_field(label="版权信息", value="", width=175, dense=True)
+        self.explicit_dt_input = workspace_text_field(
+            label="指定拍摄时间 (可选)",
+            value="",
+            hint_text="2026-05-01 14:30:00",
+            width=185,
+            dense=True,
+        )
+        self.offset_hours = workspace_text_field(label="时间偏移 (小时)", value="0", width=125, dense=True)
+        self.make_input = workspace_text_field(label="相机品牌 (Make)", value="", hint_text="如 Apple / Canon", width=150, dense=True)
+        self.model_input = workspace_text_field(label="相机型号 (Model)", value="", hint_text="如 iPhone 16 Pro", width=165, dense=True)
+        self.artist_input = workspace_text_field(label="作者 (Artist)", value="", width=135, dense=True)
+        self.copyright_input = workspace_text_field(label="版权信息", value="", width=155, dense=True)
+        self.write_lat_input = workspace_text_field(label="写入纬度 (可选)", value="", hint_text="如 39.908722", width=145, dense=True)
+        self.write_lon_input = workspace_text_field(label="写入经度 (可选)", value="", hint_text="如 116.397499", width=145, dense=True)
+        self.write_gps_crs = workspace_dropdown(
+            label="写入坐标系",
+            value="wgs84",
+            width=165,
+            dense=True,
+            options=[
+                ft.dropdown.Option(key="wgs84", text="WGS84 (GPS)"),
+                ft.dropdown.Option(key="gcj02", text="GCJ-02 (高德)"),
+                ft.dropdown.Option(key="bd09", text="BD-09 (百度)"),
+            ],
+        )
 
         self.lat_input = workspace_text_field(label="纬度 (Lat)", value="", hint_text="如 39.908722", width=155, dense=True)
         self.lon_input = workspace_text_field(label="经度 (Lon)", value="", hint_text="如 116.397499", width=155, dense=True)
@@ -90,10 +112,24 @@ class ExifGpsView(ft.Container):
                 ),
                 ft.Row(
                     controls=[
+                        self.explicit_dt_input,
                         self.offset_hours,
+                        self.make_input,
+                        self.model_input,
                         self.artist_input,
                         self.copyright_input,
-                        ft.FilledButton("批量校准 EXIF", icon=ft.Icons.SCHEDULE, on_click=self._on_shift_exif),
+                    ],
+                    spacing=PADDING_SMALL,
+                    run_spacing=PADDING_SMALL,
+                    wrap=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.Row(
+                    controls=[
+                        self.write_gps_crs,
+                        self.write_lat_input,
+                        self.write_lon_input,
+                        ft.FilledButton("批量写入 / 校准 EXIF", icon=ft.Icons.SAVE_ALT, on_click=self._on_shift_exif),
                     ],
                     spacing=PADDING_SMALL,
                     run_spacing=PADDING_SMALL,
@@ -178,6 +214,12 @@ class ExifGpsView(ft.Container):
             return
         try:
             secs = int(round(float((self.offset_hours.value or "0").strip() or "0") * 3600))
+            lat_raw = (self.write_lat_input.value or "").strip()
+            lon_raw = (self.write_lon_input.value or "").strip()
+            w_lat = float(lat_raw) if lat_raw else None
+            w_lon = float(lon_raw) if lon_raw else None
+            if (w_lat is None) != (w_lon is None):
+                raise ValueError("写入 GPS 时请同时填写纬度与经度")
             out_dir = Path(self.config_service.get_output_dir()) / "exif_calibrated"
             res = await asyncio.to_thread(
                 ImageCreativeService.shift_exif_datetime,
@@ -186,12 +228,18 @@ class ExifGpsView(ft.Container):
                 out_dir,
                 self.artist_input.value or "",
                 self.copyright_input.value or "",
+                self.make_input.value or "",
+                self.model_input.value or "",
+                self.explicit_dt_input.value or "",
+                w_lat,
+                w_lon,
+                self.write_gps_crs.value or "wgs84",
             )
             raw_json = json.dumps(res, ensure_ascii=False, indent=2)
             rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("EXIF 校准完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.result_panel.set_sections([ft.Row([status_pill("EXIF 写入完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
         except Exception as exc:
-            self.result_panel.set_message(f"校准失败: {exc}", tone="error")
+            self.result_panel.set_message(f"写入失败: {exc}", tone="error")
         self._safe_update()
 
     def _on_read_gps(self, e=None) -> None:

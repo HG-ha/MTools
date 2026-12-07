@@ -67,6 +67,16 @@ def main(page: ft.Page) -> None:
     saved_theme_color = config_service.get_config_value("theme_color", PRIMARY_COLOR)
     saved_theme_mode = config_service.get_config_value("theme_mode", "system")
     _is_macos = sys.platform == "darwin"
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+        except Exception:
+            try:
+                import ctypes
+                ctypes.windll.shcore.SetProcessDpiAwareness(2)
+            except Exception:
+                pass
 
     # 配置页面属性
     page.title = APP_TITLE

@@ -1010,7 +1010,11 @@ class ScreenRecordView(ft.Container):
         platform_info = {
             'windows': '当前系统: Windows - 使用 GDI 屏幕捕获，支持录制指定窗口',
             'macos': '当前系统: macOS - 使用 AVFoundation 屏幕捕获',
-            'linux': '当前系统: Linux - 使用 X11 屏幕捕获',
+            'linux': (
+                '当前系统: Linux (Wayland) - 优先使用 wf-recorder 捕获（可选装 slurp 框选区域）'
+                if (os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland")
+                else '当前系统: Linux (X11) - 使用 x11grab 屏幕捕获（可选装 slop 框选区域）'
+            ),
         }
         
         platform_note = ft.Container(
@@ -1416,8 +1420,8 @@ class ScreenRecordView(ft.Container):
             streams.append(video_stream)
                 
         else:
-            # Linux 使用 x11grab
-            display = ':0.0'
+            # Linux 使用 DISPLAY 环境变量下的 x11grab（Wayland 会话由 _on_start_recording 优先调用 wf-recorder）
+            display = os.environ.get("DISPLAY") or ":0.0"
             
             input_kwargs = {
                 'format': 'x11grab',
@@ -1524,8 +1528,14 @@ class ScreenRecordView(ft.Container):
                 self._page.update()
                 return
             
-            # 更新选择结果
-            if isinstance(result, tuple) and len(result) == 5:
+            # 更新选择结果（Linux 无 slurp/slop 时返回 (-1, -1, 0, 0) 自动回退全屏录制）
+            if isinstance(result, tuple) and len(result) == 4 and result == (-1, -1, 0, 0):
+                self.selected_region = None
+                self.selected_region_type = "fullscreen"
+                self.selected_window_title = None
+                self.region_info_text.value = "全屏录制"
+                self.region_detail_text.value = "当前显示器"
+            elif isinstance(result, tuple) and len(result) == 5:
                 x, y, w, h, title = result
                 self.selected_region = (x, y, w, h)
                 self.selected_region_type = "window"
@@ -1564,25 +1574,60 @@ class ScreenRecordView(ft.Container):
             
             selected_encoder = self.encoder_dropdown.value
 
-            result = self._build_ffmpeg_stream()
-            if not result:
-                self._show_message("无法构建 FFmpeg 命令", ft.Colors.RED)
-                return
-            
-            stream, output_file = result
-            
-            # 获取完整命令用于日志
-            cmd_args = ffmpeg.compile(stream, cmd=str(ffmpeg_path), overwrite_output=True)
-            logger.info(f"开始录制，命令: {' '.join(cmd_args)}")
-            
-            # 使用 ffmpeg-python 启动异步进程
-            self.recording_process = ffmpeg.run_async(
-                stream,
-                cmd=str(ffmpeg_path),
-                pipe_stdin=True,
-                pipe_stderr=True,
-                overwrite_output=True,
+            is_linux_wayland = (
+                self._get_platform() == "linux"
+                and bool(os.environ.get("WAYLAND_DISPLAY") or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland")
             )
+            import shutil
+            wf_rec = shutil.which("wf-recorder") if is_linux_wayland else None
+
+            if is_linux_wayland and wf_rec:
+                # Wayland 原生录制（支持 Niri / Sway / Hyprland 等 wlroots/Smithay 合成器）
+                ext = self.format_dropdown.value or "mp4"
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+                out_dir = Path(self.output_dir_field.value)
+                out_dir.mkdir(parents=True, exist_ok=True)
+                self.output_file = get_unique_path(out_dir / f"screen_record_{timestamp}.{ext}")
+                fps = int(self.fps_dropdown.value or 30)
+                wf_cmd = [wf_rec, "-f", str(self.output_file), "-r", str(fps)]
+                if self.selected_region and self.selected_region_type == "custom":
+                    rx, ry, rw, rh = self.selected_region
+                    wf_cmd.extend(["-g", f"{rx},{ry} {rw}x{rh}"])
+                if self.record_mic.value:
+                    mic_dev = self.mic_device_dropdown.value
+                    wf_cmd.append(f"--audio={mic_dev}" if mic_dev and mic_dev != "default" else "--audio")
+                elif self.record_system_audio.value:
+                    sys_dev = self.system_audio_dropdown.value
+                    wf_cmd.append(f"--audio={sys_dev}" if sys_dev and sys_dev != "default" else "--audio")
+                logger.info(f"开始 Wayland 原生录制，命令: {' '.join(wf_cmd)}")
+                self.recording_process = subprocess.Popen(
+                    wf_cmd,
+                    stdin=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+            else:
+                if is_linux_wayland and not os.environ.get("DISPLAY"):
+                    self._show_message("当前为纯 Wayland 会话，请先安装 wf-recorder 后录制（如 sudo pacman -S wf-recorder）", ft.Colors.RED)
+                    return
+                result = self._build_ffmpeg_stream()
+                if not result:
+                    self._show_message("无法构建 FFmpeg 命令", ft.Colors.RED)
+                    return
+                
+                stream, output_file = result
+                
+                # 获取完整命令用于日志
+                cmd_args = ffmpeg.compile(stream, cmd=str(ffmpeg_path), overwrite_output=True)
+                logger.info(f"开始录制，命令: {' '.join(cmd_args)}")
+                
+                # 使用 ffmpeg-python 启动异步进程
+                self.recording_process = ffmpeg.run_async(
+                    stream,
+                    cmd=str(ffmpeg_path),
+                    pipe_stdin=True,
+                    pipe_stderr=True,
+                    overwrite_output=True,
+                )
             
             # 启动线程监控 FFmpeg 输出（不更新UI，可保留为线程）
             self.stderr_output = []
@@ -1713,16 +1758,22 @@ class ScreenRecordView(ft.Container):
                         self.recording_process.wait(timeout=3)
                         logger.info("FFmpeg 正常退出")
                     except subprocess.TimeoutExpired:
-                        # 方法2: 如果 'q' 命令无效，使用 terminate
-                        logger.info("发送 terminate 信号...")
-                        self.recording_process.terminate()
+                        # 方法2: 先尝试 SIGINT（wf-recorder 需 SIGINT 优雅收尾写封装头），再回退 terminate
+                        import signal
                         try:
+                            self.recording_process.send_signal(signal.SIGINT)
                             self.recording_process.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            # 方法3: 最后使用 kill 强制终止
-                            logger.info("发送 kill 信号...")
-                            self.recording_process.kill()
-                            self.recording_process.wait(timeout=2)
+                            logger.info("录制进程已通过 SIGINT 正常收尾退出")
+                        except Exception:
+                            logger.info("发送 terminate 信号...")
+                            self.recording_process.terminate()
+                            try:
+                                self.recording_process.wait(timeout=3)
+                            except subprocess.TimeoutExpired:
+                                # 方法3: 最后使用 kill 强制终止
+                                logger.info("发送 kill 信号...")
+                                self.recording_process.kill()
+                                self.recording_process.wait(timeout=2)
                 else:
                     # 进程已经结束
                     exit_code = self.recording_process.returncode

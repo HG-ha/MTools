@@ -1,9 +1,27 @@
 """Layered neutral surfaces for the light and dark desktop themes."""
 
+import sys
+from typing import Optional
+
 import flet as ft
 
 
-def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.Theme:
+def resolve_effective_font_family(font_family: Optional[str]) -> Optional[str]:
+    """将配置中的 'System' 占位字体解析为各平台高清矢量 UI 字体。
+
+    注意：Windows 系统中存在名为 'System' 的传统 8x16 点阵位图字体（vgasys.fon），
+    若直接将 'System' 传给 Flutter ThemeData(fontFamily: 'System')，在高分屏 125%/150%/200%
+    分数缩放下会触发位图字体拉伸或未抗锯齿的 SimSun 回退，导致整个界面字体发虚模糊。
+    """
+    if not font_family or font_family == "System":
+        if sys.platform == "win32":
+            return "Microsoft YaHei UI"
+        return None
+    return font_family
+
+
+def build_app_theme(accent: str, font_family: Optional[str], dark: bool = False) -> ft.Theme:
+    eff_font = resolve_effective_font_family(font_family)
     # Keep subtle warm/cool differences between surfaces without tinting the
     # entire workspace with the selected accent colour.
     if dark:
@@ -25,7 +43,7 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
     compact = ft.ButtonStyle(
         shape=ft.RoundedRectangleBorder(radius=7),
         padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-        text_style=ft.TextStyle(size=12, weight=ft.FontWeight.W_600, font_family=font_family),
+        text_style=ft.TextStyle(size=12, weight=ft.FontWeight.W_600, font_family=eff_font),
         overlay_color=ft.Colors.with_opacity(0.10, ft.Colors.ON_PRIMARY),
         visual_density=ft.VisualDensity.COMPACT,
     )
@@ -42,10 +60,10 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
         color_scheme=ft.ColorScheme(**palette),
         scaffold_bgcolor=palette["surface"],
         canvas_color=palette["surface"],
-        font_family=font_family,
+        font_family=eff_font,
         visual_density=ft.VisualDensity.COMPACT,
         dropdown_theme=ft.DropdownTheme(
-            text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=font_family),
+            text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=eff_font),
             menu_style=menu_surface,
         ),
         popup_menu_theme=ft.PopupMenuTheme(
@@ -54,7 +72,7 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
             elevation=6,
             icon_size=17,
             icon_color=palette["on_surface_variant"],
-            label_text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=font_family),
+            label_text_style=ft.TextStyle(size=13, color=palette["on_surface"], font_family=eff_font),
             menu_padding=ft.Padding.symmetric(horizontal=6, vertical=8),
         ),
         navigation_rail_theme=ft.NavigationRailTheme(
@@ -64,12 +82,12 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
                 size=11,
                 weight=ft.FontWeight.W_600,
                 color=palette["on_surface"],
-                font_family=font_family,
+                font_family=eff_font,
             ),
             unselected_label_text_style=ft.TextStyle(
                 size=11,
                 color=palette["on_surface_variant"],
-                font_family=font_family,
+                font_family=eff_font,
             ),
         ),
         icon_button_theme=ft.IconButtonTheme(style=ft.ButtonStyle(
@@ -80,7 +98,7 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
         button_theme=ft.ButtonTheme(style=ft.ButtonStyle(
             shape=ft.RoundedRectangleBorder(radius=7),
             padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-            text_style=ft.TextStyle(size=12, font_family=font_family),
+            text_style=ft.TextStyle(size=12, font_family=eff_font),
             elevation=0,
             visual_density=ft.VisualDensity.COMPACT,
         )),
@@ -92,7 +110,7 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
             bgcolor={ft.ControlState.DEFAULT: ft.Colors.SURFACE_CONTAINER_HIGH,
                      ft.ControlState.DISABLED: ft.Colors.SURFACE_CONTAINER},
             padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-            text_style=ft.TextStyle(size=12, font_family=font_family),
+            text_style=ft.TextStyle(size=12, font_family=eff_font),
             side=ft.BorderSide(0, ft.Colors.TRANSPARENT),
             overlay_color=ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE),
             visual_density=ft.VisualDensity.COMPACT,
@@ -102,7 +120,7 @@ def build_app_theme(accent: str, font_family: str, dark: bool = False) -> ft.The
                    ft.ControlState.DISABLED: ft.Colors.with_opacity(0.38, ft.Colors.ON_SURFACE)},
             shape=ft.RoundedRectangleBorder(radius=7),
             padding=ft.Padding.symmetric(horizontal=8, vertical=5),
-            text_style=ft.TextStyle(size=12, font_family=font_family),
+            text_style=ft.TextStyle(size=12, font_family=eff_font),
             visual_density=ft.VisualDensity.COMPACT,
         )),
     )

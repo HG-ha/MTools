@@ -4,6 +4,7 @@
 提供其他类别工具的用户界面。
 """
 
+import sys
 from typing import Optional
 
 import flet as ft
@@ -73,7 +74,7 @@ class OthersView(ft.Container):
         # 工具拖放映射表：(工具名称, 支持的扩展名, 打开方法, 视图属性名)
         # None 表示不支持文件拖放
         self._drop_tool_map = [
-            ("Windows更新管理", None, None, None),
+            *([("Windows更新管理", None, None, None)] if sys.platform == "win32" else []),
             ("图片转URL", {'.jpg', '.jpeg', '.png', '.webp', '.bmp', '.gif'}, self._open_image_to_url_view, "image_to_url"),
             ("文件转URL", True, self._open_file_to_url_view, "file_to_url"),  # True 表示接受任何文件
             ("ICP备案查询", None, None, None),
@@ -183,14 +184,14 @@ class OthersView(ft.Container):
         # 功能卡片区域
         feature_cards = tool_grid(
             controls=[
-                self._create_card(
+                *([self._create_card(
                     icon=ft.Icons.UPDATE_DISABLED,
                     title="Windows更新管理",
                     description="禁用或恢复Windows自动更新",
                     gradient_colors=("#FF6B6B", "#FFA500"),
                     on_click=lambda _: self._open_windows_update_view(),
                     tool_id="others.windows_update",
-                ),
+                )] if sys.platform == "win32" else []),
                 self._create_card(
                     icon=ft.Icons.LINK,
                     title="图片转URL",

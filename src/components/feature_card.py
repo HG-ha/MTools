@@ -76,10 +76,11 @@ class FeatureCard(SurfaceContainer):
         self._build_card()
     
     def _build_card(self) -> None:
-        """构建紧凑的工具入口，保留拖放与置顶行为（精简控件层级以加速大网格渲染）。"""
+        """构建紧凑的工具入口，保留拖放与置顶行为（支持网格卡片与紧凑列表双模式切换）。"""
         icon_color = ft.Colors.PRIMARY
-        icon = ft.Container(
-            content=ft.Icon(self.icon_name, size=22, color=icon_color),
+        self._icon_inner = ft.Icon(self.icon_name, size=22, color=icon_color)
+        self._icon_box = ft.Container(
+            content=self._icon_inner,
             width=42, height=42, border_radius=11,
             bgcolor=ft.Colors.with_opacity(0.13, icon_color),
             alignment=ft.Alignment.CENTER,
@@ -93,24 +94,30 @@ class FeatureCard(SurfaceContainer):
             ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
             if self.is_pinned else None
         )
-        header_control: ft.Control = (
+        self._header_control: ft.Control = (
             ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
             if self.is_pinned else self.title_text
         )
+        self._desc_text = ft.Text(
+            self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
+            max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        self._chevron_icon = ft.Icon(
+            ft.Icons.CHEVRON_RIGHT, size=16, color=ft.Colors.OUTLINE, visible=False,
+        )
         self._details_col = ft.Column(controls=[
-            header_control,
-            ft.Text(self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
-                    max_lines=2, overflow=ft.TextOverflow.ELLIPSIS),
+            self._header_control,
+            self._desc_text,
         ], spacing=5, expand=True)
-        row_content = ft.Row(
-            controls=[icon, self._details_col],
+        self._row_content = ft.Row(
+            controls=[self._icon_box, self._details_col, self._chevron_icon],
             spacing=12,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
         self.padding = 16
         self.content = (
-            ft.GestureDetector(content=row_content, on_secondary_tap_up=self._on_right_click)
-            if self.tool_id else row_content
+            ft.GestureDetector(content=self._row_content, on_secondary_tap_up=self._on_right_click)
+            if self.tool_id else self._row_content
         )
         self.width = 280
         self.height = 96
@@ -120,9 +127,66 @@ class FeatureCard(SurfaceContainer):
         self.ink = bool(self.click_handler)
         self.on_click = self.click_handler
         self.margin = self.card_margin
+        self._display_mode = "grid"
         resolved_key = self.card_key or self.tool_id
         if resolved_key:
             self.key = resolved_key
+
+    def apply_display_mode(self, mode: str) -> None:
+        """在卡片网格模式 ('grid') 与紧凑列表模式 ('list') 之间原地切换外观。"""
+        is_list = (mode == "list")
+        self._display_mode = "list" if is_list else "grid"
+        if is_list:
+            self.height = 48
+            self.padding = ft.Padding.symmetric(horizontal=12, vertical=6)
+            self.border_radius = 9
+            self._icon_box.width = 30
+            self._icon_box.height = 30
+            self._icon_box.border_radius = 8
+            self._icon_inner.size = 17
+            self.title_text.size = 13
+            self.title_text.expand = False
+            self._desc_text.size = 12
+            self._desc_text.max_lines = 1
+            self._desc_text.expand = True
+            inline_controls: list[ft.Control] = [self.title_text]
+            if self.pin_icon is not None:
+                inline_controls.append(self.pin_icon)
+            inline_controls.append(ft.Text("·", size=12, color=ft.Colors.OUTLINE))
+            inline_controls.append(self._desc_text)
+            self._details_col.controls = [
+                ft.Row(
+                    controls=inline_controls,
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            ]
+            self._details_col.alignment = ft.MainAxisAlignment.CENTER
+            self._row_content.spacing = 10
+            self._row_content.vertical_alignment = ft.CrossAxisAlignment.CENTER
+            self._chevron_icon.visible = True
+        else:
+            self.height = 96
+            self.padding = 16
+            self.border_radius = 12
+            self._icon_box.width = 42
+            self._icon_box.height = 42
+            self._icon_box.border_radius = 11
+            self._icon_inner.size = 22
+            self.title_text.size = 15
+            self.title_text.expand = self.is_pinned
+            self._desc_text.size = 12
+            self._desc_text.max_lines = 2
+            self._desc_text.expand = False
+            self._header_control = (
+                ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
+                if self.is_pinned and self.pin_icon is not None else self.title_text
+            )
+            self._details_col.controls = [self._header_control, self._desc_text]
+            self._details_col.alignment = ft.MainAxisAlignment.START
+            self._row_content.spacing = 12
+            self._row_content.vertical_alignment = ft.CrossAxisAlignment.START
+            self._chevron_icon.visible = False
 
     def _on_right_click(self, e: ft.TapEvent) -> None:
         """右键点击事件处理（显示上下文菜单）。

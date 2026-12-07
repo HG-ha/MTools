@@ -5,9 +5,68 @@
 调用远程 LLM 进行字幕修复或翻译，用户自行提供 base_url / api_key / model。
 """
 
+import re
 import httpx
-from typing import List, Dict, Any, Optional, Callable
+from typing import List, Dict, Any, Optional, Callable, Tuple
 from utils import logger
+
+
+def parse_glossary_text(raw: str) -> List[Tuple[str, str]]:
+    """解析用户配置的翻译术语词典文本。
+
+    支持每行一条规则，分隔符支持 `=`, `->`, `→`, `:`, `：`, `\\t`；`#` 开头为注释。
+    按原文长度降序排列，确保长词组优先匹配。
+    """
+    if not raw or not raw.strip():
+        return []
+    pairs: Dict[str, str] = {}
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s or s.startswith("#"):
+            continue
+        src_term = ""
+        dst_term = ""
+        for sep in ("->", "→", "=", "\t", "：", ":"):
+            if sep in s:
+                left, right = s.split(sep, 1)
+                src_term, dst_term = left.strip(), right.strip()
+                break
+        if src_term and dst_term:
+            pairs[src_term] = dst_term
+    return sorted(pairs.items(), key=lambda kv: len(kv[0]), reverse=True)
+
+
+def apply_glossary_placeholder_pre(
+    text: str, glossary: List[Tuple[str, str]]
+) -> Tuple[str, List[Tuple[str, str]]]:
+    """非大模型翻译引擎（如 Bing）前置词典替换：将命中的原文替换为语言无关占位符。"""
+    if not text or not glossary:
+        return text, []
+    working = text
+    replacements: List[Tuple[str, str]] = []
+    for src_term, dst_term in glossary:
+        is_ascii_word = all(ch.isascii() and (ch.isalnum() or ch in ("_", "-", " ")) for ch in src_term)
+        if is_ascii_word and src_term[0].isalnum() and src_term[-1].isalnum():
+            pattern = re.compile(rf"\b{re.escape(src_term)}\b", re.IGNORECASE)
+        else:
+            pattern = re.compile(re.escape(src_term))
+        if pattern.search(working):
+            token = f"[[MT{len(replacements)}]]"
+            working = pattern.sub(token, working)
+            replacements.append((token, dst_term))
+    return working, replacements
+
+
+def apply_glossary_placeholder_post(
+    translated: str, replacements: List[Tuple[str, str]]
+) -> str:
+    """将前置占位符还原为用户指定的期望译文（兼容机器翻译在括号内插入空格）。"""
+    if not translated or not replacements:
+        return translated
+    out = translated
+    for idx, (_token, dst_term) in enumerate(replacements):
+        out = re.sub(rf"\[\[\s*MT{idx}\s*\]\]", lambda _m, d=dst_term: d, out, flags=re.IGNORECASE)
+    return out
 
 
 class AISubtitleFixService:
@@ -29,6 +88,41 @@ class AISubtitleFixService:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
+        self.glossary: List[Tuple[str, str]] = []
+
+    def set_glossary(self, glossary_or_text: Any) -> None:
+        """设置翻译术语词典（支持原始多行文本或 [(原文, 期望译文), ...] 列表）。"""
+        if isinstance(glossary_or_text, str):
+            self.glossary = parse_glossary_text(glossary_or_text)
+        elif isinstance(glossary_or_text, list):
+            self.glossary = [(str(k).strip(), str(v).strip()) for k, v in glossary_or_text if str(k).strip() and str(v).strip()]
+        else:
+            self.glossary = []
+
+    def _build_glossary_prompt_block(self, text: str) -> str:
+        if not self.glossary or not text:
+            return ""
+        text_lower = text.lower()
+        matched = [(src, dst) for src, dst in self.glossary if src.lower() in text_lower]
+        if not matched:
+            return ""
+        rules = "\n".join(f"- {src} -> {dst}" for src, dst in matched[:60])
+        return f"\n术语词典约束（遇到以下专有名词/术语请严格采用指定译法）：\n{rules}\n"
+
+    def _enforce_glossary_post(self, source_text: str, translated_text: str) -> str:
+        """若原文命中词典且译文中仍残留未译出的原词，则兜底替换为期望译文。"""
+        if not self.glossary or not source_text or not translated_text:
+            return translated_text
+        out = translated_text
+        src_lower = source_text.lower()
+        for src_term, dst_term in self.glossary:
+            if src_term.lower() in src_lower and dst_term not in out and src_term.lower() != dst_term.lower():
+                is_ascii_word = all(ch.isascii() and (ch.isalnum() or ch in ("_", "-", " ")) for ch in src_term)
+                if is_ascii_word and src_term[0].isalnum() and src_term[-1].isalnum():
+                    out = re.sub(rf"\b{re.escape(src_term)}\b", lambda _m, d=dst_term: d, out, flags=re.IGNORECASE)
+                else:
+                    out = out.replace(src_term, dst_term)
+        return out
 
     # ── 配置 ──────────────────────────────────────────────────────
     def set_config(
@@ -41,6 +135,41 @@ class AISubtitleFixService:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
+        self.glossary: List[Tuple[str, str]] = []
+
+    def set_glossary(self, glossary_or_text: Any) -> None:
+        """设置翻译术语词典（支持原始多行文本或 [(原文, 期望译文), ...] 列表）。"""
+        if isinstance(glossary_or_text, str):
+            self.glossary = parse_glossary_text(glossary_or_text)
+        elif isinstance(glossary_or_text, list):
+            self.glossary = [(str(k).strip(), str(v).strip()) for k, v in glossary_or_text if str(k).strip() and str(v).strip()]
+        else:
+            self.glossary = []
+
+    def _build_glossary_prompt_block(self, text: str) -> str:
+        if not self.glossary or not text:
+            return ""
+        text_lower = text.lower()
+        matched = [(src, dst) for src, dst in self.glossary if src.lower() in text_lower]
+        if not matched:
+            return ""
+        rules = "\n".join(f"- {src} -> {dst}" for src, dst in matched[:60])
+        return f"\n术语词典约束（遇到以下专有名词/术语请严格采用指定译法）：\n{rules}\n"
+
+    def _enforce_glossary_post(self, source_text: str, translated_text: str) -> str:
+        """若原文命中词典且译文中仍残留未译出的原词，则兜底替换为期望译文。"""
+        if not self.glossary or not source_text or not translated_text:
+            return translated_text
+        out = translated_text
+        src_lower = source_text.lower()
+        for src_term, dst_term in self.glossary:
+            if src_term.lower() in src_lower and dst_term not in out and src_term.lower() != dst_term.lower():
+                is_ascii_word = all(ch.isascii() and (ch.isalnum() or ch in ("_", "-", " ")) for ch in src_term)
+                if is_ascii_word and src_term[0].isalnum() and src_term[-1].isalnum():
+                    out = re.sub(rf"\b{re.escape(src_term)}\b", lambda _m, d=dst_term: d, out, flags=re.IGNORECASE)
+                else:
+                    out = out.replace(src_term, dst_term)
+        return out
 
     def set_api_key(self, api_key: str) -> None:
         """设置 API Key（保留兼容旧调用）。"""
@@ -413,13 +542,14 @@ class AISubtitleFixService:
         source_name = lang_names.get(source_lang, source_lang)
         target_name = lang_names.get(target_lang, target_lang)
         
+        glossary_block = self._build_glossary_prompt_block(text)
         prompt = f"""你是一个专业的翻译助手。请将以下文本翻译成{target_name}。
 
 要求：
 1. 保持原文的语义和风格
 2. 翻译要自然流畅，符合目标语言的表达习惯
 3. 只返回翻译结果，不要添加任何解释或标注
-4. 源语言：{source_name}
+4. 源语言：{source_name}{glossary_block}
 
 原文：
 {text}
@@ -461,7 +591,7 @@ class AISubtitleFixService:
                     think_end = translated.find("</think>")
                     translated = translated[think_end + 8:].strip()
                 
-                return translated
+                return self._enforce_glossary_post(text, translated)
                 
         except httpx.HTTPStatusError as e:
             if e.response.status_code == 401:
@@ -617,6 +747,7 @@ class AISubtitleFixService:
         source_name = lang_names.get(source_lang, source_lang)
         target_name = lang_names.get(target_lang, target_lang)
         
+        glossary_block = self._build_glossary_prompt_block(combined_text)
         prompt = f"""你是一个专业的翻译助手。下面是 {count} 段字幕文本，用 "---" 分隔。请将每段文本翻译成{target_name}。
 
 要求：
@@ -624,7 +755,7 @@ class AISubtitleFixService:
 2. 翻译要自然流畅
 3. 保持 "---" 分隔符，确保输出的段落数量与输入一致
 4. 只返回翻译结果，不要添加任何解释
-5. 源语言：{source_name}
+5. 源语言：{source_name}{glossary_block}
 
 原文：
 {combined_text}
@@ -667,5 +798,5 @@ class AISubtitleFixService:
                 think_end = translated.find("</think>")
                 translated = translated[think_end + 8:].strip()
             
-            return translated
+            return self._enforce_glossary_post(combined_text, translated)
 

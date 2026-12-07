@@ -163,6 +163,8 @@ class MainView(ft.Column):
         # 创建服务（重型服务按需懒加载，避免冷启动提前导入 OpenCV / FFmpeg）
         self.config_service: ConfigService = config_service or ConfigService()
         page._surface_config = self.config_service
+        from components.workspace_ui import set_tool_display_mode
+        set_tool_display_mode(self.config_service.get_config_value("tool_display_mode", "grid"))
         self._image_service: Optional["ImageService"] = None
         self._encoding_service: Optional["EncodingService"] = None
         self._ffmpeg_service: Optional["FFmpegService"] = None
@@ -1019,6 +1021,27 @@ class MainView(ft.Column):
         self._last_route = None
         self._open_tool_by_id(tool_id)
     
+    def apply_tool_display_mode(self, mode: str) -> None:
+        """切换全部分类页的工具展示模式（'grid' 卡片网格 | 'list' 紧凑列表）并立即生效。"""
+        from components.workspace_ui import apply_tool_display_mode_to_tree, set_tool_display_mode
+        eff_mode = "list" if mode == "list" else "grid"
+        set_tool_display_mode(eff_mode)
+        self.config_service.set_config_value("tool_display_mode", eff_mode)
+        if getattr(self, "title_bar", None) is not None and hasattr(self.title_bar, "sync_view_mode_icon"):
+            self.title_bar.sync_view_mode_icon(eff_mode)
+        if getattr(self, "content_container", None) is not None:
+            mounted = list(getattr(self.content_container, "_mounted_views", {}).values())
+            for view in mounted:
+                apply_tool_display_mode_to_tree(view, eff_mode)
+            active = getattr(self.content_container, "content", None)
+            if active is not None and active not in mounted:
+                apply_tool_display_mode_to_tree(active, eff_mode)
+            self.content_container.refresh_mounted_views()
+        try:
+            self._page.update()
+        except Exception:
+            pass
+
     def _open_search(self, e: ft.ControlEvent = None) -> None:
         """打开搜索对话框。"""
         # 从全局注册表获取工具并转换为ToolInfo
@@ -1037,6 +1060,8 @@ class MainView(ft.Column):
             )
         ]
         for metadata in tools_metadata:
+            if sys.platform != "win32" and metadata.tool_id == "others.windows_update":
+                continue
             # 获取图标对象
             icon = getattr(ft.Icons, metadata.icon, ft.Icons.HELP_OUTLINE)
             

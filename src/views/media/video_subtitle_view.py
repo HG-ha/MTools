@@ -599,18 +599,54 @@ class VideoSubtitleView(ModelToolView):
             width=200,
         )
         
-        # 字体预览
+        # 字体与样式 16:9 视频画面实时预览画布
+        self.font_preview_text = ft.Text(
+            "字幕预览 Subtitle Preview 123",
+            size=14,
+            weight=ft.FontWeight.W_500,
+            font_family=self.current_font_key if self.current_font_key != "System" else None,
+            color="#FFFFFF",
+            text_align=ft.TextAlign.CENTER,
+        )
+        self._font_preview_sub_box = ft.Container(
+            content=self.font_preview_text,
+            width=240,
+            alignment=ft.Alignment.CENTER,
+        )
+        self._font_preview_stage = ft.Container(
+            content=self._font_preview_sub_box,
+            width=304,
+            height=171,
+            alignment=ft.Alignment.BOTTOM_CENTER,
+            padding=ft.Padding.only(left=8, right=8, top=10, bottom=10),
+        )
         self.font_preview = ft.Container(
-            content=ft.Text(
-                "字幕预览 Subtitle Preview 123",
-                size=18,
-                weight=ft.FontWeight.W_500,
-                font_family=self.current_font_key,
-                color=ft.Colors.WHITE,
+            content=ft.Stack(
+                controls=[
+                    ft.Container(
+                        width=304,
+                        height=171,
+                        gradient=ft.LinearGradient(
+                            begin=ft.Alignment.TOP_LEFT,
+                            end=ft.Alignment.BOTTOM_RIGHT,
+                            colors=["#2A3441", "#182028", "#0F141A"],
+                        ),
+                    ),
+                    ft.Container(
+                        content=ft.Text("16:9 实时预览", size=10, color=ft.Colors.with_opacity(0.45, ft.Colors.WHITE)),
+                        left=8,
+                        top=6,
+                    ),
+                    self._font_preview_stage,
+                ],
+                width=304,
+                height=171,
             ),
-            bgcolor=ft.Colors.BLACK_54,
-            padding=ft.Padding.symmetric(horizontal=PADDING_MEDIUM, vertical=PADDING_SMALL),
+            width=304,
+            height=171,
             border_radius=BORDER_RADIUS_MEDIUM,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
         )
 
         # 字体大小
@@ -619,6 +655,7 @@ class VideoSubtitleView(ModelToolView):
             value="24",
             width=80,
             keyboard_type=ft.KeyboardType.NUMBER,
+            on_change=self._on_style_preview_change,
         )
         
         # 字体颜色
@@ -634,6 +671,7 @@ class VideoSubtitleView(ModelToolView):
                 ft.dropdown.Option(key="&H000000", text="黑色"),
             ],
             value="&HFFFFFF",
+            on_select=self._on_style_preview_change,
         )
         
         # 字体粗细
@@ -646,6 +684,7 @@ class VideoSubtitleView(ModelToolView):
                 ft.dropdown.Option(key="light", text="细体"),
             ],
             value="normal",
+            on_select=self._on_style_preview_change,
         )
         
         # 描边宽度（支持无描边）
@@ -660,6 +699,7 @@ class VideoSubtitleView(ModelToolView):
                 ft.dropdown.Option(key="4", text="超粗 (4px)"),
             ],
             value="2",
+            on_select=self._on_style_preview_change,
         )
         
         # 描边颜色
@@ -672,6 +712,7 @@ class VideoSubtitleView(ModelToolView):
                 ft.dropdown.Option(key="&H404040", text="深灰色"),
             ],
             value="&H000000",
+            on_select=self._on_style_preview_change,
         )
         
         # 字幕位置
@@ -684,6 +725,7 @@ class VideoSubtitleView(ModelToolView):
                 ft.dropdown.Option(key="center", text="居中"),
             ],
             value="bottom",
+            on_select=self._on_style_preview_change,
         )
         
         # 边距
@@ -693,6 +735,7 @@ class VideoSubtitleView(ModelToolView):
             width=70,
             keyboard_type=ft.KeyboardType.NUMBER,
             suffix="px",
+            on_change=self._on_style_preview_change,
         )
         
         # 最大宽度（自动换行）
@@ -703,7 +746,9 @@ class VideoSubtitleView(ModelToolView):
             keyboard_type=ft.KeyboardType.NUMBER,
             suffix="%",
             tooltip="超过此宽度自动换行",
+            on_change=self._on_style_preview_change,
         )
+        self._refresh_live_style_preview(update_ui=False)
         
         # 左侧：字体和样式设置
         style_left_column = ft.Column(
@@ -1164,6 +1209,101 @@ class VideoSubtitleView(ModelToolView):
         
         self._page.update()
     
+    @staticmethod
+    def _ass_color_to_hex(ass_color: str, fallback: str = "#FFFFFF") -> str:
+        raw = (ass_color or "").replace("&H", "").replace("&h", "").strip()
+        if len(raw) == 6:
+            try:
+                b, g, r = raw[0:2], raw[2:4], raw[4:6]
+                int(r + g + b, 16)
+                return f"#{r}{g}{b}"
+            except ValueError:
+                pass
+        return fallback
+
+    def _on_style_preview_change(self, e=None) -> None:
+        self._refresh_live_style_preview(update_ui=True)
+
+    def _refresh_live_style_preview(self, update_ui: bool = True) -> None:
+        """将字号、颜色、描边、粗细、对齐位置、边距和最大宽度实时同步到 16:9 视频画面预览窗。"""
+        if not hasattr(self, "font_preview_text"):
+            return
+        from components.app_theme import resolve_effective_font_family
+        try:
+            raw_size = int(float((self.font_size_field.value or "24").strip() or "24"))
+        except ValueError:
+            raw_size = 24
+        # 171px 高度预览框约等于 480p~720p 视频画幅的 1/2.5 比例缩放
+        scaled_size = max(9.0, min(40.0, round(raw_size * 0.52, 1)))
+
+        weight_key = self.font_weight_dropdown.value or "normal"
+        if weight_key == "bold":
+            fw = ft.FontWeight.W_700
+        elif weight_key == "light":
+            fw = ft.FontWeight.W_300
+        else:
+            fw = ft.FontWeight.W_500
+
+        fg_hex = self._ass_color_to_hex(self.font_color_dropdown.value or "&HFFFFFF", "#FFFFFF")
+        outline_hex = self._ass_color_to_hex(self.outline_color_dropdown.value or "&H000000", "#000000")
+        try:
+            outline_px = max(0, min(6, int(self.outline_width_dropdown.value or "2")))
+        except ValueError:
+            outline_px = 2
+
+        shadows: list[ft.BoxShadow] = []
+        if outline_px > 0:
+            off = max(0.8, round(outline_px * 0.7, 1))
+            for dx, dy in ((-off, -off), (off, -off), (-off, off), (off, off)):
+                shadows.append(ft.BoxShadow(blur_radius=max(0.5, outline_px * 0.4), color=outline_hex, offset=ft.Offset(dx, dy)))
+
+        eff_font = resolve_effective_font_family(self.current_font_key)
+        self.font_preview_text.size = scaled_size
+        self.font_preview_text.weight = fw
+        self.font_preview_text.color = fg_hex
+        self.font_preview_text.font_family = eff_font
+        self.font_preview_text.style = ft.TextStyle(shadow=shadows, font_family=eff_font)
+
+        pos = self.position_dropdown.value or "bottom"
+        try:
+            raw_margin = max(0, min(300, int(float((self.margin_field.value or "20").strip() or "20"))))
+        except ValueError:
+            raw_margin = 20
+        scaled_margin = max(2, min(72, int(round(raw_margin * 0.42))))
+
+        if pos == "top":
+            self._font_preview_stage.alignment = ft.Alignment.TOP_CENTER
+            self._font_preview_stage.padding = ft.Padding.only(left=6, right=6, top=scaled_margin, bottom=4)
+        elif pos == "center":
+            self._font_preview_stage.alignment = ft.Alignment.CENTER
+            self._font_preview_stage.padding = ft.Padding.symmetric(horizontal=6, vertical=4)
+        else:
+            self._font_preview_stage.alignment = ft.Alignment.BOTTOM_CENTER
+            self._font_preview_stage.padding = ft.Padding.only(left=6, right=6, top=4, bottom=scaled_margin)
+
+        try:
+            max_w_pct = max(20, min(100, int(float((self.max_width_field.value or "80").strip() or "80"))))
+        except ValueError:
+            max_w_pct = 80
+        self._font_preview_sub_box.width = max(60, int(round(292 * max_w_pct / 100.0)))
+
+        if getattr(self, "enable_translation", False) and hasattr(self, "translate_mode_dropdown"):
+            tmode = self.translate_mode_dropdown.value
+            if tmode == "bilingual":
+                self.font_preview_text.value = "这是字幕实时预览效果\nLive Subtitle Style Preview"
+            elif tmode == "bilingual_top":
+                self.font_preview_text.value = "Live Subtitle Style Preview\n这是字幕实时预览效果"
+            else:
+                self.font_preview_text.value = "字幕实时预览 Subtitle Preview 123"
+        else:
+            self.font_preview_text.value = "字幕实时预览 Subtitle Preview 123"
+
+        if update_ui and getattr(self, "page", None) is not None:
+            try:
+                self.font_preview.update()
+            except Exception:
+                pass
+
     def _preview_subtitle_effect(self, file_path: Path) -> None:
         """预览字幕效果。
         
@@ -2737,7 +2877,7 @@ class VideoSubtitleView(ModelToolView):
         
         # 更新显示
         self.font_display_text.value = font_display
-        self.font_preview.content.font_family = font_key
+        self._refresh_live_style_preview(update_ui=False)
         
         # 关闭对话框
         self._close_font_selector_dialog()
@@ -2781,7 +2921,7 @@ class VideoSubtitleView(ModelToolView):
             
             # 更新显示
             self.font_display_text.value = self.current_font_display
-            self.font_preview.content.font_family = custom_font_key
+            self._refresh_live_style_preview(update_ui=False)
             
             # 关闭对话框
             self._close_font_selector_dialog()
@@ -2936,6 +3076,10 @@ class VideoSubtitleView(ModelToolView):
                         await asyncio.sleep(0.3)
                 
                 def _do_translate():
+                    if bool(self.config_service.get_config_value("translation_glossary_enabled", True)):
+                        self.ai_fix_service.set_glossary(self.config_service.get_config_value("translation_glossary_text", "") or "")
+                    else:
+                        self.ai_fix_service.set_glossary([])
                     return self.ai_fix_service.translate_segments(
                         segments,
                         target_lang=target_lang,

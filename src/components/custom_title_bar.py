@@ -343,6 +343,31 @@ class CustomTitleBar(ft.Container):
             on_exit=_on_exit,
         )
 
+    def sync_view_mode_icon(self, mode: str) -> None:
+        """同步标题栏工具展示模式切换按钮的图标与提示。"""
+        if hasattr(self, "view_mode_icon") and self.view_mode_icon is not None:
+            is_list = (mode == "list")
+            self.view_mode_icon.icon = ft.Icons.GRID_VIEW_ROUNDED if is_list else ft.Icons.VIEW_LIST_ROUNDED
+            self.view_mode_icon.tooltip = "切换为卡片网格视图" if is_list else "切换为紧凑列表视图"
+
+    def _toggle_tool_display_mode(self, e: ft.ControlEvent = None) -> None:
+        """一键切换工具分类页的卡片网格 / 紧凑列表显示模式。"""
+        cur = self.config_service.get_config_value("tool_display_mode", "grid") if self.config_service else "grid"
+        next_mode = "list" if cur != "list" else "grid"
+        main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+        if main_view is not None and hasattr(main_view, "apply_tool_display_mode"):
+            main_view.apply_tool_display_mode(next_mode)
+        else:
+            if self.config_service:
+                self.config_service.set_config_value("tool_display_mode", next_mode)
+            from components.workspace_ui import set_tool_display_mode
+            set_tool_display_mode(next_mode)
+            self.sync_view_mode_icon(next_mode)
+            try:
+                self._page.update()
+            except Exception:
+                pass
+
     def set_window_focused(self, focused: bool) -> None:
         """设置窗口聚焦状态，更新交通灯外观。
 
@@ -429,6 +454,18 @@ class CustomTitleBar(ft.Container):
             animate_scale=ft.Animation(200, ft.AnimationCurve.EASE_OUT),
         )
         
+        cur_mode = self.config_service.get_config_value("tool_display_mode", "grid") if self.config_service else "grid"
+        self.view_mode_icon: ft.IconButton = ft.IconButton(
+            icon=ft.Icons.GRID_VIEW_ROUNDED if cur_mode == "list" else ft.Icons.VIEW_LIST_ROUNDED,
+            icon_color=ft.Colors.ON_SURFACE,
+            icon_size=18,
+            tooltip="切换为卡片网格视图" if cur_mode == "list" else "切换为紧凑列表视图",
+            on_click=self._toggle_tool_display_mode,
+            style=ft.ButtonStyle(
+                padding=4 if is_mac else 10,
+            ),
+        )
+
         self.theme_icon: ft.IconButton = ft.IconButton(
             icon=ft.Icons.LIGHT_MODE_OUTLINED,
             icon_color=ft.Colors.ON_SURFACE,
@@ -447,7 +484,7 @@ class CustomTitleBar(ft.Container):
             traffic_light_spacer = ft.Container(width=70)
 
             right_section = ft.Row(
-                controls=[self.weather_container, self.theme_icon],
+                controls=[self.weather_container, self.view_mode_icon, self.theme_icon],
                 spacing=0,
                 alignment=ft.MainAxisAlignment.END,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -491,6 +528,7 @@ class CustomTitleBar(ft.Container):
             right_section = ft.Row(
                 controls=[
                     self.weather_container,
+                    self.view_mode_icon,
                     self.theme_icon,
                     minimize_button,
                     self.maximize_button,

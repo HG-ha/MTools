@@ -4,6 +4,7 @@
 基于用户使用历史智能推荐工具。
 """
 
+import sys
 from pathlib import Path
 from typing import Optional, List
 
@@ -140,8 +141,11 @@ class RecommendationsView(ft.Container):
             ]
             recommended_tool_ids = [tid for tid in smart_recommended if tid not in pinned_tools]
         
-        # 置顶的放在最前面
-        return pinned_tools + recommended_tool_ids
+        # 置顶的放在最前面（非 Windows 平台过滤 Windows 专属工具）
+        merged_ids = pinned_tools + recommended_tool_ids
+        if sys.platform != "win32":
+            merged_ids = [tid for tid in merged_ids if tid != "others.windows_update"]
+        return merged_ids
     
     def _build_tool_cards(self, tool_ids: list) -> list:
         """构建工具卡片列表。

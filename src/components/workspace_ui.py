@@ -21,22 +21,89 @@ def compact_choices(controls, **kwargs) -> ft.Row:
 TOOL_BREAKPOINTS = {"xs": 0, "sm": 640, "lg": 1000, "xl": 1400}
 
 
-def tool_grid(controls, **kwargs) -> ft.ResponsiveRow:
-    """Fill the category width while preserving each card's drop target."""
+_current_tool_display_mode: str = "grid"
+
+
+def set_tool_display_mode(mode: str) -> None:
+    """设置全局工具展示模式（'grid' 卡片网格 | 'list' 紧凑列表）。"""
+    global _current_tool_display_mode
+    _current_tool_display_mode = "list" if mode == "list" else "grid"
+
+
+def get_tool_display_mode() -> str:
+    """读取当前全局工具展示模式。"""
+    return _current_tool_display_mode
+
+
+def _style_tool_grid_controls(controls, mode: str) -> None:
+    is_list = (mode == "list")
+    col_spec = {"xs": 12, "lg": 6} if is_list else {"xs": 12, "sm": 6, "lg": 4, "xl": 3}
     for control in controls:
-        control.col = {"xs": 12, "sm": 6, "lg": 4, "xl": 3}
+        control.col = col_spec
         item = control
-        while isinstance(getattr(item, "content", None), ft.Control):
-            item.width = None
-            item.margin = 0
-            item = item.content
+        while item is not None:
+            if hasattr(item, "apply_display_mode"):
+                item.apply_display_mode(mode)
+                item.width = None
+                item.margin = 0
+                break
+            next_item = getattr(item, "content", None)
+            if isinstance(next_item, ft.Control):
+                item.width = None
+                item.margin = 0
+                item = next_item
+            else:
+                break
+
+
+def tool_grid(controls, **kwargs) -> ft.ResponsiveRow:
+    """Fill the category width while preserving each card's drop target (grid or compact list)."""
+    mode = kwargs.pop("display_mode", None) or _current_tool_display_mode
+    _style_tool_grid_controls(controls, mode)
     kwargs.pop("wrap", None)
-    kwargs.update(spacing=12, run_spacing=12)
-    return ft.ResponsiveRow(controls, breakpoints=TOOL_BREAKPOINTS, **kwargs)
+    if mode == "list":
+        kwargs.update(spacing=10, run_spacing=6)
+    else:
+        kwargs.update(spacing=12, run_spacing=12)
+    row = ft.ResponsiveRow(controls, breakpoints=TOOL_BREAKPOINTS, **kwargs)
+    row._is_tool_grid = True
+    return row
 
 
-def tool_grid_index(window_width, content_width, x, y) -> int:
+def apply_tool_display_mode_to_tree(root: ft.Control | None, mode: str) -> None:
+    """遍历已挂载的分类视图树，将所有 tool_grid 原地切换为网格或紧凑列表模式。"""
+    if root is None:
+        return
+    if isinstance(root, ft.ResponsiveRow) and getattr(root, "_is_tool_grid", False):
+        _style_tool_grid_controls(root.controls, mode)
+        if mode == "list":
+            root.spacing = 10
+            root.run_spacing = 6
+        else:
+            root.spacing = 12
+            root.run_spacing = 12
+        return
+    child = getattr(root, "content", None)
+    if isinstance(child, ft.Control):
+        apply_tool_display_mode_to_tree(child, mode)
+    children = getattr(root, "controls", None)
+    if isinstance(children, list):
+        for c in children:
+            if isinstance(c, ft.Control):
+                apply_tool_display_mode_to_tree(c, mode)
+
+
+def tool_grid_index(window_width, content_width, x, y, mode: str | None = None) -> int:
     """Match the responsive category layout for native drop fallbacks."""
+    eff_mode = mode if mode is not None else _current_tool_display_mode
+    if eff_mode == "list":
+        columns = 2 if window_width >= 1000 else 1
+        step = (content_width + 10) / columns
+        row_step = 54
+        column, row = int(x // step), int(y // row_step)
+        if x < 0 or y < 0 or column >= columns or x % step > step - 10 or y % row_step > 48:
+            return -1
+        return row * columns + column
     columns = 4 if window_width >= 1400 else 3 if window_width >= 1000 else 2 if window_width >= 640 else 1
     step = (content_width + 12) / columns
     column, row = int(x // step), int(y // 108)

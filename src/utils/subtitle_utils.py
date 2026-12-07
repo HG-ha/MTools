@@ -186,7 +186,9 @@ def segments_to_lrc(segments: List[Dict[str, Any]], title: str = "", artist: str
     
     # 转换每个分段为 LRC 格式
     for segment in segments:
-        text = segment['text'].strip()
+        text = strip_subtitle_tags(segment['text'])
+        # LRC 单行歌词将多行合并为空格分隔
+        text = " ".join(part.strip() for part in text.splitlines() if part.strip())
         if not text:
             continue
         
@@ -196,6 +198,15 @@ def segments_to_lrc(segments: List[Dict[str, Any]], title: str = "", artist: str
         lrc_lines.append(f"{start_time}{text}")
     
     return "\n".join(lrc_lines)
+
+
+def strip_subtitle_tags(text: str) -> str:
+    """移除 SRT/VTT/ASS 字幕中的内联字体与样式标签（如 <font color="...">、{\\an8} 等）。"""
+    if not text:
+        return ""
+    cleaned = re.sub(r"<[^>]+>", "", text)
+    cleaned = re.sub(r"\{\\[^}]*\}", "", cleaned)
+    return cleaned.strip()
 
 
 # ==================== 字幕解析函数 ====================
@@ -296,8 +307,9 @@ def parse_srt(content: str) -> List[Dict[str, Any]]:
         start = parse_srt_timestamp(match.group(1))
         end = parse_srt_timestamp(match.group(2))
         
-        # 文本是时间戳行之后的所有行
-        text = '\n'.join(lines[timestamp_line_idx + 1:]).strip()
+        # 文本是时间戳行之后的所有行（自动清理 <font> 等内联样式标签）
+        raw_text = '\n'.join(lines[timestamp_line_idx + 1:]).strip()
+        text = strip_subtitle_tags(raw_text)
         
         if text:
             segments.append({

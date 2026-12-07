@@ -499,12 +499,43 @@ class RemoteManagerService:
                 return False, f"拉起终端失败: {ex}"
 
         # Linux
+        custom_term = ""
+        if getattr(self, "config_service", None) is not None:
+            custom_term = (self.config_service.get_config_value("custom_terminal_command", "") or "").strip()
+        if custom_term:
+            try:
+                if "{cmd}" in custom_term:
+                    argv_custom = shlex.split(custom_term.replace("{cmd}", shlex.quote(f"{cmd_str}; exec sh")))
+                else:
+                    parts = shlex.split(custom_term)
+                    exe_base = Path(parts[0]).name if parts else ""
+                    if exe_base in ("kitty", "foot"):
+                        argv_custom = [*parts, "sh", "-c", f"{cmd_str}; exec sh"]
+                    elif exe_base == "wezterm":
+                        argv_custom = [*parts, "start", "--", "sh", "-c", f"{cmd_str}; exec sh"]
+                    elif exe_base in ("gnome-terminal", "ptyxis", "kgx"):
+                        argv_custom = [*parts, "--", "sh", "-c", f"{cmd_str}; exec sh"]
+                    else:
+                        argv_custom = [*parts, "-e", "sh", "-c", f"{cmd_str}; exec sh"]
+                subprocess.Popen(argv_custom)
+                return True, f"已在自定义终端 ({custom_term}) 中打开: {cmd_str}"
+            except Exception as ex:
+                logger.warning("自定义终端启动失败，回退自动探测: %s", ex)
         for term, args in (
+            ("kitty", ["sh", "-c", f"{cmd_str}; exec sh"]),
+            ("alacritty", ["-e", "sh", "-c", f"{cmd_str}; exec sh"]),
+            ("foot", ["sh", "-c", f"{cmd_str}; exec sh"]),
+            ("wezterm", ["start", "--", "sh", "-c", f"{cmd_str}; exec sh"]),
+            ("ghostty", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
+            ("ptyxis", ["--", "sh", "-c", f"{cmd_str}; exec sh"]),
+            ("kgx", ["--", "sh", "-c", f"{cmd_str}; exec sh"]),
             ("x-terminal-emulator", ["-e", "sh", "-c", f"{cmd_str}; exec sh"]),
             ("gnome-terminal", ["--", "sh", "-c", f"{cmd_str}; exec sh"]),
             ("konsole", ["-e", "sh", "-c", f"{cmd_str}; exec sh"]),
-            ("alacritty", ["-e", "sh", "-c", f"{cmd_str}; exec sh"]),
-            ("kitty", ["sh", "-c", f"{cmd_str}; exec sh"]),
+            ("xfce4-terminal", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
+            ("tilix", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
+            ("mate-terminal", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
+            ("lxterminal", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
             ("xterm", ["-e", cmd_str]),
         ):
             if shutil.which(term):

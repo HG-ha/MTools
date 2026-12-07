@@ -182,6 +182,7 @@ class TSMergeView(ft.Container):
         self.output_name_field: ft.TextField = workspace_text_field(
             label="输出文件名（不含扩展名）",
             value="merged_video",
+            width=320,
             dense=True,
         )
         
@@ -546,6 +547,21 @@ class TSMergeView(ft.Container):
         self.process_button.content.disabled = False
         self._page.update()
     
+    @staticmethod
+    def _format_concat_entry_path(file_path: Path) -> str:
+        """将路径格式化为 FFmpeg concat 解复用器安全格式（兼容 Windows UNC 局域网共享路径）。"""
+        raw = str(file_path)
+        # Windows UNC 路径（\\server\share\... 或 //server/share/...）：
+        # 若不加 file: 协议前缀，FFmpeg ff_make_absolute_url 会将 C:\Temp 临时列表的盘符 C: 错误拼接到 \\server 前。
+        if raw.startswith("\\\\") or (os.name == "nt" and raw.startswith("//")):
+            normalized = "file:" + raw
+        else:
+            try:
+                normalized = file_path.resolve().as_posix()
+            except OSError:
+                normalized = raw.replace("\\", "/")
+        return normalized.replace("'", "'\\''")
+
     def _merge_work(self, files: list, output_path: Path) -> None:
         """合成同步工作（在后台线程执行）。"""
         import tempfile
@@ -553,7 +569,7 @@ class TSMergeView(ft.Container):
         
         with tempfile.NamedTemporaryFile(mode='w', suffix='.txt', delete=False, encoding='utf-8') as f:
             for file_path in files:
-                escaped_path = str(file_path).replace("'", "'\\''")
+                escaped_path = self._format_concat_entry_path(Path(file_path))
                 f.write(f"file '{escaped_path}'\n")
             concat_list_path = f.name
         
@@ -578,7 +594,11 @@ class TSMergeView(ft.Container):
             
             if result.returncode != 0:
                 logger.error(f"FFmpeg 错误: {result.stderr}")
-                raise Exception(f"合成失败: {result.stderr[:200]}")
+                err_lines = [ln.strip() for ln in (result.stderr or "").splitlines() if ln.strip()]
+                tail_err = err_lines[-1] if err_lines else "未知 FFmpeg 错误"
+                if "permission denied" in tail_err.lower() and str(output_path).startswith(("\\\\", "//")):
+                    raise RuntimeError("局域网共享目录无写入权限，请在右侧切换为「自定义输出目录」保存到本地磁盘")
+                raise RuntimeError(tail_err[:200])
             
         finally:
             # 清理临时文件

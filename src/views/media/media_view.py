@@ -1135,20 +1135,62 @@ cd /d "{work_dir}"
                     encoding="utf-8",
                 )
                 temp_script.chmod(0o755)
-                for term_cmd in [
+                import shlex
+                import shutil
+                custom_term = (self.config_service.get_config_value("custom_terminal_command", "") or "").strip()
+                candidate_cmds = []
+                if custom_term:
+                    if "{cmd}" in custom_term or "{script}" in custom_term:
+                        formatted = custom_term.replace("{script}", shlex.quote(str(temp_script))).replace("{cmd}", shlex.quote(f"bash {temp_script}"))
+                        candidate_cmds.append(shlex.split(formatted))
+                    else:
+                        parts = shlex.split(custom_term)
+                        exe_base = Path(parts[0]).name if parts else ""
+                        if exe_base in ("kitty", "foot", "wezterm"):
+                            if exe_base == "wezterm":
+                                candidate_cmds.append([*parts, "start", "--", "bash", str(temp_script)])
+                            else:
+                                candidate_cmds.append([*parts, "bash", str(temp_script)])
+                        elif exe_base in ("gnome-terminal", "ptyxis", "kgx"):
+                            candidate_cmds.append([*parts, "--", "bash", str(temp_script)])
+                        else:
+                            candidate_cmds.append([*parts, "-e", "bash", str(temp_script)])
+                env_term = (os.environ.get("TERMINAL") or "").strip()
+                if env_term and shutil.which(env_term):
+                    tbase = Path(env_term).name
+                    if tbase in ("kitty", "foot"):
+                        candidate_cmds.append([env_term, "bash", str(temp_script)])
+                    elif tbase == "wezterm":
+                        candidate_cmds.append([env_term, "start", "--", "bash", str(temp_script)])
+                    else:
+                        candidate_cmds.append([env_term, "-e", "bash", str(temp_script)])
+                candidate_cmds.extend([
+                    ["kitty", "bash", str(temp_script)],
+                    ["alacritty", "-e", "bash", str(temp_script)],
+                    ["foot", "bash", str(temp_script)],
+                    ["wezterm", "start", "--", "bash", str(temp_script)],
+                    ["ghostty", "-e", f"bash {shlex.quote(str(temp_script))}"],
+                    ["ptyxis", "--", "bash", str(temp_script)],
+                    ["kgx", "--", "bash", str(temp_script)],
                     ["gnome-terminal", "--", "bash", str(temp_script)],
-                    ["xfce4-terminal", "-e", str(temp_script)],
-                    ["konsole", "-e", str(temp_script)],
-                    ["x-terminal-emulator", "-e", str(temp_script)],
-                    ["xterm", "-e", str(temp_script)],
-                ]:
+                    ["konsole", "-e", "bash", str(temp_script)],
+                    ["xfce4-terminal", "-e", f"bash {shlex.quote(str(temp_script))}"],
+                    ["tilix", "-e", f"bash {shlex.quote(str(temp_script))}"],
+                    ["mate-terminal", "-e", f"bash {shlex.quote(str(temp_script))}"],
+                    ["lxterminal", "-e", f"bash {shlex.quote(str(temp_script))}"],
+                    ["x-terminal-emulator", "-e", "bash", str(temp_script)],
+                    ["xterm", "-e", "bash", str(temp_script)],
+                ])
+                for term_cmd in candidate_cmds:
+                    if not term_cmd:
+                        continue
                     try:
                         subprocess.Popen(term_cmd, env=env, cwd=work_dir)
                         break
                     except FileNotFoundError:
                         continue
                 else:
-                    raise RuntimeError("未找到可用的终端模拟器")
+                    raise RuntimeError("未找到可用的终端模拟器，请在「设置 -> 界面与启动 -> 默认终端模拟器」中填写您的终端命令（如 kitty / alacritty / foot）")
 
             snackbar = ft.SnackBar(
                 content=ft.Text("FFmpeg 终端已打开！"),

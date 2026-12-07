@@ -237,47 +237,107 @@ class ImageCreativeService:
     # 3. EXIF 拍摄时间校准与 GPS 坐标转换（WGS84 / GCJ-02 / BD-09）
     # ------------------------------------------------------------------ #
 
-    @staticmethod
+    @classmethod
     def shift_exif_datetime(
+        cls,
         image_paths: list[Path],
         offset_seconds: int = 0,
         output_dir: Optional[Path] = None,
         artist: str = "",
         copyright_text: str = "",
+        make: str = "",
+        model: str = "",
+        explicit_datetime: str = "",
+        gps_lat: Optional[float] = None,
+        gps_lon: Optional[float] = None,
+        gps_crs: str = "wgs84",
     ) -> dict[str, Any]:
-        """批量偏移照片 EXIF 拍摄时间并可选写入作者/版权字段。"""
+        """批量写入/补全或偏移照片 EXIF（支持无 EXIF 原图新增拍摄时间、相机品牌型号、GPS 经纬度、作者版权）。"""
         valid = [Path(p) for p in image_paths if Path(p).is_file()]
         if not valid:
             raise ValueError("请选择至少一张照片")
         delta = timedelta(seconds=int(offset_seconds))
+        fmt = "%Y:%m:%d %H:%M:%S"
+
+        explicit_dt_parsed: Optional[datetime] = None
+        if explicit_datetime and explicit_datetime.strip():
+            raw_dt = explicit_datetime.strip().replace("-", ":").replace("/", ":").replace("T", " ")
+            if len(raw_dt) == 16:
+                raw_dt += ":00"
+            explicit_dt_parsed = datetime.strptime(raw_dt[:19], fmt)
+
+        wgs_lat: Optional[float] = None
+        wgs_lon: Optional[float] = None
+        if gps_lat is not None and gps_lon is not None:
+            if gps_crs and gps_crs.lower() != "wgs84":
+                conv = cls.convert_coordinates(float(gps_lat), float(gps_lon), gps_crs.lower(), "wgs84")["converted"]
+                wgs_lat, wgs_lon = float(conv["lat"]), float(conv["lon"])
+            else:
+                wgs_lat, wgs_lon = float(gps_lat), float(gps_lon)
+            if not (-90.0 <= wgs_lat <= 90.0 and -180.0 <= wgs_lon <= 180.0):
+                raise ValueError("GPS 纬度需在 -90~90 之间，经度需在 -180~180 之间")
+
+        def _deg_to_dms_tuple(deg_val: float) -> tuple[float, float, float]:
+            abs_val = abs(deg_val)
+            d = int(abs_val)
+            m_float = (abs_val - d) * 60.0
+            m = int(m_float)
+            s = round((m_float - m) * 60.0, 4)
+            return (float(d), float(m), float(s))
+
         results = []
 
         for src in valid:
             with Image.open(src) as im:
                 exif = im.getexif()
-                fmt = "%Y:%m:%d %H:%M:%S"
-                old_dt = str(exif.get(36867) or exif.get(306) or "")
-                if old_dt:
-                    try:
-                        parsed_dt = datetime.strptime(old_dt[:19], fmt)
-                    except ValueError:
-                        parsed_dt = datetime.fromtimestamp(src.stat().st_mtime)
+                exif_sub = exif.get_ifd(34665)
+                old_dt = str(exif_sub.get(36867) or exif.get(36867) or exif.get(306) or "")
+                if explicit_dt_parsed is not None:
+                    new_dt_str = (explicit_dt_parsed + delta).strftime(fmt)
                 else:
-                    parsed_dt = datetime.fromtimestamp(src.stat().st_mtime)
-                new_dt_str = (parsed_dt + delta).strftime(fmt)
-                exif[306] = new_dt_str       # DateTime
-                exif[36867] = new_dt_str     # DateTimeOriginal
-                exif[36868] = new_dt_str     # DateTimeDigitized
+                    if old_dt:
+                        try:
+                            parsed_dt = datetime.strptime(old_dt[:19], fmt)
+                        except ValueError:
+                            parsed_dt = datetime.fromtimestamp(src.stat().st_mtime)
+                    else:
+                        parsed_dt = datetime.fromtimestamp(src.stat().st_mtime)
+                    new_dt_str = (parsed_dt + delta).strftime(fmt)
+                exif[306] = new_dt_str          # DateTime
+                exif[36867] = new_dt_str        # DateTimeOriginal
+                exif[36868] = new_dt_str        # DateTimeDigitized
+                exif_sub[36867] = new_dt_str
+                exif_sub[36868] = new_dt_str
+                if make.strip():
+                    exif[271] = make.strip()    # Make (相机品牌)
+                if model.strip():
+                    exif[272] = model.strip()   # Model (相机型号)
                 if artist.strip():
                     exif[315] = artist.strip()
                 if copyright_text.strip():
                     exif[33432] = copyright_text.strip()
+                if wgs_lat is not None and wgs_lon is not None:
+                    gps_ifd = exif.get_ifd(34853)
+                    gps_ifd[0] = b"\x02\x02\x00\x00"
+                    gps_ifd[1] = "N" if wgs_lat >= 0 else "S"
+                    gps_ifd[2] = _deg_to_dms_tuple(wgs_lat)
+                    gps_ifd[3] = "E" if wgs_lon >= 0 else "W"
+                    gps_ifd[4] = _deg_to_dms_tuple(wgs_lon)
 
                 dst = (Path(output_dir) / src.name) if output_dir else src.with_name(f"{src.stem}_exif{src.suffix}")
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 save_im = im.convert("RGB") if dst.suffix.lower() in (".jpg", ".jpeg") and im.mode not in ("RGB", "L") else im
                 save_im.save(dst, exif=exif.tobytes())
-                results.append({"file": str(dst), "old_datetime": old_dt or "(无)", "new_datetime": new_dt_str})
+                item_summary: dict[str, Any] = {
+                    "file": str(dst),
+                    "old_datetime": old_dt or "(无)",
+                    "new_datetime": new_dt_str,
+                }
+                if make.strip() or model.strip():
+                    item_summary["camera"] = f"{make.strip()} {model.strip()}".strip()
+                if wgs_lat is not None and wgs_lon is not None:
+                    item_summary["gps_wgs84"] = f"{wgs_lat:.6f}, {wgs_lon:.6f}"
+                results.append(item_summary)
 
         return {"count": len(results), "results": results}
 

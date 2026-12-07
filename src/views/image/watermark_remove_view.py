@@ -39,9 +39,9 @@ class ImageWatermarkRemoveView(ModelToolView):
     - 实时进度显示
     """
     
-    # 支持的图片格式
+    # 支持的图片格式（含 GIF 动图逐帧去水印）
     SUPPORTED_EXTENSIONS = {
-        '.jpg', '.jpeg', '.jfif', '.png', '.webp', '.bmp', '.tiff'
+        '.jpg', '.jpeg', '.jfif', '.png', '.webp', '.bmp', '.tiff', '.tif', '.gif'
     }
 
     def __init__(
@@ -453,7 +453,7 @@ class ImageWatermarkRemoveView(ModelToolView):
         result = await pick_files(
             self._page,
             dialog_title="选择图片",
-            allowed_extensions=["jpg", "jpeg", "png", "bmp", "webp", "tiff", "tif"],
+            allowed_extensions=["jpg", "jpeg", "png", "bmp", "webp", "tiff", "tif", "gif"],
             allow_multiple=True,
         )
         if result:
@@ -572,8 +572,16 @@ class ImageWatermarkRemoveView(ModelToolView):
             # 转换为numpy数组
             file_array = np.frombuffer(file_data, dtype=np.uint8)
             
-            # 使用cv2.imdecode解码图像
+            # 使用cv2.imdecode解码图像（GIF 动图使用 Pillow 解码首帧用于预览框选）
             image = cv2.imdecode(file_array, cv2.IMREAD_COLOR)
+            if image is None:
+                try:
+                    from PIL import Image as _PilImage
+                    with _PilImage.open(image_path) as pil_im:
+                        rgb = np.array(pil_im.convert("RGB"))
+                        image = cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+                except Exception:
+                    image = None
             
             if image is None:
                 logger.error(f"无法解码图像: {image_path}")
@@ -1163,6 +1171,75 @@ class ImageWatermarkRemoveView(ModelToolView):
         
         return result
     
+    def _process_gif_file(self, file_path: Path, output_path: Path) -> bool:
+        """逐帧处理 GIF 动图水印并保持帧间隔与循环次数。"""
+        from PIL import Image as _PilImage, ImageSequence
+
+        with _PilImage.open(file_path) as gif_im:
+            loop = int(gif_im.info.get("loop", 0))
+            default_dur = int(gif_im.info.get("duration", 100) or 100)
+            bgr_frames: list[np.ndarray] = []
+            durations: list[int] = []
+            for frame in ImageSequence.Iterator(gif_im):
+                durations.append(int(frame.info.get("duration", default_dur) or default_dur))
+                rgb = np.array(frame.convert("RGB"))
+                bgr_frames.append(cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
+
+        if not bgr_frames:
+            return False
+
+        height, width = bgr_frames[0].shape[:2]
+        mask = self._create_mask(height, width, file_path)
+        out_pil_frames = []
+
+        if self.process_mode == "mask":
+            for bgr in bgr_frames:
+                res_bgr = self._process_single_image_mask(bgr, mask)
+                out_pil_frames.append(_PilImage.fromarray(cv2.cvtColor(res_bgr, cv2.COLOR_BGR2RGB)))
+        else:
+            # STTN 原生支持时序多帧批次（每批最多 10 帧），既加速又保持动图帧间连续性
+            split_h = int(width * 3 / 16)
+            mask_3d = mask[:, :, None]
+            inpaint_area = self.remove_service.get_inpaint_area_by_mask(height, split_h, mask_3d)
+            out_bgrs = [f.copy() for f in bgr_frames]
+            if inpaint_area:
+                batch_size = 10
+                for from_h, to_h in inpaint_area:
+                    sub_mask = (mask[from_h:to_h, :, None].astype(np.float32) / 255.0)
+                    crop_h = to_h - from_h
+                    for start in range(0, len(out_bgrs), batch_size):
+                        chunk = out_bgrs[start:start + batch_size]
+                        resized = [
+                            cv2.resize(f[from_h:to_h, :, :], (self.remove_service.model_input_width, self.remove_service.model_input_height))
+                            for f in chunk
+                        ]
+                        pad_len = 0
+                        if len(resized) < 2:
+                            pad_len = 2 - len(resized)
+                            resized = resized + [resized[-1].copy() for _ in range(pad_len)]
+                        comps = self.remove_service.inpaint(resized)
+                        if pad_len:
+                            comps = comps[:-pad_len]
+                        for offset, comp in enumerate(comps):
+                            comp_resized = cv2.resize(comp, (width, crop_h))
+                            orig_crop = out_bgrs[start + offset][from_h:to_h, :, :]
+                            out_bgrs[start + offset][from_h:to_h, :, :] = (
+                                sub_mask * comp_resized + (1.0 - sub_mask) * orig_crop
+                            ).astype(np.uint8)
+            for res_bgr in out_bgrs:
+                out_pil_frames.append(_PilImage.fromarray(cv2.cvtColor(res_bgr, cv2.COLOR_BGR2RGB)))
+
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        out_pil_frames[0].save(
+            output_path,
+            format="GIF",
+            save_all=True,
+            append_images=out_pil_frames[1:],
+            duration=durations if len(durations) > 1 else durations[0],
+            loop=loop,
+        )
+        return True
+
     @model_action
     async def _start_processing(self, e=None) -> None:
         """开始处理。"""
@@ -1214,6 +1291,24 @@ class ImageWatermarkRemoveView(ModelToolView):
                             idx / total
                         )
                         
+                        # 确定输出路径
+                        if output_dir:
+                            output_path = output_dir / f"{file_path.stem}_no_watermark{file_path.suffix}"
+                        else:
+                            output_path = file_path.parent / f"{file_path.stem}_no_watermark{file_path.suffix}"
+                        
+                        # 根据全局设置决定是否添加序号
+                        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
+                        output_path = get_unique_path(output_path, add_sequence=add_sequence)
+
+                        if file_path.suffix.lower() == ".gif":
+                            if self._process_gif_file(file_path, output_path):
+                                logger.info(f"已保存 GIF: {output_path}")
+                                success_count += 1
+                            else:
+                                logger.error(f"GIF 保存失败: {output_path}")
+                            continue
+                        
                         # 读取图片（支持中文路径）
                         image = self._read_image_unicode(file_path)
                         if image is None:
@@ -1229,16 +1324,6 @@ class ImageWatermarkRemoveView(ModelToolView):
                             result = self._process_single_image_mask(image, mask)
                         else:
                             result = self._process_single_image(image, mask)
-                        
-                        # 确定输出路径
-                        if output_dir:
-                            output_path = output_dir / f"{file_path.stem}_no_watermark{file_path.suffix}"
-                        else:
-                            output_path = file_path.parent / f"{file_path.stem}_no_watermark{file_path.suffix}"
-                        
-                        # 根据全局设置决定是否添加序号
-                        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                        output_path = get_unique_path(output_path, add_sequence=add_sequence)
                         
                         # 保存结果（支持中文路径）
                         if self._save_image_unicode(result, output_path):

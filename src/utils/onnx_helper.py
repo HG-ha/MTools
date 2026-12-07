@@ -750,23 +750,44 @@ def parse_onnx_error(error: Exception) -> Dict[str, Any]:
             "original": original_msg,
         }
     
-    # 2. CUDA 不可用
+    # 2. CUDA / DirectML 运行时或驱动不匹配（注意须放在通用 "failed to load" 模型错误判断之前）
     if any(keyword in error_msg for keyword in [
+        "ortsessionoptionsappendexecutionprovider_cuda",
+        "failed to load shared library",
         "cuda driver",
         "cuda not available",
         "no cuda-capable device",
         "cudnn",
+        "cublas",
+        "cufft",
+        "cudart",
         "cudarterror",
     ]):
         return {
             "type": "cuda_not_available",
-            "message": "CUDA 不可用",
+            "message": "CUDA 运行时加载失败（动态库版本不匹配或缺失）",
             "suggestion": (
                 "建议：\n"
-                "1. 确保已安装 NVIDIA 显卡驱动\n"
-                "2. 更新 CUDA 驱动版本\n"
-                "3. 重启计算机后重试\n"
-                "4. 或下载 DirectML 普通版本"
+                "1. 精简 CUDA 版需要本机安装匹配的 CUDA 12 + cuDNN 运行时（若本机为 CUDA 13 会报动态库缺失）\n"
+                "2. 推荐改用内置完整运行时的 CUDA_FULL 安装包，或使用标准版（DirectML）\n"
+                "3. 若使用 Tesla P40/V100 等 TCC 计算卡（不支持 DirectML），请务必安装 CUDA_FULL 版本"
+            ),
+            "original": original_msg,
+        }
+
+    if any(keyword in error_msg for keyword in [
+        "dmlexecutionprovider",
+        "d3d12",
+        "dxgi",
+        "887a0004",
+    ]):
+        return {
+            "type": "gpu_not_supported",
+            "message": "DirectML 图形加速初始化失败",
+            "suggestion": (
+                "建议：\n"
+                "1. 若使用 Tesla P40/V100 等处于 TCC 模式的计算卡（无图形输出，不支持 DirectML），请改用 CUDA_FULL 版本\n"
+                "2. 或在设置中暂时关闭 GPU 加速改用 CPU 模式"
             ),
             "original": original_msg,
         }

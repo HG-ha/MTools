@@ -535,12 +535,19 @@ class VideoInterpolationView(ModelToolView):
             pass
     
     def _get_model_info_text(self) -> str:
-        """获取模型信息文本。"""
+        """获取模型信息文本（附带当前实际启用的推理加速后端提示）。"""
+        from utils.onnx_helper import get_device_display_name, get_primary_provider
+        use_gpu = bool(self.config_service.get_config_value("gpu_acceleration", True))
+        gpu_id = int(self.config_service.get_config_value("gpu_device_id", 0))
+        dev_label = get_device_display_name(gpu_device_id=gpu_id, use_gpu=use_gpu)
+        provider = get_primary_provider() if use_gpu else "CPU"
+        dml_tip = "（DirectML 占用显示在任务管理器 GPU 的 Compute/Copy 图表而非 3D）" if provider == "DirectML" else ""
         return (
             f"{self.current_model.quality} | {self.current_model.performance}\n"
             f"优化场景: {self.current_model.optimized_for} | "
             f"精度: {self.current_model.precision.upper()} | "
-            f"显存: {self.current_model.vram_usage}"
+            f"显存: {self.current_model.vram_usage}\n"
+            f"推理设备: {dev_label}{dml_tip}"
         )
 
     def _on_model_select(self, e: ft.ControlEvent) -> None:

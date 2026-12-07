@@ -200,8 +200,24 @@ class ImageWatermarkView(ft.Container):
             on_select=lambda e: self._update_preview(),
         )
         
+        self.single_angle_slider = ft.Slider(
+            min=-180,
+            max=180,
+            divisions=72,
+            value=0,
+            label="{value}°",
+            on_change_end=lambda e: self._update_preview(),
+        )
+        
         self.single_position_container = ft.Container(
-            content=self.position_dropdown,
+            content=ft.Column(
+                controls=[
+                    self.position_dropdown,
+                    ft.Text("旋转角度", size=12),
+                    self.single_angle_slider,
+                ],
+                spacing=PADDING_SMALL,
+            ),
             visible=True,
         )
         
@@ -1460,28 +1476,37 @@ class ImageWatermarkView(ft.Container):
                 text_color_with_alpha = text_color + (opacity,)
                 
                 if watermark_mode == "single":
-                    # 单个水印模式
+                    # 单个水印模式（支持自定义旋转角度）
+                    single_angle = int(self.single_angle_slider.value or 0)
+                    pad = max(16, int(max(text_width, text_height) * 0.25))
+                    single_layer = Image.new('RGBA', (text_width + pad * 2, text_height + pad * 2), (255, 255, 255, 0))
+                    single_draw = ImageDraw.Draw(single_layer)
+                    single_draw.text((pad - bbox[0], pad - bbox[1]), watermark_text, font=font, fill=text_color_with_alpha)
+                    if single_angle != 0:
+                        single_layer = single_layer.rotate(single_angle, expand=True, resample=Image.Resampling.BICUBIC)
+                    alpha_bbox = single_layer.getbbox()
+                    if alpha_bbox:
+                        single_layer = single_layer.crop(alpha_bbox)
+                    sw, sh = single_layer.size
                     if position == "top_left":
                         x, y = margin, margin
                     elif position == "top_center":
-                        x, y = (img_width - text_width) // 2, margin
+                        x, y = (img_width - sw) // 2, margin
                     elif position == "top_right":
-                        x, y = img_width - text_width - margin, margin
+                        x, y = img_width - sw - margin, margin
                     elif position == "middle_left":
-                        x, y = margin, (img_height - text_height) // 2
+                        x, y = margin, (img_height - sh) // 2
                     elif position == "center":
-                        x, y = (img_width - text_width) // 2, (img_height - text_height) // 2
+                        x, y = (img_width - sw) // 2, (img_height - sh) // 2
                     elif position == "middle_right":
-                        x, y = img_width - text_width - margin, (img_height - text_height) // 2
+                        x, y = img_width - sw - margin, (img_height - sh) // 2
                     elif position == "bottom_left":
-                        x, y = margin, img_height - text_height - margin
+                        x, y = margin, img_height - sh - margin
                     elif position == "bottom_center":
-                        x, y = (img_width - text_width) // 2, img_height - text_height - margin
+                        x, y = (img_width - sw) // 2, img_height - sh - margin
                     else:  # bottom_right
-                        x, y = img_width - text_width - margin, img_height - text_height - margin
-                    
-                    # 绘制单个文字
-                    draw.text((x, y), watermark_text, font=font, fill=text_color_with_alpha)
+                        x, y = img_width - sw - margin, img_height - sh - margin
+                    txt_layer.paste(single_layer, (x, y), single_layer)
                 
                 else:
                     # 平铺水印模式
@@ -1549,9 +1574,12 @@ class ImageWatermarkView(ft.Container):
                 # 创建水印层
                 txt_layer = Image.new('RGBA', img.size, (255, 255, 255, 0))
                 
-                # 只支持单个水印模式（图片水印不支持平铺）
+                # 只支持单个水印模式（图片水印支持旋转角度）
                 margin = int(self.margin_slider.value)
                 position = self.position_dropdown.value
+                single_angle = int(self.single_angle_slider.value or 0)
+                if single_angle != 0:
+                    watermark_img = watermark_img.rotate(single_angle, expand=True, resample=Image.Resampling.BICUBIC)
                 
                 wm_width, wm_height = watermark_img.size
                 
@@ -1695,28 +1723,37 @@ class ImageWatermarkView(ft.Container):
                         text_color_with_alpha = text_color + (opacity,)
                         
                         if watermark_mode == "single":
-                            # 单个水印模式
+                            # 单个水印模式（支持自定义旋转角度）
+                            single_angle = int(self.single_angle_slider.value or 0)
+                            pad = max(16, int(max(text_width, text_height) * 0.25))
+                            single_layer = Image.new('RGBA', (text_width + pad * 2, text_height + pad * 2), (255, 255, 255, 0))
+                            single_draw = ImageDraw.Draw(single_layer)
+                            single_draw.text((pad - bbox[0], pad - bbox[1]), watermark_text, font=font, fill=text_color_with_alpha)
+                            if single_angle != 0:
+                                single_layer = single_layer.rotate(single_angle, expand=True, resample=Image.Resampling.BICUBIC)
+                            alpha_bbox = single_layer.getbbox()
+                            if alpha_bbox:
+                                single_layer = single_layer.crop(alpha_bbox)
+                            sw, sh = single_layer.size
                             if position == "top_left":
                                 x, y = margin, margin
                             elif position == "top_center":
-                                x, y = (img_width - text_width) // 2, margin
+                                x, y = (img_width - sw) // 2, margin
                             elif position == "top_right":
-                                x, y = img_width - text_width - margin, margin
+                                x, y = img_width - sw - margin, margin
                             elif position == "middle_left":
-                                x, y = margin, (img_height - text_height) // 2
+                                x, y = margin, (img_height - sh) // 2
                             elif position == "center":
-                                x, y = (img_width - text_width) // 2, (img_height - text_height) // 2
+                                x, y = (img_width - sw) // 2, (img_height - sh) // 2
                             elif position == "middle_right":
-                                x, y = img_width - text_width - margin, (img_height - text_height) // 2
+                                x, y = img_width - sw - margin, (img_height - sh) // 2
                             elif position == "bottom_left":
-                                x, y = margin, img_height - text_height - margin
+                                x, y = margin, img_height - sh - margin
                             elif position == "bottom_center":
-                                x, y = (img_width - text_width) // 2, img_height - text_height - margin
+                                x, y = (img_width - sw) // 2, img_height - sh - margin
                             else:  # bottom_right
-                                x, y = img_width - text_width - margin, img_height - text_height - margin
-                            
-                            # 绘制单个文字
-                            draw.text((x, y), watermark_text, font=font, fill=text_color_with_alpha)
+                                x, y = img_width - sw - margin, img_height - sh - margin
+                            txt_layer.paste(single_layer, (x, y), single_layer)
                         
                         else:
                             # 平铺水印模式
@@ -1778,7 +1815,10 @@ class ImageWatermarkView(ft.Container):
                             alpha = Image.eval(alpha, lambda a: int(a * opacity / 255))
                             watermark_img.putalpha(alpha)
                         
-                        # 只支持单个水印模式（图片水印不支持平铺）
+                        # 只支持单个水印模式（图片水印支持旋转角度）
+                        single_angle = int(self.single_angle_slider.value or 0)
+                        if single_angle != 0:
+                            watermark_img = watermark_img.rotate(single_angle, expand=True, resample=Image.Resampling.BICUBIC)
                         wm_width, wm_height = watermark_img.size
                         
                         if position == "top_left":

@@ -2067,10 +2067,33 @@ class SettingsView(ft.Container):
             on_change=self._on_auto_start_switch_change)
         switches = [self.recommendations_switch, self.local_ai_switch, self.show_weather_switch,
                     self.minimize_to_tray_switch, self.save_logs_switch, self.auto_start_switch]
+        self.tool_display_mode_dropdown = workspace_dropdown(
+            label="工具展示模式",
+            value=get("tool_display_mode", "grid"),
+            width=190,
+            dense=True,
+            options=[
+                ft.dropdown.Option(key="grid", text="卡片网格视图"),
+                ft.dropdown.Option(key="list", text="紧凑列表视图"),
+            ],
+            on_select=self._on_tool_display_mode_change,
+        )
+        self.custom_terminal_field = workspace_text_field(
+            label="默认终端模拟器（可选）",
+            hint_text="留空自动探测；Linux/Wayland 可填 kitty / alacritty / foot 等",
+            value=get("custom_terminal_command", ""),
+            width=360,
+            dense=True,
+            on_change=self._on_custom_terminal_change,
+        )
         return ft.Container(ft.Column([
             ft.Text("界面与启动", size=16, weight=ft.FontWeight.W_600),
             ft.ResponsiveRow([ft.Container(switch, col={"xs": 12, "sm": 6, "lg": 4}) for switch in switches],
                              run_spacing=0, spacing=8),
+            ft.Row([
+                self.tool_display_mode_dropdown,
+                self.custom_terminal_field,
+            ], spacing=12, run_spacing=8, wrap=True),
             ft.Row([
                 ft.TextButton("重置窗口位置和大小", icon=ft.Icons.RESTORE,
                               on_click=self._on_reset_window_position),
@@ -2078,7 +2101,21 @@ class SettingsView(ft.Container):
                               visible=platform.system() == "Windows" and sys.argv[0].endswith(".exe"),
                               on_click=self._on_create_desktop_shortcut),
             ], wrap=True),
-        ], spacing=4))
+        ], spacing=6))
+
+    def _on_tool_display_mode_change(self, e: ft.ControlEvent) -> None:
+        mode = (e.control.value or "grid").strip()
+        main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+        if main_view is not None and hasattr(main_view, "apply_tool_display_mode"):
+            main_view.apply_tool_display_mode(mode)
+        else:
+            self.config_service.set_config_value("tool_display_mode", mode)
+        label_str = "紧凑列表视图" if mode == "list" else "卡片网格视图"
+        self._show_snackbar(f"已切换为{label_str}（也可点击右上角标题栏图标随时切换）", ft.Colors.GREEN)
+
+    def _on_custom_terminal_change(self, e: ft.ControlEvent) -> None:
+        val = (e.control.value or "").strip()
+        self.config_service.set_config_value("custom_terminal_command", val)
 
     def _get_mcp_server_service(self):
         """从主视图获取 MCP 服务实例。"""
@@ -3328,12 +3365,13 @@ class SettingsView(ft.Container):
         )
         
         # 预览文本
+        from components.app_theme import resolve_effective_font_family
         base_preview_size = 16
         preview_size = int(base_preview_size * current_scale)
         self.font_preview_text = ft.Text(
             "字体预览文本 Font Preview Text 0123456789",
             size=preview_size,
-            font_family=current_font,
+            font_family=resolve_effective_font_family(current_font),
         )
         
         self.font_scale_slider.expand = True
@@ -4596,15 +4634,17 @@ class SettingsView(ft.Container):
             self.current_font_text.value = font_display
             self.current_font_text.update()
             
+            from components.app_theme import resolve_effective_font_family
+            eff_font = resolve_effective_font_family(font_key)
             # 更新预览文本字体
-            self.font_preview_text.font_family = font_key
+            self.font_preview_text.font_family = eff_font
             self.font_preview_text.update()
             
             # 尝试更新页面字体（部分生效）
             if self._page.theme:
-                self._page.theme.font_family = font_key
+                self._page.theme.font_family = eff_font
             if self._page.dark_theme:
-                self._page.dark_theme.font_family = font_key
+                self._page.dark_theme.font_family = eff_font
             self._page.update()
             
             # 关闭对话框

@@ -48,8 +48,33 @@ def select_screen_region(
     elif sys.platform == "darwin":
         return _select_macos(hint_main, hint_sub, return_window_title)
     else:
-        logger.warning("屏幕区域选择暂不支持当前平台: %s", sys.platform)
-        return None
+        return _select_linux()
+
+
+def _select_linux() -> RegionResult:
+    """Linux (Wayland / X11): 优先尝试 slurp (Wayland) 或 slop (X11) 进行交互式框选。"""
+    import os
+    import shutil
+    import subprocess
+
+    is_wayland = bool(os.environ.get("WAYLAND_DISPLAY")) or os.environ.get("XDG_SESSION_TYPE", "").lower() == "wayland"
+    candidates = [("slurp", ["-f", "%x %y %w %h"])] if is_wayland else [("slop", ["-f", "%x %y %w %h"]), ("slurp", ["-f", "%x %y %w %h"])]
+    for tool, args in candidates:
+        if shutil.which(tool):
+            try:
+                proc = subprocess.run([tool, *args], capture_output=True, text=True, timeout=120)
+                if proc.returncode != 0:
+                    return None
+                parts = proc.stdout.strip().split()
+                if len(parts) == 4:
+                    x, y, w, h = (int(float(v)) for v in parts)
+                    if w > 4 and h > 4:
+                        return (x, y, w, h)
+                return None
+            except Exception as exc:
+                logger.warning("Linux 选区工具 %s 执行失败: %s", tool, exc)
+    logger.info("Linux 未检测到 slurp/slop 交互选区工具，将回退全屏录制")
+    return (-1, -1, 0, 0)
 
 
 # ═══════════════════════════════════════════════════════════════════
