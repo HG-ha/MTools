@@ -864,7 +864,7 @@ wheels = [
 
 [[package]]
 name = "mtools"
-version = "0.2.8"
+version = "0.2.9"
 source = { virtual = "." }
 dependencies = [
     { name = "av", marker = "platform_machine != 'ARM64' or sys_platform != 'win32'" },
