@@ -339,3 +339,65 @@ def test_media_views_cuda_guard_gpu_filter_and_pyav_compat(tmp_path):
         asyncio.run(v._on_select_files(SimpleNamespace()))
 
 
+def test_issue_40_windows_dpi_manifest_and_no_late_process_dpi_mutation(tmp_path):
+    """回归验证 Issue #40：Windows 打包必须合并保留 PerMonitorV2 + UTF-8 清单，且运行时不得滞后改写进程级 DPI。"""
+    import ast
+    import re
+    import xml.etree.ElementTree as ET
+
+    root = Path(__file__).resolve().parents[1]
+
+    # 1. build.yml 清单合并必须使用 -inputresource 合并，同时包含 PerMonitorV2、true/pm、UTF-8 与重复元素校验
+    workflow_text = (root / ".github" / "workflows" / "build.yml").read_text(encoding="utf-8")
+    assert "-inputresource:{exe};#1" in workflow_text
+    assert "PerMonitorV2" in workflow_text
+    assert "true/pm" in workflow_text
+    assert "UTF-8" in workflow_text
+    assert 'embedded_text.count("<dpiAwareness") != 1' in workflow_text
+
+    # 2. flet_build.py 本地构建补丁同样补齐 runner.exe.manifest 的 UTF-8 与 PerMonitorV2
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("flet_build_mod", root / "flet_build.py")
+    fb_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(fb_mod)
+    runner_manifest = tmp_path / "windows" / "runner" / "runner.exe.manifest"
+    runner_manifest.parent.mkdir(parents=True, exist_ok=True)
+    runner_manifest.write_text(
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+        '<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">\n'
+        '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+        '    <windowsSettings>\n'
+        '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>\n'
+        '    </windowsSettings>\n'
+        '  </application>\n'
+        '</assembly>\n',
+        encoding="utf-8",
+    )
+    with patch("sys.platform", "win32"):
+        assert fb_mod.patch_windows_runner_manifest(tmp_path) is True
+    patched_xml = runner_manifest.read_text(encoding="utf-8")
+    ET.fromstring(patched_xml)
+    assert "PerMonitorV2" in patched_xml and "UTF-8" in patched_xml
+
+    # 3. src/main.py 严禁在窗口创建后的运行时调用进程级 SetProcessDpiAwarenessContext / SetProcessDpiAwareness
+    main_tree = ast.parse((root / "src" / "main.py").read_text(encoding="utf-8"))
+    called_attrs = {
+        node.func.attr
+        for node in ast.walk(main_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert "SetProcessDpiAwarenessContext" not in called_attrs
+    assert "SetProcessDpiAwareness" not in called_attrs
+
+    # 4. src/utils/screen_selector.py 不得调用进程级 SetProcessDPIAware，改用线程级 SetThreadDpiAwarenessContext
+    sel_tree = ast.parse((root / "src" / "utils" / "screen_selector.py").read_text(encoding="utf-8"))
+    sel_attrs = {
+        node.func.attr
+        for node in ast.walk(sel_tree)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+    }
+    assert "SetProcessDPIAware" not in sel_attrs
+    assert "SetThreadDpiAwarenessContext" in (root / "src" / "utils" / "screen_selector.py").read_text(encoding="utf-8")
+
+
+

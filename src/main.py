@@ -67,16 +67,9 @@ def main(page: ft.Page) -> None:
     saved_theme_color = config_service.get_config_value("theme_color", PRIMARY_COLOR)
     saved_theme_mode = config_service.get_config_value("theme_mode", "system")
     _is_macos = sys.platform == "darwin"
-    if sys.platform == "win32":
-        try:
-            import ctypes
-            ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
-        except Exception:
-            try:
-                import ctypes
-                ctypes.windll.shcore.SetProcessDpiAwareness(2)
-            except Exception:
-                pass
+    # 注意：Windows 高分屏缩放（PerMonitorV2）必须由可执行文件清单在进程启动创建 HWND 之前声明；
+    # 严禁在 main(page) 中（Flutter 顶层窗口已创建之后）再调用 SetProcessDpiAwarenessContext，
+    # 否则已创建的 HWND 会永久停留在 96 DPI (devicePixelRatio=1.0) 而进程切到物理像素，导致界面缩小为 100%（Issue #40）。
 
     # 配置页面属性
     page.title = APP_TITLE

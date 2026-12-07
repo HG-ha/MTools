@@ -82,7 +82,30 @@ def _select_linux() -> RegionResult:
 # ═══════════════════════════════════════════════════════════════════
 
 def _select_win32(hint_main: str, hint_sub: str, return_window_title: bool) -> RegionResult:
-    """Windows: 用 ctypes 创建独立 Win32 覆盖窗口。"""
+    """Windows: 用 ctypes 创建独立 Win32 覆盖窗口（使用线程级 PerMonitorV2 上下文，避免改写进程级 DPI 状态）。"""
+    import ctypes
+
+    prev_dpi_ctx = None
+    set_thread_dpi = None
+    try:
+        set_thread_dpi = ctypes.windll.user32.SetThreadDpiAwarenessContext
+        set_thread_dpi.argtypes = [ctypes.c_void_p]
+        set_thread_dpi.restype = ctypes.c_void_p
+        prev_dpi_ctx = set_thread_dpi(ctypes.c_void_p(-4))  # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    except Exception:
+        set_thread_dpi = None
+    try:
+        return _select_win32_impl(hint_main, hint_sub, return_window_title)
+    finally:
+        if set_thread_dpi is not None and prev_dpi_ctx:
+            try:
+                set_thread_dpi(prev_dpi_ctx)
+            except Exception:
+                pass
+
+
+def _select_win32_impl(hint_main: str, hint_sub: str, return_window_title: bool) -> RegionResult:
+    """Windows: 实际执行覆盖层截取与消息循环。"""
     import ctypes
     import ctypes.wintypes as wintypes
     from PIL import Image, ImageGrab
@@ -258,11 +281,7 @@ def _select_win32(hint_main: str, hint_sub: str, return_window_title: bool) -> R
             mons = [(0, 0, v_w, v_h)]
         return mons
 
-    # ── 主逻辑 ──
-    try:
-        user32.SetProcessDPIAware()
-    except Exception:
-        pass
+    # ── 主逻辑 ──（DPI 上下文已在 _select_win32 中以线程级 PerMonitorV2 设置）
 
     v_left = user32.GetSystemMetrics(SM_XVIRTUALSCREEN)
     v_top = user32.GetSystemMetrics(SM_YVIRTUALSCREEN)

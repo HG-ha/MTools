@@ -300,14 +300,17 @@ jobs:
               tmp.rename(dst)
               print(f"Renamed: {src} -> {dst}")
 
-      # ========== 修复中文/非 ASCII 路径闪退 (Flet #5195) ==========
-      # serious_python 用窄字符串 API 处理路径，中文 Windows 默认 GBK 编码导致 UTF-8 路径损坏
-      # 通过 Windows 应用清单将进程默认代码页设为 UTF-8，使所有窄字符串 API 正确处理 Unicode
-      - name: Embed UTF-8 manifest into exe (Windows)
+      # ========== 合并 UTF-8 与 PerMonitorV2 高分屏清单到 exe (Windows) ==========
+      # 1. serious_python 用窄字符串 API 处理路径，需 activeCodePage=UTF-8 避免中文路径损坏 (Flet #5195)
+      # 2. 必须通过 -inputresource 合并（而非覆盖）并显式保留 PerMonitorV2 DPI 声明，
+      #    否则会抹掉 Flutter 原生 runner.exe.manifest，导致 Windows 125%/150%/200% 缩放发虚或缩成 100% (Issue #38 / #40)
+      - name: Embed UTF-8 & DPI manifest into exe (Windows)
         if: runner.os == 'Windows'
         shell: python
         run: |
+          import re
           import subprocess
+          import sys
           from pathlib import Path
 
           build_root = Path("build/windows")
@@ -329,29 +332,84 @@ jobs:
               raise SystemExit(0)
           print(f"Found mt.exe: {mt_exe}")
 
-          manifest = r'''<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-          <assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">
-            <application xmlns="urn:schemas-microsoft-com:asm.v3">
-              <windowsSettings>
-                <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
-              </windowsSettings>
-            </application>
-          </assembly>'''
-
-          manifest_file = build_root / "utf8.manifest"
-          manifest_file.write_text(manifest, encoding="utf-8")
-
-          result = subprocess.run(
-              [mt_exe, "-manifest", str(manifest_file), f"-outputresource:{exe};#1"],
+          # 读取 exe 现有内置清单，仅补齐缺失项，避免合并产生重复的 <dpiAwareness> 元素
+          orig_file = build_root / "mtools_orig.manifest"
+          ext = subprocess.run(
+              [mt_exe, "-nologo", f"-inputresource:{exe};#1", f"-out:{orig_file}"],
               capture_output=True, text=True
           )
-          manifest_file.unlink(missing_ok=True)
+          orig_text = orig_file.read_text(encoding="utf-8", errors="replace") if (ext.returncode == 0 and orig_file.exists()) else ""
+          orig_file.unlink(missing_ok=True)
 
-          if result.returncode == 0:
-              print("UTF-8 manifest embedded successfully")
-          else:
-              print(f"WARNING: mt.exe failed (rc={result.returncode}): {result.stderr}")
-              print("Chinese paths may not work")
+          win_settings = []
+          if not re.search(r"<dpiAwareness\b", orig_text):
+              win_settings.append('      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>')
+          if not re.search(r"<dpiAware\b", orig_text):
+              win_settings.append('      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>')
+          if not re.search(r"<activeCodePage\b", orig_text):
+              win_settings.append('      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>')
+
+          compat_block = ""
+          if "supportedOS" not in orig_text:
+              compat_block = (
+                  '  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">\n'
+                  '    <application>\n'
+                  '      <!-- Windows 10 and Windows 11 -->\n'
+                  '      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>\n'
+                  '    </application>\n'
+                  '  </compatibility>\n'
+              )
+
+          if win_settings or compat_block:
+              app_block = (
+                  '  <application xmlns="urn:schemas-microsoft-com:asm.v3">\n'
+                  '    <windowsSettings>\n'
+                  + "\n".join(win_settings)
+                  + '\n    </windowsSettings>\n'
+                  '  </application>\n'
+              ) if win_settings else ""
+              manifest = (
+                  '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                  '<assembly manifestVersion="1.0" xmlns="urn:schemas-microsoft-com:asm.v1">\n'
+                  + compat_block
+                  + app_block
+                  + '</assembly>\n'
+              )
+              manifest_file = build_root / "mtools_win.manifest"
+              manifest_file.write_text(manifest, encoding="utf-8")
+
+              if orig_text:
+                  result = subprocess.run(
+                      [mt_exe, "-nologo", f"-inputresource:{exe};#1", "-manifest", str(manifest_file), f"-outputresource:{exe};#1"],
+                      capture_output=True, text=True
+                  )
+              else:
+                  result = subprocess.run(
+                      [mt_exe, "-nologo", "-manifest", str(manifest_file), f"-outputresource:{exe};#1"],
+                      capture_output=True, text=True
+                  )
+              manifest_file.unlink(missing_ok=True)
+              if result.returncode != 0:
+                  print(f"::error::mt.exe manifest embed failed (rc={result.returncode}): {result.stderr}")
+                  sys.exit(1)
+
+          # 回读校验最终嵌入清单，确保同时包含 UTF-8 与 PerMonitorV2 且无重复 dpiAwareness
+          verify_file = build_root / "mtools_win_verify.manifest"
+          check = subprocess.run(
+              [mt_exe, "-nologo", f"-inputresource:{exe};#1", f"-out:{verify_file}"],
+              capture_output=True, text=True
+          )
+          embedded_text = verify_file.read_text(encoding="utf-8", errors="replace") if verify_file.exists() else ""
+          verify_file.unlink(missing_ok=True)
+          if (
+              check.returncode != 0
+              or "PerMonitorV2" not in embedded_text
+              or "UTF-8" not in embedded_text
+              or embedded_text.count("<dpiAwareness") != 1
+          ):
+              print(f"::error::Embedded manifest verification failed! text={embedded_text}")
+              sys.exit(1)
+          print("UTF-8 + PerMonitorV2 DPI manifest embedded and verified successfully")
 
       # ========== 解决 sherpa_onnx 与 onnxruntime-gpu 的 DLL 冲突 ==========
       # sherpa_onnx 自带 onnxruntime.dll (v1.23.2)，会与 onnxruntime-gpu (v1.24.4) 冲突

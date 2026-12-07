@@ -95,6 +95,46 @@ def patch_serious_python_vcruntime(build_dir: Path) -> bool:
     return True
 
 
+@register_patch
+def patch_windows_runner_manifest(build_dir: Path) -> bool:
+    """
+    确保 Flutter Windows runner.exe.manifest 同时声明 PerMonitorV2 高分屏缩放与 UTF-8 代码页，
+    使本地编译与 CI 打包产物均能原生适配 125%/150%/200% Windows 缩放并支持中文路径。
+    """
+    if sys.platform != "win32":
+        return False
+
+    manifest_file = build_dir / "windows" / "runner" / "runner.exe.manifest"
+    if not manifest_file.is_file():
+        return False
+
+    text = manifest_file.read_text(encoding="utf-8")
+    changed = False
+    if "activeCodePage" not in text and "</windowsSettings>" in text:
+        text = text.replace(
+            "</windowsSettings>",
+            '      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>\n    </windowsSettings>',
+            1,
+        )
+        changed = True
+    if "dpiAwareness" not in text and "</windowsSettings>" in text:
+        text = text.replace(
+            "</windowsSettings>",
+            '      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>\n'
+            '      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>\n    </windowsSettings>',
+            1,
+        )
+        changed = True
+
+    if not changed:
+        print("  [patch] Windows runner.exe.manifest: 已包含 PerMonitorV2 + UTF-8，跳过")
+        return False
+
+    manifest_file.write_text(text, encoding="utf-8")
+    print("  [patch] Windows runner.exe.manifest: 已补齐 PerMonitorV2 + UTF-8 ✓")
+    return True
+
+
 def _find_serious_python_cmake(build_dir: Path) -> Path | None:
     """定位 serious_python_windows 的 CMakeLists.txt（通过 plugin_symlinks）。"""
     candidates = [
