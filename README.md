@@ -27,7 +27,7 @@
 
 - **告别广告网站与隐私上传**：内置 **160+ 项**图片处理、音视频剪辑与超分/插帧、OCR 识别、PDF/Office 文档、开发调试与系统效率工具，**所有文件与数据默认完全在本机处理**，开箱即用、免费开源。
 - **开箱即用的全模态本地 AI**：无需折腾 Python / PyTorch 环境，直接在桌面本地运行大模型对话、多模态看图识字、AI 绘画、AI 视频、离线语音转文字/配音克隆与 AI 音乐，自动调用 NVIDIA CUDA / DirectML / Apple Metal 硬件加速。
-- **随呼随用的系统级效率工具**：常驻后台提供全局快捷键呼出的**剪贴板历史浮窗（文字+图片+自动粘贴）**、**随手记事本浮窗**与**定时提醒**；同时内置涵盖 **SSH / FTP / VNC / RDP / IPMI(BMC) / 串口通信 / Docker** 的多标签远程与运维工作台。
+- **随呼随用的系统级效率工具**：常驻后台提供全局快捷键呼出的**剪贴板历史浮窗（文字+图片+自动粘贴）**、**随手记事本浮窗**与**定时提醒**；同时内置涵盖 **SSH / FTP / VNC / RDP / IPMI(BMC) / 串口通信 / Docker** 的多标签远程连接与终端工具。
 - **为 AI Agent 与开发者而生**：一键把本机已安装的模型暴露为 **OpenAI & Ollama 双协议本地 API**，并通过内置 **MCP 服务**让 Claude Code、Cursor、OpenClaw 等 Agent 直接调用全部 160+ 项桌面工具。
 
 ---
@@ -98,7 +98,7 @@
 |------|---------|---------|
 | **本地模型工作台** | 离线全模态 AI + 内置 Agent，免配 Python 环境，GPU 自动加速 | 文本对话与思考、视觉 OCR、AI 绘画（FLUX / Z-Image / SD）、AI 视频、语音合成与克隆、AI 音乐、SVG 生成、ModelScope / HF 双源市场 |
 | **系统级效率浮窗** | 后台常驻 + 跨平台全局快捷键随呼随用 | 剪贴板历史（文字 / 图片 / 自动粘贴）、随手记事本浮窗、定时提醒与桌面通知、全局截图 OCR 与翻译 |
-| **远程与运维工作台** | 软件内多标签直连，零外部依赖覆盖主流协议 | SSH 终端、FTP / FTPS、VNC、RDP、IPMI / Redfish BMC（电源 / 传感 / SEL / SOL）、串口通信（终端 + HEX 监视）、Docker 面板、本地 FTP / TFTP 服务 |
+| **远程连接与终端** | 软件内多标签直连，零外部依赖覆盖主流协议 | SSH 终端、FTP / FTPS、VNC、RDP、IPMI / Redfish BMC（电源 / 传感 / SEL / SOL）、串口通信（终端 + HEX 监视）、Docker 面板、本地 FTP / TFTP 服务 |
 | **图片处理（35+）** | AI 增强与批量编辑全部本地完成 | Real-ESRGAN / Anime4K 超分、智能抠图、AI 证件照、去水印（含 GIF）、PP-OCRv5、压缩 / 裁剪 / 格式互转、截图美化、二维码与 EXIF |
 | **音视频媒体（35+）** | 流式 GPU 加速与双语字幕全流程 | 视频超分、RIFE 插帧、AI 去字幕 / 水印、SenseVoice / Whisper 语音转字幕、离线 / Edge TTS、人声分离、剪辑压缩转 GIF、跨平台录屏 |
 | **开发与办公（85+）** | 一站式开发调试、文档转换与自动化流水线 | Redis / MySQL / PG / SQLite、多云 DNS、GitHub 加速、GB 级流式日志、HTTP / WS / MQTT / MTR、PDF / Word / Excel / PPTX、可视化流水线与目录监控 |
