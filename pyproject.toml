@@ -1,6 +1,6 @@
 [project]
 name = "MTools"
-version = "0.2.9"
+version = "0.2.10"
 description = "Multi-functional desktop application with media processing, encoding conversion, and more"
 readme = "README.md"
 license = {text = "MIT"}
@@ -80,6 +80,23 @@ path = "src"
 # 依赖（cryptography 等）时触发源码编译与架构错位。
 [tool.flet.macos]
 target_arch = ["arm64"]
+
+# macOS TCC 隐私权限说明与 Hardened Runtime 能力声明，确保打包 MTools.app 调用
+# 麦克风、自动化控制终端、局域网共享及访问桌面/文稿/下载目录时正常弹出系统授权框而非被 TCC 拒绝。
+[tool.flet.macos.info]
+NSMicrophoneUsageDescription = "MTools 屏幕录制功能需要访问麦克风以录制语音旁白。"
+NSAppleEventsUsageDescription = "MTools 远程主机管理与容器终端面板需要向系统终端（Terminal / iTerm2）发送控制指令。"
+NSLocalNetworkUsageDescription = "MTools 局域网快传、静态服务器、FTP/TFTP、反向代理与网络诊断工具需要访问本地局域网。"
+NSDesktopFolderUsageDescription = "MTools 文件处理、磁盘分析与文件夹监控工具需要访问您的桌面文件夹。"
+NSDocumentsFolderUsageDescription = "MTools 文件处理、磁盘分析与文件夹监控工具需要访问您的文稿文件夹。"
+NSDownloadsFolderUsageDescription = "MTools 文件处理、磁盘分析与文件夹监控工具需要访问您的下载文件夹。"
+NSSystemAdministrationUsageDescription = "MTools GitHub 加速、Hosts 管理与软件更新在修改系统文件时需要管理员授权。"
+
+[tool.flet.macos.entitlement]
+"com.apple.security.device.audio-input" = true
+"com.apple.security.automation.apple-events" = true
+"com.apple.security.network.server" = true
+"com.apple.security.cs.disable-library-validation" = true
 
 # Xcode 26 的 strip 处理不了 pyobjc 轮子里的 .dSYM（string table not at the end）。
 # 这些调试符号和 PyObjCTest 运行时用不到，打包前删掉。
