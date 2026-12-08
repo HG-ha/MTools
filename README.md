@@ -1,4 +1,4 @@
-> **我的另一个开源项目 · [ArgusAI](https://github.com/HG-ha/Argusai)**
+> **其他项目推荐 · [ArgusAI](https://github.com/HG-ha/Argusai)**
 >
 > 跨平台的 Agent 原生安全工作台，支持自主 Agent、多智能体协作、实时流量分析与全平台逆向，可由 Claude Code、Codex、Cursor 等本地 Agent 驱动。
 
