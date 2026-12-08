@@ -10,6 +10,7 @@ from typing import Optional, TYPE_CHECKING
 
 import flet as ft
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     tool_header,
     workspace_dropdown,
@@ -181,7 +182,7 @@ class TranslateView(ft.Container):
             on_click=self._on_swap_lang,
         )
         
-        self.auto_switch: ft.Switch = ft.Switch(
+        self.auto_switch: ft.Switch = workspace_switch(
             value=True,
             scale=0.82,
         )
@@ -502,7 +503,7 @@ class TranslateView(ft.Container):
 
     def _open_glossary_dialog(self, e=None) -> None:
         """打开自定义翻译术语词典配置弹窗。"""
-        enabled_sw = ft.Switch(
+        enabled_sw = workspace_switch(
             label="启用自定义术语词典（同时作用于文本翻译与视频字幕 AI 翻译）",
             value=bool(self.config_service.get_config_value("translation_glossary_enabled", True)),
         )

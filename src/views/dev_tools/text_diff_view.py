@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, List, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitColumn,
     ResizableSplitRow,
@@ -279,7 +280,7 @@ class TextDiffView(ft.Container):
             expand=True,
             hint_text="在此输入内容或从文件导入",
             text_style=ft.TextStyle(
-                font_family="Menlo,Consolas,Courier New,monospace",
+                font_family=MONO_FONT_FAMILY,
                 size=13,
             ),
             on_change=lambda _, s=side: self._update_stats(s),
@@ -473,7 +474,7 @@ class TextDiffView(ft.Container):
                     ft.Text(
                         spans=spans,
                         size=13,
-                        font_family="Consolas,Monaco,Courier New,monospace",
+                        font_family=MONO_FONT_FAMILY,
                         expand=True,
                         selectable=True,
                     ),

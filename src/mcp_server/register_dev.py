@@ -43,7 +43,7 @@ def _mtools_dev_impl():
             "llm_token", "reverse_proxy", "openapi_mock", "http_probe", "hex_inspector", "git_changelog", "mermaid_table",
             "remote_manager", "cloud_dns", "redis_manager",
             "mcp_inspector", "docker_panel", "har_analyzer", "mqtt_client",
-            "mtr_tool", "github_accel",
+            "mtr_tool", "github_accel", "ftp_server",
         ],
         text: str = "",
         input_path: str = "",
@@ -636,7 +636,16 @@ def _mtools_dev_impl():
                         return fail("inspect_rdp 需要提供 host")
                     from services.remote_session_hub import inspect_rdp_endpoint
                     return ok(inspect_rdp_endpoint(host.strip(), int(port if port != 443 else 3389)))
-                items = svc.list_hosts(protocol=protocol if protocol in ("ssh", "rdp", "vnc") else "all", query=query)
+                if remote_op == "probe_ipmi":
+                    if not host.strip():
+                        return fail("probe_ipmi 需要提供 host")
+                    from services.ipmi_bmc_service import probe_ipmi_endpoint
+                    return ok(probe_ipmi_endpoint(host.strip(), int(port if port != 443 else 623)))
+                if remote_op == "list_serial_ports":
+                    from services.serial_port_service import list_serial_ports
+                    ports = list_serial_ports()
+                    return ok({"ports": ports, "count": len(ports)})
+                items = svc.list_hosts(protocol=protocol if protocol in ("ssh", "ftp", "rdp", "vnc", "ipmi", "serial") else "all", query=query)
                 safe_items = [{**h, "password": "***" if h.get("password") else ""} for h in items]
                 return ok({"hosts": safe_items, "count": len(safe_items)})
             if action == "cloud_dns":
@@ -786,6 +795,33 @@ def _mtools_dev_impl():
                 if not raw_link:
                     return fail("convert_url 需要提供 url（GitHub 链接或 git@github.com 地址）")
                 return ok(GithubAccelService.convert_github_url(raw_link, mirror_prefix=mirror_prefix))
+            if action == "ftp_server":
+                from services.ftp_tftp_service import FtpClientSession, FtpTftpServerHub
+
+                hub = FtpTftpServerHub.instance()
+                sub = (text or "status").strip().lower()
+                if sub == "start_ftp":
+                    if not input_path:
+                        return fail("start_ftp 需要提供 input_path（共享根目录）")
+                    return ok(hub.ftp.start(Path(input_path), port=int(port or 2121), allow_anonymous=not bool(username), username=username or "admin", password=db_password))
+                if sub == "stop_ftp":
+                    hub.ftp.stop()
+                    return ok(hub.ftp.get_stats())
+                if sub == "start_tftp":
+                    if not input_path:
+                        return fail("start_tftp 需要提供 input_path（TFTP 根目录）")
+                    return ok(hub.tftp.start(Path(input_path), port=int(port or 6969)))
+                if sub == "stop_tftp":
+                    hub.tftp.stop()
+                    return ok(hub.tftp.get_stats())
+                if sub == "list_remote" and host:
+                    cli = FtpClientSession({"host": host, "port": int(port or 21), "username": username or "anonymous", "password": db_password})
+                    try:
+                        cli.connect()
+                        return ok(cli.list_dir(input_path or "/"))
+                    finally:
+                        cli.close()
+                return ok({"ftp": hub.ftp.get_stats(), "tftp": hub.tftp.get_stats(), "logs": hub.get_combined_logs(limit=30)})
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

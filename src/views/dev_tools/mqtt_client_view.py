@@ -8,8 +8,10 @@ import json
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitColumn,
     ResizableSplitRow,
     empty_state_box,
@@ -222,8 +224,8 @@ class MqttClientView(ft.Container):
             value="0",
             options=[ft.dropdown.Option("0", "Q0"), ft.dropdown.Option("1", "Q1")],
         )
-        self.retain_switch = ft.Switch(value=False, scale=0.8)
-        self.periodic_switch = ft.Switch(
+        self.retain_switch = workspace_switch(value=False, scale=0.8)
+        self.periodic_switch = workspace_switch(
             value=False,
             scale=0.8,
             on_change=lambda _: setattr(self, "_periodic_pub", bool(self.periodic_switch.value)),
@@ -233,7 +235,7 @@ class MqttClientView(ft.Container):
             hint_text='{"temp": 24.6, "status": "online"}',
             multiline=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
         self.pub_btn = ft.Button(
             content="发布",
@@ -618,7 +620,7 @@ class MqttClientView(ft.Container):
                                 tp,
                                 size=12,
                                 weight=ft.FontWeight.W_600,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                                 expand=True,
                                 no_wrap=True,
                                 overflow=ft.TextOverflow.ELLIPSIS,
@@ -699,7 +701,7 @@ class MqttClientView(ft.Container):
                                         m["topic"],
                                         size=12,
                                         weight=ft.FontWeight.W_600,
-                                        font_family="Menlo,Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                         expand=True,
                                         no_wrap=True,
                                         overflow=ft.TextOverflow.ELLIPSIS,
@@ -730,7 +732,7 @@ class MqttClientView(ft.Container):
                             ft.Text(
                                 body[:4000],
                                 size=12,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                                 selectable=True,
                             ),
                         ],
@@ -746,9 +748,15 @@ class MqttClientView(ft.Container):
         self.messages_col.controls = cards
         self._safe_update()
 
+    def get_keepalive_status(self) -> dict:
+        connected = bool(getattr(self.session, "is_connected", False))
+        return {
+            "active": connected,
+            "status": "running" if connected else "idle",
+            "detail": "MQTT 已连接" if connected else "",
+        }
+
     def _on_back_click(self) -> None:
-        self._disposed = True
-        self.session.disconnect()
         if self.on_back:
             self.on_back()
 

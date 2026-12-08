@@ -8,6 +8,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header
@@ -73,7 +74,7 @@ class CronToolView(ft.Container):
                     label="Cron 表达式（输入或选模板实时解析）",
                     hint_text="* * * * *",
                     width=270,
-                    text_style=ft.TextStyle(font_family="Consolas,Monospace"),
+                    text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     on_change=lambda _: self._parse(None, quiet=True),
                     on_submit=self._parse,
                 ),
@@ -123,7 +124,7 @@ class CronToolView(ft.Container):
                         read_only=True,
                         text_size=13,
                         border=ft.InputBorder.NONE,
-                        text_style=ft.TextStyle(font_family="Consolas,Monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                         bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),

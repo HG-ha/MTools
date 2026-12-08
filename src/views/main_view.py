@@ -4,6 +4,7 @@
 提供应用的主界面，包含导航栏和各功能视图的切换。
 """
 
+import sys
 import threading
 import webbrowser
 from typing import Optional, TYPE_CHECKING
@@ -492,6 +493,31 @@ class MainView(ft.Column):
         shared_fp = ft.FilePicker()
         self._page.services.append(shared_fp)
         self._page._shared_file_picker = shared_fp
+
+        # 若用户开启了「随软件启动自动开启 GitHub 后台加速」，后台非阻塞拉起常驻代理单例
+        if type(self._page).__name__ != "MagicMock" and self.config_service.get_config_value("github_accel_auto_start", False):
+            def _auto_start_gh_accel() -> None:
+                try:
+                    from services.github_accel_service import LocalGithubAccelProxy
+
+                    inst = LocalGithubAccelProxy.instance()
+                    if not inst.is_running:
+                        saved_p = int(self.config_service.get_config_value("github_accel_port", 18443) or 18443)
+                        inst.start("127.0.0.1", saved_p)
+                except Exception:
+                    pass
+
+            import threading as _th
+
+            _th.Thread(target=_auto_start_gh_accel, name="mtools-gh-accel-autostart", daemon=True).start()
+
+        # 初始化全局工具保活管理器并连接标题栏活动芯片
+        from services.active_tools_service import ActiveToolsManager
+
+        active_mgr = ActiveToolsManager.instance()
+        active_mgr.attach(self._page, self, self.config_service)
+        if getattr(self, "title_bar", None) is not None and hasattr(self.title_bar, "set_active_tools"):
+            active_mgr.add_listener(self.title_bar.set_active_tools)
     
     def _get_or_create_image_view(self) -> "ImageView":
         """获取或创建图片视图（懒加载）。"""
@@ -1129,7 +1155,7 @@ class MainView(ft.Column):
         ):
             if self._navigate_back_current_tool():
                 return
-        # 应用内剪贴板历史快捷键兜底（Linux 或 macOS 未授予辅助功能权限时依然可用）
+        # 应用内剪贴板历史快捷键兜底（Linux 或系统热键未激活时依然可用）
         if self.config_service.get_config_value("clipboard_hotkey_enabled", True):
             cb_cfg = self.config_service.get_config_value(
                 "clipboard_hotkey", {"ctrl": True, "shift": True, "alt": False, "key": "V"}
@@ -1146,8 +1172,26 @@ class MainView(ft.Column):
             ):
                 gh = getattr(self, "global_hotkey_service", None)
                 # 如果全局原生热键监听未运行，直接走应用内快选弹窗（避免重复弹出）
-                if gh is None or not (gh._hotkey_thread and gh._hotkey_thread.is_alive()):
+                if gh is None or not getattr(gh, "is_running", False):
                     self.open_clipboard_quick_picker()
+                    return
+
+        # 应用内随手记事本快捷键兜底（Linux 或系统热键未激活时直达记事本）
+        if self.config_service.get_config_value("notepad_hotkey_enabled", True):
+            np_cfg = self.config_service.get_config_value(
+                "notepad_hotkey", {"ctrl": True, "shift": True, "alt": False, "key": "N"}
+            )
+            want_np_key = str(np_cfg.get("key", "N")).upper()
+            if (
+                e.key.upper() == want_np_key
+                and bool(e.ctrl) == bool(np_cfg.get("ctrl", True))
+                and bool(e.alt) == bool(np_cfg.get("alt", False))
+                and bool(e.shift) == bool(np_cfg.get("shift", True))
+            ):
+                gh = getattr(self, "global_hotkey_service", None)
+                if gh is None or not getattr(gh, "is_running", False):
+                    self._open_tool_by_id("others.notepad")
+                    return
 
     def open_clipboard_quick_picker(self) -> None:
         """打开应用内类 Win+V 剪贴板历史快速选择弹窗（支持搜索、单击复制与直达工具）。"""
@@ -1160,16 +1204,13 @@ class MainView(ft.Column):
             self._page._clipboard_history_service = svc
 
         try:
-            cur = svc.read_system_clipboard()
-            if cur and cur.strip() and cur != svc._last_seen_text:
-                svc._last_seen_text = cur
-                svc.add_entry(cur)
+            svc.capture_system_clipboard_once()
         except Exception:
             pass
 
         list_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=340)
         search_tf = workspace_text_field(
-            hint_text="搜索剪贴板历史…",
+            hint_text="搜索剪贴板（文字或图片）…",
             dense=True,
             autofocus=True,
             prefix_icon=ft.Icons.SEARCH,
@@ -1178,12 +1219,11 @@ class MainView(ft.Column):
         dlg: Optional[ft.AlertDialog] = None
 
         def _pick_item(item: dict) -> None:
-            text = item.get("content") or ""
-            if text:
-                svc.copy_and_mark(text)
+            svc.copy_entry_and_mark(item)
             if dlg is not None:
                 self._page.pop_dialog()
-            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1500))
+            label = "图片已复制到剪贴板" if item.get("kind") == "image" else "文本已复制到剪贴板"
+            self._page.show_dialog(ft.SnackBar(ft.Text(label), duration=1500))
 
         def _open_full(e=None) -> None:
             if dlg is not None:
@@ -1195,6 +1235,36 @@ class MainView(ft.Column):
             list_col.controls.clear()
             for idx, it in enumerate(entries):
                 badge = "★" if it.get("pinned") else (str(idx + 1) if idx < 9 else "·")
+                is_img = it.get("kind") == "image"
+                sub_meta = (
+                    it["created_at"][5:16]
+                    if is_img
+                    else f"{it['created_at'][5:16]} · {len(it.get('content', ''))} 字"
+                )
+                row_items: list[ft.Control] = [
+                    ft.Container(
+                        width=24,
+                        height=24,
+                        alignment=ft.Alignment.CENTER,
+                        border_radius=5,
+                        bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.AMBER if it.get("pinned") else ft.Colors.ON_SURFACE),
+                        content=ft.Text(badge, size=11, weight=ft.FontWeight.W_600),
+                    ),
+                ]
+                if is_img and it.get("thumb_path") and Path(it["thumb_path"]).is_file():
+                    row_items.append(
+                        ft.Image(src=it["thumb_path"], width=48, height=34, fit=ft.BoxFit.COVER, border_radius=5)
+                    )
+                row_items.append(
+                    ft.Column(
+                        controls=[
+                            ft.Text(it["preview"], max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, size=12),
+                            ft.Text(sub_meta, size=10, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ],
+                        expand=True,
+                        spacing=2,
+                    )
+                )
                 list_col.controls.append(
                     ft.Container(
                         padding=10,
@@ -1203,28 +1273,7 @@ class MainView(ft.Column):
                         ink=True,
                         on_click=lambda e, item=it: _pick_item(item),
                         content=ft.Row(
-                            controls=[
-                                ft.Container(
-                                    width=24,
-                                    height=24,
-                                    alignment=ft.Alignment.CENTER,
-                                    border_radius=5,
-                                    bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.AMBER if it.get("pinned") else ft.Colors.ON_SURFACE),
-                                    content=ft.Text(badge, size=11, weight=ft.FontWeight.W_600),
-                                ),
-                                ft.Column(
-                                    controls=[
-                                        ft.Text(it["preview"], max_lines=2, overflow=ft.TextOverflow.ELLIPSIS, size=12),
-                                        ft.Text(
-                                            f"{it['created_at'][5:16]} · {len(it['content'])} 字",
-                                            size=10,
-                                            color=ft.Colors.ON_SURFACE_VARIANT,
-                                        ),
-                                    ],
-                                    expand=True,
-                                    spacing=2,
-                                ),
-                            ],
+                            controls=row_items,
                             spacing=10,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
@@ -1232,7 +1281,7 @@ class MainView(ft.Column):
                 )
             if not entries:
                 list_col.controls.append(
-                    ft.Text("暂无剪贴板历史，复制任意文本即可自动收录", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+                    ft.Text("暂无剪贴板历史，复制文字或截图即可自动收录", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
                 )
             try:
                 self._page.update()

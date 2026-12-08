@@ -1,6 +1,7 @@
 """Shared building blocks for task-oriented tool views."""
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 import unicodedata
 from components.surface import SurfaceContainer, SurfaceTextField, SurfaceDropdown
 
@@ -424,7 +425,7 @@ def _wrap_file_hints(control: ft.Control) -> None:
 
 
 def compact_scroll_sections(content: ft.Column) -> None:
-    """Reduce decorative framing in older vertically arranged tool pages."""
+    """Reduce decorative framing in older vertically arranged tool pages while keeping comfortable field spacing."""
     for section in content.controls:
         if not isinstance(section, ft.Container):
             continue
@@ -434,7 +435,9 @@ def compact_scroll_sections(content: ft.Column) -> None:
               and section.on_click is None and section.data is None
               and section.height is None and section.width is None):
             section.border = None
-            section.padding = ft.Padding.symmetric(vertical=4)
+            section.padding = ft.Padding.symmetric(vertical=6)
+            if (getattr(section.content, "spacing", None) or 0) < 10:
+                section.content.spacing = 10
 
 
 def _numeric_dim(val, fallback: float) -> float:
@@ -997,9 +1000,52 @@ def batch_file_workspace(header, file_area, file_list, options, action, status=N
     return ft.Column(controls=controls, spacing=10, expand=True)
 
 
+WORKSPACE_CONTROL_HEIGHT = 36
+
+
+def workspace_menu_item(
+    label: str,
+    *,
+    icon=None,
+    shortcut: str = "",
+    danger: bool = False,
+    on_click=None,
+) -> ft.PopupMenuItem:
+    """Compact desktop-grade PopupMenuItem (30px row, 14px icon, 12px label, right-aligned shortcut)."""
+    fg = ft.Colors.ERROR if danger else ft.Colors.ON_SURFACE
+    icon_fg = ft.Colors.ERROR if danger else ft.Colors.ON_SURFACE_VARIANT
+    row_items: list[ft.Control] = []
+    if icon is not None:
+        row_items.append(ft.Icon(icon, size=14, color=icon_fg))
+    row_items.append(ft.Text(label, size=12, color=fg, no_wrap=True))
+    if shortcut:
+        row_items.append(ft.Container(width=10))
+        row_items.append(
+            ft.Text(
+                shortcut,
+                size=10.5,
+                font_family=MONO_FONT_FAMILY,
+                color=ft.Colors.ON_SURFACE_VARIANT,
+                no_wrap=True,
+            )
+        )
+    return ft.PopupMenuItem(
+        content=ft.Row(
+            row_items,
+            spacing=7,
+            tight=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        ),
+        height=30,
+        padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+        on_click=on_click,
+    )
+
+
 def workspace_text_field(*args, **kwargs) -> ft.TextField:
-    """Create a standard input while respecting explicitly customized fields."""
-    if kwargs.get("multiline"):
+    """Create a standard input whose single-line border box matches 40px dropdowns and buttons."""
+    is_multi = bool(kwargs.get("multiline"))
+    if is_multi:
         # Columns otherwise let an editor shrink to TextField's intrinsic width.
         kwargs.setdefault("width", float("inf"))
         kwargs.setdefault("text_vertical_align", ft.VerticalAlignment.START)
@@ -1012,50 +1058,263 @@ def workspace_text_field(*args, **kwargs) -> ft.TextField:
             kwargs.pop("max_lines", None)
     kwargs.setdefault("text_size", 13)
     if kwargs.get("hint_text") and "hint_style" not in kwargs:
-        hint_sz = min(12, int(kwargs.get("text_size") or 13))
+        hint_sz = min(12.5, float(kwargs.get("text_size") or 13))
         kwargs["hint_style"] = ft.TextStyle(
             size=hint_sz,
             color=ft.Colors.with_opacity(0.6, ft.Colors.ON_SURFACE_VARIANT),
         )
+    # Promote inline suffix IconButtons (e.g. copy action on read-only fields) to always-visible suffix_icon
+    if isinstance(kwargs.get("suffix"), ft.IconButton) and "suffix_icon" not in kwargs:
+        btn: ft.IconButton = kwargs.pop("suffix")
+        if btn.icon_size is None:
+            btn.icon_size = 16
+        if btn.style is None:
+            btn.style = ft.ButtonStyle(padding=4, visual_density=ft.VisualDensity.COMPACT)
+        kwargs["suffix_icon"] = btn
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
         kwargs.setdefault("fill_color", ft.Colors.SURFACE_CONTAINER_HIGH)
         kwargs.setdefault("hover_color", ft.Colors.SURFACE_CONTAINER_HIGHEST)
-        if kwargs.get("height") is None and not kwargs.get("multiline", False):
-            kwargs.setdefault("dense", True)
-            if kwargs.get("label"):
-                kwargs.setdefault("label_style", ft.TextStyle(size=11, color=ft.Colors.ON_SURFACE_VARIANT))
-                kwargs.setdefault("content_padding", ft.Padding.only(left=10, right=10, top=13, bottom=6))
-            else:
-                kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=10, vertical=7))
+
+    _raw_border = kwargs.get("border")
+    _is_borderless = (
+        _raw_border == "none"
+        or getattr(_raw_border, "value", None) == "none"
+        or type(_raw_border).__name__ == "NoInputBorder"
+    )
+    if not _is_borderless and kwargs.get("height") is None and not is_multi:
+        kwargs.setdefault("dense", True)
+        kwargs.setdefault(
+            "prefix_icon_size_constraints",
+            ft.BoxConstraints(
+                min_width=36,
+                min_height=WORKSPACE_CONTROL_HEIGHT,
+                max_height=WORKSPACE_CONTROL_HEIGHT,
+            ),
+        )
+        kwargs.setdefault(
+            "suffix_icon_size_constraints",
+            ft.BoxConstraints(
+                min_width=36,
+                min_height=WORKSPACE_CONTROL_HEIGHT,
+                max_height=WORKSPACE_CONTROL_HEIGHT,
+            ),
+        )
+        if kwargs.get("label"):
+            # Do NOT set size_constraints when label is set (Flutter reserves floating-label notch
+            # above the border, and InputDecoration.constraints only adds invisible outer height rather
+            # than expanding the drawn OutlineInputBorder). Instead use label_style.size == text_size
+            # (13) + vertical=13 content_padding so under VisualDensity.COMPACT (-8px vertical),
+            # BOTH empty and filled TextField borders measure the exact same 36px as Dropdown & Button!
+            kwargs.setdefault("label_style", ft.TextStyle(size=13, color=ft.Colors.ON_SURFACE_VARIANT))
+            kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=12, vertical=13))
+        else:
+            if not kwargs.get("error_text") and not kwargs.get("helper_text"):
+                kwargs.setdefault(
+                    "size_constraints",
+                    ft.BoxConstraints(
+                        min_height=WORKSPACE_CONTROL_HEIGHT,
+                        max_height=WORKSPACE_CONTROL_HEIGHT,
+                    ),
+                )
+            kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=12, vertical=13))
     return SurfaceTextField(*args, **kwargs)
 
 
+class _SwitchChangeEvent:
+    """与 ft.ControlEvent 字段兼容的轻量开关变更事件对象。"""
+
+    def __init__(self, control: "WorkspaceSwitch", page=None) -> None:
+        self.control = control
+        self.page = page
+        self.name = "change"
+        self.data = "true" if control.value else "false"
+        self.target = getattr(control, "_i", None)
+
+
+class WorkspaceSwitch(ft.Container):
+    """精致桌面级紧凑开关（34×19 轨道 + 15×15 圆点 + 原生无缩放清晰文字），与 ft.Switch API 完全兼容。"""
+
+    _TRACK_W = 34
+    _TRACK_H = 19
+    _THUMB_SIZE = 15
+    _THUMB_PAD = 2
+
+    def __init__(
+        self,
+        label: str | None = None,
+        value: bool = False,
+        on_change=None,
+        disabled: bool = False,
+        tooltip: str | None = None,
+        label_position=None,
+        label_text_style: ft.TextStyle | None = None,
+        height: int | float | None = 32,
+        width: int | float | None = None,
+        visible: bool = True,
+        col=None,
+        expand=None,
+        data=None,
+        key=None,
+        margin=None,
+        padding=None,
+        **_ignored,
+    ) -> None:
+        self._value = bool(value)
+        self._label = label
+        self._on_change = on_change
+        self._label_position = label_position
+        self._label_text_style = label_text_style
+
+        self._thumb = ft.Container(
+            width=self._THUMB_SIZE,
+            height=self._THUMB_SIZE,
+            border_radius=self._THUMB_SIZE / 2,
+            top=self._THUMB_PAD,
+            left=self._thumb_left(self._value),
+            animate_position=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+        )
+        self._track = ft.Container(
+            width=self._TRACK_W,
+            height=self._TRACK_H,
+            border_radius=self._TRACK_H / 2,
+            clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
+            animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
+            content=ft.Stack([self._thumb], width=self._TRACK_W, height=self._TRACK_H),
+        )
+        txt_size = (label_text_style.size if label_text_style and label_text_style.size else 12.5)
+        txt_weight = (label_text_style.weight if label_text_style else None)
+        txt_color = (label_text_style.color if label_text_style and label_text_style.color else ft.Colors.ON_SURFACE)
+        self._label_ctrl = ft.Text(
+            label or "",
+            size=txt_size,
+            weight=txt_weight,
+            color=txt_color,
+            visible=bool(label),
+            no_wrap=False,
+        )
+
+        is_left = (label_position == ft.LabelPosition.LEFT) if hasattr(ft, "LabelPosition") else False
+        row_controls = [self._label_ctrl, self._track] if is_left else [self._track, self._label_ctrl]
+        self._row = ft.Row(
+            controls=row_controls,
+            spacing=8,
+            tight=True,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        super().__init__(
+            content=self._row,
+            height=height,
+            width=width,
+            visible=visible,
+            disabled=disabled,
+            tooltip=tooltip,
+            col=col,
+            expand=expand,
+            data=data,
+            key=key,
+            margin=margin,
+            padding=padding if padding is not None else ft.Padding.symmetric(horizontal=2, vertical=0),
+            on_click=self._handle_click,
+        )
+        self._sync_visual()
+
+    @classmethod
+    def _thumb_left(cls, on: bool) -> float:
+        return float(cls._TRACK_W - cls._THUMB_SIZE - cls._THUMB_PAD if on else cls._THUMB_PAD)
+
+    def _sync_visual(self) -> None:
+        on = self._value
+        self._thumb.left = self._thumb_left(on)
+        if on:
+            self._track.bgcolor = ft.Colors.PRIMARY
+            self._track.border = None
+            self._thumb.bgcolor = ft.Colors.ON_PRIMARY
+        else:
+            self._track.bgcolor = ft.Colors.SURFACE_CONTAINER_HIGHEST
+            self._track.border = ft.Border.all(1, ft.Colors.OUTLINE)
+            self._thumb.bgcolor = ft.Colors.ON_SURFACE_VARIANT
+        self.opacity = 0.45 if self.disabled else 1.0
+
+    @property
+    def value(self) -> bool:
+        return self._value
+
+    @value.setter
+    def value(self, val: bool) -> None:
+        self._value = bool(val)
+        self._sync_visual()
+
+    @property
+    def label(self) -> str | None:
+        return self._label
+
+    @label.setter
+    def label(self, text: str | None) -> None:
+        self._label = text
+        self._label_ctrl.value = text or ""
+        self._label_ctrl.visible = bool(text)
+
+    @property
+    def on_change(self):
+        return self._on_change
+
+    @on_change.setter
+    def on_change(self, handler) -> None:
+        self._on_change = handler
+
+    def before_update(self) -> None:
+        self._sync_visual()
+        super().before_update()
+
+    def _handle_click(self, e=None) -> None:
+        if self.disabled:
+            return
+        self._value = not self._value
+        self._sync_visual()
+        try:
+            self.update()
+        except Exception:
+            pass
+        if callable(self._on_change):
+            page = getattr(e, "page", None) if e is not None else None
+            if page is None:
+                try:
+                    page = self.page
+                except Exception:
+                    page = None
+            self._on_change(_SwitchChangeEvent(self, page=page))
+
+
+def workspace_switch(*args, **kwargs) -> WorkspaceSwitch:
+    """精致桌面级紧凑开关（34×19 轨道 + 无缩放清晰文字，告别臃肿 Material 3 大药丸）。"""
+    return WorkspaceSwitch(*args, **kwargs)
+
+
 def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
-    """Create a theme-aware selector with spacious popup menu options and balanced trigger padding."""
+    """Create a theme-aware selector with unified 38-40px border-box height and compact desktop menu rows."""
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)
         kwargs.setdefault("fill_color", ft.Colors.SURFACE_CONTAINER_HIGH)
-        kwargs.setdefault("text_size", 13)
-        kwargs.setdefault("dense", True)
-        if kwargs.get("label") and kwargs.get("height") is None:
-            kwargs.setdefault("label_style", ft.TextStyle(size=11, color=ft.Colors.ON_SURFACE_VARIANT))
-            kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=4, top=14, bottom=8))
-        else:
-            kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=4, top=8, bottom=8))
-        kwargs.setdefault("trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=18))
-        kwargs.setdefault("selected_trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=18))
-        kwargs.setdefault("menu_height", 340)
-        kwargs.setdefault("menu_style", ft.MenuStyle(
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            shape=ft.RoundedRectangleBorder(radius=10),
-            side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
-            elevation=6,
-            padding=ft.Padding.symmetric(horizontal=8, vertical=8),
-            visual_density=ft.VisualDensity.COMFORTABLE,
-        ))
+    kwargs.setdefault("text_size", 13)
+    kwargs.setdefault("text_style", ft.TextStyle(size=13, color=ft.Colors.ON_SURFACE))
+    kwargs.setdefault("dense", True)
+    if kwargs.get("label"):
+        kwargs.setdefault("label_style", ft.TextStyle(size=12.5, color=ft.Colors.ON_SURFACE_VARIANT))
+    kwargs.setdefault("content_padding", ft.Padding.only(left=12, right=4, top=6, bottom=6))
+    kwargs.setdefault("trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, size=18))
+    kwargs.setdefault("selected_trailing_icon", ft.Icon(ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, size=18))
+    kwargs.setdefault("menu_style", ft.MenuStyle(
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        shape=ft.RoundedRectangleBorder(radius=8),
+        side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
+        elevation=6,
+        padding=ft.Padding.symmetric(horizontal=4, vertical=4),
+        visual_density=ft.VisualDensity.COMPACT,
+    ))
     return SurfaceDropdown(*args, **kwargs)
 
 
@@ -1251,7 +1510,7 @@ def kv_row(
         ft.Text(
             str(value),
             size=12,
-            font_family="Menlo,Consolas,monospace" if mono else None,
+            font_family=MONO_FONT_FAMILY if mono else None,
             selectable=True,
             expand=True,
         ),
@@ -1291,7 +1550,7 @@ def progress_bar_row(
                 ft.Row(
                     [
                         ft.Text(label, size=12, weight=ft.FontWeight.W_500, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
-                        ft.Text(value_text, size=12, font_family="Menlo,Consolas,monospace", color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Text(value_text, size=12, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT),
                     ],
                     spacing=8,
                 ),

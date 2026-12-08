@@ -141,7 +141,7 @@ CAPABILITIES = {
             "hex_inspector": "dev.hex_inspector — Hex 十六进制查看、Magic Bytes 识别与结构解码",
             "git_changelog": "dev.git_changelog — Git 提交历史统计、Changelog 与 Patch 分析",
             "mermaid_table": "dev.mermaid_table — SQL/JSON 转 Mermaid 图表与万能表格/HTML 转 Markdown",
-            "remote_manager": "dev.remote_manager — SSH/RDP/VNC 主机资产管理、SSH Config 解析、探活与 .rdp 生成",
+            "remote_manager": "dev.remote_manager — SSH/FTP/RDP/VNC/IPMI(BMC)/串口 主机资产管理、SSH Config 解析、探活与 .rdp 生成",
             "cloud_dns": "dev.cloud_dns — 多云 DNS 管理（Cloudflare/阿里云/腾讯云/华为云/Porkbun）、生效核验与 BIND Zone",
             "redis_manager": "dev.redis_manager — Redis 可视化管理（SCAN 前缀树、五大数据结构读写、命令执行与实例监控）",
             "mcp_inspector": "dev.mcp_inspector — MCP 调试台（连接 HTTP/Stdio/SSE MCP 服务、能力探测与工具调用）",
@@ -150,6 +150,7 @@ CAPABILITIES = {
             "mqtt_client": "dev.mqtt_client — MQTT 3.1.1 客户端（连接 Broker 并发布消息或管理档案）",
             "mtr_tool": "dev.mtr_tool — MTR 逐跳路由追踪、持续丢包率/抖动统计与链路瓶颈智能诊断",
             "github_accel": "dev.github_accel — GitHub 免证书智能加速（多源 DoH + TLS SNI 择优、本地隧道代理、Hosts 与链接转换）",
+            "ftp_server": "dev.ftp_server — 本地常驻 FTP / TFTP (UDP) 服务器管理与远程 FTP/FTPS 目录探查",
         },
     },
     "mtools_websocket": {
@@ -195,7 +196,7 @@ CAPABILITIES = {
         },
     },
     "mtools_others": {
-        "description": "其他工具（26 项）",
+        "description": "其他工具（27 项）",
         "actions": {
             "windows_update": "others.windows_update",
             "image_to_url": "others.image_to_url",
@@ -227,6 +228,8 @@ CAPABILITIES = {
             "excel_tool": "others.excel_tool — Excel (.xlsx) 多表预览、转 CSV/JSON/SQL 及多表合并拆分",
             "system_monitor": "others.system_monitor — 系统监控（CPU 分核、内存、实时网速/磁盘速率、网卡 IP 与 Top 进程）",
             "pptx_epub_tool": "others.pptx_epub_tool — PPT 与电子书（.pptx/.epub 提取转 Markdown、导出内嵌原图及 MD 生成 PPTX）",
+            "notepad": "others.notepad — 随手记事本（多笔记自动保存、检索、置顶与导出）",
+            "reminder": "others.reminder — 定时提醒（倒计时、单次定点与每日/工作日/间隔/Cron 循环桌面通知）",
         },
     },
 }

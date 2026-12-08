@@ -409,7 +409,7 @@ class ProSuite27ToolsTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 157)
+        self.assertEqual(all_tool_count(), 160)
 
         new_27_ids = (
             "dev.sqlite_viewer", "dev.local_server", "dev.webhook_inspector", "dev.http_bench",

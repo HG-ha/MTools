@@ -1,15 +1,21 @@
 # -*- coding: utf-8 -*-
-"""Docker 容器与镜像管理面板视图（零新增依赖，自动探测本机 Docker / OrbStack / Colima）。"""
+"""Docker 容器与镜像管理面板视图（零新增依赖：自动探测 Docker/OrbStack/Colima + 内嵌 60Hz 交互式容器终端 + 进程 Top + 容器文件浏览传输）。"""
 
 from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
+import posixpath
+import threading
+import time
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FALLBACK, MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitColumn,
     ResizableSplitRow,
     empty_state_box,
@@ -24,10 +30,22 @@ from components.workspace_ui import (
 )
 from constants import PADDING_MEDIUM
 from services.docker_panel_service import DockerPanelService
+from services.ssh_pty_service import SshPtySession, flet_key_event_to_pty_bytes
+from utils.file_utils import pick_files, reveal_in_file_manager, save_file
+from utils.lifecycle import is_control_mounted
+
+
+def _human_bytes(n: int) -> str:
+    val = float(max(0, n))
+    for u in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or u == "GB":
+            return f"{int(val)} B" if u == "B" else f"{val:.1f} {u}"
+        val /= 1024.0
+    return f"{val:.1f} GB"
 
 
 class DockerPanelView(ft.Container):
-    """本地容器启停、CPU/内存状态查看、环境变量/端口映射透视与实时日志流面板。"""
+    """本地容器启停、内嵌交互终端 (docker exec -it)、进程 Top、容器文件管理、环境变量透视与实时日志流面板。"""
 
     def __init__(
         self,
@@ -48,8 +66,9 @@ class DockerPanelView(ft.Container):
         self.service = DockerPanelService()
 
         self._disposed = False
+        self._modal_open = 0
         self._left_tab = "containers"
-        self._detail_tab = "overview"
+        self._detail_tab = "overview"  # overview | terminal | processes | files | env | json
         self._auto_log = False
         self._engine_available = False
         self._containers: list[dict[str, Any]] = []
@@ -58,19 +77,52 @@ class DockerPanelView(ft.Container):
         self._selected_inspect: Optional[dict[str, Any]] = None
         self._raw_logs: str = ""
 
+        # 容器进程与文件浏览状态
+        self._top_data: Optional[dict[str, Any]] = None
+        self._container_cwd: str = "/"
+        self._container_entries: list[dict[str, Any]] = []
+
+        # 内嵌容器交互终端 (docker exec -it) 状态
+        self._exec_pty: Optional[SshPtySession] = None
+        self._exec_cid: Optional[str] = None
+        self._exec_shell: str = "auto"
+        self._exec_txt: Optional[ft.Text] = None
+        self._exec_span_pre: Optional[ft.TextSpan] = None
+        self._exec_span_cur: Optional[ft.TextSpan] = None
+        self._exec_span_post: Optional[ft.TextSpan] = None
+        self._exec_scroll_col: Optional[ft.Column] = None
+        self._exec_pinned_bottom: bool = True
+        self._exec_last_lines: int = 0
+        self._exec_ui_pending: bool = False
+        self._exec_selected_text: str = ""
+        self._term_kbd_listener: Optional[ft.KeyboardListener] = None
+        self._local_input_focused: bool = False
+        self._active_local_tf: Optional[ft.TextField] = None
+        self._local_tfs: list[ft.TextField] = []
+        self._last_keydown_ts: float = 0.0
+        self._last_keydown_key: str = ""
+        self._last_mods: tuple[bool, bool, bool, bool] = (False, False, False, False)
+
         self._build_ui()
-        if type(self._page).__name__ != "MagicMock":
+        if not self._is_mock_page():
             self._page.run_task(self._refresh_all_async)
             self._page.run_task(self._auto_log_loop)
 
+    def _is_mock_page(self) -> bool:
+        return self._page is None or type(self._page).__name__ == "MagicMock"
+
     def _safe_update(self) -> None:
+        if self._disposed or self._is_mock_page():
+            return
         try:
-            if not self._disposed and getattr(self, "_page", None) is not None and type(self._page).__name__ != "MagicMock":
+            if is_control_mounted(self):
                 self.update()
         except Exception:
             pass
 
     def _show_snack(self, text: str, *, error: bool = False) -> None:
+        if self._disposed or self._is_mock_page():
+            return
         try:
             self._page.show_dialog(
                 ft.SnackBar(
@@ -82,16 +134,181 @@ class DockerPanelView(ft.Container):
         except Exception:
             pass
 
-    async def _copy_text(self, value: str) -> None:
+    async def _copy_text(self, value: str, tip: str = "已复制到剪贴板") -> None:
         if value:
             await ft.Clipboard().set(value)
-            self._show_snack("已复制到剪贴板")
+            self._show_snack(tip)
+
+    # ── 模态弹窗与终端焦点护栏 ──
+
+    def _is_exec_raw_active(self) -> bool:
+        return bool(
+            not self._disposed
+            and self._modal_open == 0
+            and self._detail_tab == "terminal"
+            and self._exec_pty is not None
+            and self._exec_pty.is_running
+        )
+
+    def _sync_tf_focus_gates(self, *, update_controls: bool = False) -> None:
+        gate = self._is_exec_raw_active()
+        for tf in list(self._local_tfs):
+            want = (not gate) or (tf is self._active_local_tf)
+            if tf.can_request_focus != want:
+                tf.can_request_focus = want
+                if update_controls and not self._is_mock_page() and is_control_mounted(tf):
+                    try:
+                        tf.update()
+                    except Exception:
+                        pass
+
+    def _bind_local_tf(self, tf: ft.TextField) -> ft.TextField:
+        self._local_tfs.append(tf)
+        tf.always_call_on_tap = True
+        if self._is_exec_raw_active():
+            tf.can_request_focus = False
+
+        def _on_click(_e) -> None:
+            self._active_local_tf = tf
+            self._local_input_focused = True
+            if not tf.can_request_focus:
+                tf.can_request_focus = True
+                if not self._is_mock_page() and is_control_mounted(tf):
+                    try:
+                        tf.update()
+                        self._page.run_task(tf.focus)
+                    except Exception:
+                        pass
+
+        def _on_focus(_e) -> None:
+            self._active_local_tf = tf
+            self._local_input_focused = True
+
+        def _on_leave(_e) -> None:
+            if self._active_local_tf is tf:
+                self._active_local_tf = None
+            self._local_input_focused = self._active_local_tf is not None
+            self._sync_tf_focus_gates(update_controls=True)
+            if not self._local_input_focused and self._is_exec_raw_active():
+                self._reclaim_exec_focus()
+
+        tf.on_click = _on_click
+        tf.on_focus = _on_focus
+        tf.on_blur = _on_leave
+        tf.on_tap_outside = _on_leave
+        return tf
+
+    def _reclaim_exec_focus(self, *, delay: float = 0.0) -> None:
+        if self._disposed or self._is_mock_page() or self._local_input_focused or not self._is_exec_raw_active():
+            return
+
+        async def _task() -> None:
+            if delay > 0:
+                await asyncio.sleep(delay)
+            if self._disposed or self._local_input_focused or not self._is_exec_raw_active():
+                return
+            kl = self._term_kbd_listener
+            if kl is not None and is_control_mounted(kl):
+                try:
+                    await kl.focus()
+                except Exception:
+                    pass
+
+        try:
+            self._page.run_task(_task)
+        except Exception:
+            pass
+
+    def _on_exec_key_repeat(self, e: ft.KeyRepeatEvent) -> None:
+        if not self._is_exec_raw_active() or self._local_input_focused:
+            return
+        key = str(getattr(e, "key", "") or "")
+        if not key:
+            return
+        if time.monotonic() - self._last_keydown_ts < 0.012 and key == self._last_keydown_key:
+            return
+        ctrl, alt, shift, meta = self._last_mods
+        raw = flet_key_event_to_pty_bytes(key, ctrl=ctrl, alt=alt, shift=shift, meta=meta)
+        if raw and self._exec_pty is not None:
+            self._exec_pinned_bottom = True
+            self._exec_pty.send(raw)
+            if key.lower() in ("tab", "arrow up", "arrow down", "arrow left", "arrow right", "up", "down", "left", "right"):
+                self._reclaim_exec_focus()
+
+    def handle_key_event(self, e: ft.KeyboardEvent) -> bool:
+        """当 Docker 面板切到「交互终端」标签页时，实时接管按键、Tab 补全与剪贴板粘贴到容器 PTY。"""
+        if not self._is_exec_raw_active():
+            return False
+        sess = self._exec_pty
+        if sess is None:
+            return False
+
+        key = str(e.key or "")
+        kn = key.lower()
+        ctrl = bool(e.ctrl)
+        alt = bool(e.alt)
+        shift = bool(e.shift)
+        meta = bool(e.meta)
+        self._last_keydown_ts = time.monotonic()
+        self._last_keydown_key = key
+        self._last_mods = (ctrl, alt, shift, meta)
+
+        if meta and kn == "k" and not shift and not alt:
+            return False
+
+        if kn == "c" and not alt and ((shift and (ctrl or meta)) or (meta and not ctrl and not shift and bool(self._exec_selected_text))):
+            txt = self._exec_selected_text or sess.screen.render_text(tail_lines=400)
+            self._page.run_task(self._copy_text, txt, "已复制容器终端内容")
+            return True
+        if kn == "v" and not alt and ((shift and (ctrl or meta)) or (meta and not ctrl and not shift)):
+            self._paste_to_exec(sess)
+            return True
+        if kn == "l" and ctrl and not alt and not shift and not meta:
+            self._exec_pinned_bottom = True
+            sess.screen.clear_all()
+            sess.send(b"\x0c")
+            self._on_exec_pty_output()
+            self._reclaim_exec_focus()
+            return True
+
+        if self._local_input_focused:
+            if kn in ("escape", "esc") and self._active_local_tf is not None:
+                self._active_local_tf = None
+                self._local_input_focused = False
+                self._sync_tf_focus_gates(update_controls=True)
+                self._reclaim_exec_focus()
+                return True
+            return False
+
+        raw = flet_key_event_to_pty_bytes(key, ctrl=ctrl, alt=alt, shift=shift, meta=meta)
+        if raw:
+            self._exec_selected_text = ""
+            self._exec_pinned_bottom = True
+            sess.send(raw)
+            self._reclaim_exec_focus()
+            return True
+        return False
+
+    def _paste_to_exec(self, sess: SshPtySession) -> None:
+        if self._is_mock_page():
+            return
+
+        async def _do() -> None:
+            txt = await ft.Clipboard().get()
+            if txt:
+                self._exec_pinned_bottom = True
+                sess.send(txt)
+            self._reclaim_exec_focus()
+
+        self._page.run_task(_do)
+
+    # ── UI 构建 ──
 
     def _build_ui(self) -> None:
         self.engine_pill = status_pill("探测守护进程...", tone="neutral")
-        self.auto_log_switch = ft.Switch(
+        self.auto_log_switch = workspace_switch(
             value=False,
-            scale=0.85,
+            scale=0.82,
             on_change=lambda _: setattr(self, "_auto_log", bool(self.auto_log_switch.value)),
         )
 
@@ -106,6 +323,11 @@ class DockerPanelView(ft.Container):
                     spacing=4,
                     tight=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                ft.OutlinedButton(
+                    content="拉取镜像",
+                    icon=ft.Icons.CLOUD_DOWNLOAD_OUTLINED,
+                    on_click=self._open_pull_image_dialog,
                 ),
                 ft.OutlinedButton(
                     content="刷新",
@@ -130,10 +352,12 @@ class DockerPanelView(ft.Container):
             "containers",
             self._on_switch_left_tab,
         )
-        self.search_input = workspace_text_field(
-            hint_text="搜索容器名、镜像或端口...",
-            prefix_icon=ft.Icons.SEARCH,
-            on_change=lambda _: self._render_left_list_and_update(),
+        self.search_input = self._bind_local_tf(
+            workspace_text_field(
+                hint_text="搜索容器名、镜像或端口...",
+                prefix_icon=ft.Icons.SEARCH,
+                on_change=lambda _: self._render_left_list_and_update(),
+            )
         )
         self.left_list_col = ft.Column(
             controls=[
@@ -164,11 +388,14 @@ class DockerPanelView(ft.Container):
             padding=10,
         )
 
-        # ── 右上栏：容器详情与资源占用 ──
-        self.detail_title = ft.Text("未选择容器", size=14, weight=ft.FontWeight.W_600, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+        # ── 右上栏：容器详情 / 交互终端 / 进程 Top / 容器文件 / 环境变量 / JSON ──
+        self.detail_title = ft.Text("未选择容器", size=13.5, weight=ft.FontWeight.W_600, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
         self.detail_tabs, self._set_detail_tab = segmented_tabs(
             [
                 ("overview", "概览", ft.Icons.DASHBOARD_OUTLINED),
+                ("terminal", "交互终端", ft.Icons.TERMINAL),
+                ("processes", "进程 Top", ft.Icons.MONITOR_HEART_OUTLINED),
+                ("files", "容器文件", ft.Icons.FOLDER_OPEN),
                 ("env", "环境变量", ft.Icons.TUNE),
                 ("json", "JSON", ft.Icons.DATA_OBJECT),
             ],
@@ -179,8 +406,8 @@ class DockerPanelView(ft.Container):
             controls=[
                 empty_state_box(
                     ft.Icons.INFO_OUTLINE,
-                    "选择左侧容器查看详情",
-                    "可实时查看 CPU / 内存占用、端口绑定、挂载卷与环境变量",
+                    "选择左侧容器查看详情或进入交互终端",
+                    "支持内嵌 60Hz 交互式 Shell (docker exec -it)、进程监控、容器文件导入导出与实时日志",
                     expand=True,
                 )
             ],
@@ -192,7 +419,10 @@ class DockerPanelView(ft.Container):
             ft.Column(
                 [
                     ft.Row(
-                        [self.detail_title, self.detail_tabs],
+                        [
+                            self.detail_title,
+                            ft.Row([self.detail_tabs], scroll=ft.ScrollMode.AUTO),
+                        ],
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
@@ -206,29 +436,30 @@ class DockerPanelView(ft.Container):
             padding=10,
         )
 
-        # ── 右下栏：容器实时日志控制台 ──
+        # ── 右下栏：容器实时日志控制台（36px 等高对齐过滤栏） ──
         self.tail_dd = workspace_dropdown(
-            label="尾部行数",
-            width=118,
+            width=108,
             value="200",
             options=[
-                ft.dropdown.Option("100", "100 行"),
-                ft.dropdown.Option("200", "200 行"),
-                ft.dropdown.Option("500", "500 行"),
-                ft.dropdown.Option("1000", "1000 行"),
+                ft.dropdown.Option("100", "尾 100 行"),
+                ft.dropdown.Option("200", "尾 200 行"),
+                ft.dropdown.Option("500", "尾 500 行"),
+                ft.dropdown.Option("1000", "尾 1000 行"),
             ],
             on_select=lambda _: self._trigger_logs_reload(),
         )
-        self.log_filter_input = workspace_text_field(
-            hint_text="过滤日志关键词（如 ERROR / WARN）...",
-            prefix_icon=ft.Icons.FILTER_ALT_OUTLINED,
-            expand=True,
-            on_change=lambda _: self._apply_log_filter(),
+        self.log_filter_input = self._bind_local_tf(
+            workspace_text_field(
+                hint_text="过滤日志关键词（如 ERROR / WARN）...",
+                prefix_icon=ft.Icons.FILTER_ALT_OUTLINED,
+                expand=True,
+                on_change=lambda _: self._apply_log_filter(),
+            )
         )
         self.log_output = ft.Text(
             "选择容器后在此显示 stdout / stderr 日志流",
             size=12,
-            font_family="Menlo,Consolas,monospace",
+            font_family=MONO_FONT_FAMILY,
             selectable=True,
         )
         self.log_scroll_col = ft.Column(
@@ -243,18 +474,21 @@ class DockerPanelView(ft.Container):
                 [
                     ft.Row(
                         [
-                            ft.Icon(ft.Icons.TERMINAL, size=16, color=ft.Colors.PRIMARY),
-                            ft.Text("容器日志", size=13, weight=ft.FontWeight.W_600),
+                            ft.Icon(ft.Icons.ARTICLE_OUTLINED, size=15, color=ft.Colors.PRIMARY),
+                            ft.Text("容器日志", size=12.5, weight=ft.FontWeight.W_600),
                             self.log_filter_input,
                             self.tail_dd,
                             ft.IconButton(
                                 icon=ft.Icons.COPY,
-                                icon_size=16,
+                                icon_size=15,
+                                width=30,
+                                height=30,
+                                padding=0,
                                 tooltip="复制当前日志",
                                 on_click=lambda _: self._page.run_task(self._copy_text, self.log_output.value or ""),
                             ),
                         ],
-                        spacing=8,
+                        spacing=6,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Container(
@@ -273,21 +507,21 @@ class DockerPanelView(ft.Container):
             padding=10,
         )
 
-        right_split = ResizableSplitColumn(
+        self.right_split = ResizableSplitColumn(
             top=detail_panel,
             bottom=log_panel,
-            initial_ratio=0.48,
-            min_top_px=145,
-            min_bottom_px=135,
+            initial_ratio=0.58,
+            min_top_px=180,
+            min_bottom_px=125,
             expand=True,
         )
 
         workspace = ResizableSplitRow(
             left=left_pane,
-            right=right_split,
-            initial_ratio=0.38,
+            right=self.right_split,
+            initial_ratio=0.34,
             min_left_px=230,
-            min_right_px=300,
+            min_right_px=340,
             expand=True,
         )
 
@@ -308,16 +542,14 @@ class DockerPanelView(ft.Container):
         self.engine_pill.content = p.content
 
     def _trigger_refresh(self) -> None:
-        if type(self._page).__name__ != "MagicMock":
+        if not self._is_mock_page():
             self._page.run_task(self._refresh_all_async)
 
     def _trigger_logs_reload(self) -> None:
-        if self._selected_id and type(self._page).__name__ != "MagicMock":
+        if self._selected_id and not self._is_mock_page():
             self._page.run_task(self._load_selected_container_async, self._selected_id)
 
     async def _auto_log_loop(self) -> None:
-        from utils.lifecycle import is_control_mounted
-
         while not self._disposed:
             await asyncio.sleep(2.0)
             if self._disposed:
@@ -337,7 +569,8 @@ class DockerPanelView(ft.Container):
             self._engine_available = False
             self._containers = []
             self._images = []
-            self._set_engine_pill("守护进程未运行", "warning")
+            self._close_exec_pty()
+            self._set_engine_pill("守护进程未运行", "warn")
             self._update_left_tab_labels()
             self.left_list_col.scroll = None
             self.left_list_col.controls = [
@@ -364,6 +597,11 @@ class DockerPanelView(ft.Container):
             self._set_engine_pill(f"v{ver} · {running_cnt}/{len(containers)} 运行中", "success")
             self._update_left_tab_labels()
             self._render_left_list()
+            valid_ids = {c["id"] for c in containers}
+            if self._selected_id and self._selected_id not in valid_ids:
+                self._selected_id = None
+                self._selected_inspect = None
+                self._close_exec_pty()
             if self._containers and not self._selected_id:
                 await self._load_selected_container_async(self._containers[0]["id"])
             elif self._selected_id:
@@ -388,8 +626,29 @@ class DockerPanelView(ft.Container):
 
     def _on_switch_detail_tab(self, key: str) -> None:
         self._detail_tab = key
+        self._active_local_tf = None
+        self._local_input_focused = False
+        if key == "terminal" and self._selected_inspect and self._selected_inspect.get("running"):
+            self._ensure_exec_pty_started(self._selected_inspect["id"])
+        elif key == "processes" and self._selected_id:
+            self._trigger_load_processes()
+        elif key == "files" and self._selected_id and not self._container_entries:
+            self._trigger_load_container_dir(self._container_cwd or "/")
         self._render_detail_pane()
+        self._sync_tf_focus_gates(update_controls=True)
         self._safe_update()
+        if key == "terminal":
+            self._reclaim_exec_focus(delay=0.04)
+
+    def _jump_to_container_terminal(self, container_id: str) -> None:
+        async def _go() -> None:
+            self._detail_tab = "terminal"
+            self._set_detail_tab("terminal")
+            await self._load_selected_container_async(container_id)
+            self._reclaim_exec_focus(delay=0.05)
+
+        if not self._is_mock_page():
+            self._page.run_task(_go)
 
     def _render_left_list_and_update(self) -> None:
         self._render_left_list()
@@ -420,36 +679,82 @@ class DockerPanelView(ft.Container):
             for c in items:
                 cid = c["id"]
                 is_sel = (cid == self._selected_id)
-                is_run = (c.get("state") == "running")
-                tone = "success" if is_run else ("warning" if c.get("state") == "paused" else "neutral")
+                st_str = c.get("state", "")
+                is_run = (st_str == "running")
+                is_paused = (st_str == "paused")
+                tone = "success" if is_run else ("warn" if is_paused else "neutral")
                 act_buttons: list[ft.Control] = []
                 if is_run:
                     act_buttons.extend(
                         [
                             ft.IconButton(
+                                icon=ft.Icons.TERMINAL,
+                                icon_size=14,
+                                width=26,
+                                height=26,
+                                padding=0,
+                                icon_color=ft.Colors.PRIMARY,
+                                tooltip="打开容器交互终端 (docker exec -it)",
+                                on_click=lambda _, i=cid: self._jump_to_container_terminal(i),
+                            ),
+                            ft.IconButton(
                                 icon=ft.Icons.RESTART_ALT,
                                 icon_size=15,
+                                width=26,
+                                height=26,
+                                padding=0,
                                 tooltip="重启容器",
                                 on_click=lambda _, i=cid: self._on_container_action(i, "restart"),
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.STOP_CIRCLE_OUTLINED,
                                 icon_size=15,
+                                width=26,
+                                height=26,
+                                padding=0,
                                 icon_color=ft.Colors.ERROR,
                                 tooltip="停止容器",
                                 on_click=lambda _, i=cid: self._on_container_action(i, "stop"),
                             ),
                         ]
                     )
-                else:
+                elif is_paused:
                     act_buttons.append(
                         ft.IconButton(
-                            icon=ft.Icons.PLAY_CIRCLE_OUTLINE,
+                            icon=ft.Icons.PLAY_ARROW,
                             icon_size=16,
-                            icon_color=ft.Colors.GREEN,
-                            tooltip="启动容器",
-                            on_click=lambda _, i=cid: self._on_container_action(i, "start"),
+                            width=26,
+                            height=26,
+                            padding=0,
+                            icon_color=ft.Colors.AMBER,
+                            tooltip="恢复暂停的容器",
+                            on_click=lambda _, i=cid: self._on_container_action(i, "unpause"),
                         )
+                    )
+                else:
+                    act_buttons.extend(
+                        [
+                            ft.IconButton(
+                                icon=ft.Icons.PLAY_CIRCLE_OUTLINE,
+                                icon_size=16,
+                                width=26,
+                                height=26,
+                                padding=0,
+                                icon_color=ft.Colors.GREEN,
+                                tooltip="启动容器",
+                                on_click=lambda _, i=cid: self._on_container_action(i, "start"),
+                            ),
+                            ft.IconButton(
+                                icon=ft.Icons.DELETE_OUTLINE,
+                                icon_size=15,
+                                width=26,
+                                height=26,
+                                padding=0,
+                                icon_color=ft.Colors.ERROR,
+                                tooltip="删除已停止容器",
+                                on_click=lambda _, i=cid: self._on_container_action(i, "remove"),
+                            ),
+                        ]
                     )
 
                 cards.append(
@@ -458,10 +763,10 @@ class DockerPanelView(ft.Container):
                             [
                                 ft.Row(
                                     [
-                                        status_pill(c.get("state", ""), tone=tone),
+                                        status_pill(st_str, tone=tone),
                                         ft.Text(
                                             c["name"],
-                                            size=13,
+                                            size=12.5,
                                             weight=ft.FontWeight.W_600,
                                             expand=True,
                                             no_wrap=True,
@@ -469,14 +774,14 @@ class DockerPanelView(ft.Container):
                                         ),
                                         *act_buttons,
                                     ],
-                                    spacing=4,
+                                    spacing=3,
                                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                 ),
                                 ft.Text(
                                     f"{c['image']}" + (f"  ·  {c['ports']}" if c.get("ports") else ""),
-                                    size=11,
+                                    size=10.5,
                                     color=ft.Colors.ON_SURFACE_VARIANT,
-                                    font_family="Menlo,Consolas,monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                     max_lines=1,
                                     overflow=ft.TextOverflow.ELLIPSIS,
                                 ),
@@ -484,7 +789,7 @@ class DockerPanelView(ft.Container):
                             spacing=2,
                             tight=True,
                         ),
-                        padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                        padding=ft.Padding.symmetric(horizontal=9, vertical=6),
                         border_radius=8,
                         bgcolor=ft.Colors.SECONDARY_CONTAINER if is_sel else ft.Colors.SURFACE_CONTAINER_LOW,
                         border=ft.Border.all(
@@ -505,7 +810,7 @@ class DockerPanelView(ft.Container):
             if not items:
                 self.left_list_col.scroll = None
                 self.left_list_col.controls = [
-                    empty_state_box(ft.Icons.LAYERS_CLEAR_OUTLINED, "暂无镜像", "本机暂无镜像或无匹配搜索项", expand=True)
+                    empty_state_box(ft.Icons.LAYERS_CLEAR_OUTLINED, "暂无镜像", "点击右上角「拉取镜像」下载所需镜像", expand=True)
                 ]
                 return
             self.left_list_col.scroll = ft.ScrollMode.AUTO
@@ -519,26 +824,36 @@ class DockerPanelView(ft.Container):
                                         im["repo_tag"],
                                         size=12,
                                         weight=ft.FontWeight.W_600,
-                                        font_family="Menlo,Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                         expand=True,
                                         no_wrap=True,
                                         overflow=ft.TextOverflow.ELLIPSIS,
                                     ),
                                     status_pill(im["size_human"], tone="info"),
+                                    ft.IconButton(
+                                        icon=ft.Icons.DELETE_OUTLINE,
+                                        icon_size=14,
+                                        width=24,
+                                        height=24,
+                                        padding=0,
+                                        tooltip="删除镜像",
+                                        on_click=lambda _, iid=im["id"]: self._on_remove_image(iid),
+                                    ),
                                 ],
-                                spacing=6,
+                                spacing=4,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             ),
                             ft.Text(
                                 f"ID: {im['id']}  ·  创建: {im['created']}",
-                                size=11,
+                                size=10.5,
                                 color=ft.Colors.ON_SURFACE_VARIANT,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                             ),
                         ],
                         spacing=2,
                         tight=True,
                     ),
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                    padding=ft.Padding.symmetric(horizontal=9, vertical=6),
                     border_radius=8,
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                     border=ft.Border.all(1, ft.Colors.with_opacity(0.12, ft.Colors.ON_SURFACE)),
@@ -547,7 +862,14 @@ class DockerPanelView(ft.Container):
             ]
 
     async def _load_selected_container_async(self, container_id: str) -> None:
+        switched_container = (container_id != self._selected_id)
         self._selected_id = container_id
+        if switched_container:
+            self._top_data = None
+            self._container_cwd = "/"
+            self._container_entries = []
+            if self._exec_cid != container_id:
+                self._close_exec_pty()
         self._render_left_list()
         try:
             tail_n = int(self.tail_dd.value or "200")
@@ -558,44 +880,590 @@ class DockerPanelView(ft.Container):
             self._selected_inspect = detail
             self._raw_logs = logs
             self.detail_title.value = f"{detail['name']} ({detail['id']})"
+            if self._detail_tab == "terminal" and detail.get("running"):
+                self._ensure_exec_pty_started(detail["id"])
+            elif self._detail_tab == "processes" and detail.get("running") and self._top_data is None:
+                self._trigger_load_processes()
+            elif self._detail_tab == "files" and detail.get("running") and not self._container_entries:
+                self._trigger_load_container_dir(self._container_cwd or "/")
             self._render_detail_pane()
             self._apply_log_filter(update_ui=False)
         except Exception as exc:
             self._show_snack(f"加载容器详情失败：{exc}", error=True)
+        self._sync_tf_focus_gates(update_controls=False)
         self._safe_update()
+
+    # ── 内嵌容器交互终端 (docker exec -it) 管理 ──
+
+    def _close_exec_pty(self) -> None:
+        sess = self._exec_pty
+        self._exec_pty = None
+        self._exec_cid = None
+        self._exec_txt = None
+        self._exec_span_pre = None
+        self._exec_span_cur = None
+        self._exec_span_post = None
+        self._exec_scroll_col = None
+        self._term_kbd_listener = None
+        if sess is not None:
+            sess.set_ui_listener(None)
+            sess.close()
+
+    def _ensure_exec_pty_started(self, container_id: str, *, force_restart: bool = False) -> None:
+        if not force_restart and self._exec_pty is not None and self._exec_cid == container_id and self._exec_pty.is_running:
+            return
+        self._close_exec_pty()
+        try:
+            argv = self.service.build_exec_pty_argv(container_id, shell=self._exec_shell)
+        except Exception as exc:
+            self._show_snack(str(exc), error=True)
+            return
+
+        sess = SshPtySession(
+            {"name": f"docker-{container_id}", "protocol": "ssh", "host": "localhost", "port": 0},
+            session_id=f"dexec-{container_id}",
+            cols=100,
+            rows=22,
+            custom_argv=argv,
+        )
+        sess.set_ui_listener(self._on_exec_pty_output)
+        self._exec_pty = sess
+        self._exec_cid = container_id
+        self._exec_pinned_bottom = True
+
+        def _start() -> None:
+            try:
+                sess.start()
+            except Exception as exc:
+                sess.screen.feed_text(f"\r\n[启动容器终端失败] {exc}\r\n")
+            self._on_exec_pty_output()
+
+        threading.Thread(target=_start, daemon=True).start()
+
+    def _apply_exec_spans(self) -> int:
+        sess = self._exec_pty
+        if sess is None:
+            return 0
+        pre, cur_ch, post, total_lines = sess.screen.render_cursor_parts(tail_lines=150)
+        if not pre and not post and not sess.is_running and sess._exit_code is None:
+            pre = "正在进入容器交互式 Shell (docker exec -it)..."
+            cur_ch = ""
+        if self._exec_span_pre is not None and self._exec_span_cur is not None and self._exec_span_post is not None:
+            self._exec_span_pre.text = pre
+            self._exec_span_cur.text = cur_ch
+            self._exec_span_post.text = post
+        return total_lines
+
+    def _on_exec_pty_output(self) -> None:
+        if self._disposed or self._is_mock_page() or self._detail_tab != "terminal":
+            return
+        if self._exec_ui_pending:
+            return
+        self._exec_ui_pending = True
+
+        async def _flush() -> None:
+            self._exec_ui_pending = False
+            if self._disposed or self._detail_tab != "terminal" or self._exec_txt is None:
+                return
+            total = self._apply_exec_spans()
+            changed = total != self._exec_last_lines
+            self._exec_last_lines = total
+            if is_control_mounted(self._exec_txt):
+                try:
+                    self._exec_txt.update()
+                except Exception:
+                    pass
+            col = self._exec_scroll_col
+            if self._exec_pinned_bottom and col is not None and is_control_mounted(col):
+                try:
+                    await col.scroll_to(offset=-1, duration=0)
+                    if changed:
+                        await asyncio.sleep(0.016)
+                        if not self._disposed and self._exec_pinned_bottom and is_control_mounted(col):
+                            await col.scroll_to(offset=-1, duration=0)
+                except Exception:
+                    pass
+
+        try:
+            self._page.run_task(_flush)
+        except Exception:
+            self._exec_ui_pending = False
+
+    def _build_exec_terminal_view(self, ins: dict[str, Any]) -> list[ft.Control]:
+        if not ins.get("running"):
+            return [
+                empty_state_box(
+                    ft.Icons.POWER_OFF_OUTLINED,
+                    "容器当前未运行",
+                    "请先启动容器后再进入交互式 Shell",
+                    button_label="立即启动容器",
+                    button_icon=ft.Icons.PLAY_ARROW,
+                    on_click=lambda _: self._on_container_action(ins["id"], "start"),
+                    expand=True,
+                )
+            ]
+
+        self._ensure_exec_pty_started(ins["id"])
+        sess = self._exec_pty
+        if sess is None:
+            return [empty_state_box(ft.Icons.ERROR_OUTLINE, "无法创建容器 PTY 会话", "请确认本机已安装 docker CLI", expand=True)]
+
+        self._exec_span_pre = ft.TextSpan("")
+        self._exec_span_cur = ft.TextSpan(" ", style=ft.TextStyle(bgcolor="#E6EDF3", color="#0D1117"))
+        self._exec_span_post = ft.TextSpan("")
+
+        def _on_tap(_=None) -> None:
+            self._active_local_tf = None
+            self._local_input_focused = False
+            self._sync_tf_focus_gates(update_controls=True)
+            if not self._exec_selected_text:
+                self._reclaim_exec_focus()
+
+        self._exec_txt = ft.Text(
+            spans=[self._exec_span_pre, self._exec_span_cur, self._exec_span_post],
+            size=12.5,
+            font_family=MONO_FONT_FAMILY,
+            color="#E6EDF3",
+            style=ft.TextStyle(
+                font_family=MONO_FONT_FAMILY,
+                font_family_fallback=MONO_FONT_FALLBACK,
+                size=12.5,
+                height=1.32,
+                color="#E6EDF3",
+            ),
+            selectable=True,
+            on_selection_change=lambda ev: setattr(self, "_exec_selected_text", str(getattr(ev, "selected_text", "") or "")),
+            on_tap=_on_tap,
+        )
+        self._exec_last_lines = self._apply_exec_spans()
+
+        shell_dd = workspace_dropdown(
+            value=self._exec_shell,
+            width=152,
+            options=[
+                ft.dropdown.Option("auto", "自动 (bash/ash/sh)"),
+                ft.dropdown.Option("/bin/bash", "/bin/bash"),
+                ft.dropdown.Option("/bin/sh", "/bin/sh"),
+                ft.dropdown.Option("/bin/ash", "/bin/ash (Alpine)"),
+            ],
+            on_select=lambda e: (
+                setattr(self, "_exec_shell", e.control.value or "auto"),
+                self._ensure_exec_pty_started(ins["id"], force_restart=True),
+                self._render_detail_pane(),
+                self._safe_update(),
+                self._reclaim_exec_focus(delay=0.04),
+            ),
+        )
+
+        top_guard = ft.KeyboardListener(
+            include_semantics=False,
+            on_key_repeat=self._on_exec_key_repeat,
+            content=ft.Container(width=2, height=1),
+        )
+        anchors = [
+            ft.KeyboardListener(
+                autofocus=(i == 2),
+                include_semantics=False,
+                on_key_repeat=self._on_exec_key_repeat,
+                content=ft.Container(width=2, height=1),
+            )
+            for i in range(5)
+        ]
+        self._term_kbd_listener = anchors[2]
+
+        def _on_scroll(ev: ft.OnScrollEvent) -> None:
+            try:
+                self._exec_pinned_bottom = float(getattr(ev, "extent_after", 0.0) or 0.0) <= 28.0
+            except Exception:
+                pass
+
+        self._exec_scroll_col = ft.Column(
+            [self._exec_txt, ft.Container(height=6)],
+            spacing=0,
+            scroll=ft.ScrollMode.AUTO,
+            auto_scroll=False,
+            on_scroll=_on_scroll,
+            scroll_interval=60,
+            expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+
+        def _on_resize(ev) -> None:
+            w = float(getattr(ev, "width", 0) or 0)
+            h = float(getattr(ev, "height", 0) or 0)
+            if w > 200 and h > 80 and self._exec_pty is not None:
+                cols = max(60, min(220, int((w - 22) / 7.55)))
+                rows = max(8, min(80, int((h - 20) / 16.5)))
+                if cols != self._exec_pty.screen.cols or rows != self._exec_pty.screen.rows:
+                    self._exec_pty.resize(cols, rows)
+
+        term_bar = ft.Row(
+            [
+                status_pill("实时按键直通", tone="success"),
+                shell_dd,
+                ft.OutlinedButton(
+                    "重连 Shell",
+                    icon=ft.Icons.REFRESH,
+                    on_click=lambda _: (
+                        self._ensure_exec_pty_started(ins["id"], force_restart=True),
+                        self._render_detail_pane(),
+                        self._safe_update(),
+                        self._reclaim_exec_focus(delay=0.04),
+                    ),
+                ),
+                ft.OutlinedButton(
+                    "系统终端打开",
+                    icon=ft.Icons.LAUNCH,
+                    on_click=lambda _: self._open_ext_terminal(ins["id"]),
+                ),
+                ft.Container(expand=True),
+                ft.IconButton(
+                    icon=ft.Icons.CONTENT_PASTE,
+                    icon_size=15,
+                    width=28,
+                    height=28,
+                    padding=0,
+                    tooltip="粘贴剪贴板 (⌘V / Ctrl+Shift+V)",
+                    on_click=lambda _: self._paste_to_exec(sess),
+                ),
+                ft.IconButton(
+                    icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
+                    icon_size=15,
+                    width=28,
+                    height=28,
+                    padding=0,
+                    tooltip="清屏 (Ctrl+L)",
+                    on_click=lambda _: (sess.screen.clear_all(), sess.send(b"\x0c"), self._on_exec_pty_output(), self._reclaim_exec_focus()),
+                ),
+            ],
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+        term_box = ft.GestureDetector(
+            on_tap=_on_tap,
+            expand=True,
+            content=ft.Container(
+                bgcolor="#0D1117",
+                border_radius=7,
+                border=ft.Border.all(1, "#30363D"),
+                padding=ft.Padding.symmetric(horizontal=9, vertical=7),
+                expand=True,
+                on_size_change=_on_resize,
+                content=ft.Column(
+                    [top_guard, self._exec_scroll_col, ft.Row(anchors, spacing=0, tight=True)],
+                    spacing=0,
+                    expand=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                ),
+            ),
+        )
+        return [term_bar, term_box]
+
+    def _open_ext_terminal(self, container_id: str) -> None:
+        try:
+            msg = self.service.open_external_container_terminal(container_id, shell=self._exec_shell)
+            self._show_snack(msg)
+        except Exception as exc:
+            self._show_snack(str(exc), error=True)
+
+    # ── 容器进程 Top 与容器文件浏览 ──
+
+    def _trigger_load_processes(self) -> None:
+        cid = self._selected_id
+        if not cid or self._is_mock_page():
+            return
+
+        async def _load() -> None:
+            try:
+                self._top_data = await asyncio.to_thread(self.service.list_container_processes, cid)
+                if self._detail_tab == "processes":
+                    self._render_detail_pane()
+                    self._safe_update()
+            except Exception as exc:
+                self._show_snack(f"读取容器进程失败：{exc}", error=True)
+
+        self._page.run_task(_load)
+
+    def _trigger_load_container_dir(self, target_dir: str) -> None:
+        cid = self._selected_id
+        if not cid or self._is_mock_page():
+            return
+
+        async def _load() -> None:
+            try:
+                res = await asyncio.to_thread(self.service.list_container_dir, cid, target_dir)
+                self._container_cwd = res["cwd"]
+                self._container_entries = res["entries"]
+                if self._detail_tab == "files":
+                    self._render_detail_pane()
+                    self._safe_update()
+            except Exception as exc:
+                self._show_snack(f"读取容器目录失败：{exc}", error=True)
+
+        self._page.run_task(_load)
+
+    def _preview_container_file(self, container_id: str, cpath: str) -> None:
+        async def _load() -> None:
+            try:
+                txt = await asyncio.to_thread(self.service.read_container_file, container_id, cpath)
+                self._modal_open += 1
+                dlg = ft.AlertDialog(
+                    title=ft.Text(f"容器文件预览 — {posixpath.basename(cpath)}", size=14),
+                    on_dismiss=lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1)),
+                    content=ft.Container(
+                        width=640,
+                        height=420,
+                        content=workspace_text_field(
+                            value=txt,
+                            multiline=True,
+                            read_only=True,
+                            expand=True,
+                            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
+                        ),
+                    ),
+                    actions=[
+                        ft.TextButton("复制内容", on_click=lambda _: self._page.run_task(self._copy_text, txt)),
+                        ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                    ],
+                )
+                self._page.show_dialog(dlg)
+            except Exception as exc:
+                self._show_snack(f"预览失败：{exc}", error=True)
+
+        if not self._is_mock_page():
+            self._page.run_task(_load)
+
+    def _export_container_file(self, container_id: str, ent: dict[str, Any]) -> None:
+        if self._is_mock_page():
+            return
+
+        async def _do() -> None:
+            dst = await save_file(self._page, dialog_title="导出容器文件到本地", file_name=ent["name"])
+            if not dst:
+                return
+            try:
+                await asyncio.to_thread(self.service.copy_from_container, container_id, ent["path"], Path(dst))
+                self._show_snack(f"已导出容器文件：{ent['name']}")
+                reveal_in_file_manager(Path(dst))
+            except Exception as exc:
+                self._show_snack(f"导出失败：{exc}", error=True)
+
+        self._page.run_task(_do)
+
+    def _upload_into_container(self, container_id: str) -> None:
+        if self._is_mock_page():
+            return
+
+        async def _do() -> None:
+            picked = await pick_files(self._page, dialog_title="选择要复制进容器的本地文件")
+            if not picked:
+                return
+            lp = Path(picked[0].path)
+            dest = f"{(self._container_cwd or '/').rstrip('/')}/{lp.name}" if self._container_cwd != "/" else f"/{lp.name}"
+            try:
+                await asyncio.to_thread(self.service.copy_to_container, container_id, lp, dest)
+                self._show_snack(f"已上传至容器：{dest}")
+                self._trigger_load_container_dir(self._container_cwd or "/")
+            except Exception as exc:
+                self._show_snack(f"上传失败：{exc}", error=True)
+
+        self._page.run_task(_do)
+
+    # ── 右上详情区渲染 ──
 
     def _render_detail_pane(self) -> None:
         ins = self._selected_inspect
         if not ins:
             return
         st = ins.get("stats") or {}
+
+        if self._detail_tab == "terminal":
+            self.detail_body_col.scroll = None
+            self.detail_body_col.controls = self._build_exec_terminal_view(ins)
+            return
+
         if self._detail_tab == "overview":
+            action_row = ft.Row(
+                [
+                    *(
+                        [
+                            ft.FilledButton(
+                                "进入交互终端",
+                                icon=ft.Icons.TERMINAL,
+                                on_click=lambda _, cid=ins["id"]: self._jump_to_container_terminal(cid),
+                            ),
+                            ft.OutlinedButton(
+                                "系统终端打开",
+                                icon=ft.Icons.LAUNCH,
+                                on_click=lambda _, cid=ins["id"]: self._open_ext_terminal(cid),
+                            ),
+                            ft.OutlinedButton(
+                                "重启",
+                                icon=ft.Icons.RESTART_ALT,
+                                on_click=lambda _, cid=ins["id"]: self._on_container_action(cid, "restart"),
+                            ),
+                            ft.OutlinedButton(
+                                "暂停" if ins.get("state") != "paused" else "恢复",
+                                icon=ft.Icons.PAUSE if ins.get("state") != "paused" else ft.Icons.PLAY_ARROW,
+                                on_click=lambda _, cid=ins["id"], act=("pause" if ins.get("state") != "paused" else "unpause"): self._on_container_action(cid, act),
+                            ),
+                            ft.OutlinedButton(
+                                "停止",
+                                icon=ft.Icons.STOP_CIRCLE_OUTLINED,
+                                on_click=lambda _, cid=ins["id"]: self._on_container_action(cid, "stop"),
+                            ),
+                        ]
+                        if ins.get("running") or ins.get("state") == "paused"
+                        else [
+                            ft.FilledButton(
+                                "启动容器",
+                                icon=ft.Icons.PLAY_ARROW,
+                                on_click=lambda _, cid=ins["id"]: self._on_container_action(cid, "start"),
+                            ),
+                            ft.OutlinedButton(
+                                "删除容器",
+                                icon=ft.Icons.DELETE_OUTLINE,
+                                on_click=lambda _, cid=ins["id"]: self._on_container_action(cid, "remove"),
+                            ),
+                        ]
+                    )
+                ],
+                spacing=6,
+                run_spacing=6,
+                wrap=True,
+            )
             kpis = ft.Row(
                 [
-                    metric_card("运行状态", ins.get("state", "-"), f"重启 {ins.get('restart_count', 0)} 次", min_width=120),
-                    metric_card("CPU 占用", f"{st.get('cpu_percent', 0.0):.2f}%", ins.get("image", ""), min_width=130),
+                    metric_card("运行状态", ins.get("state", "-"), f"重启 {ins.get('restart_count', 0)} 次", min_width=118),
+                    metric_card("CPU 占用", f"{st.get('cpu_percent', 0.0):.2f}%", ins.get("image", ""), min_width=128),
                     metric_card(
                         "内存占用",
                         str(st.get("mem_used_human", "-")),
                         f"限额 {st.get('mem_limit_human', '-')}",
-                        min_width=135,
+                        min_width=132,
                     ),
-                    metric_card("容器 IP", str(ins.get("ip_address", "-")), "Bridge / Overlay", min_width=125),
+                    metric_card("容器 IP", str(ins.get("ip_address", "-")), "Bridge / Overlay", min_width=122),
                 ],
                 spacing=8,
                 run_spacing=8,
                 wrap=True,
             )
             rows: list[ft.Control] = [
+                action_row,
                 kpis,
-                kv_row("镜像", ins.get("image", "-"), label_width=85),
+                kv_row("镜像", ins.get("image", "-"), label_width=85, on_copy=lambda _, v=ins.get("image", ""): self._page.run_task(self._copy_text, v)),
                 kv_row("端口映射", ", ".join(ins.get("ports") or []) or "无", label_width=85),
             ]
             for idx, m in enumerate(ins.get("mounts") or [], 1):
                 rows.append(kv_row(f"挂载 #{idx}", m, label_width=85))
             self.detail_body_col.scroll = ft.ScrollMode.AUTO
             self.detail_body_col.controls = rows
-        elif self._detail_tab == "env":
+            return
+
+        if self._detail_tab == "processes":
+            if not ins.get("running"):
+                self.detail_body_col.scroll = None
+                self.detail_body_col.controls = [empty_state_box(ft.Icons.POWER_OFF_OUTLINED, "容器未运行", "启动容器后可查看内部进程树", expand=True)]
+                return
+            td = self._top_data or {"titles": [], "processes": []}
+            titles = td.get("titles") or []
+            procs = td.get("processes") or []
+            p_rows: list[ft.Control] = [
+                ft.Row(
+                    [
+                        ft.Text(f"共 {len(procs)} 个容器内进程", size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True),
+                        ft.OutlinedButton("刷新进程", icon=ft.Icons.REFRESH, on_click=lambda _: self._trigger_load_processes()),
+                    ],
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            ]
+            if titles:
+                p_rows.append(
+                    ft.Text("  |  ".join(titles), size=11, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY)
+                )
+            for pr in procs:
+                p_rows.append(
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                        border_radius=5,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                        content=ft.Text("  |  ".join(pr), size=11.5, font_family=MONO_FONT_FAMILY, selectable=True),
+                    )
+                )
+            self.detail_body_col.scroll = ft.ScrollMode.AUTO
+            self.detail_body_col.controls = p_rows
+            return
+
+        if self._detail_tab == "files":
+            if not ins.get("running"):
+                self.detail_body_col.scroll = None
+                self.detail_body_col.controls = [empty_state_box(ft.Icons.POWER_OFF_OUTLINED, "容器未运行", "启动容器后可浏览与导入导出容器文件", expand=True)]
+                return
+            cpath_tf = self._bind_local_tf(
+                workspace_text_field(
+                    hint_text="容器内路径 (如 /app 或 /etc)",
+                    value=self._container_cwd or "/",
+                    expand=True,
+                    text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=11.5),
+                    on_submit=lambda e: self._trigger_load_container_dir(e.control.value or "/"),
+                )
+            )
+            parent_dir = posixpath.dirname((self._container_cwd or "/").rstrip("/")) or "/"
+            f_bar = ft.Row(
+                [
+                    cpath_tf,
+                    ft.IconButton(icon=ft.Icons.ARROW_UPWARD, icon_size=15, width=28, height=28, padding=0, tooltip="上级目录", on_click=lambda _, p=parent_dir: self._trigger_load_container_dir(p)),
+                    ft.IconButton(icon=ft.Icons.REFRESH, icon_size=15, width=28, height=28, padding=0, tooltip="刷新目录", on_click=lambda _: self._trigger_load_container_dir(cpath_tf.value or "/")),
+                    ft.OutlinedButton("上传文件到容器", icon=ft.Icons.UPLOAD_FILE, on_click=lambda _, cid=ins["id"]: self._upload_into_container(cid)),
+                ],
+                spacing=4,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+            f_list = ft.Column(spacing=2, scroll=ft.ScrollMode.AUTO, expand=True)
+            if not self._container_entries:
+                f_list.scroll = None
+                f_list.controls = [empty_state_box(ft.Icons.FOLDER_OUTLINED, "点击刷新读取容器目录", "支持在线查看配置文件与 docker cp 导入导出", expand=True)]
+            else:
+                for ent in self._container_entries:
+                    is_d = bool(ent["is_dir"])
+                    f_list.controls.append(
+                        ft.Container(
+                            padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                            border_radius=6,
+                            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                            ink=True,
+                            on_click=(
+                                (lambda _, p=ent["path"]: self._trigger_load_container_dir(p))
+                                if is_d
+                                else (lambda _, cid=ins["id"], p=ent["path"]: self._preview_container_file(cid, p))
+                            ),
+                            content=ft.Row(
+                                [
+                                    ft.Icon(ft.Icons.FOLDER_ROUNDED if is_d else ft.Icons.DESCRIPTION_OUTLINED, size=15, color=ft.Colors.AMBER if is_d else ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(ent["name"], size=11.5, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+                                    ft.Text(ent.get("permissions", ""), size=10, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text("" if is_d else _human_bytes(ent["size"]), size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.IconButton(
+                                        icon=ft.Icons.DOWNLOAD,
+                                        icon_size=14,
+                                        width=24,
+                                        height=24,
+                                        padding=0,
+                                        tooltip="导出到本地 (docker cp)",
+                                        on_click=lambda _, cid=ins["id"], e_it=ent: self._export_container_file(cid, e_it),
+                                    ),
+                                ],
+                                spacing=6,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                        )
+                    )
+            self.detail_body_col.scroll = None
+            self.detail_body_col.controls = [f_bar, f_list]
+            return
+
+        if self._detail_tab == "env":
             envs = ins.get("env") or []
             self.detail_body_col.scroll = ft.ScrollMode.AUTO
             self.detail_body_col.controls = [
@@ -607,22 +1475,23 @@ class DockerPanelView(ft.Container):
                 )
                 for e in envs
             ] or [empty_state_box(ft.Icons.TUNE, "无环境变量", "", expand=True)]
-        else:
-            raw_str = json.dumps(ins.get("raw") or {}, ensure_ascii=False, indent=2)
-            self.detail_body_col.scroll = ft.ScrollMode.AUTO
-            self.detail_body_col.controls = [
-                ft.Row(
-                    [
-                        ft.Container(expand=True),
-                        ft.TextButton(
-                            content="复制完整 JSON",
-                            icon=ft.Icons.COPY,
-                            on_click=lambda _, s=raw_str: self._page.run_task(self._copy_text, s),
-                        ),
-                    ]
-                ),
-                ft.Text(raw_str[:25000], size=11, font_family="Menlo,Consolas,monospace", selectable=True),
-            ]
+            return
+
+        raw_str = json.dumps(ins.get("raw") or {}, ensure_ascii=False, indent=2)
+        self.detail_body_col.scroll = ft.ScrollMode.AUTO
+        self.detail_body_col.controls = [
+            ft.Row(
+                [
+                    ft.Container(expand=True),
+                    ft.TextButton(
+                        content="复制完整 JSON",
+                        icon=ft.Icons.COPY,
+                        on_click=lambda _, s=raw_str: self._page.run_task(self._copy_text, s),
+                    ),
+                ]
+            ),
+            ft.Text(raw_str[:25000], size=11, font_family=MONO_FONT_FAMILY, selectable=True),
+        ]
 
     def _apply_log_filter(self, *, update_ui: bool = True) -> None:
         kw = (self.log_filter_input.value or "").strip().lower()
@@ -639,13 +1508,67 @@ class DockerPanelView(ft.Container):
     def _on_container_action(self, container_id: str, action: str) -> None:
         async def _do() -> None:
             try:
+                if action in ("stop", "remove") and self._exec_cid == container_id:
+                    self._close_exec_pty()
                 await asyncio.to_thread(self.service.container_action, container_id, action)
                 self._show_snack(f"容器 {container_id} 已执行 {action}")
                 await self._refresh_all_async()
             except Exception as exc:
                 self._show_snack(f"操作失败：{exc}", error=True)
 
-        if type(self._page).__name__ != "MagicMock":
+        if not self._is_mock_page():
+            self._page.run_task(_do)
+
+    def _open_pull_image_dialog(self, _=None) -> None:
+        if not self._engine_available:
+            self._show_snack("Docker 守护进程未运行", error=True)
+            return
+        ref_tf = workspace_text_field(
+            label="镜像名称与标签",
+            hint_text="如 nginx:alpine 或 redis:7-alpine",
+            autofocus=True,
+        )
+
+        def _do_pull(_=None) -> None:
+            ref = (ref_tf.value or "").strip()
+            if not ref:
+                return
+            self._page.pop_dialog()
+            self._show_snack(f"正在后台拉取镜像 {ref}...")
+
+            async def _task() -> None:
+                try:
+                    await asyncio.to_thread(self.service.pull_image, ref)
+                    self._show_snack(f"镜像拉取完成：{ref}")
+                    await self._refresh_all_async()
+                except Exception as exc:
+                    self._show_snack(f"拉取失败：{exc}", error=True)
+
+            self._page.run_task(_task)
+
+        ref_tf.on_submit = _do_pull
+        self._modal_open += 1
+        dlg = ft.AlertDialog(
+            title=ft.Text("拉取 Docker 镜像 (docker pull)", size=15),
+            on_dismiss=lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1)),
+            content=ft.Container(width=400, content=ref_tf),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("开始拉取", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=_do_pull),
+            ],
+        )
+        self._page.show_dialog(dlg)
+
+    def _on_remove_image(self, image_id: str) -> None:
+        async def _do() -> None:
+            try:
+                await asyncio.to_thread(self.service.remove_image, image_id)
+                self._show_snack(f"已删除镜像 {image_id}")
+                await self._refresh_all_async()
+            except Exception as exc:
+                self._show_snack(f"删除镜像失败：{exc}", error=True)
+
+        if not self._is_mock_page():
             self._page.run_task(_do)
 
     def _on_prune_images(self, e=None) -> None:
@@ -661,11 +1584,18 @@ class DockerPanelView(ft.Container):
             except Exception as exc:
                 self._show_snack(f"清理失败：{exc}", error=True)
 
-        if type(self._page).__name__ != "MagicMock":
+        if not self._is_mock_page():
             self._page.run_task(_do)
 
+    def get_keepalive_status(self) -> dict:
+        pty_alive = self._exec_pty is not None and bool(getattr(self._exec_pty, "is_running", False))
+        return {
+            "active": pty_alive,
+            "status": "running" if pty_alive else "idle",
+            "detail": "容器交互终端运行中" if pty_alive else "",
+        }
+
     def _on_back_click(self) -> None:
-        self._disposed = True
         if self.on_back:
             self.on_back()
 
@@ -673,6 +1603,9 @@ class DockerPanelView(ft.Container):
         import gc
 
         self._disposed = True
+        self._close_exec_pty()
+        self._local_tfs.clear()
+        self._active_local_tf = None
         self.on_back = None
         self.content = None
         gc.collect()

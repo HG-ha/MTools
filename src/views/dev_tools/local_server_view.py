@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     StructuredResultPanel,
     WorkspacePreviewPanel,
@@ -65,7 +67,7 @@ class LocalServerView(ft.Container):
             dense=True,
         )
         self.port_input = workspace_text_field(label="端口 (0=随机)", value="8080", width=120, dense=True)
-        self.cors_switch = ft.Switch(label="启用 CORS", value=True)
+        self.cors_switch = workspace_switch(label="启用 CORS", value=True)
         self.info_panel = StructuredResultPanel(
             "服务状态与访问地址",
             empty_icon=ft.Icons.DNS_OUTLINED,
@@ -90,7 +92,7 @@ class LocalServerView(ft.Container):
                 ft.OutlinedButton("选择目录", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_pick_dir),
             ],
             spacing=PADDING_SMALL,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.END,
         )
         toolbar = ft.Row(
             controls=[
@@ -104,7 +106,7 @@ class LocalServerView(ft.Container):
             spacing=PADDING_SMALL,
             run_spacing=PADDING_SMALL,
             wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            vertical_alignment=ft.CrossAxisAlignment.END,
         )
 
         body_row = ResizableSplitRow(
@@ -175,11 +177,11 @@ class LocalServerView(ft.Container):
                 log_controls.append(
                     ft.Row(
                         [
-                            ft.Text(item["time"], size=11, font_family="Menlo,Consolas,monospace", color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Text(str(sc), size=11, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace", color=tone_color),
-                            ft.Text(item["method"], size=11, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace"),
-                            ft.Text(item["path"], size=12, font_family="Menlo,Consolas,monospace", expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.Text(item["client_ip"], size=11, font_family="Menlo,Consolas,monospace", color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text(item["time"], size=11, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text(str(sc), size=11, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY, color=tone_color),
+                            ft.Text(item["method"], size=11, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY),
+                            ft.Text(item["path"], size=12, font_family=MONO_FONT_FAMILY, expand=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                            ft.Text(item["client_ip"], size=11, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT),
                         ],
                         spacing=6,
                     )
@@ -250,8 +252,16 @@ class LocalServerView(ft.Container):
             await ft.Clipboard().set(self._last_lan_url)
             self._page.show_dialog(ft.SnackBar(ft.Text("局域网链接已复制"), duration=2000))
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(getattr(self.server, "is_running", False))
+        detail = self._last_lan_url or (f":{getattr(self.server, 'port', '')}" if running and getattr(self.server, "port", None) else "")
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": f"服务运行中 {detail}".strip() if running else "",
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.server.stop()
         if self.on_back:
             self.on_back()
 

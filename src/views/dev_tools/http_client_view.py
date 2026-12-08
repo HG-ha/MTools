@@ -8,6 +8,7 @@ import json
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     tool_header,
@@ -383,7 +384,7 @@ class HttpClientView(ft.Container):
                         [
                             ft.Text(item["method"], size=10, weight=ft.FontWeight.BOLD, color=ft.Colors.PRIMARY),
                             ft.Text(str(sc), size=10, weight=ft.FontWeight.W_600, color=sc_color),
-                            ft.Text(short_url, size=10, font_family="Menlo,Consolas,monospace"),
+                            ft.Text(short_url, size=10, font_family=MONO_FONT_FAMILY),
                         ],
                         spacing=4,
                         tight=True,

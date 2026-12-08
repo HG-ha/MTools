@@ -8,8 +8,10 @@ import json
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     empty_state_box,
     kv_row,
@@ -83,7 +85,7 @@ class SystemMonitorView(ft.Container):
             self._show_snack("已复制到剪贴板")
 
     def _build_ui(self) -> None:
-        self.auto_switch = ft.Switch(
+        self.auto_switch = workspace_switch(
             value=True,
             scale=0.85,
             on_change=self._on_toggle_auto,
@@ -349,7 +351,7 @@ class SystemMonitorView(ft.Container):
                             [
                                 ft.Row(
                                     [
-                                        ft.Text(iface["name"], size=13, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace"),
+                                        ft.Text(iface["name"], size=13, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY),
                                         status_pill("UP" if iface.get("is_up") else "DOWN", tone="success" if iface.get("is_up") else "neutral"),
                                         ft.Container(expand=True),
                                         *(
@@ -368,9 +370,9 @@ class SystemMonitorView(ft.Container):
                                     spacing=6,
                                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                 ),
-                                ft.Text(f"IPv4: {v4}", size=12, font_family="Menlo,Consolas,monospace", selectable=True),
-                                *([ft.Text(f"IPv6: {v6}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo,Consolas,monospace", selectable=True)] if v6 else []),
-                                *([ft.Text(f"MAC:  {iface['mac']}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo,Consolas,monospace")] if iface.get("mac") else []),
+                                ft.Text(f"IPv4: {v4}", size=12, font_family=MONO_FONT_FAMILY, selectable=True),
+                                *([ft.Text(f"IPv6: {v6}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family=MONO_FONT_FAMILY, selectable=True)] if v6 else []),
+                                *([ft.Text(f"MAC:  {iface['mac']}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family=MONO_FONT_FAMILY)] if iface.get("mac") else []),
                             ],
                             spacing=2,
                             tight=True,
@@ -428,7 +430,7 @@ class SystemMonitorView(ft.Container):
                     content=ft.Row(
                         [
                             ft.Container(
-                                ft.Text(str(pid), size=12, font_family="Menlo,Consolas,monospace", color=ft.Colors.ON_SURFACE_VARIANT),
+                                ft.Text(str(pid), size=12, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT),
                                 width=58,
                             ),
                             ft.Column(
@@ -440,11 +442,11 @@ class SystemMonitorView(ft.Container):
                                 expand=True,
                             ),
                             ft.Container(
-                                ft.Text(f"{cpu_v:5.1f}%", size=12, font_family="Menlo,Consolas,monospace", color=cpu_col, weight=ft.FontWeight.W_600 if cpu_v >= 15 else None),
+                                ft.Text(f"{cpu_v:5.1f}%", size=12, font_family=MONO_FONT_FAMILY, color=cpu_col, weight=ft.FontWeight.W_600 if cpu_v >= 15 else None),
                                 width=62,
                             ),
                             ft.Container(
-                                ft.Text(f"{p['rss_mb']:.1f}M", size=12, font_family="Menlo,Consolas,monospace"),
+                                ft.Text(f"{p['rss_mb']:.1f}M", size=12, font_family=MONO_FONT_FAMILY),
                                 width=76,
                             ),
                             ft.IconButton(

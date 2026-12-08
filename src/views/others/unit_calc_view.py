@@ -7,6 +7,7 @@ import json
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -103,11 +104,11 @@ class UnitCalcView(ft.Container):
             value="",
             expand=True,
             dense=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=13),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=13),
             on_change=lambda e: self._preview_expr(),
             on_submit=lambda e: self._commit_expr(),
         )
-        self.live_preview_txt = ft.Text("", size=12, font_family="Menlo,Consolas,monospace", color=ft.Colors.PRIMARY)
+        self.live_preview_txt = ft.Text("", size=12, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY)
         self.vars_row = ft.Row(spacing=5, run_spacing=4, wrap=True, visible=False)
         self.tape_col = ft.Column(
             spacing=6,
@@ -164,7 +165,7 @@ class UnitCalcView(ft.Container):
                     ),
                     ft.Row(
                         [
-                            ft.Text(">>>", size=12, weight=ft.FontWeight.W_700, font_family="Menlo,Consolas,monospace", color=ft.Colors.PRIMARY),
+                            ft.Text(">>>", size=12, weight=ft.FontWeight.W_700, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY),
                             self.expr_input,
                             ft.IconButton(
                                 icon=ft.Icons.KEYBOARD_ARROW_UP,
@@ -290,7 +291,7 @@ class UnitCalcView(ft.Container):
                     content=ft.Text(
                         f"{k} = {v}",
                         size=11,
-                        font_family="Menlo,Consolas,monospace",
+                        font_family=MONO_FONT_FAMILY,
                         color=ft.Colors.ON_PRIMARY_CONTAINER if k == "ans" else ft.Colors.ON_SURFACE,
                     ),
                 )
@@ -339,15 +340,15 @@ class UnitCalcView(ft.Container):
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                     content=ft.Row(
                         [
-                            ft.Text(f"#{step_no}", size=10, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo,Consolas,monospace"),
-                            ft.Text(raw, size=12, font_family="Menlo,Consolas,monospace", expand=True, selectable=True),
+                            ft.Text(f"#{step_no}", size=10, color=ft.Colors.ON_SURFACE_VARIANT, font_family=MONO_FONT_FAMILY),
+                            ft.Text(raw, size=12, font_family=MONO_FONT_FAMILY, expand=True, selectable=True),
                             ft.Text("=", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.Text(
                                 val_str,
                                 size=14,
                                 weight=ft.FontWeight.W_700,
                                 color=ft.Colors.PRIMARY,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                                 selectable=True,
                             ),
                             ft.IconButton(
@@ -372,7 +373,7 @@ class UnitCalcView(ft.Container):
                     padding=ft.Padding.symmetric(horizontal=10, vertical=6),
                     border_radius=8,
                     bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR),
-                    content=ft.Text(f"{raw}  →  错误: {exc}", size=12, color=ft.Colors.ERROR, font_family="Menlo,Consolas,monospace"),
+                    content=ft.Text(f"{raw}  →  错误: {exc}", size=12, color=ft.Colors.ERROR, font_family=MONO_FONT_FAMILY),
                 )
             )
         self._safe_update()

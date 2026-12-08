@@ -9,6 +9,7 @@ import tomllib  # Python 3.11+ 内置
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     tool_header,
@@ -138,7 +139,7 @@ class FormatConvertView(ft.Container):
                         expand=True,
                         hint_text="粘贴或输入即自动识别格式并转换...",
                         text_size=13,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                         keyboard_type=ft.KeyboardType.MULTILINE,
                         on_change=lambda _: self._on_input_change(),
                     ),
@@ -172,7 +173,7 @@ class FormatConvertView(ft.Container):
                         read_only=True,
                         hint_text="转换后的数据将显示在此处",
                         text_size=13,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                 ],
                 spacing=6,

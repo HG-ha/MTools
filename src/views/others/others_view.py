@@ -70,6 +70,9 @@ class OthersView(ft.Container):
         # Row: spacing=PADDING_LARGE(24), run_spacing=PADDING_LARGE(24)
         # 卡片间的实际步进距离：margin_left + width + margin_right + spacing
         self._content_padding = PADDING_MEDIUM
+
+        # 为按需新建的子类打开方法绑定保活复用包装（需在 _drop_tool_map 与 _build_ui 之前安装）
+        self._install_keepalive_wrappers()
         
         # 工具拖放映射表：(工具名称, 支持的扩展名, 打开方法, 视图属性名)
         # None 表示不支持文件拖放
@@ -104,6 +107,8 @@ class OthersView(ft.Container):
             ("Excel 工具", {'.xlsx', '.xlsm', '.csv', '.tsv', '.json'}, self._open_excel_tool_view, "excel_tool"),
             ("系统监控", None, None, None),
             ("PPT 与电子书", {'.pptx', '.epub'}, self._open_pptx_epub_view, "pptx_epub_tool"),
+            ("随手记事本", {'.txt', '.md', '.markdown', '.log', '.json', '.yaml', '.yml', '.csv', '.ini', '.conf'}, self._open_notepad_view, "notepad"),
+            ("定时提醒", None, None, None),
         ]
         
         # 创建UI组件
@@ -423,6 +428,22 @@ class OthersView(ft.Container):
                     gradient_colors=("#EB3349", "#F45C43"),
                     on_click=lambda _: self._open_pptx_epub_view(),
                     tool_id="others.pptx_epub_tool",
+                ),
+                self._create_card(
+                    icon=ft.Icons.EDIT_NOTE_ROUNDED,
+                    title="随手记事本",
+                    description="系统级快捷键随处呼出悬浮便签（支持贴屏置顶）、实时自动保存与多笔记检索",
+                    gradient_colors=("#4776E6", "#8E54E9"),
+                    on_click=lambda _: self._open_notepad_view(),
+                    tool_id="others.notepad",
+                ),
+                self._create_card(
+                    icon=ft.Icons.ALARM_ON_ROUNDED,
+                    title="定时提醒",
+                    description="倒计时、定点与周期循环系统桌面通知及右上角悬浮提醒卡，后台自动常驻守候",
+                    gradient_colors=("#FF8008", "#FFC837"),
+                    on_click=lambda _: self._open_reminder_view(),
+                    tool_id="others.reminder",
                 ),
             ],
             wrap=True,
@@ -998,6 +1019,36 @@ class OthersView(ft.Container):
         self.current_sub_view_type = "pptx_epub_tool"
         self.parent_container.content = view
         self._safe_page_update()
+
+    def _open_notepad_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.notepad")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.notepad_view import NotepadView
+        view = NotepadView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "notepad"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_reminder_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.reminder")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.reminder_view import ReminderView
+        view = ReminderView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "reminder"
+        self.parent_container.content = view
+        self._safe_page_update()
     
     def open_tool(self, tool_name: str) -> None:
         """根据工具名称打开对应的工具。
@@ -1049,16 +1100,95 @@ class OthersView(ft.Container):
             "excel_tool": self._open_excel_tool_view,
             "system_monitor": self._open_system_monitor_view,
             "pptx_epub_tool": self._open_pptx_epub_view,
+            "notepad": self._open_notepad_view,
+            "reminder": self._open_reminder_view,
         }
         
         # 查找并调用对应的方法
         if tool_name in tool_map:
             tool_map[tool_name]()
     
+    def _install_keepalive_wrappers(self) -> None:
+        """包装 OthersView 子工具打开方法：切换前回收闲置子视图，重开时直接复用保活实例。"""
+        method_to_tool = {
+            "_open_windows_update_view": "windows_update",
+            "_open_image_to_url_view": "image_to_url",
+            "_open_file_to_url_view": "file_to_url",
+            "_open_icp_query_view": "icp_query",
+            "_open_id_photo_view": "id_photo",
+            "_open_translate_view": "translate",
+            "_open_pdf_tool_view": "pdf_tool",
+            "_open_docx_tool_view": "docx_tool",
+            "_open_batch_rename_view": "batch_rename",
+            "_open_file_hash_view": "file_hash",
+            "_open_workflow_view": "workflow",
+            "_open_project_stats_view": "project_stats",
+            "_open_svg_tool_view": "svg_tool",
+            "_open_archive_tool_view": "archive_tool",
+            "_open_dir_sync_view": "dir_sync",
+            "_open_disk_analyzer_view": "disk_analyzer",
+            "_open_file_encrypt_view": "file_encrypt",
+            "_open_pii_redact_view": "pii_redact",
+            "_open_snippet_vault_view": "snippet_vault",
+            "_open_unit_calc_view": "unit_calc",
+            "_open_clipboard_history_view": "clipboard_history",
+            "_open_folder_watcher_view": "folder_watcher",
+            "_open_fulltext_search_view": "fulltext_search",
+            "_open_data_chart_view": "data_chart",
+            "_open_shamir_secret_view": "shamir_secret",
+            "_open_hosts_timezone_view": "hosts_timezone",
+            "_open_lan_transfer_view": "lan_transfer",
+            "_open_excel_tool_view": "excel_tool",
+            "_open_system_monitor_view": "system_monitor",
+            "_open_pptx_epub_view": "pptx_epub_tool",
+            "_open_notepad_view": "notepad",
+            "_open_reminder_view": "reminder",
+        }
+        for attr_name, tool_name in method_to_tool.items():
+            orig_fn = getattr(self, attr_name, None)
+            if not callable(orig_fn):
+                continue
+
+            def _make_wrapper(fn=orig_fn, t_name=tool_name):
+                def _wrapped() -> None:
+                    if self.current_sub_view_type == t_name and self.current_sub_view is not None:
+                        if self.parent_container and self.parent_container.content != self.current_sub_view:
+                            self.parent_container.content = self.current_sub_view
+                            self._safe_page_update()
+                        return
+                    if self.current_sub_view is not None:
+                        self._dispose_current_sub_view()
+                    from services.active_tools_service import ActiveToolsManager
+                    retained = ActiveToolsManager.instance().get_retained_view(f"others.{t_name}")
+                    if retained is not None:
+                        from utils import get_tool
+                        tool_meta = get_tool(f"others.{t_name}")
+                        if tool_meta:
+                            self.config_service.record_tool_usage(tool_meta.name)
+                        self._hide_search_button()
+                        if self.parent_container:
+                            self.current_sub_view = retained
+                            self.current_sub_view_type = t_name
+                            self.parent_container.content = retained
+                            self._safe_page_update()
+                        return
+                    fn()
+                return _wrapped
+
+            setattr(self, attr_name, _make_wrapper())
+
     def _dispose_current_sub_view(self) -> None:
-        """销毁当前活跃子视图并清理其后台资源。"""
+        """销毁当前活跃子视图并清理其后台资源（若忙碌或已固定后台常驻则保活）。"""
         if self.current_sub_view is not None:
             view_instance = self.current_sub_view
+            if self.current_sub_view_type:
+                from services.active_tools_service import ActiveToolsManager
+                if ActiveToolsManager.instance().try_retain(
+                    self, "others", self.current_sub_view_type, view_instance
+                ):
+                    self.current_sub_view = None
+                    self.current_sub_view_type = None
+                    return
             if hasattr(view_instance, "cleanup"):
                 try:
                     view_instance.cleanup()

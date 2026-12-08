@@ -9,6 +9,7 @@ import socket
 from typing import Callable, Optional, List, Tuple
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header
@@ -262,7 +263,7 @@ class PortScannerView(ft.Container):
                             read_only=True,
                             text_size=13,
                             border=ft.InputBorder.NONE,
-                            text_style=ft.TextStyle(font_family="Consolas,Monaco,Courier New,monospace"),
+                            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                             cursor_color=ft.Colors.PRIMARY,
                         ),
                         expand=True,

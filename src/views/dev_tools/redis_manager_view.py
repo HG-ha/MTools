@@ -8,8 +8,10 @@ import json
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     StructuredResultPanel,
     empty_state_box,
@@ -93,7 +95,7 @@ class RedisManagerView(ft.Container):
             options=[ft.dropdown.Option(str(i), f"DB {i}") for i in range(16)],
             on_select=lambda _: self._on_db_changed(),
         )
-        self.readonly_sw = ft.Switch(label="只读保护", value=True, tooltip="开启时禁止写入、删除或危险命令")
+        self.readonly_sw = workspace_switch(label="只读保护", value=True, tooltip="开启时禁止写入、删除或危险命令")
 
         top_bar = ft.Row(
             controls=[
@@ -251,7 +253,7 @@ class RedisManagerView(ft.Container):
             "redis[0]>",
             size=12,
             weight=ft.FontWeight.W_700,
-            font_family="Menlo,Consolas,monospace",
+            font_family=MONO_FONT_FAMILY,
             color=ft.Colors.PRIMARY,
             no_wrap=True,
         )
@@ -260,7 +262,7 @@ class RedisManagerView(ft.Container):
             value="",
             expand=True,
             dense=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=13),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=13),
             on_submit=lambda _: self._on_exec_cmd(),
         )
         self.cli_log_col = ft.Column(
@@ -285,7 +287,7 @@ class RedisManagerView(ft.Container):
                             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                             tooltip=f"点击立即执行 {c}",
                             on_click=lambda _, cmd=c: self._run_quick_cli(cmd),
-                            content=ft.Text(c, size=11, font_family="Menlo,Consolas,monospace"),
+                            content=ft.Text(c, size=11, font_family=MONO_FONT_FAMILY),
                         )
                         for c in quick_cmds
                     ],
@@ -619,7 +621,7 @@ class RedisManagerView(ft.Container):
                             ft.Text(
                                 k_name,
                                 size=12,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                                 expand=True,
@@ -820,14 +822,14 @@ class RedisManagerView(ft.Container):
                                     prompt,
                                     size=12,
                                     weight=ft.FontWeight.W_700,
-                                    font_family="Menlo,Consolas,monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                     color=ft.Colors.PRIMARY,
                                 ),
                                 ft.Text(
                                     command,
                                     size=12,
                                     weight=ft.FontWeight.W_600,
-                                    font_family="Menlo,Consolas,monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                     selectable=True,
                                     expand=True,
                                 ),
@@ -835,7 +837,7 @@ class RedisManagerView(ft.Container):
                                     f"{elapsed_ms} ms",
                                     size=10,
                                     color=ft.Colors.ON_SURFACE_VARIANT,
-                                    font_family="Menlo,Consolas,monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                 ),
                                 ft.IconButton(
                                     icon=ft.Icons.NORTH_WEST,
@@ -851,7 +853,7 @@ class RedisManagerView(ft.Container):
                         ft.Text(
                             output,
                             size=12,
-                            font_family="Menlo,Consolas,monospace",
+                            font_family=MONO_FONT_FAMILY,
                             color=out_color,
                             selectable=True,
                         ),

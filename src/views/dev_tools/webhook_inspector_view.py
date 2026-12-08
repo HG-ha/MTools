@@ -260,8 +260,16 @@ class WebhookInspectorView(ft.Container):
             await ft.Clipboard().set(self._endpoint_url)
             self._page.show_dialog(ft.SnackBar(ft.Text("Webhook 地址已复制"), duration=2000))
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(getattr(self.capture, "is_running", False))
+        detail = getattr(self, "_endpoint_url", "") or ""
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": f"Webhook 监听 {detail}".strip() if running else "",
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.capture.stop()
         if self.on_back:
             self.on_back()
 

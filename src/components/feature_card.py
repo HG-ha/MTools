@@ -4,10 +4,12 @@
 提供可复用的功能卡片组件，具有现代化的设计效果。
 """
 
-from typing import Callable, Optional, Union
+import weakref
+from typing import Callable, List, Optional, Union
 
 import flet as ft
 from components.surface import SurfaceContainer
+from utils.lifecycle import is_control_mounted
 
 from constants import (
     BORDER_RADIUS_LARGE,
@@ -20,6 +22,14 @@ from constants import (
     PADDING_MEDIUM,
     PRIMARY_COLOR,
 )
+
+
+_LIVE_CARDS: "weakref.WeakSet[FeatureCard]" = weakref.WeakSet()
+
+
+def iter_live_cards() -> List["FeatureCard"]:
+    """返回当前存活在内存中的 FeatureCard 实例列表。"""
+    return list(_LIVE_CARDS)
 
 
 class FeatureCard(SurfaceContainer):
@@ -71,9 +81,13 @@ class FeatureCard(SurfaceContainer):
         self.card_key: Optional[str] = card_key
         self.is_pinned: bool = is_pinned
         self.on_pin_change: Optional[Callable[[str, bool], None]] = on_pin_change
-        
+        self._last_run_sig: Optional[tuple] = None
+        self._base_border = None
+
         # 构建卡片
         self._build_card()
+        _LIVE_CARDS.add(self)
+        self._sync_initial_running_state()
     
     def _build_card(self) -> None:
         """构建紧凑的工具入口，保留拖放与置顶行为（支持网格卡片与紧凑列表双模式切换）。"""
@@ -102,6 +116,20 @@ class FeatureCard(SurfaceContainer):
             self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
             max_lines=2, overflow=ft.TextOverflow.ELLIPSIS,
         )
+        self._run_dot = ft.Container(width=6, height=6, border_radius=3, bgcolor=ft.Colors.GREEN)
+        self._run_label = ft.Text("运行中", size=10, weight=ft.FontWeight.W_600, color=ft.Colors.GREEN)
+        self._run_badge = ft.Container(
+            content=ft.Row(
+                controls=[self._run_dot, self._run_label],
+                spacing=4,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+            border_radius=10,
+            bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.GREEN),
+            visible=False,
+        )
         self._chevron_icon = ft.Icon(
             ft.Icons.CHEVRON_RIGHT, size=16, color=ft.Colors.OUTLINE, visible=False,
         )
@@ -110,8 +138,8 @@ class FeatureCard(SurfaceContainer):
             self._desc_text,
         ], spacing=5, expand=True)
         self._row_content = ft.Row(
-            controls=[self._icon_box, self._details_col, self._chevron_icon],
-            spacing=12,
+            controls=[self._icon_box, self._details_col, self._run_badge, self._chevron_icon],
+            spacing=10,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
         self.padding = 16
@@ -123,7 +151,8 @@ class FeatureCard(SurfaceContainer):
         self.height = 96
         self.border_radius = 12
         self.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
-        self.border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+        self._base_border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+        self.border = self._base_border
         self.ink = bool(self.click_handler)
         self.on_click = self.click_handler
         self.margin = self.card_margin
@@ -131,6 +160,71 @@ class FeatureCard(SurfaceContainer):
         resolved_key = self.card_key or self.tool_id
         if resolved_key:
             self.key = resolved_key
+
+    def _sync_initial_running_state(self) -> None:
+        if not self.tool_id:
+            return
+        try:
+            from services.active_tools_service import ActiveToolsManager
+            mgr = ActiveToolsManager.instance()
+            snap = mgr.last_snapshot()
+            info = next((x for x in snap if x.tool_id == self.tool_id), None)
+            self.set_running_state(info, is_pinned=mgr.is_pinned(self.tool_id), update=False)
+        except Exception:
+            pass
+
+    def set_running_state(
+        self,
+        info: Optional[object],
+        *,
+        is_pinned: bool = False,
+        update: bool = True,
+    ) -> None:
+        """更新卡片的后台运行状态角标与边框高亮（仅在状态变化时刷新）。"""
+        if info is not None:
+            status = getattr(info, "status", "running")
+            label = getattr(info, "badge_text", None) or "运行中"
+            if status == "running":
+                accent = ft.Colors.GREEN
+            elif status == "done":
+                accent = ft.Colors.PRIMARY
+            else:
+                accent = ft.Colors.SECONDARY
+            visible = True
+        elif is_pinned:
+            status = "pinned"
+            label = "后台常驻"
+            accent = ft.Colors.SECONDARY
+            visible = True
+        else:
+            status = "idle"
+            label = ""
+            accent = None
+            visible = False
+
+        sig = (visible, status, label)
+        if sig == self._last_run_sig:
+            return
+        self._last_run_sig = sig
+
+        self._run_badge.visible = visible
+        if visible and accent is not None:
+            self._run_dot.bgcolor = accent
+            self._run_label.value = label
+            self._run_label.color = accent
+            self._run_badge.bgcolor = ft.Colors.with_opacity(0.14, accent)
+            self.border = ft.Border.all(
+                1.2,
+                ft.Colors.with_opacity(0.55 if status == "running" else 0.42, accent),
+            )
+        else:
+            self.border = self._base_border or ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+
+        if update and is_control_mounted(self):
+            try:
+                self.update()
+            except Exception:
+                pass
 
     def apply_display_mode(self, mode: str) -> None:
         """在卡片网格模式 ('grid') 与紧凑列表模式 ('list') 之间原地切换外观。"""
@@ -229,25 +323,54 @@ class FeatureCard(SurfaceContainer):
         def on_menu_click(ev):
             close_menu(ev)
             self._toggle_pin(ev)
-        
-        # 创建菜单项
+
+        from services.active_tools_service import ActiveToolsManager
+        keepalive_mgr = ActiveToolsManager.instance()
+        is_keepalive_pinned = bool(self.tool_id and keepalive_mgr.is_pinned(self.tool_id))
+        keepalive_text = "取消后台常驻" if is_keepalive_pinned else "退出后保持后台运行"
+        keepalive_icon = ft.Icons.LOCK_OPEN_ROUNDED if is_keepalive_pinned else ft.Icons.LAYERS_ROUNDED
+
+        def on_keepalive_click(ev):
+            close_menu(ev)
+            if self.tool_id:
+                keepalive_mgr.set_pinned(self.tool_id, not is_keepalive_pinned)
+
+        # 创建菜单项（推荐置顶 + 后台常驻开关）
         menu_item = ft.Container(
             content=ft.Row(
                 controls=[
-                    ft.Icon(menu_icon, size=18, color=ft.Colors.AMBER if not self.is_pinned else ft.Colors.ON_SURFACE_VARIANT),
-                    ft.Text(menu_text, size=14),
+                    ft.Icon(menu_icon, size=17, color=ft.Colors.AMBER if not self.is_pinned else ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text(menu_text, size=13),
                 ],
                 spacing=10,
             ),
-            padding=ft.Padding.symmetric(horizontal=16, vertical=12),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
             on_click=on_menu_click,
-            on_hover=lambda e: self._menu_item_hover(e, menu_item),
+            on_hover=lambda ev: self._menu_item_hover(ev, menu_item),
             border_radius=8,
         )
-        
+
+        keepalive_item = ft.Container(
+            content=ft.Row(
+                controls=[
+                    ft.Icon(
+                        keepalive_icon,
+                        size=17,
+                        color=ft.Colors.PRIMARY if not is_keepalive_pinned else ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    ft.Text(keepalive_text, size=13),
+                ],
+                spacing=10,
+            ),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            on_click=on_keepalive_click,
+            on_hover=lambda ev: self._menu_item_hover(ev, keepalive_item),
+            border_radius=8,
+        )
+
         # 菜单容器（定位在鼠标位置附近）
         menu_card = ft.Container(
-            content=menu_item,
+            content=ft.Column(controls=[menu_item, keepalive_item], spacing=2, tight=True),
             bgcolor=ft.Colors.SURFACE,  # 跟随主题
             border=ft.Border.all(1, ft.Colors.OUTLINE),
             border_radius=8,

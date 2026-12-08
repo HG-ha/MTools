@@ -332,7 +332,7 @@ TOOL_GUIDES: dict[str, dict[str, Any]] = {
                             {"git_op": "repo", "input_path": "C:/repo", "limit": 100}),
     "dev.mermaid_table": _g("SQL/JSON 转 Mermaid 图表与万能表格/HTML 转 Markdown", ["text"], ["mermaid_op", "root_name", "target_format"],
                             {"mermaid_op": "sql_er", "text": "CREATE TABLE users (id INT PRIMARY KEY, name VARCHAR(64));"}),
-    "dev.remote_manager": _g("SSH/RDP/VNC 主机资产管理、SSH Config 解析、探活与 .rdp 生成", [], ["remote_op", "protocol", "host", "port", "username", "text"],
+    "dev.remote_manager": _g("SSH/FTP/RDP/VNC/IPMI(BMC)/串口 主机资产管理、SSH Config 解析、探活与 .rdp 生成", [], ["remote_op", "protocol", "host", "port", "username", "text"],
                              {"remote_op": "probe", "host": "127.0.0.1", "port": 22}),
     "dev.cloud_dns": _g("多云 DNS 管理（Cloudflare/阿里云/腾讯云/华为云/Porkbun）、多节点生效核验与 BIND Zone", [], ["dns_op", "account_id", "zone_id", "domain", "rr", "dns_type", "record_value", "ttl", "proxied", "record_id", "text"],
                         {"dns_op": "verify_propagation", "domain": "example.com", "dns_type": "A"}),
@@ -370,6 +370,12 @@ TOOL_GUIDES: dict[str, dict[str, Any]] = {
                        {"host": "1.1.1.1", "mtr_op": "icmp", "mtr_rounds": 3}),
     "dev.github_accel": _g("GitHub 免证书智能加速（DoH+TLS 最优 IP 测速、链接加速转换、Git 代理状态与 SSH:443 体检）", [], ["gh_op", "url", "domain", "mirror_prefix"],
                            {"gh_op": "convert_url", "url": "https://github.com/cli/cli/releases/download/v2.60.0/gh_macOS.zip"}),
+    "dev.ftp_server": _g("本地常驻 FTP / TFTP 服务器状态管理与远程 FTP 目录查看", [], ["ftp_op", "input_path", "port", "host", "username", "db_password"],
+                         {"ftp_op": "status"}),
+    "others.notepad": _g("随手记事本多笔记读写、置顶、检索与导出", [], ["note_op", "note_id", "title", "text", "query", "tags", "output_path"],
+                         {"note_op": "list"}),
+    "others.reminder": _g("定时提醒管理与桌面通知发送（倒计时、单次定点、间隔循环、每天、工作日、Cron）", [], ["reminder_op", "reminder_id", "title", "text", "schedule_type", "duration_seconds", "time_of_day", "start_date", "cron_expr"],
+                          {"reminder_op": "list"}),
 }
 
 

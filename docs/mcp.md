@@ -1,6 +1,6 @@
 # MTools 内置 MCP
 
-MTools 桌面应用可在本地暴露 **Streamable HTTP MCP**，供 OpenClaw、Hermes、Cursor 等 Agent 调用桌面版工具能力（157 项 tool_id，不含 Markdown 查看器）。
+MTools 桌面应用可在本地暴露 **Streamable HTTP MCP**，供 OpenClaw、Hermes、Cursor 等 Agent 调用桌面版工具能力（158 项 tool_id，不含 Markdown 查看器）。
 
 ## 启用
 
@@ -36,6 +36,7 @@ skills/mtools/install.md    # 各平台接入配置
 | `mtools_run` | 统一入口：`tool_id` + `params_json` |
 | `mtools_websocket` | WebSocket 完整生命周期 |
 | `mtools_subtitle_convert` / `mtools_ai_subtitle_fix` | 字幕独立工具 |
+| `mtools_local_ai` | 全模态本地大模型工作台（市场检索、下载/续传、模型参数自省、对话/识图/绘画/视频/语音/音乐生成与 API 网关控制） |
 
 推荐调用顺序：
 

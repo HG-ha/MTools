@@ -152,6 +152,8 @@ AUDITED_VIEW_MODULES = [
     "views.others.unit_calc_view",
     "views.others.system_monitor_view",
     "views.others.pptx_epub_view",
+    "views.others.notepad_view",
+    "views.others.reminder_view",
     "views.others.workflow_view",
     # Top-level
     "views.recommendations_view",
@@ -397,7 +399,7 @@ def test_resizable_split_column_drag_and_reset():
 
 
 def test_workspace_dropdown_comfortable_menu_spacing_and_dynamic_options():
-    from components.workspace_ui import workspace_dropdown
+    from components.workspace_ui import WORKSPACE_CONTROL_HEIGHT, workspace_dropdown, workspace_text_field
 
     dd = workspace_dropdown(
         value="all",
@@ -407,18 +409,34 @@ def test_workspace_dropdown_comfortable_menu_spacing_and_dynamic_options():
             ft.dropdown.Option("ssh", "SSH 交互终端"),
         ],
     )
+    tf = workspace_text_field(hint_text="搜索...")
+    tf_labeled = workspace_text_field(label="域名")
+    dd_labeled = workspace_dropdown(label="类型", value="A", options=[ft.dropdown.Option("A", "A")])
+
+    # Single-line inputs and dropdowns align to a unified 36px border box without SizedBox crushing labeled fields
+    assert WORKSPACE_CONTROL_HEIGHT == 36
+    assert tf.height is None
+    assert tf.size_constraints is not None
+    assert tf.size_constraints.min_height == WORKSPACE_CONTROL_HEIGHT
+    assert tf.size_constraints.max_height == WORKSPACE_CONTROL_HEIGHT
+    assert tf_labeled.height is None
+    assert tf_labeled.size_constraints is None
+    assert tf_labeled.prefix_icon_size_constraints.min_height == WORKSPACE_CONTROL_HEIGHT
+    assert dd.dense is True
+    assert dd_labeled.dense is True
+
     # Ultra-narrow width=80 is gently lifted to >=92 so selected text + arrow never clip
     assert dd.width >= 92
-    # Popup menu auto-expands well beyond the compact trigger width
-    assert dd.menu_width >= 172
+    # Popup menu auto-expands beyond the compact trigger width with compact desktop density
+    assert dd.menu_width >= 136
     assert dd.options[0].style is not None
-    assert dd.options[0].style.visual_density == ft.VisualDensity.COMFORTABLE
+    assert dd.options[0].style.visual_density == ft.VisualDensity.COMPACT
 
-    # Dynamically reassigned options also receive spacious ButtonStyle & menu_width on before_update()
+    # Dynamically reassigned options also receive compact ButtonStyle & menu_width on before_update()
     dd.options = [ft.dropdown.Option("long", "经由 SSH 跳板机加密转发（内网主机直连）")]
     dd.before_update()
     assert dd.options[0].style is not None
-    assert dd.options[0].style.visual_density == ft.VisualDensity.COMFORTABLE
+    assert dd.options[0].style.visual_density == ft.VisualDensity.COMPACT
     assert dd.menu_width > 240
 
 

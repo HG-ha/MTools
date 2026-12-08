@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import compact_choices
+from components.workspace_ui import compact_choices, workspace_switch
 from components.model_controls import ModelToolView, attach_model_management, model_action
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
@@ -312,7 +312,7 @@ class VideoInterpolationView(ModelToolView):
         )
         
         saved_scdet = bool(self.config_service.get_config_value("video_interpolation_scdet", True))
-        self.scene_detect_switch = ft.Switch(
+        self.scene_detect_switch = workspace_switch(
             label="智能转场保护（跳过切镜防伪影）",
             value=saved_scdet,
             on_change=lambda e: self.config_service.set_config_value("video_interpolation_scdet", bool(e.control.value)),

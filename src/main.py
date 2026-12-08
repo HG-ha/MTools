@@ -110,15 +110,30 @@ def main(page: ft.Page) -> None:
     page.update()
 
     from views.main_view import MainView
-    from services import ClipboardHistoryService, GlobalHotkeyService, McpServerService
+    from services import (
+        ClipboardHistoryService,
+        GlobalHotkeyService,
+        McpServerService,
+        NotepadService,
+        ReminderService,
+    )
 
-    # 创建共享剪贴板历史服务（后台轻量级自动监听 + 全局浮窗共享）
+    # 创建共享剪贴板历史服务、随手记事本服务与定时提醒后台调度服务
     clipboard_history_service = ClipboardHistoryService(config_service)
     page._clipboard_history_service = clipboard_history_service
+    notepad_service = NotepadService.instance(config_service)
+    page._notepad_service = notepad_service
+    reminder_service = ReminderService.instance(config_service)
+    page._reminder_service = reminder_service
 
     # 创建主视图实例（但不直接添加到页面）
     main_view: MainView = MainView(page, config_service)
     main_view.clipboard_history_service = clipboard_history_service
+    main_view.notepad_service = notepad_service
+    main_view.reminder_service = reminder_service
+    reminder_service.set_tray_provider(
+        lambda: getattr(getattr(main_view, "title_bar", None), "tray_icon", None)
+    )
     
     # 保存主视图引用到page，供路由处理器使用
     page._main_view_instance = main_view
@@ -143,7 +158,12 @@ def main(page: ft.Page) -> None:
     page.on_route_change = route_change
     
     # 创建后台服务实例（不阻塞首屏渲染与点击交互；在窗口就绪后异步启动）
-    global_hotkey_service = GlobalHotkeyService(config_service, page, clipboard_service=clipboard_history_service)
+    global_hotkey_service = GlobalHotkeyService(
+        config_service,
+        page,
+        clipboard_service=clipboard_history_service,
+        notepad_service=notepad_service,
+    )
     main_view.global_hotkey_service = global_hotkey_service  # 保存引用
 
     mcp_server_service = McpServerService(config_service)
@@ -225,8 +245,12 @@ def main(page: ft.Page) -> None:
             try:
                 if config_service.get_config_value("clipboard_monitor_enabled", True):
                     clipboard_history_service.start_monitoring()
+                if reminder_service.active_pending_count() > 0:
+                    reminder_service.ensure_scheduler_running()
+                from services.active_tools_service import ActiveToolsManager
+                ActiveToolsManager.instance().refresh_now(force=True)
             except Exception as exc:
-                logger.warning("剪贴板后台监听启动失败: %s", exc)
+                logger.warning("后台效率监听服务启动失败: %s", exc)
             try:
                 global_hotkey_service.start()
             except Exception as exc:

@@ -1527,10 +1527,12 @@ def register_all_tools():
     )
     register_tool_manual(
         name="远程连接",
-        description="软件内多标签 SSH 交互终端与远程文件管理、纯 Python VNC 实时桌面操控及 RDP 预检托管",
+        description="软件内多标签 SSH 终端、FTP 文件管理、VNC 桌面、RDP 预检、IPMI/Redfish BMC 与串口通信调试",
         category="开发工具",
         keywords=[
-            "ssh", "rdp", "vnc", "远程连接", "远程桌面", "主机管理", "服务器", "终端", "sftp",
+            "ssh", "ftp", "rdp", "vnc", "ipmi", "bmc", "redfish", "idrac", "ilo", "sol", "带外管理",
+            "serial", "串口", "串口调试", "com", "uart", "ttl", "rs232", "rs485", "波特率", "hex",
+            "远程连接", "远程桌面", "主机管理", "服务器", "终端", "sftp", "电源控制", "传感器",
             "ssh config", "ssh隧道", "端口转发", "socks5", "mstsc", "屏幕共享", "跳板机", "探活", "多标签",
         ],
         icon="SETTINGS_REMOTE",
@@ -1625,6 +1627,17 @@ def register_all_tools():
         icon="ROCKET_LAUNCH_OUTLINED",
         tool_id="dev.github_accel",
         gradient_colors=("#24292E", "#0366D6"),
+    )
+    register_tool_manual(
+        name="FTP / TFTP 服务",
+        description="一键托管本地目录为常驻 FTP 文件服务器与 TFTP (UDP 固件刷机/PXE) 服务器",
+        category="开发工具",
+        keywords=[
+            "ftp", "tftp", "ftpd", "tftpd", "ftp服务器", "tftp服务器", "刷机", "固件", "路由器", "pxe", "文件共享",
+        ],
+        icon="FOLDER_SHARED_OUTLINED",
+        tool_id="dev.ftp_server",
+        gradient_colors=("#0F766E", "#14B8A6"),
     )
 
     # ==================== 其他工具 ====================
@@ -1972,4 +1985,28 @@ def register_all_tools():
         icon="SLIDESHOW_OUTLINED",
         tool_id="others.pptx_epub_tool",
         gradient_colors=("#EB3349", "#F45C43"),
+    )
+    register_tool_manual(
+        name="随手记事本",
+        description="支持系统级全局快捷键随处呼出悬浮便签、贴屏置顶、实时自动保存、多笔记检索与 Markdown 预览",
+        category="其他工具",
+        keywords=[
+            "记事本", "便签", "随手记", "笔记", "备忘录", "草稿", "悬浮便签", "贴屏",
+            "notepad", "note", "scratchpad", "memo", "sticky", "markdown笔记",
+        ],
+        icon="EDIT_NOTE_ROUNDED",
+        tool_id="others.notepad",
+        gradient_colors=("#4776E6", "#8E54E9"),
+    )
+    register_tool_manual(
+        name="定时提醒",
+        description="倒计时、单次定点与每日/工作日/间隔循环系统桌面通知及右上角悬浮提醒卡，支持后台常驻守候",
+        category="其他工具",
+        keywords=[
+            "定时", "提醒", "闹钟", "桌面通知", "倒计时", "番茄钟", "久坐", "喝水", "日程", "待办",
+            "reminder", "alarm", "timer", "notification", "pomodoro", "countdown", "schedule",
+        ],
+        icon="ALARM_ON_ROUNDED",
+        tool_id="others.reminder",
+        gradient_colors=("#FF8008", "#FFC837"),
     )

@@ -393,7 +393,12 @@ class ImagePuzzleSplitView(ft.Container):
                     ft.Text("切分设置", size=15, weight=ft.FontWeight.W_600),
                     self.output_mode, compact_choices([self.auto_preview_switch, self.split_shuffle]),
                     self.gif_frame_selector, self.performance_warning,
-                    ft.ResponsiveRow(options_area.controls, spacing=8, run_spacing=8),
+                    ft.ResponsiveRow(
+                        options_area.controls,
+                        spacing=8,
+                        run_spacing=10,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
                 ], horizontal_alignment=ft.CrossAxisAlignment.STRETCH, spacing=10), scroll=ft.ScrollMode.AUTO, width=320),
                 page=self._page,
                 initial_ratio=0.64,

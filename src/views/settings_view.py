@@ -16,7 +16,7 @@ from utils import logger
 from utils.file_utils import get_system_fonts, pick_files, get_directory_path, save_file
 
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_text_field, workspace_panel
+from components.workspace_ui import workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
 from components.surface import COMPONENT_SURFACES, SurfaceContainer, SurfaceTextField, SurfaceDropdown, normalized_opacity
 import httpx
 
@@ -216,14 +216,18 @@ class SettingsView(ft.Container):
             ], breakpoints={"xs": 0, "lg": 880}, spacing=24, run_spacing=12,
                vertical_alignment=ft.CrossAxisAlignment.START)
 
-        group_builders = {
+        group_builders: dict[str, list] = {
             "通用": [self._build_interface_section, self._build_hotkey_section, self._build_about_section],
+        }
+        if sys.platform == "darwin":
+            group_builders["系统权限"] = [self._build_macos_permissions_section]
+        group_builders.update({
             "外观": [self._build_theme_mode_section, self._build_theme_color_section,
                    self._build_appearance_section, self._build_font_section],
             "壁纸": [self._build_wallpaper_section],
             "存储与性能": [],
             "MCP 服务": [self._build_mcp_section],
-        }
+        })
         groups = {}
         for index, (name, builders) in enumerate(group_builders.items()):
             first = len(self._deferred_section_plan)
@@ -452,9 +456,14 @@ class SettingsView(ft.Container):
         clipboard_hotkey_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
         clipboard_monitor_enabled = self.config_service.get_config_value("clipboard_monitor_enabled", True)
         clipboard_auto_paste = self.config_service.get_config_value("clipboard_auto_paste", True)
+
+        notepad_hotkey = self.config_service.get_config_value("notepad_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "N"
+        })
+        notepad_hotkey_enabled = self.config_service.get_config_value("notepad_hotkey_enabled", True)
         
         # OCR 快捷键开关
-        self.ocr_hotkey_switch = ft.Switch(
+        self.ocr_hotkey_switch = workspace_switch(
             value=ocr_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("ocr", e),
             disabled=not is_hotkey_supported,
@@ -481,7 +490,7 @@ class SettingsView(ft.Container):
         
         
         # 录屏快捷键开关
-        self.record_hotkey_switch = ft.Switch(
+        self.record_hotkey_switch = workspace_switch(
             value=screen_record_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("screen_record", e),
             disabled=not is_hotkey_supported,
@@ -507,7 +516,7 @@ class SettingsView(ft.Container):
         )
 
         # OCR 截图翻译快捷键开关与配置
-        self.ocr_tr_hotkey_switch = ft.Switch(
+        self.ocr_tr_hotkey_switch = workspace_switch(
             value=ocr_translate_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("ocr_translate", e),
             disabled=not is_hotkey_supported,
@@ -551,7 +560,7 @@ class SettingsView(ft.Container):
         )
 
         # 剪贴板历史全局呼出快捷键开关与配置（类 Win+V 浮窗）
-        self.clipboard_hotkey_switch = ft.Switch(
+        self.clipboard_hotkey_switch = workspace_switch(
             value=clipboard_hotkey_enabled and is_hotkey_supported,
             on_change=lambda e: self._on_hotkey_enabled_change("clipboard", e),
             disabled=not is_hotkey_supported,
@@ -590,17 +599,50 @@ class SettingsView(ft.Container):
             on_change=self._on_clipboard_auto_paste_change,
         )
 
+        # 随手记事本全局呼出快捷键开关与配置
+        self.notepad_hotkey_switch = workspace_switch(
+            value=notepad_hotkey_enabled and is_hotkey_supported,
+            on_change=lambda e: self._on_hotkey_enabled_change("notepad", e),
+            disabled=not is_hotkey_supported,
+        )
+        self.notepad_ctrl_cb = ft.Checkbox(
+            label=_ctrl_label, value=notepad_hotkey.get("ctrl", True),
+            on_change=lambda e: self._on_hotkey_change("notepad"),
+            disabled=not is_hotkey_supported or not notepad_hotkey_enabled,
+        )
+        self.notepad_alt_cb = ft.Checkbox(
+            label=_alt_label, value=notepad_hotkey.get("alt", False),
+            on_change=lambda e: self._on_hotkey_change("notepad"),
+            disabled=not is_hotkey_supported or not notepad_hotkey_enabled,
+        )
+        self.notepad_shift_cb = ft.Checkbox(
+            label=_shift_label, value=notepad_hotkey.get("shift", True),
+            on_change=lambda e: self._on_hotkey_change("notepad"),
+            disabled=not is_hotkey_supported or not notepad_hotkey_enabled,
+        )
+        self.notepad_key_dropdown = workspace_dropdown(
+            value=notepad_hotkey.get("key", "N"),
+            options=[ft.dropdown.Option(k) for k in self.AVAILABLE_KEYS],
+            on_select=lambda e: self._on_hotkey_change("notepad"),
+            width=80,
+            dense=True,
+            disabled=not is_hotkey_supported or not notepad_hotkey_enabled,
+        )
+
         def shortcut_row(switch, name, shortcut, fields):
             switch.label = name
             summary = ft.Text(self._get_hotkey_display(shortcut), size=12,
                               color=ft.Colors.PRIMARY if switch.value else ft.Colors.ON_SURFACE_VARIANT)
             options = ft.Row([ft.Row([field], tight=True) for field in fields],
-                             spacing=6, run_spacing=2, wrap=True, visible=switch.value,
+                             spacing=6, run_spacing=6, wrap=True, visible=switch.value,
+                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                              col={"xs": 12, "md": 8})
             row = ft.ResponsiveRow([
-                ft.Row([switch, summary], spacing=8, wrap=True, col={"xs": 12, "md": 4}),
+                ft.Row([switch, summary], spacing=8, wrap=True,
+                       vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                       col={"xs": 12, "md": 4}),
                 options,
-            ], spacing=8, run_spacing=0, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+            ], spacing=8, run_spacing=4, vertical_alignment=ft.CrossAxisAlignment.CENTER)
             return row, summary, options
 
         ocr, self.ocr_hotkey_label, self.ocr_config_row = shortcut_row(
@@ -622,12 +664,408 @@ class SettingsView(ft.Container):
             [self.clipboard_ctrl_cb, self.clipboard_alt_cb, self.clipboard_shift_cb,
              self.clipboard_key_dropdown, self.clipboard_monitor_cb, self.clipboard_auto_paste_cb],
         )
+        notepad_row, self.notepad_hotkey_label, self.notepad_config_row = shortcut_row(
+            self.notepad_hotkey_switch, "随手记事本浮窗", notepad_hotkey,
+            [self.notepad_ctrl_cb, self.notepad_alt_cb, self.notepad_shift_cb,
+             self.notepad_key_dropdown],
+        )
         return ft.Container(ft.Column([
             ft.Text("全局快捷键", size=16, weight=ft.FontWeight.W_600),
             ft.Text("全局快捷键仅支持 Windows 和 macOS。", size=12,
                     color=ft.Colors.ON_SURFACE_VARIANT, visible=not is_hotkey_supported),
-            ocr, record, ocr_tr, clipboard_row,
-        ], spacing=4))
+            ocr, record, ocr_tr, clipboard_row, notepad_row,
+        ], spacing=8))
+
+    def _build_macos_permissions_section(self) -> ft.Container:
+        """构建独立的「系统权限」标签页内容：悬浮拖入授权助手 + 同名/旧版冲突检测与清理 + 全 7 项权限状态。"""
+        from utils.macos_permissions import get_responsible_app_info
+
+        info = get_responsible_app_info()
+        self._mac_perm_list_col = ft.Column(spacing=10)
+        self._mac_conflict_col = ft.Column(spacing=6)
+        self._refresh_macos_permissions_rows(update=False)
+        self._refresh_macos_conflict_card(update=False)
+
+        hero_actions: list[ft.Control] = [
+            ft.FilledButton(
+                "启动悬浮拖入授权助手",
+                icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                tooltip="弹出置顶于系统设置之上的悬浮卡片，按住应用图标直接拖入右侧权限列表，授权后自动变绿",
+                on_click=lambda e: self._on_open_drag_perm_helper(),
+            ),
+        ]
+        if info.get("is_dev"):
+            hero_actions.append(
+                ft.OutlinedButton(
+                    "定位执行文件",
+                    icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                    tooltip="在 Finder 中定位当前 Python 可执行文件",
+                    on_click=self._on_macos_reveal_executable,
+                )
+            )
+        hero_actions.append(
+            ft.OutlinedButton(
+                "登录项设置",
+                icon=ft.Icons.POWER_SETTINGS_NEW,
+                tooltip="打开 macOS 登录项与后台扩展设置（管理开机自启动）",
+                on_click=lambda e: self._on_macos_request_permission("login_items"),
+            )
+        )
+        hero_actions.append(
+            ft.TextButton(
+                "刷新状态",
+                icon=ft.Icons.REFRESH,
+                on_click=lambda e: self._refresh_macos_permissions_rows(update=True, notify=True),
+            )
+        )
+
+        hero_card = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+            border_radius=10,
+            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.28, ft.Colors.PRIMARY)),
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Icon(ft.Icons.DRAG_INDICATOR_ROUNDED, size=18, color=ft.Colors.PRIMARY),
+                            ft.Text("最简授权方式：悬浮窗一键拖入", size=13.5, weight=ft.FontWeight.W_600, expand=True),
+                            ft.Row(hero_actions, spacing=6, tight=True),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Text(
+                        "点击「启动悬浮拖入授权助手」会同时打开 macOS 系统设置并在屏幕右侧常驻一张置顶浮卡；"
+                        "按住浮卡中的应用图标直接拖进左侧隐私列表并勾选开关即可，授权生效后浮卡会自动变绿。",
+                        size=11.5,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    ft.Text(
+                        info.get("hint") or "",
+                        size=11.5,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                ],
+                spacing=6,
+            ),
+        )
+
+        conflict_card = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=10),
+            border_radius=10,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=17, color=ft.Colors.AMBER),
+                            ft.Text("同名应用 / 旧版 MTools 冲突排查与 TCC 清理", size=13, weight=ft.FontWeight.W_600, expand=True),
+                            ft.OutlinedButton(
+                                "重置旧版 MTools 权限记录",
+                                icon=ft.Icons.RESTART_ALT,
+                                tooltip="执行 tccutil reset All com.hgha.mtools，仅清除旧版 MTools 残留签名记录，不影响其他软件",
+                                on_click=self._on_macos_reset_tcc,
+                            ),
+                            ft.TextButton(
+                                "重新扫描",
+                                icon=ft.Icons.SEARCH,
+                                on_click=lambda e: self._refresh_macos_conflict_card(update=True, notify=True),
+                            ),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self._mac_conflict_col,
+                ],
+                spacing=8,
+            ),
+        )
+
+        perm_list_card = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+            border_radius=10,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Icon(ft.Icons.VERIFIED_USER_OUTLINED, size=17, color=ft.Colors.PRIMARY),
+                            ft.Text("全部功能所需 macOS 隐私权限", size=13, weight=ft.FontWeight.W_600, expand=True),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+                    self._mac_perm_list_col,
+                    ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+                    ft.Text(
+                        "按需管理员提权说明：GitHub 加速写入 /etc/hosts、软件自动更新等操作会在执行时弹出 macOS 原生密码/触控 ID 框，无需提前预授权。",
+                        size=11,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                ],
+                spacing=8,
+            ),
+        )
+
+        return ft.Container(
+            ft.Column(
+                [hero_card, conflict_card, perm_list_card],
+                spacing=10,
+            )
+        )
+
+    def _refresh_macos_conflict_card(self, *, update: bool = True, notify: bool = False) -> None:
+        if not hasattr(self, "_mac_conflict_col"):
+            return
+        from utils.macos_permissions import detect_macos_app_conflicts, reveal_path_in_finder
+
+        res = detect_macos_app_conflicts(use_spotlight=True)
+        ctrls: list[ft.Control] = []
+
+        if res.get("is_translocated"):
+            ctrls.append(
+                ft.Container(
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+                    border_radius=6,
+                    bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.RED),
+                    content=ft.Text(
+                        "警告：当前应用正从 macOS 临时随机路径（App Translocation）运行，权限无法持久化，请先移入「应用程序」目录后重启。",
+                        size=11.5,
+                        color=ft.Colors.RED_300,
+                    ),
+                )
+            )
+
+        conflicts = res.get("conflicts") or []
+        if conflicts:
+            for item in conflicts:
+                tag_txt = "其他同名应用" if item.get("kind") == "other_vendor_same_name" else "旧版 / 其它副本"
+                tag_col = ft.Colors.RED if item.get("kind") == "other_vendor_same_name" else ft.Colors.AMBER
+                ver = f" v{item['version']}" if item.get("version") else ""
+                p_str = str(item.get("path") or "")
+                ctrls.append(
+                    ft.Container(
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                        border_radius=7,
+                        bgcolor=ft.Colors.with_opacity(0.10, tag_col),
+                        border=ft.Border.all(0.75, ft.Colors.with_opacity(0.32, tag_col)),
+                        content=ft.Row(
+                            controls=[
+                                ft.Column(
+                                    controls=[
+                                        ft.Row(
+                                            [
+                                                ft.Text(f"{item.get('name', 'MTools')}{ver}", size=12, weight=ft.FontWeight.W_600),
+                                                ft.Container(
+                                                    padding=ft.Padding.symmetric(horizontal=6, vertical=1),
+                                                    border_radius=6,
+                                                    bgcolor=ft.Colors.with_opacity(0.18, tag_col),
+                                                    content=ft.Text(tag_txt, size=10, weight=ft.FontWeight.W_600, color=tag_col),
+                                                ),
+                                                ft.Text(item.get("bundle_id") or "", size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                                            ],
+                                            spacing=6,
+                                            tight=True,
+                                        ),
+                                        ft.Text(f"{p_str}  ·  {item.get('reason', '')}", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ],
+                                    spacing=2,
+                                    expand=True,
+                                ),
+                                ft.TextButton(
+                                    "Finder 定位",
+                                    on_click=lambda e, target=p_str: reveal_path_in_finder(target),
+                                ),
+                            ],
+                            spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+        else:
+            ctrls.append(
+                ft.Text(
+                    "未扫描到多余的同名或旧版 MTools.app 副本。如升级版本后遇到「开关已开但仍提示无权限」，"
+                    "请先点击右侧「重置旧版 MTools 权限记录」，或在系统设置列表中选中旧条目点左下角「-」号移除后再拖入。",
+                    size=11.5,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+            )
+
+        if conflicts or res.get("is_adhoc_signed"):
+            ctrls.append(
+                ft.Text(
+                    "处理建议：如果系统设置里已有旧版或同名 MTools 且开关勾选无效，请先点击「重置旧版 MTools 权限记录」（或在系统设置选中旧项点左下角「-」减号彻底删除），再用上方悬浮助手将正确图标拖入授权。",
+                    size=11,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+            )
+
+        self._mac_conflict_col.controls = ctrls
+        if update:
+            try:
+                self._page.update()
+            except Exception:
+                pass
+        if notify:
+            n = len(conflicts)
+            self._show_snackbar(
+                f"扫描完成：发现 {n} 个可能冲突的同名/旧版应用" if n else "扫描完成：未发现冲突的同名或旧版 MTools 应用",
+                ft.Colors.ORANGE if n else ft.Colors.GREEN,
+            )
+
+    def _on_open_drag_perm_helper(self, pane: Optional[str] = None) -> None:
+        from utils.macos_permission_helper import show_macos_permission_helper
+        from utils.macos_permissions import get_all_macos_permissions
+
+        target_pane = pane
+        if not target_pane:
+            for item in get_all_macos_permissions():
+                if item.get("supports_drag") and item.get("granted") is False:
+                    target_pane = str(item.get("pane") or "accessibility")
+                    break
+            target_pane = target_pane or "accessibility"
+
+        def _on_helper_closed() -> None:
+            try:
+                self._refresh_macos_permissions_rows(update=True, notify=False)
+            except Exception:
+                pass
+
+        if show_macos_permission_helper(target_pane, auto_open_settings=True, on_close=_on_helper_closed):
+            self._show_snackbar("已启动置顶「拖入授权助手」并打开系统设置，按住图标直接拖入即可", ft.Colors.BLUE)
+
+    def _on_macos_reset_tcc(self, e=None) -> None:
+        from utils.macos_permissions import reset_macos_tcc_permission
+
+        ok, msg = reset_macos_tcc_permission("all")
+        self._refresh_macos_permissions_rows(update=True, notify=False)
+        self._show_snackbar(msg, ft.Colors.GREEN if ok else ft.Colors.ORANGE)
+
+    def _refresh_macos_permissions_rows(self, *, update: bool = True, notify: bool = False) -> None:
+        if not hasattr(self, "_mac_perm_list_col"):
+            return
+        from utils.macos_permissions import get_all_macos_permissions
+
+        items = get_all_macos_permissions()
+        rows: list[ft.Control] = []
+        for item in items:
+            granted = item.get("granted")
+            is_opt = bool(item.get("optional"))
+            if granted is True:
+                badge_text = "已授权"
+                badge_color = ft.Colors.GREEN
+            elif granted is False and not is_opt:
+                badge_text = "未授权"
+                badge_color = ft.Colors.AMBER
+            elif granted is False and is_opt:
+                badge_text = "可选开启"
+                badge_color = ft.Colors.ON_SURFACE_VARIANT
+            else:
+                badge_text = "按需配置"
+                badge_color = ft.Colors.ON_SURFACE_VARIANT
+
+            badge = ft.Container(
+                padding=ft.Padding.symmetric(horizontal=7, vertical=2),
+                border_radius=8,
+                bgcolor=ft.Colors.with_opacity(0.14, badge_color),
+                border=ft.Border.all(0.75, ft.Colors.with_opacity(0.35, badge_color)),
+                content=ft.Text(badge_text, size=10.5, weight=ft.FontWeight.W_600, color=badge_color),
+            )
+            pane = str(item.get("pane") or "")
+            tools_txt = str(item.get("tools") or "")
+            detail_txt = str(item.get("detail") or "")
+            sub_line = f"涉及功能：{tools_txt}  ·  {detail_txt}" if tools_txt else detail_txt
+
+            row_btns: list[ft.Control] = []
+            if item.get("supports_drag") and granted is not True:
+                row_btns.append(
+                    ft.FilledTonalButton(
+                        "拖入授权",
+                        icon=ft.Icons.DRAG_INDICATOR_ROUNDED,
+                        on_click=lambda e, p=pane: self._on_open_drag_perm_helper(p),
+                    )
+                )
+            row_btns.append(
+                ft.OutlinedButton(
+                    "已就绪" if granted is True else str(item.get("action_label") or "打开设置"),
+                    on_click=lambda e, p=pane: self._on_macos_request_permission(p),
+                    disabled=bool(granted is True),
+                )
+            )
+            rows.append(
+                ft.Row(
+                    controls=[
+                        ft.Column(
+                            controls=[
+                                ft.Row(
+                                    [ft.Text(item["title"], size=12.5, weight=ft.FontWeight.W_500), badge],
+                                    spacing=6,
+                                    tight=True,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                ft.Text(sub_line, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ],
+                            spacing=2,
+                            expand=True,
+                        ),
+                        ft.Row(row_btns, spacing=6, tight=True),
+                    ],
+                    spacing=10,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                )
+            )
+        self._mac_perm_list_col.controls = rows
+        if update:
+            try:
+                self._page.update()
+            except Exception:
+                pass
+        if notify:
+            detectable = [x for x in items if x.get("granted") is not None and not x.get("optional")]
+            granted_cnt = sum(1 for x in detectable if x.get("granted") is True)
+            self._show_snackbar(
+                f"已刷新 macOS 权限状态（核心可检测权限已授权 {granted_cnt}/{len(detectable)} 项）",
+                ft.Colors.GREEN if detectable and granted_cnt == len(detectable) else ft.Colors.BLUE,
+            )
+
+    def _on_macos_request_permission(self, pane: str) -> None:
+        from utils.macos_permissions import request_macos_permission
+
+        res = request_macos_permission(pane, open_settings=True)
+        labels = {
+            "screen_recording": "屏幕录制",
+            "accessibility": "辅助功能",
+            "microphone": "麦克风",
+            "automation": "自动化（控制终端）",
+            "local_network": "本地网络",
+            "full_disk_access": "完全磁盘访问",
+            "files_and_folders": "文件与文件夹",
+            "notifications": "桌面通知",
+            "login_items": "登录项与扩展",
+        }
+        title = labels.get(pane, pane)
+        if res is True:
+            msg = f"{title}权限已就绪"
+            col = ft.Colors.GREEN
+        elif res is False:
+            msg = f"已请求「{title}」授权并打开系统设置，勾选后请点击「刷新状态」"
+            col = ft.Colors.ORANGE
+        else:
+            msg = f"已为您打开 macOS「{title}」系统设置"
+            col = ft.Colors.BLUE
+        self._refresh_macos_permissions_rows(update=True, notify=False)
+        self._show_snackbar(msg, col)
+
+    def _on_macos_reveal_executable(self, e=None) -> None:
+        from utils.macos_permissions import reveal_executable_in_finder
+
+        if reveal_executable_in_finder():
+            self._show_snackbar("已在 Finder 中定位执行文件，可直接拖入 macOS 隐私权限列表", ft.Colors.BLUE)
 
     def _on_ocr_translate_lang_change(self, e) -> None:
         if hasattr(self, "ocr_tr_lang_dropdown") and self.ocr_tr_lang_dropdown.value:
@@ -652,6 +1090,15 @@ class SettingsView(ft.Container):
         enabled = bool(e.control.value)
         self.config_service.set_config_value("clipboard_auto_paste", enabled)
         self.config_service.save_config()
+        if enabled and sys.platform == "darwin":
+            from utils.macos_permissions import can_auto_paste_macos
+
+            if not can_auto_paste_macos():
+                self._refresh_macos_permissions_rows(update=True, notify=False)
+                self._show_snackbar(
+                    "已开启自动粘贴；请切换到顶部「系统权限」标签页一键拖入授予辅助功能权限后生效",
+                    ft.Colors.ORANGE,
+                )
 
     def _on_hotkey_change(self, hotkey_type: str) -> None:
         """处理快捷键变化。"""
@@ -695,6 +1142,16 @@ class SettingsView(ft.Container):
             self.config_service.set_config_value("clipboard_hotkey", config)
             if hasattr(self, 'clipboard_hotkey_label'):
                 self.clipboard_hotkey_label.value = self._get_hotkey_display(config)
+        elif hotkey_type == "notepad":
+            config = {
+                "ctrl": self.notepad_ctrl_cb.value,
+                "alt": self.notepad_alt_cb.value,
+                "shift": self.notepad_shift_cb.value,
+                "key": self.notepad_key_dropdown.value,
+            }
+            self.config_service.set_config_value("notepad_hotkey", config)
+            if hasattr(self, 'notepad_hotkey_label'):
+                self.notepad_hotkey_label.value = self._get_hotkey_display(config)
         
         self.config_service.save_config()
         
@@ -720,8 +1177,9 @@ class SettingsView(ft.Container):
                         record_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
                         ocr_tr_enabled = self.config_service.get_config_value("ocr_translate_hotkey_enabled", True)
                         clipboard_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
+                        notepad_enabled = self.config_service.get_config_value("notepad_hotkey_enabled", True)
                         
-                        if ocr_enabled or record_enabled or ocr_tr_enabled or clipboard_enabled:
+                        if ocr_enabled or record_enabled or ocr_tr_enabled or clipboard_enabled or notepad_enabled:
                             service.restart()
                             logger.info("全局热键服务已重启")
                         else:
@@ -785,6 +1243,16 @@ class SettingsView(ft.Container):
                 self.clipboard_config_row.visible = enabled
             if hasattr(self, 'clipboard_hotkey_label'):
                 self.clipboard_hotkey_label.color = ft.Colors.PRIMARY if enabled else ft.Colors.ON_SURFACE_VARIANT
+        elif func_type == "notepad":
+            if hasattr(self, 'notepad_ctrl_cb'):
+                self.notepad_ctrl_cb.disabled = not enabled
+                self.notepad_alt_cb.disabled = not enabled
+                self.notepad_shift_cb.disabled = not enabled
+                self.notepad_key_dropdown.disabled = not enabled
+            if hasattr(self, 'notepad_config_row'):
+                self.notepad_config_row.visible = enabled
+            if hasattr(self, 'notepad_hotkey_label'):
+                self.notepad_hotkey_label.color = ft.Colors.PRIMARY if enabled else ft.Colors.ON_SURFACE_VARIANT
         
         # 重启热键服务
         self._restart_global_hotkey_service()
@@ -1475,19 +1943,19 @@ class SettingsView(ft.Container):
             ], spacing=4, wrap=True),
             self.wallpaper_info_text,
             ft.Row([
-                ft.Switch(label="自动切换", value=self.config_service.get_config_value("wallpaper_auto_switch", False),
-                          on_change=self._on_auto_switch_change),
+                workspace_switch(label="自动切换", value=self.config_service.get_config_value("wallpaper_auto_switch", False),
+                                 on_change=self._on_auto_switch_change),
                 ft.Slider(min=5, max=120, divisions=23, expand=True,
                           value=self.config_service.get_config_value("wallpaper_switch_interval", 30),
                           label="{value}分钟", on_change=self._on_switch_interval_change),
                 self.switch_interval_text,
-            ], spacing=8),
+            ], spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
         ], spacing=6)
 
         # ── 背景透明度控制区域 ──
         has_bg = bool(current_bg_image)
 
-        self._bg_titlebar_switch = ft.Switch(
+        self._bg_titlebar_switch = workspace_switch(
             label="标题栏透明",
             value=self.config_service.get_config_value("bg_titlebar_transparent", True),
             on_change=self._on_bg_titlebar_switch,
@@ -1503,7 +1971,7 @@ class SettingsView(ft.Container):
             size=12, width=40, text_align=ft.TextAlign.END,
         )
 
-        self._bg_navbar_switch = ft.Switch(
+        self._bg_navbar_switch = workspace_switch(
             label="导航栏透明",
             value=self.config_service.get_config_value("bg_navbar_transparent", True),
             on_change=self._on_bg_navbar_switch,
@@ -1519,7 +1987,7 @@ class SettingsView(ft.Container):
             size=12, width=40, text_align=ft.TextAlign.END,
         )
 
-        self._bg_content_switch = ft.Switch(
+        self._bg_content_switch = workspace_switch(
             label="内容区透明",
             value=self.config_service.get_config_value("bg_content_transparent", True),
             on_change=self._on_bg_content_switch,
@@ -2040,15 +2508,15 @@ class SettingsView(ft.Container):
     
     def _build_interface_section(self) -> ft.Container:
         get = self.config_service.get_config_value
-        self.recommendations_switch = ft.Switch(label="显示推荐工具页面",
+        self.recommendations_switch = workspace_switch(label="显示推荐工具页面",
             value=get("show_recommendations_page", True), on_change=self._on_recommendations_switch_change)
-        self.local_ai_switch = ft.Switch(label="显示本地模型页面",
+        self.local_ai_switch = workspace_switch(label="显示本地模型页面",
             value=get("show_local_ai_page", True), on_change=self._on_local_ai_switch_change)
-        self.save_logs_switch = ft.Switch(label="保存日志到文件",
+        self.save_logs_switch = workspace_switch(label="保存日志到文件",
             value=get("save_logs", False), on_change=self._on_save_logs_switch_change)
-        self.show_weather_switch = ft.Switch(label="标题栏显示天气",
+        self.show_weather_switch = workspace_switch(label="标题栏显示天气",
             value=get("show_weather", True), on_change=self._on_show_weather_switch_change)
-        self.minimize_to_tray_switch = ft.Switch(label="关闭窗口时收起到菜单栏" if sys.platform == "darwin" else "关闭窗口时最小化到托盘",
+        self.minimize_to_tray_switch = workspace_switch(label="关闭窗口时收起到菜单栏" if sys.platform == "darwin" else "关闭窗口时最小化到托盘",
             value=get("minimize_to_tray", False), on_change=self._on_minimize_to_tray_switch_change)
         from services.auto_start_service import AutoStartService
         self.auto_start_service = AutoStartService()
@@ -2059,7 +2527,7 @@ class SettingsView(ft.Container):
                 self.config_service.set_config_value("auto_start", bool(startup_registered))
         except OSError as exc:
             logger.warning("读取开机自启动状态失败: %s", exc)
-        self.auto_start_switch = ft.Switch(
+        self.auto_start_switch = workspace_switch(
             label="开机自启动" if self.auto_start_service.supported() else "开机自启动（仅 Windows / macOS）",
             value=startup_registered, disabled=not self.auto_start_service.supported(),
             tooltip="登录 macOS 后自动启动当前应用" if sys.platform == "darwin" else
@@ -2089,11 +2557,11 @@ class SettingsView(ft.Container):
         return ft.Container(ft.Column([
             ft.Text("界面与启动", size=16, weight=ft.FontWeight.W_600),
             ft.ResponsiveRow([ft.Container(switch, col={"xs": 12, "sm": 6, "lg": 4}) for switch in switches],
-                             run_spacing=0, spacing=8),
+                             run_spacing=4, spacing=8),
             ft.Row([
                 self.tool_display_mode_dropdown,
                 self.custom_terminal_field,
-            ], spacing=12, run_spacing=8, wrap=True),
+            ], spacing=12, run_spacing=8, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             ft.Row([
                 ft.TextButton("重置窗口位置和大小", icon=ft.Icons.RESTORE,
                               on_click=self._on_reset_window_position),
@@ -2101,7 +2569,7 @@ class SettingsView(ft.Container):
                               visible=platform.system() == "Windows" and sys.argv[0].endswith(".exe"),
                               on_click=self._on_create_desktop_shortcut),
             ], wrap=True),
-        ], spacing=6))
+        ], spacing=8))
 
     def _on_tool_display_mode_change(self, e: ft.ControlEvent) -> None:
         mode = (e.control.value or "grid").strip()
@@ -2201,7 +2669,7 @@ class SettingsView(ft.Container):
         mcp_enabled = self.config_service.get_config_value("mcp_enabled", False)
         mcp_port = int(self.config_service.get_config_value("mcp_port", 8765))
 
-        self.mcp_switch = ft.Switch(
+        self.mcp_switch = workspace_switch(
             label="启用 MCP 服务",
             value=mcp_enabled,
             on_change=self._on_mcp_switch_change,
@@ -2457,7 +2925,7 @@ class SettingsView(ft.Container):
         # GPU开关（Intel Mac 禁用，Apple Silicon 支持 Metal / CoreML / VideoToolbox 全链路加速）
         if _is_macos and not _is_apple_silicon:
             gpu_enabled = False
-            self.gpu_acceleration_switch = ft.Switch(
+            self.gpu_acceleration_switch = workspace_switch(
                 label="启用GPU加速",
                 value=False,
                 disabled=True,
@@ -2468,7 +2936,7 @@ class SettingsView(ft.Container):
                 color=ft.Colors.ON_SURFACE_VARIANT,
             )
         elif _is_apple_silicon:
-            self.gpu_acceleration_switch = ft.Switch(
+            self.gpu_acceleration_switch = workspace_switch(
                 label="启用GPU加速",
                 value=bool(gpu_enabled),
                 on_change=self._on_gpu_acceleration_change,
@@ -2479,7 +2947,7 @@ class SettingsView(ft.Container):
                 color=ft.Colors.GREEN,
             )
         else:
-            self.gpu_acceleration_switch = ft.Switch(
+            self.gpu_acceleration_switch = workspace_switch(
                 label="启用GPU加速",
                 value=gpu_enabled,
                 on_change=self._on_gpu_acceleration_change,
@@ -2595,7 +3063,7 @@ class SettingsView(ft.Container):
             color=hint_color,
         )
 
-        self.memory_arena_switch = ft.Switch(
+        self.memory_arena_switch = workspace_switch(
             label="启用内存池优化",
             value=enable_memory_arena,
             on_change=self._on_memory_arena_change,
@@ -2683,7 +3151,7 @@ class SettingsView(ft.Container):
             ], tight=True, spacing=10),
             value=execution_mode, on_change=self._on_execution_mode_change,
         )
-        self.model_cache_switch = ft.Switch(
+        self.model_cache_switch = workspace_switch(
             label="将编译与优化后的模型缓存到磁盘", value=enable_model_cache, on_change=self._on_model_cache_change,
         )
         cache_hint = (
@@ -3446,7 +3914,7 @@ class SettingsView(ft.Container):
         
         # 启动时自动检测更新开关
         auto_check_update = self.config_service.get_config_value("auto_check_update", True)
-        self.auto_check_update_switch: ft.Switch = ft.Switch(
+        self.auto_check_update_switch = workspace_switch(
             label="启动时自动检测更新",
             value=auto_check_update,
             on_change=self._on_auto_check_update_change,

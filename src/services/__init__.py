@@ -26,6 +26,8 @@ _EXPORTS = {
     'OthersProService': ('.others_pro_service', 'OthersProService'),
     'OthersAdvancedService': ('.others_advanced_service', 'OthersAdvancedService'),
     'ClipboardHistoryService': ('.platform_productivity_service', 'ClipboardHistoryService'),
+    'NotepadService': ('.notepad_service', 'NotepadService'),
+    'ReminderService': ('.reminder_service', 'ReminderService'),
     'FolderWatcherService': ('.platform_productivity_service', 'FolderWatcherService'),
     'RemoteManagerService': ('.remote_manager_service', 'RemoteManagerService'),
     'CloudDnsService': ('.cloud_dns_service', 'CloudDnsService'),

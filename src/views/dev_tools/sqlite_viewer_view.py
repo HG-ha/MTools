@@ -9,8 +9,10 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitColumn,
     ResizableSplitRow,
     empty_state_box,
@@ -88,7 +90,7 @@ class DatabaseManagerView(ft.Container):
             visible=False,
             on_select=lambda _: self._on_db_selected(),
         )
-        self.readonly_sw = ft.Switch(label="只读保护", value=True, tooltip="开启时禁止执行写操作或 DDL 变更")
+        self.readonly_sw = workspace_switch(label="只读保护", value=True, tooltip="开启时禁止执行写操作或 DDL 变更")
 
         top_bar = ft.Row(
             controls=[
@@ -253,7 +255,7 @@ class DatabaseManagerView(ft.Container):
             hint_text="支持分号分隔多条 SQL、USE <库名> 切库；只读保护开启时自动拦截写操作",
             multiline=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=13),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=13),
         )
         self.sql_meta_row = ft.Row(spacing=8, wrap=True)
         self.sql_history_row = ft.Row(spacing=5, run_spacing=4, wrap=True, visible=False)
@@ -373,7 +375,7 @@ class DatabaseManagerView(ft.Container):
                     s = str(v).replace("\n", " ↵ ")
                     if len(s) > 48:
                         s = s[:48] + "…"
-                    txt = ft.Text(s, size=12, font_family="Menlo,Consolas,monospace")
+                    txt = ft.Text(s, size=12, font_family=MONO_FONT_FAMILY)
                 cells.append(ft.DataCell(txt))
             dt_rows.append(
                 ft.DataRow(
@@ -784,10 +786,10 @@ class DatabaseManagerView(ft.Container):
                         border=ft.Border.only(bottom=ft.BorderSide(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE))),
                         content=ft.Row(
                             [
-                                ft.Text(c["name"], width=150, size=12, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace", selectable=True),
-                                ft.Text(c["type"], width=135, size=12, font_family="Menlo,Consolas,monospace", color=ft.Colors.PRIMARY),
+                                ft.Text(c["name"], width=150, size=12, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY, selectable=True),
+                                ft.Text(c["type"], width=135, size=12, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY),
                                 ft.Text(" · ".join(badges) or "NULL", width=115, size=11, color=ft.Colors.AMBER if c.get("pk") else ft.Colors.ON_SURFACE_VARIANT),
-                                ft.Text(c["default"] or "-", width=110, size=11, font_family="Menlo,Consolas,monospace", max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                ft.Text(c["default"] or "-", width=110, size=11, font_family=MONO_FONT_FAMILY, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                                 ft.Text(c.get("comment") or "-", expand=True, size=12, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                             ],
                             spacing=6,
@@ -814,7 +816,7 @@ class DatabaseManagerView(ft.Container):
                         padding=10,
                         border_radius=8,
                         bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-                        content=ft.Text(ddl, size=12, font_family="Menlo,Consolas,monospace", selectable=True),
+                        content=ft.Text(ddl, size=12, font_family=MONO_FONT_FAMILY, selectable=True),
                     )
                 )
 
@@ -879,7 +881,7 @@ class DatabaseManagerView(ft.Container):
                     ),
                     tooltip=f"{item['sql']}\n({item['summary']}) · 点击回填",
                     on_click=lambda _, s=item["sql"]: self._refill_sql(s),
-                    content=ft.Text(short_sql, size=10, font_family="Menlo,Consolas,monospace"),
+                    content=ft.Text(short_sql, size=10, font_family=MONO_FONT_FAMILY),
                 )
             )
 

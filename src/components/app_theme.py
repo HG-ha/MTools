@@ -42,18 +42,19 @@ def build_app_theme(accent: str, font_family: Optional[str], dark: bool = False)
         )
     compact = ft.ButtonStyle(
         shape=ft.RoundedRectangleBorder(radius=7),
-        padding=ft.Padding.symmetric(horizontal=12, vertical=6),
-        text_style=ft.TextStyle(size=12, weight=ft.FontWeight.W_600, font_family=eff_font),
+        padding=ft.Padding.symmetric(horizontal=13, vertical=7),
+        text_style=ft.TextStyle(size=12.5, weight=ft.FontWeight.W_600, font_family=eff_font),
+        icon_size=16,
         overlay_color=ft.Colors.with_opacity(0.10, ft.Colors.ON_PRIMARY),
-        visual_density=ft.VisualDensity.COMPACT,
+        visual_density=ft.VisualDensity.COMFORTABLE,
     )
     menu_surface = ft.MenuStyle(
         bgcolor=palette["surface_container_high"],
-        shape=ft.RoundedRectangleBorder(radius=10),
+        shape=ft.RoundedRectangleBorder(radius=8),
         side=ft.BorderSide(1, palette["outline_variant"]),
         elevation=6,
-        padding=ft.Padding.symmetric(horizontal=8, vertical=8),
-        visual_density=ft.VisualDensity.COMFORTABLE,
+        padding=ft.Padding.symmetric(horizontal=4, vertical=4),
+        visual_density=ft.VisualDensity.COMPACT,
     )
     return ft.Theme(
         color_scheme_seed=accent,
@@ -97,10 +98,11 @@ def build_app_theme(accent: str, font_family: Optional[str], dark: bool = False)
         )),
         button_theme=ft.ButtonTheme(style=ft.ButtonStyle(
             shape=ft.RoundedRectangleBorder(radius=7),
-            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-            text_style=ft.TextStyle(size=12, font_family=eff_font),
+            padding=ft.Padding.symmetric(horizontal=13, vertical=7),
+            text_style=ft.TextStyle(size=12.5, font_family=eff_font),
+            icon_size=16,
             elevation=0,
-            visual_density=ft.VisualDensity.COMPACT,
+            visual_density=ft.VisualDensity.COMFORTABLE,
         )),
         filled_button_theme=ft.FilledButtonTheme(style=compact),
         outlined_button_theme=ft.OutlinedButtonTheme(style=ft.ButtonStyle(
@@ -109,18 +111,32 @@ def build_app_theme(accent: str, font_family: Optional[str], dark: bool = False)
             shape=ft.RoundedRectangleBorder(radius=7),
             bgcolor={ft.ControlState.DEFAULT: ft.Colors.SURFACE_CONTAINER_HIGH,
                      ft.ControlState.DISABLED: ft.Colors.SURFACE_CONTAINER},
-            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
-            text_style=ft.TextStyle(size=12, font_family=eff_font),
-            side=ft.BorderSide(0, ft.Colors.TRANSPARENT),
+            padding=ft.Padding.symmetric(horizontal=13, vertical=7),
+            text_style=ft.TextStyle(size=12.5, font_family=eff_font),
+            icon_size=16,
+            side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
             overlay_color=ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE),
-            visual_density=ft.VisualDensity.COMPACT,
+            visual_density=ft.VisualDensity.COMFORTABLE,
         )),
         text_button_theme=ft.TextButtonTheme(style=ft.ButtonStyle(
             color={ft.ControlState.DEFAULT: ft.Colors.ON_SURFACE_VARIANT,
                    ft.ControlState.DISABLED: ft.Colors.with_opacity(0.38, ft.Colors.ON_SURFACE)},
             shape=ft.RoundedRectangleBorder(radius=7),
-            padding=ft.Padding.symmetric(horizontal=8, vertical=5),
-            text_style=ft.TextStyle(size=12, font_family=eff_font),
-            visual_density=ft.VisualDensity.COMPACT,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=7),
+            text_style=ft.TextStyle(size=12.5, font_family=eff_font),
+            icon_size=16,
+            visual_density=ft.VisualDensity.COMFORTABLE,
         )),
+        radio_theme=ft.RadioTheme(
+            visual_density=ft.VisualDensity.COMPACT,
+            splash_radius=12,
+        ),
+        checkbox_theme=ft.CheckboxTheme(
+            visual_density=ft.VisualDensity.COMPACT,
+            splash_radius=12,
+        ),
+        switch_theme=ft.SwitchTheme(
+            splash_radius=12,
+            padding=ft.Padding.all(0),
+        ),
     )

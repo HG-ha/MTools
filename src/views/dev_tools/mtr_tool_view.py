@@ -8,6 +8,7 @@ import json
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -424,7 +425,7 @@ class MtrToolView(ft.Container):
                             ft.Row(
                                 [
                                     ft.Container(
-                                        ft.Text(str(hno), size=12, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace"),
+                                        ft.Text(str(hno), size=12, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY),
                                         width=26,
                                     ),
                                     ft.Column(
@@ -433,7 +434,7 @@ class MtrToolView(ft.Container):
                                                 "* (请求超时 / 静默路由)" if is_star else ip,
                                                 size=12,
                                                 weight=ft.FontWeight.W_600,
-                                                font_family="Menlo,Consolas,monospace",
+                                                font_family=MONO_FONT_FAMILY,
                                                 no_wrap=True,
                                                 overflow=ft.TextOverflow.ELLIPSIS,
                                             ),
@@ -449,10 +450,10 @@ class MtrToolView(ft.Container):
                                         expand=True,
                                     ),
                                     ft.Container(status_pill("--" if is_star else f"{loss:.0f}%", tone=loss_tone), width=54),
-                                    ft.Container(ft.Text(str(h["sent"]), size=11, font_family="Menlo,Consolas,monospace"), width=32),
-                                    ft.Container(ft.Text(last_txt, size=11, font_family="Menlo,Consolas,monospace"), width=52),
-                                    ft.Container(ft.Text("--" if is_star else f"{avg_v:.1f}", size=11, font_family="Menlo,Consolas,monospace"), width=52),
-                                    ft.Container(ft.Text("--" if is_star else f"{h['stdev_ms']:.1f}", size=11, font_family="Menlo,Consolas,monospace"), width=48),
+                                    ft.Container(ft.Text(str(h["sent"]), size=11, font_family=MONO_FONT_FAMILY), width=32),
+                                    ft.Container(ft.Text(last_txt, size=11, font_family=MONO_FONT_FAMILY), width=52),
+                                    ft.Container(ft.Text("--" if is_star else f"{avg_v:.1f}", size=11, font_family=MONO_FONT_FAMILY), width=52),
+                                    ft.Container(ft.Text("--" if is_star else f"{h['stdev_ms']:.1f}", size=11, font_family=MONO_FONT_FAMILY), width=48),
                                 ],
                                 spacing=6,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -516,7 +517,7 @@ class MtrToolView(ft.Container):
             progress_bar_row("平均延迟 (Avg)", f"{sel['avg_ms']:.2f} ms", float(sel["avg_ms"]) / worst, color=ft.Colors.PRIMARY),
             progress_bar_row("峰值延迟 (Worst)", f"{sel['worst_ms']:.2f} ms", 1.0 if sel["worst_ms"] > 0 else 0.0, color=ft.Colors.AMBER),
             progress_bar_row("抖动标准差 (StDev)", f"{sel['stdev_ms']:.2f} ms", min(1.0, float(sel["stdev_ms"]) / worst), color=ft.Colors.SECONDARY),
-            ft.Text(f"近期样本: {spark}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo,Consolas,monospace"),
+            ft.Text(f"近期样本: {spark}", size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family=MONO_FONT_FAMILY),
         ]
         if ip != "*":
             controls.append(
@@ -531,9 +532,15 @@ class MtrToolView(ft.Container):
             )
         self.hop_detail_col.controls = controls
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(getattr(self, "_running", False))
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": "持续路由探测中" if running else "",
+        }
+
     def _on_back_click(self) -> None:
-        self._disposed = True
-        self._running = False
         if self.on_back:
             self.on_back()
 

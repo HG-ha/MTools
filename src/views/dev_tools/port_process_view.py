@@ -4,11 +4,15 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import sys
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     empty_state_box,
     metric_card,
     tool_header,
@@ -74,12 +78,12 @@ class PortProcessView(ft.Container):
             ],
             on_select=lambda e: self._refresh_sync(),
         )
-        self.listen_switch = ft.Switch(
+        self.listen_switch = workspace_switch(
             label="仅 LISTEN 端口",
             value=True,
             on_change=lambda e: self._refresh_sync(),
         )
-        self.auto_refresh_switch = ft.Switch(
+        self.auto_refresh_switch = workspace_switch(
             label="自动刷新 (2s)",
             value=False,
             on_change=self._on_toggle_auto_refresh,
@@ -176,7 +180,10 @@ class PortProcessView(ft.Container):
             metric_card("磁盘", f"{snap['disk_percent']}%", subtitle=f"{snap['disk_used_gb']}/{snap['disk_total_gb']} GB", min_width=165),
             metric_card("网络收发", f"{snap['net_recv_mb']} MB", subtitle=f"发送 {snap['net_sent_mb']} MB", min_width=165),
         ]
-        self.count_label.value = f"共 {len(items)} 条端口记录"
+        if sys.platform == "darwin" and hasattr(os, "geteuid") and os.geteuid() != 0:
+            self.count_label.value = f"共 {len(items)} 条端口记录（非 root 模式仅展示当前用户进程）"
+        else:
+            self.count_label.value = f"共 {len(items)} 条端口记录"
         self.rows_column.controls.clear()
         if not items:
             self.rows_column.scroll = None
@@ -197,7 +204,7 @@ class PortProcessView(ft.Container):
                 border=ft.Border.all(1, ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE)),
                 content=ft.Row(
                     controls=[
-                        ft.Text(f":{item['port']}", width=60, weight=ft.FontWeight.BOLD, selectable=True, font_family="Menlo,Consolas,monospace", no_wrap=True),
+                        ft.Text(f":{item['port']}", width=60, weight=ft.FontWeight.BOLD, selectable=True, font_family=MONO_FONT_FAMILY, no_wrap=True),
                         ft.Text(item["protocol"], width=42, size=12, no_wrap=True),
                         ft.Text(item["local_addr"], width=118, size=12, selectable=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Text(item["status"], width=62, size=12, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),

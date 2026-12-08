@@ -1565,11 +1565,19 @@ class ImageView(ft.Container):
             view_attr = view_map.get(self.current_sub_view_type)
             if view_attr:
                 view_instance = getattr(self, view_attr, None)
-                if view_instance and hasattr(view_instance, "cleanup"):
-                    try:
-                        view_instance.cleanup()
-                    except Exception as ex:
-                        logger.warning(f"清理视图资源失败: {ex}")
+                if view_instance is not None:
+                    from services.active_tools_service import ActiveToolsManager
+                    if ActiveToolsManager.instance().try_retain(
+                        self, "image", self.current_sub_view_type, view_instance, view_attr
+                    ):
+                        self.current_sub_view = None
+                        self.current_sub_view_type = None
+                        return
+                    if hasattr(view_instance, "cleanup"):
+                        try:
+                            view_instance.cleanup()
+                        except Exception as ex:
+                            logger.warning(f"清理视图资源失败: {ex}")
                 setattr(self, view_attr, None)
         elif self.current_sub_view is not None and hasattr(self.current_sub_view, "cleanup"):
             try:

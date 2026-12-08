@@ -7,6 +7,7 @@
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     tool_header,
@@ -129,7 +130,7 @@ class SqlFormatterView(ft.Container):
                         expand=True,
                         hint_text="输入 SQL 语句...",
                         text_size=13,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                 ],
                 spacing=6,
@@ -161,7 +162,7 @@ class SqlFormatterView(ft.Container):
                         read_only=True,
                         hint_text="格式化或压缩后的 SQL 将显示在此处",
                         text_size=13,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                 ],
                 spacing=6,

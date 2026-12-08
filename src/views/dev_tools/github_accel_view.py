@@ -7,6 +7,7 @@ import asyncio
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -20,15 +21,17 @@ from components.workspace_ui import (
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM
+from services.config_service import ConfigService
 from services.github_accel_service import GithubAccelService, LocalGithubAccelProxy
 
 
 class GithubAccelView(ft.Container):
-    """FastGitHub 风格本地免证书 GitHub 智能加速台（代理隧道 + DoH/TLS 优选 Hosts + 链接与 SSH 443 诊断）。"""
+    """FastGitHub 风格本地免证书 GitHub 智能加速台（常驻后台代理隧道 + DoH/TLS 优选 Hosts + 链接与 SSH 443 诊断）。"""
 
     def __init__(
         self,
         page: ft.Page,
+        config_service: Optional[ConfigService] = None,
         on_back: Optional[Callable] = None,
     ) -> None:
         super().__init__(
@@ -41,13 +44,16 @@ class GithubAccelView(ft.Container):
             ),
         )
         self._page = page
+        self.config_service = config_service or ConfigService()
         self.on_back = on_back
         self._disposed = False
         self._active_tab = "proxy"
-        self._scan_result: Optional[dict[str, Any]] = None
 
-        self.proxy = LocalGithubAccelProxy(on_event=self._on_proxy_event)
+        self.proxy = LocalGithubAccelProxy.instance()
+        self.proxy.on_event = self._on_proxy_event
+        self._scan_result: Optional[dict[str, Any]] = self.proxy.last_scan_result
         self._build_ui()
+        self._sync_existing_runtime_state()
         self._refresh_git_status_ui()
 
     def _safe_update(self) -> None:
@@ -90,13 +96,19 @@ class GithubAccelView(ft.Container):
             "GitHub 加速",
             "",
             lambda _: self._on_back_click(),
-            actions=[self.proxy_pill, self.top_tabs],
+            actions=[status_pill("后台常驻服务", tone="info"), self.proxy_pill, self.top_tabs],
         )
 
         # ══════════════════════════════════════════════════════════
         # Tab 1: 免根证书本地智能加速引擎 + Git 一键配置
         # ══════════════════════════════════════════════════════════
-        self.port_input = workspace_text_field(label="本地监听端口", value="18443", width=115)
+        saved_port = self.proxy.port if self.proxy.is_running else self.config_service.get_config_value("github_accel_port", 18443)
+        self.port_input = workspace_text_field(label="本地监听端口", value=str(saved_port or 18443), width=115)
+        self.auto_start_cb = ft.Checkbox(
+            label="随软件启动自动开启后台加速",
+            value=bool(self.config_service.get_config_value("github_accel_auto_start", False)),
+            on_change=lambda _: self.config_service.set_config_value("github_accel_auto_start", bool(self.auto_start_cb.value)),
+        )
         self.start_proxy_btn = ft.Button(
             content="启动本地加速",
             icon=ft.Icons.POWER_SETTINGS_NEW,
@@ -123,7 +135,7 @@ class GithubAccelView(ft.Container):
                     ft.Text("免装证书原理说明", size=13, weight=ft.FontWeight.W_600),
                     ft.Text(
                         "通过多源 DoH 无污染解析 + 严格 TLS 证书域名校验选出最快官方真 IP，"
-                        "在本机建立高速 TCP 隧道直连，无需安装自签名 CA 根证书、不破坏 HTTPS 安全性。",
+                        "在本机建立高速 TCP 隧道直连，无需安装自签名 CA 根证书。启动后退出本页面不会掉线，持续在后台生效。",
                         size=12,
                         color=ft.Colors.ON_SURFACE_VARIANT,
                     ),
@@ -133,6 +145,7 @@ class GithubAccelView(ft.Container):
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
+                    self.auto_start_cb,
                     ft.Row([self.git_apply_btn, self.git_clear_btn], spacing=8, wrap=True),
                     ft.Divider(height=6),
                     self.git_status_col,
@@ -239,7 +252,7 @@ class GithubAccelView(ft.Container):
             hint_text="# 测速完成后自动生成最优 IP 映射...",
             multiline=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
 
         self.hosts_tab_view = ft.Column(
@@ -354,6 +367,49 @@ class GithubAccelView(ft.Container):
         )
         self._refresh_proxy_kpis()
 
+    def _sync_existing_runtime_state(self) -> None:
+        """重新进入页面时无缝恢复后台正在运行的加速引擎状态、历史隧道日志与上次测速结果。"""
+        if self.proxy.is_running:
+            st = self.proxy.get_stats()
+            self._set_proxy_pill(f"运行中 · 127.0.0.1:{st['port']}", "success")
+            self.start_proxy_btn.content = "停止加速"
+            self.start_proxy_btn.bgcolor = ft.Colors.ERROR
+            self.start_proxy_btn.color = ft.Colors.ON_ERROR
+            self._render_proxy_logs_list(self.proxy.get_logs())
+        self._refresh_proxy_kpis()
+        if self._scan_result:
+            self.hosts_output_tf.value = self._scan_result.get("hosts_block") or ""
+            self._render_domain_results(self._scan_result.get("results") or [])
+
+    def _render_proxy_logs_list(self, logs: list[dict[str, Any]]) -> None:
+        if not logs:
+            return
+        self.proxy_logs_col.scroll = ft.ScrollMode.AUTO
+        self.proxy_logs_col.controls = [
+            ft.Container(
+                content=ft.Row(
+                    [
+                        status_pill(r["mode"], tone="success" if r["ok"] else "error"),
+                        ft.Text(
+                            f"{r['target']}  →  {r['resolved_ip']}",
+                            size=11,
+                            font_family=MONO_FONT_FAMILY,
+                            expand=True,
+                            no_wrap=True,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        ft.Text(f"{r['traffic']} · {r['elapsed_ms']}ms", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ],
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                border_radius=6,
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            )
+            for r in logs[-100:]
+        ]
+
     # ── 交互逻辑 ──
 
     def apply_handoff_text(self, text: str) -> None:
@@ -425,11 +481,12 @@ class GithubAccelView(ft.Container):
             try:
                 port = int((self.port_input.value or "18443").strip() or 18443)
                 st = await asyncio.to_thread(self.proxy.start, "127.0.0.1", port)
+                self.config_service.set_config_value("github_accel_port", int(st["port"]))
                 self._set_proxy_pill(f"运行中 · 127.0.0.1:{st['port']}", "success")
                 self.start_proxy_btn.content = "停止加速"
                 self.start_proxy_btn.bgcolor = ft.Colors.ERROR
                 self.start_proxy_btn.color = ft.Colors.ON_ERROR
-                self._show_snack(f"本地加速引擎已启动：{st['proxy_url']}")
+                self._show_snack(f"本地加速引擎已启动（后台常驻）：{st['proxy_url']}")
             except Exception as exc:
                 self._show_snack(f"启动失败：{exc}", error=True)
         self._refresh_proxy_kpis()
@@ -441,34 +498,10 @@ class GithubAccelView(ft.Container):
             return
 
         async def _sync() -> None:
+            if self._disposed:
+                return
             self._refresh_proxy_kpis()
-            logs = self.proxy.get_logs()
-            if logs:
-                self.proxy_logs_col.scroll = ft.ScrollMode.AUTO
-                self.proxy_logs_col.controls = [
-                    ft.Container(
-                        content=ft.Row(
-                            [
-                                status_pill(r["mode"], tone="success" if r["ok"] else "error"),
-                                ft.Text(
-                                    f"{r['target']}  →  {r['resolved_ip']}",
-                                    size=11,
-                                    font_family="Menlo,Consolas,monospace",
-                                    expand=True,
-                                    no_wrap=True,
-                                    overflow=ft.TextOverflow.ELLIPSIS,
-                                ),
-                                ft.Text(f"{r['traffic']} · {r['elapsed_ms']}ms", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ],
-                            spacing=6,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        padding=ft.Padding.symmetric(horizontal=8, vertical=4),
-                        border_radius=6,
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-                    )
-                    for r in logs[-100:]
-                ]
+            self._render_proxy_logs_list(self.proxy.get_logs())
             self._safe_update()
 
         try:
@@ -518,6 +551,7 @@ class GithubAccelView(ft.Container):
         try:
             res = await asyncio.to_thread(GithubAccelService.scan_all_github_domains)
             self._scan_result = res
+            self.proxy.last_scan_result = res
             self.hosts_output_tf.value = res.get("hosts_block") or ""
 
             # 同步将测出的最快 IP 注入本地加速代理缓存
@@ -549,7 +583,7 @@ class GithubAccelView(ft.Container):
                             status_pill(f"{r.get('total_ms', 0):.0f} ms" if ok else "不可达", tone="success" if ok else "error"),
                             ft.Column(
                                 [
-                                    ft.Text(r["domain"], size=12, weight=ft.FontWeight.W_600, font_family="Menlo,Consolas,monospace"),
+                                    ft.Text(r["domain"], size=12, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY),
                                     ft.Text(r.get("description") or "", size=10, color=ft.Colors.ON_SURFACE_VARIANT),
                                 ],
                                 spacing=1,
@@ -558,7 +592,7 @@ class GithubAccelView(ft.Container):
                             ft.Text(
                                 r.get("best_ip") or "-",
                                 size=12,
-                                font_family="Menlo,Consolas,monospace",
+                                font_family=MONO_FONT_FAMILY,
                                 color=ft.Colors.PRIMARY if ok else ft.Colors.ON_SURFACE_VARIANT,
                             ),
                         ],
@@ -637,7 +671,7 @@ class GithubAccelView(ft.Container):
             snippet = res["ssh_config_snippet"]
             if res.get("ok"):
                 pill = status_pill(f"畅通 · {res['rtt_ms']} ms ({res['ip']})", tone="success")
-                detail = ft.Text(f"SSH 握手横幅: {res.get('banner', '-')}", size=11, font_family="Menlo,Consolas,monospace")
+                detail = ft.Text(f"SSH 握手横幅: {res.get('banner', '-')}", size=11, font_family=MONO_FONT_FAMILY)
             else:
                 pill = status_pill("连接受阻", tone="error")
                 detail = ft.Text(f"错误: {res.get('error', '')}", size=11, color=ft.Colors.ERROR)
@@ -652,7 +686,7 @@ class GithubAccelView(ft.Container):
                     ]
                 ),
                 ft.Container(
-                    content=ft.Text(snippet, size=12, font_family="Menlo,Consolas,monospace", selectable=True),
+                    content=ft.Text(snippet, size=12, font_family=MONO_FONT_FAMILY, selectable=True),
                     bgcolor=ft.Colors.with_opacity(0.06, ft.Colors.ON_SURFACE),
                     border_radius=8,
                     padding=10,
@@ -665,15 +699,18 @@ class GithubAccelView(ft.Container):
 
     def _on_back_click(self) -> None:
         self._disposed = True
-        self.proxy.stop()
+        if self.proxy.on_event == self._on_proxy_event:
+            self.proxy.on_event = None
         if self.on_back:
             self.on_back()
 
     def cleanup(self) -> None:
+        """退出页面仅解绑 UI 刷新闭包，绝不停止已在后台运行的常驻 GitHub 加速引擎。"""
         import gc
 
         self._disposed = True
-        self.proxy.stop()
+        if self.proxy.on_event == self._on_proxy_event:
+            self.proxy.on_event = None
         self.on_back = None
         self.content = None
         gc.collect()

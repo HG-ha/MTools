@@ -60,29 +60,43 @@ class GlobalHotkeyService:
     HOTKEY_SCREEN_RECORD = 1002
     HOTKEY_OCR_TRANSLATE = 1003
     HOTKEY_CLIPBOARD = 1004
+    HOTKEY_NOTEPAD = 1005
     
-    def __init__(self, config_service, page=None, clipboard_service=None):
+    def __init__(self, config_service, page=None, clipboard_service=None, notepad_service=None):
         """初始化全局热键服务。
         
         Args:
             config_service: 配置服务实例
             page: Flet 页面对象（用于 UI 回调）
             clipboard_service: 共享的剪贴板历史服务实例（可选）
+            notepad_service: 共享的随手记事本服务实例（可选）
         """
         self.config_service = config_service
         self._page = page
         self.clipboard_service = clipboard_service
+        self.notepad_service = notepad_service
         
         self._hotkey_thread: Optional[threading.Thread] = None
         self._hotkey_stop_event: Optional[threading.Event] = None
         self._hotkey_thread_id: Optional[int] = None
+        self._mac_helper_proc = None
+        self._mac_embedded_registry = None
         
         # 回调函数
         self._callbacks: Dict[int, Callable] = {}
         
-        # OCR 区域选择锁与剪贴板浮窗锁，防止同时运行多个
+        # OCR 区域选择锁、剪贴板浮窗锁与记事本浮窗锁，防止同时运行多个
         self._ocr_lock = threading.Lock()
         self._clipboard_popup_lock = threading.Lock()
+        self._notepad_popup_lock = threading.Lock()
+        self._last_paste_perm_warn_ts: float = 0.0
+
+    @property
+    def is_running(self) -> bool:
+        """当前系统级全局热键监听是否已激活。"""
+        if self._mac_embedded_registry is not None:
+            return True
+        return bool(self._hotkey_thread and self._hotkey_thread.is_alive())
     
     def set_page(self, page) -> None:
         """设置页面对象。"""
@@ -109,42 +123,17 @@ class GlobalHotkeyService:
     # ── macOS 辅助功能权限检查 ──────────────────────────────────
     @staticmethod
     def _check_accessibility_permission() -> bool:
-        """检查并请求 macOS 辅助功能权限（pynput 全局热键必需）。
-        
-        使用 ctypes 调用 AXIsProcessTrusted()，避免依赖 pyobjc-framework-ApplicationServices。
-        未授权时通过 subprocess 打开系统设置引导用户授权。
-        
-        Returns:
-            True 表示已获得权限，False 表示未授权
-        """
-        import ctypes
-        import ctypes.util
+        """检查 macOS 辅助功能 / 自动粘贴事件发送权限。"""
+        from utils.macos_permissions import can_auto_paste_macos
 
-        try:
-            lib_path = ctypes.util.find_library('ApplicationServices')
-            if not lib_path:
-                logger.warning("未找到 ApplicationServices framework")
-                return False
-            lib = ctypes.cdll.LoadLibrary(lib_path)
-            lib.AXIsProcessTrusted.restype = ctypes.c_bool
-            lib.AXIsProcessTrusted.argtypes = []
-            return bool(lib.AXIsProcessTrusted())
-        except Exception as ex:
-            logger.warning(f"检查辅助功能权限失败: {ex}")
-            return False
+        return can_auto_paste_macos()
 
     @staticmethod
     def _prompt_accessibility_settings() -> None:
-        """打开系统设置的辅助功能权限页面，引导用户授权。"""
-        try:
-            import subprocess
-            subprocess.Popen([
-                "open",
-                "x-apple.systempreferences:"
-                "com.apple.preference.security?Privacy_Accessibility",
-            ])
-        except Exception as ex:
-            logger.debug(f"打开系统设置失败: {ex}")
+        """触发 macOS 辅助功能权限请求并打开系统设置页。"""
+        from utils.macos_permissions import request_accessibility_permission
+
+        request_accessibility_permission(open_settings=True)
     
     # macOS 虚拟键码映射（与 Windows VK_CODES 对应）
     _MAC_KEY_CODES = {
@@ -173,12 +162,19 @@ class GlobalHotkeyService:
         record_enabled = self.config_service.get_config_value("screen_record_hotkey_enabled", True)
         ocr_translate_enabled = self.config_service.get_config_value("ocr_translate_hotkey_enabled", True)
         clipboard_enabled = self.config_service.get_config_value("clipboard_hotkey_enabled", True)
+        notepad_enabled = self.config_service.get_config_value("notepad_hotkey_enabled", True)
         
-        if not ocr_enabled and not record_enabled and not ocr_translate_enabled and not clipboard_enabled:
+        if (
+            not ocr_enabled
+            and not record_enabled
+            and not ocr_translate_enabled
+            and not clipboard_enabled
+            and not notepad_enabled
+        ):
             logger.info("所有全局热键功能已禁用")
             return False
         
-        if self._hotkey_thread and self._hotkey_thread.is_alive():
+        if self.is_running:
             return True
         
         # 加载快捷键配置
@@ -194,23 +190,30 @@ class GlobalHotkeyService:
         clipboard_config = self.config_service.get_config_value("clipboard_hotkey", {
             "ctrl": True, "shift": True, "alt": False, "key": "V"
         })
+        notepad_config = self.config_service.get_config_value("notepad_hotkey", {
+            "ctrl": True, "shift": True, "alt": False, "key": "N"
+        })
         
         self._hotkey_stop_event = threading.Event()
+        from utils.lifecycle import AppLifecycleRegistry
+        AppLifecycleRegistry.register("global_hotkey_service", self.stop)
         
         if sys.platform == 'darwin':
             return self._start_macos(
                 ocr_enabled, record_enabled, ocr_config, record_config,
                 ocr_translate_enabled, ocr_translate_config,
                 clipboard_enabled, clipboard_config,
+                notepad_enabled, notepad_config,
             )
         else:
             return self._start_win32(
                 ocr_enabled, record_enabled, ocr_config, record_config,
                 ocr_translate_enabled, ocr_translate_config,
                 clipboard_enabled, clipboard_config,
+                notepad_enabled, notepad_config,
             )
     
-    # ── Windows 热键启动（原有逻辑） ─────────────────────────────
+    # ── Windows 热键启动（64 位安全 Win32 RegisterHotKey） ─────────
     def _start_win32(
         self,
         ocr_enabled,
@@ -221,112 +224,104 @@ class GlobalHotkeyService:
         ocr_translate_config=None,
         clipboard_enabled=False,
         clipboard_config=None,
+        notepad_enabled=False,
+        notepad_config=None,
     ) -> bool:
-        """Windows 平台热键启动。"""
+        """Windows 平台系统级全局热键启动（无需管理员权限，任意前台应用中均可触发）。"""
+        ready_evt = threading.Event()
+        reg_ok_box = [False]
+
         def hotkey_loop():
             user32 = ctypes.windll.user32
             kernel32 = ctypes.windll.kernel32
-            
+            LRESULT = ctypes.c_ssize_t
+
+            user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
+            user32.RegisterHotKey.restype = wintypes.BOOL
+            user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.UnregisterHotKey.restype = wintypes.BOOL
+            user32.PeekMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT, wintypes.UINT,
+            ]
+            user32.PeekMessageW.restype = wintypes.BOOL
+            user32.GetMessageW.argtypes = [
+                ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT,
+            ]
+            user32.GetMessageW.restype = wintypes.BOOL
+            user32.TranslateMessage.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.TranslateMessage.restype = wintypes.BOOL
+            user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
+            user32.DispatchMessageW.restype = LRESULT
+            kernel32.GetCurrentThreadId.argtypes = []
+            kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
             WM_HOTKEY = 0x0312
             MOD_ALT = 0x0001
             MOD_CTRL = 0x0002
             MOD_SHIFT = 0x0004
+            MOD_WIN = 0x0008
             MOD_NOREPEAT = 0x4000
-            
+
             msg = wintypes.MSG()
             try:
                 user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
             except Exception:
                 pass
-            
-            self._hotkey_thread_id = kernel32.GetCurrentThreadId()
-            
-            registered = []
-            
-            # 只有启用时才注册 OCR 快捷键
-            if ocr_enabled:
-                ocr_mods = MOD_NOREPEAT
-                if ocr_config.get("ctrl"):
-                    ocr_mods |= MOD_CTRL
-                if ocr_config.get("alt"):
-                    ocr_mods |= MOD_ALT
-                if ocr_config.get("shift"):
-                    ocr_mods |= MOD_SHIFT
-                ocr_vk = self.VK_CODES.get(ocr_config.get("key", "Q"), 0x51)
-                
-                if user32.RegisterHotKey(None, self.HOTKEY_OCR, ocr_mods, ocr_vk):
-                    registered.append(self.HOTKEY_OCR)
-                    logger.info(f"全局热键已注册: OCR 截图识别 ({self._get_hotkey_display(ocr_config)})")
-                else:
-                    logger.warning(f"全局热键注册失败: OCR ({self._get_hotkey_display(ocr_config)})")
-            
-            # 只有启用时才注册录屏快捷键
-            if record_enabled:
-                record_mods = MOD_NOREPEAT
-                if record_config.get("ctrl"):
-                    record_mods |= MOD_CTRL
-                if record_config.get("alt"):
-                    record_mods |= MOD_ALT
-                if record_config.get("shift"):
-                    record_mods |= MOD_SHIFT
-                record_vk = self.VK_CODES.get(record_config.get("key", "C"), 0x43)
-                
-                if user32.RegisterHotKey(None, self.HOTKEY_SCREEN_RECORD, record_mods, record_vk):
-                    registered.append(self.HOTKEY_SCREEN_RECORD)
-                    logger.info(f"全局热键已注册: 屏幕录制 ({self._get_hotkey_display(record_config)})")
-                else:
-                    logger.warning(f"全局热键注册失败: 屏幕录制 ({self._get_hotkey_display(record_config)})")
 
-            if ocr_translate_enabled and ocr_translate_config:
-                tr_mods = MOD_NOREPEAT
-                if ocr_translate_config.get("ctrl"):
-                    tr_mods |= MOD_CTRL
-                if ocr_translate_config.get("alt"):
-                    tr_mods |= MOD_ALT
-                if ocr_translate_config.get("shift"):
-                    tr_mods |= MOD_SHIFT
-                tr_vk = self.VK_CODES.get(ocr_translate_config.get("key", "T"), 0x54)
-                if user32.RegisterHotKey(None, self.HOTKEY_OCR_TRANSLATE, tr_mods, tr_vk):
-                    registered.append(self.HOTKEY_OCR_TRANSLATE)
-                    logger.info(f"全局热键已注册: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
-                else:
-                    logger.warning(f"全局热键注册失败: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
+            self._hotkey_thread_id = int(kernel32.GetCurrentThreadId())
+            registered: list[int] = []
 
-            if clipboard_enabled and clipboard_config:
-                cb_mods = MOD_NOREPEAT
-                if clipboard_config.get("ctrl"):
-                    cb_mods |= MOD_CTRL
-                if clipboard_config.get("alt"):
-                    cb_mods |= MOD_ALT
-                if clipboard_config.get("shift"):
-                    cb_mods |= MOD_SHIFT
-                cb_vk = self.VK_CODES.get(clipboard_config.get("key", "V"), 0x56)
-                if user32.RegisterHotKey(None, self.HOTKEY_CLIPBOARD, cb_mods, cb_vk):
-                    registered.append(self.HOTKEY_CLIPBOARD)
-                    logger.info(f"全局热键已注册: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
+            def _reg_one(enabled: bool, cfg: Optional[dict], hid: int, label: str, default_key: str) -> None:
+                if not enabled or not cfg:
+                    return
+                mods = MOD_NOREPEAT
+                if cfg.get("ctrl"):
+                    mods |= MOD_CTRL
+                if cfg.get("alt"):
+                    mods |= MOD_ALT
+                if cfg.get("shift"):
+                    mods |= MOD_SHIFT
+                if cfg.get("win") or cfg.get("cmd"):
+                    mods |= MOD_WIN
+                key_str = str(cfg.get("key") or default_key).upper()
+                vk = self.VK_CODES.get(key_str)
+                if vk is None:
+                    logger.warning(f"全局热键未知按键: {label} ({key_str})")
+                    return
+                if user32.RegisterHotKey(None, hid, mods, vk):
+                    registered.append(hid)
+                    logger.info(f"全局热键已注册 (Win32): {label} ({self._get_hotkey_display(cfg)})")
                 else:
-                    logger.warning(f"全局热键注册失败: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
-            
+                    logger.warning(f"全局热键注册失败（可能被其它程序占用）: {label} ({self._get_hotkey_display(cfg)})")
+
+            _reg_one(bool(ocr_enabled), ocr_config, self.HOTKEY_OCR, "OCR 截图识别", "Q")
+            _reg_one(bool(record_enabled), record_config, self.HOTKEY_SCREEN_RECORD, "屏幕录制", "C")
+            _reg_one(bool(ocr_translate_enabled), ocr_translate_config, self.HOTKEY_OCR_TRANSLATE, "OCR 截图翻译", "T")
+            _reg_one(bool(clipboard_enabled), clipboard_config, self.HOTKEY_CLIPBOARD, "剪贴板历史", "V")
+            _reg_one(bool(notepad_enabled), notepad_config, self.HOTKEY_NOTEPAD, "随手记事本", "N")
+
+            reg_ok_box[0] = bool(registered)
+            ready_evt.set()
+
             if not registered:
                 self._hotkey_thread_id = None
                 return
-            
+
             try:
-                while not self._hotkey_stop_event.is_set():
+                while not (self._hotkey_stop_event and self._hotkey_stop_event.is_set()):
                     ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                     if ret == 0:  # WM_QUIT
                         break
                     if ret == -1:
                         continue
-                    
+
                     if msg.message == WM_HOTKEY:
                         hotkey_id = int(msg.wParam)
-                        logger.debug(f"收到热键消息: msg.wParam={msg.wParam}, hotkey_id={hotkey_id}")
-                        try:
-                            self._handle_hotkey(hotkey_id)
-                        except Exception as ex:
-                            logger.error(f"热键处理异常: {ex}", exc_info=True)
-                    
+                        logger.debug(f"收到 Win32 热键消息: hotkey_id={hotkey_id}")
+                        threading.Thread(
+                            target=self._safe_dispatch_hotkey, args=(hotkey_id,), daemon=True
+                        ).start()
+
                     user32.TranslateMessage(ctypes.byref(msg))
                     user32.DispatchMessageW(ctypes.byref(msg))
             finally:
@@ -337,12 +332,19 @@ class GlobalHotkeyService:
                         pass
                 logger.info("全局热键已注销")
                 self._hotkey_thread_id = None
-        
-        self._hotkey_thread = threading.Thread(target=hotkey_loop, daemon=True)
+
+        self._hotkey_thread = threading.Thread(target=hotkey_loop, name="MToolsWin32Hotkeys", daemon=True)
         self._hotkey_thread.start()
-        return True
+        ready_evt.wait(timeout=2.0)
+        return reg_ok_box[0]
+
+    def _safe_dispatch_hotkey(self, hotkey_id: int) -> None:
+        try:
+            self._handle_hotkey(hotkey_id)
+        except Exception as ex:
+            logger.error(f"热键处理异常: {ex}", exc_info=True)
     
-    # ── macOS 热键启动（NSEvent） ─────────────────────────────────
+    # ── macOS 热键启动（Carbon RegisterEventHotKey，免辅助功能权限） ──
     def _start_macos(
         self,
         ocr_enabled,
@@ -353,141 +355,186 @@ class GlobalHotkeyService:
         ocr_translate_config=None,
         clipboard_enabled=False,
         clipboard_config=None,
+        notepad_enabled=False,
+        notepad_config=None,
     ) -> bool:
-        """macOS 平台使用 NSEvent 全局监听器监听热键。
-        
-        替代 pynput（CGEventTap）以避免在 Flutter 打包应用中崩溃。
-        """
-        # 1. 检查辅助功能权限
-        if not self._check_accessibility_permission():
-            logger.warning("macOS 辅助功能权限未授予，全局热键不可用。"
-                           "请在 系统设置 > 隐私与安全性 > 辅助功能 中授权本应用，然后重启。")
-            # 仅首次提示时自动打开系统设置，避免每次启动都抢走 MTools 窗口焦点
-            if not self.config_service.get_config_value("macos_accessibility_prompted", False):
-                self.config_service.set_config_value("macos_accessibility_prompted", True)
-                try:
-                    self.config_service.save_config()
-                except Exception:
-                    pass
-                self._prompt_accessibility_settings()
-            self._show_notification(
-                "全局热键需要 macOS 辅助功能权限（应用内快捷键仍可正常使用）"
-            )
-            return False
+        """macOS 平台使用 Carbon HIToolbox RegisterEventHotKey 注册系统级全局热键（无需辅助功能权限）。"""
+        import json
+        import os
+        import subprocess
+        from utils.macos_hotkey_helper import CarbonHotkeyRegistry, carbon_modifiers_from_config
 
-        try:
-            from AppKit import NSEvent
-            from Foundation import NSRunLoop, NSDate, NSDefaultRunLoopMode
-        except ImportError:
-            logger.error("AppKit/Foundation 未安装，macOS 全局热键不可用")
-            return False
+        specs = []
+        items = [
+            (ocr_enabled, ocr_config, self.HOTKEY_OCR, "OCR 截图识别", "Q"),
+            (record_enabled, record_config, self.HOTKEY_SCREEN_RECORD, "屏幕录制", "C"),
+            (ocr_translate_enabled, ocr_translate_config, self.HOTKEY_OCR_TRANSLATE, "OCR 截图翻译", "T"),
+            (clipboard_enabled, clipboard_config, self.HOTKEY_CLIPBOARD, "剪贴板历史", "V"),
+            (notepad_enabled, notepad_config, self.HOTKEY_NOTEPAD, "随手记事本", "N"),
+        ]
+        label_by_id: Dict[int, str] = {}
+        for enabled, cfg, hid, title, default_key in items:
+            if not enabled or not cfg:
+                continue
+            kc = self._MAC_KEY_CODES.get(str(cfg.get("key", default_key)).upper())
+            mods = carbon_modifiers_from_config(cfg)
+            if kc is not None and mods:
+                specs.append({"id": hid, "keycode": kc, "modifiers": mods})
+                label_by_id[hid] = f"{title} ({self._get_hotkey_display(cfg)})"
 
-        # 2. 构建 (keycode, ctrl, alt, shift) -> handler 映射
-        _NSControlKeyMask = 1 << 18
-        _NSAlternateKeyMask = 1 << 19
-        _NSShiftKeyMask = 1 << 17
-
-        hotkey_map: dict[tuple, Callable] = {}
-
-        if ocr_enabled:
-            kc = self._MAC_KEY_CODES.get(ocr_config.get("key", "Q").upper())
-            if kc is not None:
-                entry = (kc, bool(ocr_config.get("ctrl")),
-                         bool(ocr_config.get("alt")), bool(ocr_config.get("shift")))
-                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_OCR)
-                logger.info(f"全局热键已注册: OCR 截图识别 ({self._get_hotkey_display(ocr_config)})")
-
-        if record_enabled:
-            kc = self._MAC_KEY_CODES.get(record_config.get("key", "C").upper())
-            if kc is not None:
-                entry = (kc, bool(record_config.get("ctrl")),
-                         bool(record_config.get("alt")), bool(record_config.get("shift")))
-                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_SCREEN_RECORD)
-                logger.info(f"全局热键已注册: 屏幕录制 ({self._get_hotkey_display(record_config)})")
-
-        if ocr_translate_enabled and ocr_translate_config:
-            kc = self._MAC_KEY_CODES.get(ocr_translate_config.get("key", "T").upper())
-            if kc is not None:
-                entry = (kc, bool(ocr_translate_config.get("ctrl")),
-                         bool(ocr_translate_config.get("alt")), bool(ocr_translate_config.get("shift")))
-                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_OCR_TRANSLATE)
-                logger.info(f"全局热键已注册: OCR 截图翻译 ({self._get_hotkey_display(ocr_translate_config)})")
-
-        if clipboard_enabled and clipboard_config:
-            kc = self._MAC_KEY_CODES.get(clipboard_config.get("key", "V").upper())
-            if kc is not None:
-                entry = (kc, bool(clipboard_config.get("ctrl")),
-                         bool(clipboard_config.get("alt")), bool(clipboard_config.get("shift")))
-                hotkey_map[entry] = lambda: self._handle_hotkey(self.HOTKEY_CLIPBOARD)
-                logger.info(f"全局热键已注册: 剪贴板历史 ({self._get_hotkey_display(clipboard_config)})")
-
-        if not hotkey_map:
+        if not specs:
             logger.warning("没有可注册的 macOS 热键")
             return False
 
-        # 3. 在后台线程运行 NSEvent 全局监听
-        self._hotkey_stop_event = threading.Event()
+        # 形态 A：打包 .app 模式下 Cocoa NSApplication 已在主线程运行，直接在主队列注册 Carbon 热键
+        try:
+            from AppKit import NSApplication
+            from Foundation import NSOperationQueue
 
-        def _monitor_loop():
-            try:
-                NSKeyDownMask = 1 << 10
+            app = NSApplication.sharedApplication()
+            if app is not None and app.isRunning():
+                done = threading.Event()
+                reg_ids: list[int] = []
+                registry = CarbonHotkeyRegistry(
+                    on_hotkey=lambda hid: threading.Thread(
+                        target=self._handle_hotkey, args=(hid,), daemon=True
+                    ).start()
+                )
 
-                def _on_global_key(event):
+                def _reg_on_main():
                     try:
-                        keycode = event.keyCode()
-                        flags = event.modifierFlags()
-                        key = (
-                            keycode,
-                            bool(flags & _NSControlKeyMask),
-                            bool(flags & _NSAlternateKeyMask),
-                            bool(flags & _NSShiftKeyMask),
-                        )
-                        cb = hotkey_map.get(key)
-                        if cb:
-                            threading.Thread(target=cb, daemon=True).start()
-                    except Exception as ex:
-                        logger.error(f"热键事件处理异常: {ex}")
+                        reg_ids.extend(registry.register_all(specs))
+                    finally:
+                        done.set()
 
-                global_mon = NSEvent.addGlobalMonitorForEventsMatchingMask_handler_(
-                    NSKeyDownMask, _on_global_key)
+                NSOperationQueue.mainQueue().addOperationWithBlock_(_reg_on_main)
+                done.wait(timeout=3.0)
+                if reg_ids:
+                    self._mac_embedded_registry = registry
+                    for hid in reg_ids:
+                        logger.info(f"全局热键已注册 (Carbon): {label_by_id.get(hid, hid)}")
+                    return True
+                registry.close()
+        except Exception as ex:
+            logger.debug(f"macOS 进程内 Carbon 热键检测跳过，切换至独立守护子进程: {ex}")
 
-                local_mon = NSEvent.addLocalMonitorForEventsMatchingMask_handler_(
-                    NSKeyDownMask, lambda evt: (_on_global_key(evt), evt)[1])
+        # 形态 B：源码/开发模式主进程运行 Python asyncio，拉起无 Dock 图标的轻量 Carbon 守护子进程
+        src_dir = str(Path(__file__).resolve().parent.parent)
+        env = os.environ.copy()
+        existing_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{src_dir}:{existing_pp}" if existing_pp else src_dir
 
-                if not global_mon:
-                    logger.error("NSEvent 全局监听器创建失败")
-                    return
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "utils.macos_hotkey_helper"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+        except Exception as ex:
+            logger.error(f"启动 macOS Carbon 热键守护子进程失败: {ex}")
+            return False
 
-                run_loop = NSRunLoop.currentRunLoop()
-                while not self._hotkey_stop_event.is_set():
-                    run_loop.runMode_beforeDate_(
-                        NSDefaultRunLoopMode,
-                        NSDate.dateWithTimeIntervalSinceNow_(0.5),
-                    )
+        self._mac_helper_proc = proc
+        self._hotkey_stop_event = threading.Event()
+        ready_evt = threading.Event()
+        reg_ok_box = [False]
 
-                if global_mon:
-                    NSEvent.removeMonitor_(global_mon)
-                if local_mon:
-                    NSEvent.removeMonitor_(local_mon)
+        def _reader_loop() -> None:
+            try:
+                assert proc.stdout is not None
+                for raw_line in proc.stdout:
+                    if self._hotkey_stop_event and self._hotkey_stop_event.is_set():
+                        break
+                    s = raw_line.strip()
+                    if not s:
+                        continue
+                    try:
+                        msg = json.loads(s)
+                    except Exception:
+                        continue
+                    ev = msg.get("event")
+                    if ev == "ready":
+                        try:
+                            if proc.stdin:
+                                proc.stdin.write(
+                                    json.dumps({"action": "register", "hotkeys": specs}) + "\n"
+                                )
+                                proc.stdin.flush()
+                        except Exception:
+                            ready_evt.set()
+                            break
+                    elif ev == "registered":
+                        ids = msg.get("ids") or []
+                        reg_ok_box[0] = bool(ids)
+                        for hid in ids:
+                            logger.info(f"全局热键已注册 (Carbon): {label_by_id.get(int(hid), hid)}")
+                        ready_evt.set()
+                    elif ev == "hotkey":
+                        hid = int(msg.get("id", 0))
+                        if hid:
+                            threading.Thread(
+                                target=self._handle_hotkey, args=(hid,), daemon=True
+                            ).start()
             except Exception as ex:
-                logger.error(f"macOS 全局热键监听异常: {ex}", exc_info=True)
+                logger.debug(f"macOS 热键守护读取结束: {ex}")
+            finally:
+                ready_evt.set()
 
-        self._hotkey_thread = threading.Thread(target=_monitor_loop, daemon=True)
+        self._hotkey_thread = threading.Thread(
+            target=_reader_loop, name="MToolsMacCarbonHotkeys", daemon=True
+        )
         self._hotkey_thread.start()
+        ready_evt.wait(timeout=3.0)
 
-        logger.info("macOS 全局热键监听已启动 (NSEvent)")
-        return True
+        if not reg_ok_box[0]:
+            logger.warning("macOS Carbon 全局热键未能注册（可能快捷键被其它软件占用）")
+        else:
+            logger.info("macOS 系统级全局热键监听已就绪 (Carbon HIToolbox, 免辅助功能权限)")
+        return reg_ok_box[0]
     
     def stop(self) -> None:
         """停止全局热键监听。"""
-        if not self._hotkey_thread:
-            return
-        
-        # macOS: 通知 NSEvent 监听线程退出
         if sys.platform == 'darwin':
+            try:
+                from utils.macos_permission_helper import dismiss_macos_permission_helper
+                dismiss_macos_permission_helper()
+            except Exception:
+                pass
             if self._hotkey_stop_event:
                 self._hotkey_stop_event.set()
+            if self._mac_embedded_registry is not None:
+                reg = self._mac_embedded_registry
+                self._mac_embedded_registry = None
+                try:
+                    from Foundation import NSOperationQueue
+                    NSOperationQueue.mainQueue().addOperationWithBlock_(reg.close)
+                except Exception:
+                    try:
+                        reg.close()
+                    except Exception:
+                        pass
+            proc = self._mac_helper_proc
+            self._mac_helper_proc = None
+            if proc is not None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.close()
+                except Exception:
+                    pass
+                try:
+                    proc.wait(timeout=1.0)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
         else:
+            if not self._hotkey_thread:
+                return
             # Windows: 发送 WM_QUIT 消息
             try:
                 if self._hotkey_stop_event:
@@ -502,7 +549,14 @@ class GlobalHotkeyService:
                     user32.PostThreadMessageW(int(self._hotkey_thread_id), WM_QUIT, 0, 0)
             except Exception:
                 pass
-        
+
+        th = self._hotkey_thread
+        if th is not None and th.is_alive() and th is not threading.current_thread():
+            try:
+                th.join(timeout=1.0)
+            except Exception:
+                pass
+
         self._hotkey_thread = None
         self._hotkey_stop_event = None
         self._hotkey_thread_id = None
@@ -540,13 +594,91 @@ class GlobalHotkeyService:
         elif hotkey_id == self.HOTKEY_CLIPBOARD:
             logger.info("触发全局剪贴板历史浮窗")
             self.trigger_clipboard_popup()
+        elif hotkey_id == self.HOTKEY_NOTEPAD:
+            logger.info("触发全局随手记事本浮窗")
+            self.trigger_notepad_popup()
         else:
             logger.warning(f"未知热键 ID: {hotkey_id}")
 
+    def trigger_notepad_popup(self) -> None:
+        """弹出系统级全局随手记事本悬浮便签窗（再次按下热键即自动保存并收起）。"""
+        if not self._notepad_popup_lock.acquire(blocking=False):
+            try:
+                from utils.notepad_popup import dismiss_active_notepad_popup
+                dismiss_active_notepad_popup()
+            except Exception:
+                pass
+            return
+
+        def _run() -> None:
+            try:
+                from services.notepad_service import NotepadService
+                from utils.notepad_popup import show_notepad_popup
+
+                svc = self.notepad_service
+                if svc is None:
+                    svc = NotepadService.instance(self.config_service)
+                    self.notepad_service = svc
+                else:
+                    svc.reload()
+
+                cfg = self.config_service.get_config_value(
+                    "notepad_hotkey", {"ctrl": True, "shift": True, "alt": False, "key": "N"}
+                )
+                hint = self._get_hotkey_display(cfg)
+
+                if sys.platform in ("darwin", "win32"):
+                    res = show_notepad_popup(
+                        store_path=svc.store_path,
+                        title="随手记",
+                        hotkey_hint=hint,
+                    )
+                else:
+                    res = {"action": "open_full"}
+
+                svc.reload_and_notify()
+                if not res:
+                    return
+                act = res.get("action")
+                if act == "copy" and res.get("content"):
+                    from services.platform_productivity_service import ClipboardHistoryService
+                    ClipboardHistoryService.write_system_clipboard(str(res["content"]))
+                elif act == "open_full":
+                    self._open_notepad_full_view(note_id=res.get("note_id"))
+            except Exception as ex:
+                logger.error(f"随手记事本浮窗执行异常: {ex}", exc_info=True)
+            finally:
+                self._notepad_popup_lock.release()
+
+        try:
+            threading.Thread(target=_run, name="MToolsNotepadPopup", daemon=True).start()
+        except RuntimeError:
+            self._notepad_popup_lock.release()
+            raise
+
+    def _open_notepad_full_view(self, note_id: Optional[str] = None) -> None:
+        """唤起 MTools 主窗口并直达「随手记事本」完整界面。"""
+        if not self._page:
+            return
+        try:
+            if note_id:
+                self._page._pending_notepad_id = note_id
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            if main_view is not None and hasattr(main_view, "title_bar") and main_view.title_bar:
+                main_view.title_bar._show_window_from_tray()
+            if main_view is not None and hasattr(main_view, "_open_tool_by_id"):
+                self._run_on_ui(lambda: main_view._open_tool_by_id("others.notepad"))
+        except Exception as ex:
+            logger.debug(f"打开随手记事本完整管理页失败: {ex}")
+
     def trigger_clipboard_popup(self) -> None:
-        """弹出 Win+V 风格全局剪贴板历史快捷选择浮窗（可在任意应用中呼出并一键粘贴）。"""
+        """弹出全局剪贴板历史快捷选择浮窗（支持文字+图片，再次按下热键即收起）。"""
         if not self._clipboard_popup_lock.acquire(blocking=False):
-            logger.debug("剪贴板浮窗已在显示中，忽略重复触发")
+            try:
+                from utils.clipboard_popup import dismiss_active_clipboard_popup
+                dismiss_active_clipboard_popup()
+            except Exception:
+                pass
             return
 
         def _run():
@@ -559,12 +691,9 @@ class GlobalHotkeyService:
                     svc = ClipboardHistoryService(self.config_service)
                     self.clipboard_service = svc
 
-                # 呼出前顺手同步一次系统剪贴板，避免刚复制的内容还没来得及被后台轮询到
+                # 呼出前顺手同步一次系统剪贴板（文字或截图/图片），避免刚复制的内容还没被轮询到
                 try:
-                    cur = svc.read_system_clipboard()
-                    if cur and cur.strip() and cur != svc._last_seen_text:
-                        svc._last_seen_text = cur
-                        svc.add_entry(cur)
+                    svc.capture_system_clipboard_once()
                 except Exception:
                     pass
 
@@ -574,13 +703,15 @@ class GlobalHotkeyService:
                 )
                 hint = self._get_hotkey_display(cfg)
                 auto_paste = bool(self.config_service.get_config_value("clipboard_auto_paste", True))
+                can_paste = ClipboardHistoryService.can_auto_paste()
 
                 if sys.platform in ("darwin", "win32"):
                     res = show_clipboard_popup(
                         items,
-                        title="剪贴板历史",
+                        title="剪贴板",
                         hotkey_hint=hint,
                         auto_paste=auto_paste,
+                        can_auto_paste=can_paste,
                     )
                 else:
                     res = {"action": "open_in_app_picker"}
@@ -588,16 +719,63 @@ class GlobalHotkeyService:
                 if not res:
                     return
 
+                # 同步浮窗内的「自动粘贴」开关变更与授权请求
+                if "auto_paste" in res and bool(res["auto_paste"]) != auto_paste:
+                    auto_paste = bool(res["auto_paste"])
+                    self.config_service.set_config_value("clipboard_auto_paste", auto_paste)
+                    self.config_service.save_config()
+                if res.get("request_permission"):
+                    ClipboardHistoryService.request_auto_paste_permission(open_settings=True)
+
+                # 同步浮窗内的快捷置顶与快捷删除变更
+                for pid in res.get("toggled_pins") or []:
+                    svc.toggle_pin(str(pid))
+                for did in res.get("deleted_ids") or []:
+                    svc.delete_entry(str(did))
+
                 act = res.get("action")
                 if act == "select":
                     item = res.get("item") or {}
-                    text = item.get("content") or ""
-                    if text:
-                        svc.copy_and_mark(text)
-                        if auto_paste:
-                            # 等待原前台应用恢复焦点后自动发送 Ctrl+V / ⌘+V
-                            time.sleep(0.09)
-                            ClipboardHistoryService.simulate_paste()
+                    if svc.copy_entry_and_mark(item) and auto_paste:
+                        can_paste_now = ClipboardHistoryService.can_auto_paste()
+                        if can_paste_now:
+                            # 等待原前台目标窗口真正恢复焦点后再发送 Ctrl+V / ⌘+V（图片给足焦点切换缓冲）
+                            is_img = item.get("kind") == "image"
+                            if sys.platform == "darwin":
+                                target_pid = int(res.get("target_pid") or 0)
+                                deadline = time.time() + 0.36
+                                while time.time() < deadline:
+                                    try:
+                                        from AppKit import NSWorkspace
+                                        front = NSWorkspace.sharedWorkspace().frontmostApplication()
+                                        fpid = int(front.processIdentifier()) if front is not None else 0
+                                        if target_pid and fpid == target_pid:
+                                            break
+                                    except Exception:
+                                        break
+                                    time.sleep(0.025)
+                                time.sleep(0.11 if is_img else 0.06)
+                            else:
+                                time.sleep(0.13 if is_img else 0.08)
+
+                        pasted = ClipboardHistoryService.simulate_paste()
+                        if not pasted and sys.platform == "darwin" and not can_paste_now:
+                            # 未获得辅助功能权限时：已完成剪贴板复制，温和提示用户手动 ⌘+V 或去设置授权（限频不打扰）
+                            now_ts = time.time()
+                            if now_ts - self._last_paste_perm_warn_ts >= 45.0:
+                                self._last_paste_perm_warn_ts = now_ts
+                                try:
+                                    from utils.desktop_notifier import send_system_notification
+                                    send_system_notification(
+                                        "已复制到剪贴板，请手动按 ⌘+V",
+                                        "自动粘贴需在 macOS「辅助功能」中授权；可在 MTools 设置 -> 系统权限一键拖入授权",
+                                        subtitle="MTools 剪贴板",
+                                    )
+                                except Exception:
+                                    pass
+                                self._show_notification(
+                                    "已复制到剪贴板（手动按 ⌘+V）；开启自动粘贴需先授予 macOS 辅助功能权限"
+                                )
                 elif act == "open_full":
                     self._open_clipboard_full_view()
                 elif act == "open_in_app_picker":
@@ -665,6 +843,15 @@ class GlobalHotkeyService:
         img_bgr = None
         ocr_service = None
         try:
+            if sys.platform == "darwin":
+                from utils.macos_permissions import (
+                    is_screen_recording_granted,
+                    request_screen_recording_permission,
+                )
+                if not is_screen_recording_granted():
+                    request_screen_recording_permission(open_settings=True)
+                    self._show_notification("需要 macOS「屏幕录制」权限才能框选截图，已为您打开系统设置")
+                    return "", 0
             from utils.screen_selector import select_screen_region
             region = select_screen_region(
                 hint_main="🔤 点击选择窗口  |  拖拽框选区域",
@@ -791,6 +978,15 @@ class GlobalHotkeyService:
             ocr_service = None
             
             try:
+                if sys.platform == "darwin":
+                    from utils.macos_permissions import (
+                        is_screen_recording_granted,
+                        request_screen_recording_permission,
+                    )
+                    if not is_screen_recording_granted():
+                        request_screen_recording_permission(open_settings=True)
+                        self._show_notification("需要 macOS「屏幕录制」权限才能进行 OCR 截图识别，已为您打开系统设置")
+                        return
                 logger.info("开始区域选择...")
                 from utils.screen_selector import select_screen_region
                 region = select_screen_region(
@@ -941,7 +1137,17 @@ class GlobalHotkeyService:
         def do_screen_record():
             try:
                 import subprocess
-                
+
+                if sys.platform == "darwin":
+                    from utils.macos_permissions import (
+                        is_screen_recording_granted,
+                        request_screen_recording_permission,
+                    )
+                    if not is_screen_recording_granted():
+                        request_screen_recording_permission(open_settings=True)
+                        self._show_notification("需要 macOS「屏幕录制」权限才能框选录屏，已为您打开系统设置")
+                        return
+
                 from utils.screen_selector import select_screen_region
                 region = select_screen_region(
                     hint_main="🎬 点击选择窗口  |  拖拽框选区域",

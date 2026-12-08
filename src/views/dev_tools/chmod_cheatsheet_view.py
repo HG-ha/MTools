@@ -6,6 +6,7 @@ from __future__ import annotations
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     kv_row,
@@ -70,8 +71,8 @@ class ChmodCheatsheetView(ft.Container):
             dense=True,
             on_change=lambda e: self._sync_from_octal(),
         )
-        self.symbolic_text = ft.Text("rwxr-xr-x", size=20, weight=ft.FontWeight.BOLD, font_family="Menlo,Consolas,monospace", color=ft.Colors.PRIMARY)
-        self.command_text = ft.Text("chmod 755 <file>", size=15, font_family="Menlo,Consolas,monospace", selectable=True)
+        self.symbolic_text = ft.Text("rwxr-xr-x", size=20, weight=ft.FontWeight.BOLD, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY)
+        self.command_text = ft.Text("chmod 755 <file>", size=15, font_family=MONO_FONT_FAMILY, selectable=True)
 
         def _cb(lbl: str, val: bool = False):
             return ft.Checkbox(label=lbl, value=val, on_change=lambda e: self._sync_from_checks())

@@ -37,8 +37,11 @@ from services.config_service import ConfigService
 
 DEFAULT_PORTS = {
     "ssh": 22,
+    "ftp": 21,
     "rdp": 3389,
     "vnc": 5900,
+    "ipmi": 623,
+    "serial": 115200,
 }
 
 
@@ -121,7 +124,8 @@ class RemoteManagerService:
             proto = "ssh"
         try:
             port = int(item.get("port", (existing or {}).get("port", DEFAULT_PORTS[proto])))
-            if not (1 <= port <= 65535):
+            max_port = 4000000 if proto == "serial" else 65535
+            if not (1 <= port <= max_port):
                 port = DEFAULT_PORTS[proto]
         except Exception:
             port = DEFAULT_PORTS[proto]
@@ -145,6 +149,93 @@ class RemoteManagerService:
         if isinstance(item.get("rdp_options"), dict):
             rdp_opts.update(item["rdp_options"])
 
+        ftp_defaults = {
+            "tls": False,
+            "passive": True,
+            "encoding": "auto",
+            "initial_dir": "/",
+        }
+        ftp_opts = dict(ftp_defaults)
+        if existing and isinstance(existing.get("ftp_options"), dict):
+            ftp_opts.update(existing["ftp_options"])
+        if isinstance(item.get("ftp_options"), dict):
+            ftp_opts.update(item["ftp_options"])
+
+        ipmi_defaults = {
+            "transport": "auto",  # "auto" | "ipmi2" | "redfish"
+            "cipher_suite": "auto",  # "auto" | "17" | "3" | "1"
+            "privilege": "admin",  # "admin" | "operator" | "user"
+            "redfish_port": 443,
+            "verify_tls": False,
+            "web_url": "",
+        }
+        ipmi_opts = dict(ipmi_defaults)
+        if existing and isinstance(existing.get("ipmi_options"), dict):
+            ipmi_opts.update(existing["ipmi_options"])
+        if isinstance(item.get("ipmi_options"), dict):
+            ipmi_opts.update(item["ipmi_options"])
+        try:
+            rp = int(ipmi_opts.get("redfish_port") or 443)
+            ipmi_opts["redfish_port"] = rp if 1 <= rp <= 65535 else 443
+        except Exception:
+            ipmi_opts["redfish_port"] = 443
+        if str(ipmi_opts.get("transport") or "auto").lower() not in ("auto", "ipmi2", "redfish"):
+            ipmi_opts["transport"] = "auto"
+        if str(ipmi_opts.get("cipher_suite") or "auto") not in ("auto", "17", "3", "1"):
+            ipmi_opts["cipher_suite"] = "auto"
+        if str(ipmi_opts.get("privilege") or "admin").lower() not in ("admin", "administrator", "operator", "user"):
+            ipmi_opts["privilege"] = "admin"
+        ipmi_opts["verify_tls"] = bool(ipmi_opts.get("verify_tls", False))
+        ipmi_opts["web_url"] = str(ipmi_opts.get("web_url") or "").strip()
+
+        serial_defaults = {
+            "baudrate": port if proto == "serial" else 115200,
+            "bytesize": 8,
+            "parity": "N",
+            "stopbits": 1,
+            "flow_control": "none",
+            "line_ending": "crlf",
+            "encoding": "utf-8",
+            "local_echo": False,
+            "hex_send": False,
+            "dtr": True,
+            "rts": True,
+        }
+        serial_opts = dict(serial_defaults)
+        if existing and isinstance(existing.get("serial_options"), dict):
+            serial_opts.update(existing["serial_options"])
+        if isinstance(item.get("serial_options"), dict):
+            serial_opts.update(item["serial_options"])
+        try:
+            br = int(serial_opts.get("baudrate") or (port if proto == "serial" else 115200))
+            serial_opts["baudrate"] = br if 110 <= br <= 4000000 else 115200
+        except Exception:
+            serial_opts["baudrate"] = 115200
+        if proto == "serial":
+            port = serial_opts["baudrate"]
+        if int(serial_opts.get("bytesize") or 8) not in (5, 6, 7, 8):
+            serial_opts["bytesize"] = 8
+        else:
+            serial_opts["bytesize"] = int(serial_opts.get("bytesize") or 8)
+        if str(serial_opts.get("parity") or "N").upper() not in ("N", "E", "O"):
+            serial_opts["parity"] = "N"
+        else:
+            serial_opts["parity"] = str(serial_opts.get("parity") or "N").upper()
+        serial_opts["stopbits"] = 2 if int(serial_opts.get("stopbits") or 1) == 2 else 1
+        if str(serial_opts.get("flow_control") or "none").lower() not in ("none", "rtscts", "xonxoff"):
+            serial_opts["flow_control"] = "none"
+        else:
+            serial_opts["flow_control"] = str(serial_opts.get("flow_control") or "none").lower()
+        if str(serial_opts.get("line_ending") or "crlf").lower() not in ("crlf", "lf", "cr", "none"):
+            serial_opts["line_ending"] = "crlf"
+        else:
+            serial_opts["line_ending"] = str(serial_opts.get("line_ending") or "crlf").lower()
+        serial_opts["encoding"] = str(serial_opts.get("encoding") or "utf-8").strip() or "utf-8"
+        serial_opts["local_echo"] = bool(serial_opts.get("local_echo", False))
+        serial_opts["hex_send"] = bool(serial_opts.get("hex_send", False))
+        serial_opts["dtr"] = bool(serial_opts.get("dtr", True))
+        serial_opts["rts"] = bool(serial_opts.get("rts", True))
+
         tags = item.get("tags", (existing or {}).get("tags", []))
         if isinstance(tags, str):
             tags = [t.strip() for t in tags.split(",") if t.strip()]
@@ -167,6 +258,9 @@ class RemoteManagerService:
             "extra_args": str(item.get("extra_args", (existing or {}).get("extra_args", ""))).strip(),
             "vnc_via_ssh_id": str(item.get("vnc_via_ssh_id", (existing or {}).get("vnc_via_ssh_id", ""))).strip(),
             "rdp_options": rdp_opts,
+            "ftp_options": ftp_opts,
+            "ipmi_options": ipmi_opts,
+            "serial_options": serial_opts,
             "tags": tags,
             "notes": str(item.get("notes", (existing or {}).get("notes", ""))).strip(),
             "created_at": str((existing or {}).get("created_at") or now),
@@ -177,7 +271,7 @@ class RemoteManagerService:
         with self._lock:
             items = [dict(h) for h in self._data["hosts"]]
         p = (protocol or "all").lower().strip()
-        if p in ("ssh", "rdp", "vnc"):
+        if p in ("ssh", "ftp", "rdp", "vnc", "ipmi", "serial"):
             items = [h for h in items if h.get("protocol") == p]
         if group and group != "全部":
             items = [h for h in items if h.get("group") == group]
@@ -480,7 +574,12 @@ class RemoteManagerService:
                 if proc.returncode == 0:
                     app_name = "iTerm2" if use_iterm else "Terminal"
                     return True, f"已在 {app_name} 中打开 SSH 会话：{cmd_str}"
-                return False, f"拉起终端失败: {proc.stderr.strip() or proc.stdout.strip()}"
+                err_txt = proc.stderr.strip() or proc.stdout.strip()
+                from utils.macos_permissions import is_automation_error, open_system_privacy_pane
+                if is_automation_error(err_txt):
+                    open_system_privacy_pane("automation")
+                    return False, "缺少 macOS「自动化」权限以控制终端，已打开系统设置，请勾选允许后重试"
+                return False, f"拉起终端失败: {err_txt}"
             except Exception as ex:
                 return False, f"拉起终端失败: {ex}"
 
@@ -1029,7 +1128,21 @@ class RemoteManagerService:
             return True, f"已通过系统协议打开 {display_target}{tunnel_note}"
         return False, f"未检测到 VNC 客户端，请连接：{display_target}"
 
-    # ── 并发 TCP 连通性与延迟探活 ──
+    # ── BMC Web / KVM 外部浏览器拉起 ──
+
+    @staticmethod
+    def launch_bmc_web(host_item: dict[str, Any]) -> tuple[bool, str]:
+        import webbrowser
+        from services.ipmi_bmc_service import build_bmc_web_url
+
+        url = build_bmc_web_url(host_item)
+        try:
+            webbrowser.open(url)
+            return True, f"已在浏览器打开 BMC Web / KVM：{url}"
+        except Exception as ex:
+            return False, f"打开 BMC Web 失败: {ex}"
+
+    # ── 并发 TCP / IPMI(UDP) 连通性与延迟探活 ──
 
     @staticmethod
     def probe_host(host: str, port: int, timeout: float = 2.5) -> dict[str, Any]:
@@ -1042,13 +1155,35 @@ class RemoteManagerService:
             return {"reachable": False, "latency_ms": None, "error": str(ex)}
 
     @classmethod
+    def probe_host_item(cls, host_item: dict[str, Any], timeout: float = 2.5) -> dict[str, Any]:
+        proto = str(host_item.get("protocol") or "ssh").lower().strip()
+        host = str(host_item.get("host") or "").strip()
+        port = int(host_item.get("port") or DEFAULT_PORTS.get(proto, 22))
+        if proto == "ipmi":
+            from services.ipmi_bmc_service import probe_ipmi_endpoint
+
+            opts = host_item.get("ipmi_options") or {}
+            return probe_ipmi_endpoint(
+                host,
+                port,
+                redfish_port=int(opts.get("redfish_port") or 443),
+                transport=str(opts.get("transport") or "auto"),
+                timeout=timeout,
+            )
+        if proto == "serial":
+            from services.serial_port_service import probe_serial_port
+
+            return probe_serial_port(host)
+        return cls.probe_host(host, port, timeout=timeout)
+
+    @classmethod
     def probe_hosts(cls, hosts: list[dict[str, Any]], timeout: float = 2.5) -> dict[str, dict[str, Any]]:
         results: dict[str, dict[str, Any]] = {}
         if not hosts:
             return results
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(16, len(hosts))) as pool:
             fut_map = {
-                pool.submit(cls.probe_host, h["host"], int(h.get("port") or 22), timeout): h["id"]
+                pool.submit(cls.probe_host_item, h, timeout): h["id"]
                 for h in hosts
                 if h.get("host")
             }

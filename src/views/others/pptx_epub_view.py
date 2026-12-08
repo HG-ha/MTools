@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -169,7 +170,7 @@ class PptxEpubView(ft.Container):
             multiline=True,
             read_only=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
 
         inspect_split = ResizableSplitRow(
@@ -238,7 +239,7 @@ class PptxEpubView(ft.Container):
             multiline=True,
             expand=True,
             on_change=lambda _: self._render_slide_preview(),
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
         self.slide_preview_col = ft.Column(
             controls=[
@@ -446,7 +447,7 @@ class PptxEpubView(ft.Container):
                         ft.Column(
                             [
                                 ft.Text(m["name"], size=13, weight=ft.FontWeight.W_600),
-                                ft.Text(m["zip_path"], size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family="Menlo,Consolas,monospace"),
+                                ft.Text(m["zip_path"], size=11, color=ft.Colors.ON_SURFACE_VARIANT, font_family=MONO_FONT_FAMILY),
                             ],
                             spacing=1,
                             expand=True,

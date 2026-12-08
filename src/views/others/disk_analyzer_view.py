@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+import sys
 from typing import Callable, Optional
 
 import flet as ft
@@ -143,6 +144,14 @@ class DiskAnalyzerView(ft.Container):
                     )
                 )
             self.result_panel.set_sections(sections, raw_text=str(res["root"]), subtitle=str(res["root"]))
+        except PermissionError as exc:
+            if sys.platform == "darwin":
+                self.result_panel.set_message(
+                    f"无权限访问该目录（{exc}）。如需扫描 macOS 受保护目录，请在「设置 -> 通用 -> macOS 系统权限」中开启「完全磁盘访问 / 文件与文件夹」。",
+                    tone="error",
+                )
+            else:
+                self.result_panel.set_message(f"无权限访问该目录: {exc}", tone="error")
         except Exception as exc:
             self.result_panel.set_message(f"分析失败: {exc}", tone="error")
         self._safe_update()

@@ -87,6 +87,17 @@ def _fmt_bytes(num: float) -> str:
 class LocalGithubAccelProxy:
     """本地免安装根证书的 GitHub 智能加速代理（支持 HTTP CONNECT 净网 IP 直连隧道与 HTTP 前缀下载网关）。"""
 
+    _SINGLETON: Optional["LocalGithubAccelProxy"] = None
+    _SINGLETON_LOCK = threading.Lock()
+
+    @classmethod
+    def instance(cls) -> "LocalGithubAccelProxy":
+        """获取进程级常驻单例，使退出 GitHub 加速工具视图后代理依然在后台持续服务。"""
+        with cls._SINGLETON_LOCK:
+            if cls._SINGLETON is None:
+                cls._SINGLETON = cls()
+            return cls._SINGLETON
+
     def __init__(
         self,
         ip_resolver: Optional[Callable[[str], str]] = None,
@@ -94,6 +105,7 @@ class LocalGithubAccelProxy:
     ) -> None:
         self._ip_resolver = ip_resolver
         self.on_event = on_event
+        self.last_scan_result: Optional[dict[str, Any]] = None
         self._lock = threading.RLock()
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._thread: Optional[threading.Thread] = None
@@ -636,36 +648,124 @@ class GithubAccelService:
         return "\n".join(lines)
 
     @staticmethod
+    def _decode_hosts_bytes(raw: bytes) -> str:
+        """无损解码系统 hosts 文件：优先 UTF-8 (自动剥离 BOM)，失败时回退 GB18030，绝不破坏 Windows 原有中文注释。"""
+        if not raw:
+            return ""
+        if raw.startswith(b"\xef\xbb\xbf"):
+            try:
+                return raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                pass
+        try:
+            return raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return raw.decode("gb18030", errors="replace")
+
+    @staticmethod
+    def _validate_hosts_block(new_block: str) -> str:
+        """校验待写入的加速段：仅允许空串（清理模式）或严格包裹在 MTools 标记内的合法 IP-域名映射行。"""
+        stripped = (new_block or "").strip()
+        if not stripped:
+            return ""
+        lines = [ln.strip() for ln in stripped.splitlines() if ln.strip()]
+        if lines[0] != HOSTS_MARK_START or lines[-1] != HOSTS_MARK_END:
+            lines = [
+                HOSTS_MARK_START,
+                *[ln for ln in lines if ln not in (HOSTS_MARK_START, HOSTS_MARK_END)],
+                HOSTS_MARK_END,
+            ]
+        host_name_re = re.compile(r"^[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+        for ln in lines[1:-1]:
+            if ln.startswith("#"):
+                continue
+            parts = ln.split()
+            if len(parts) < 2:
+                raise ValueError(f"Hosts 格式校验未通过（缺少域名）: {ln}")
+            try:
+                ipaddress.ip_address(parts[0])
+            except ValueError as exc:
+                raise ValueError(f"Hosts 格式校验未通过（非法 IP {parts[0]}）: {ln}") from exc
+            for dom in parts[1:]:
+                if dom.startswith("#"):
+                    break
+                if dom.lower() == "localhost" or not host_name_re.match(dom):
+                    raise ValueError(f"Hosts 安全校验拦截非法或受保护域名: {dom}")
+        return "\n".join(lines)
+
+    @staticmethod
+    def _backup_existing_hosts(raw_bytes: bytes) -> Optional[Path]:
+        """每次修改前在 MTools 数据目录保留首次原始备份与滚动时间戳快照（最多保留最近 10 份）。"""
+        if not raw_bytes:
+            return None
+        try:
+            from services.config_service import ConfigService
+
+            bak_dir = Path(ConfigService().get_data_dir()) / "backups" / "hosts"
+            bak_dir.mkdir(parents=True, exist_ok=True)
+            init_bak = bak_dir / "hosts_initial.bak"
+            if not init_bak.exists():
+                init_bak.write_bytes(raw_bytes)
+            ts = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            snap = bak_dir / f"hosts_{ts}.bak"
+            snap.write_bytes(raw_bytes)
+            snaps = sorted(bak_dir.glob("hosts_2*.bak"))
+            for old_s in snaps[:-10]:
+                old_s.unlink(missing_ok=True)
+            return snap
+        except Exception:
+            return None
+
+    @staticmethod
     def merge_hosts_content(existing_hosts: str, new_block: str) -> str:
+        validated_block = GithubAccelService._validate_hosts_block(new_block)
         pattern = re.compile(
-            re.escape(HOSTS_MARK_START) + r".*?" + re.escape(HOSTS_MARK_END) + r"\n?",
+            re.escape(HOSTS_MARK_START) + r".*?" + re.escape(HOSTS_MARK_END) + r"[ \t]*\r?\n?",
             re.DOTALL,
         )
         cleaned = pattern.sub("", existing_hosts or "").rstrip()
-        if not new_block.strip():
-            return cleaned + "\n"
-        return (cleaned + "\n\n" + new_block.strip() + "\n") if cleaned else (new_block.strip() + "\n")
+        if not validated_block:
+            return (cleaned + "\n") if cleaned else ""
+        return (cleaned + "\n\n" + validated_block + "\n") if cleaned else (validated_block + "\n")
 
     @classmethod
     def write_system_hosts(cls, new_block: str, *, allow_os_prompt: bool = False) -> dict[str, Any]:
         hpath = cls.system_hosts_path()
-        old_txt = hpath.read_text(encoding="utf-8", errors="replace") if hpath.exists() else ""
-        merged = cls.merge_hosts_content(old_txt, new_block)
+        raw_old = hpath.read_bytes() if hpath.exists() else b""
+        backup_path = cls._backup_existing_hosts(raw_old)
+        old_txt = cls._decode_hosts_bytes(raw_old)
+        merged_lf = cls.merge_hosts_content(old_txt, new_block).replace("\r\n", "\n")
+        nl = "\r\n" if sys.platform == "win32" else "\n"
+        out_bytes = merged_lf.replace("\n", nl).encode("utf-8")
+
         try:
-            hpath.write_text(merged, encoding="utf-8")
+            # 同目录或系统临时文件写入 + 显式 0644 权限保障，防止半截断或 0600 权限导致普通进程无法解析
+            hpath.write_bytes(out_bytes)
+            if sys.platform != "win32":
+                try:
+                    os.chmod(hpath, 0o644)
+                except Exception:
+                    pass
             cls.flush_dns_cache()
-            return {"ok": True, "path": str(hpath), "method": "direct"}
+            return {"ok": True, "path": str(hpath), "backup": str(backup_path or ""), "method": "direct"}
         except PermissionError:
             if allow_os_prompt and sys.platform == "darwin":
-                with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, suffix=".hosts") as tf:
-                    tf.write(merged)
+                with tempfile.NamedTemporaryFile("wb", delete=False, suffix=".hosts") as tf:
+                    tf.write(out_bytes)
                     tmp_path = tf.name
                 try:
-                    shell_cmd = f"cp {shlex.quote(tmp_path)} /etc/hosts && dscacheutil -flushcache && killall -HUP mDNSResponder || true"
+                    os.chmod(tmp_path, 0o644)
+                except Exception:
+                    pass
+                try:
+                    shell_cmd = (
+                        f"cp {shlex.quote(tmp_path)} /etc/hosts && chmod 644 /etc/hosts "
+                        "&& dscacheutil -flushcache && killall -HUP mDNSResponder || true"
+                    )
                     osa = f'do shell script "{shell_cmd}" with administrator privileges'
                     cp = subprocess.run(["osascript", "-e", osa], capture_output=True, text=True, timeout=45, check=False)
                     if cp.returncode == 0:
-                        return {"ok": True, "path": str(hpath), "method": "macos_admin_prompt"}
+                        return {"ok": True, "path": str(hpath), "backup": str(backup_path or ""), "method": "macos_admin_prompt"}
                     raise RuntimeError((cp.stderr or "已取消管理员授权").strip())
                 finally:
                     Path(tmp_path).unlink(missing_ok=True)

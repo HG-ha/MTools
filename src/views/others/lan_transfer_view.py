@@ -12,6 +12,7 @@ from typing import Callable, Optional
 import flet as ft
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     WorkspacePreviewPanel,
     empty_state_box,
@@ -67,7 +68,7 @@ class LanTransferView(ft.Container):
             dense=True,
         )
         self.port_tf = workspace_text_field(label="端口 (0=随机)", value="0", width=115, dense=True)
-        self.pin_sw = ft.Switch(label="PIN 码保护", value=True)
+        self.pin_sw = workspace_switch(label="PIN 码保护", value=True)
         self.start_btn = ft.FilledButton("启动快传", icon=ft.Icons.WIFI_TETHERING, on_click=self._on_start)
         self.stop_btn = ft.OutlinedButton("停止", icon=ft.Icons.STOP, disabled=True, on_click=self._on_stop)
         self.badges_row = ft.Row(spacing=6, run_spacing=6, wrap=True)
@@ -415,8 +416,16 @@ class LanTransferView(ft.Container):
         except Exception:
             pass
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(getattr(self.service, "is_running", False))
+        port = getattr(self.service, "port", None)
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": f"快传服务 :{port}" if running and port else ("快传服务运行中" if running else ""),
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.service.stop()
         if self.on_back:
             self.on_back()
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Callable, Optional, Dict, List
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import ResizableSplitRow, tool_header, workspace_text_field
 from flet_gpt_markdown import FletGptMarkdown
 
@@ -581,7 +582,7 @@ class MarkdownViewerView(ft.Container):
                 ),
                 text_size=14,
                 text_style=ft.TextStyle(
-                    font_family="Consolas, Monaco, 'Courier New', monospace",
+                    font_family=MONO_FONT_FAMILY,
                     height=1.5,
                 ),
                 border=ft.InputBorder.NONE,

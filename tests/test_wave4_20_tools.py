@@ -383,8 +383,8 @@ def test_platform_clipboard_watcher_and_handoff(tmp_path: Path):
 def test_registry_and_mcp_144_tools(tmp_path: Path):
     init_runtime(ConfigService())
     register_all_tools()
-    assert len(get_all_tools()) == 157
-    assert len(TOOL_ID_MAP) == 157
+    assert len(get_all_tools()) == 160
+    assert len(TOOL_ID_MAP) == 160
 
     wave4_ids = [
         "image.subtitle_long", "image.sprite_sheet", "image.exif_gps", "image.wcag_wallpaper",

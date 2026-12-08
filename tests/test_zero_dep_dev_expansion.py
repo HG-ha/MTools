@@ -270,7 +270,7 @@ class ZeroDepDevExpansionTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 157)
+        self.assertEqual(all_tool_count(), 160)
         new_tool_ids = (
             "dev.json_query_diff", "dev.csv_tool", "dev.url_parser", "dev.radix_calc",
             "dev.keygen", "dev.text_process", "dev.env_tool", "dev.mock_data",

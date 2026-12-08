@@ -26,6 +26,7 @@ from constants import (
 )
 from services import ConfigService
 from services.weather_service import WeatherService
+from utils.lifecycle import is_control_mounted
 from utils.window_geometry import save_window_state
 
 
@@ -476,6 +477,42 @@ class CustomTitleBar(ft.Container):
                 padding=4 if is_mac else 10,
             ),
         )
+
+        # ── 后台活动工具指示胶囊（仅在存在运行中/常驻/已完成工具时显示，保持与标题栏等高精简） ──
+        self._active_tools_sig: Optional[tuple] = None
+        self.active_tools_dot = ft.Container(
+            width=5,
+            height=5,
+            border_radius=2.5,
+            bgcolor=ft.Colors.GREEN,
+        )
+        self.active_tools_label = ft.Text(
+            "",
+            size=10,
+            weight=ft.FontWeight.W_500,
+            color=ft.Colors.GREEN,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+        self.active_tools_chip: ft.Container = ft.Container(
+            content=ft.Row(
+                controls=[self.active_tools_dot, self.active_tools_label],
+                spacing=4,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=18 if is_mac else 20,
+            alignment=ft.Alignment.CENTER,
+            padding=ft.Padding.symmetric(horizontal=6, vertical=0),
+            margin=ft.Margin.only(right=4),
+            border_radius=9 if is_mac else 10,
+            bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.GREEN),
+            border=ft.Border.all(0.75, ft.Colors.with_opacity(0.28, ft.Colors.GREEN)),
+            tooltip="查看并管理后台活动工具",
+            ink=True,
+            on_click=self._open_active_tools_panel,
+            visible=False,
+        )
         
         # ── 窗口控制按钮（平台差异） ──
         self.window_buttons: list[ft.IconButton] = []
@@ -484,7 +521,12 @@ class CustomTitleBar(ft.Container):
             traffic_light_spacer = ft.Container(width=70)
 
             right_section = ft.Row(
-                controls=[self.weather_container, self.view_mode_icon, self.theme_icon],
+                controls=[
+                    self.active_tools_chip,
+                    self.weather_container,
+                    self.view_mode_icon,
+                    self.theme_icon,
+                ],
                 spacing=0,
                 alignment=ft.MainAxisAlignment.END,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -527,6 +569,7 @@ class CustomTitleBar(ft.Container):
 
             right_section = ft.Row(
                 controls=[
+                    self.active_tools_chip,
                     self.weather_container,
                     self.view_mode_icon,
                     self.theme_icon,
@@ -571,6 +614,70 @@ class CustomTitleBar(ft.Container):
         
         # 初始化主题图标
         self._update_theme_icon()
+
+    def _open_active_tools_panel(self, e: Optional[ft.ControlEvent] = None) -> None:
+        """点击标题栏活动胶囊时展开/收起后台活动工具面板。"""
+        from components.active_tools_panel import toggle_active_tools_panel
+
+        target_page = (getattr(e, "page", None) if e is not None else None) or getattr(self, "_page", None)
+        if target_page is not None:
+            toggle_active_tools_panel(target_page)
+
+    def set_active_tools(self, snap: list) -> None:
+        """根据 ActiveToolsManager 快照更新标题栏「正在活动的工具」精简指示胶囊。"""
+        if not snap:
+            sig = (False, "", "", "")
+            if sig == self._active_tools_sig:
+                return
+            self._active_tools_sig = sig
+            self.active_tools_chip.visible = False
+        else:
+            running_n = sum(1 for item in snap if getattr(item, "status", "") == "running")
+            done_n = sum(1 for item in snap if getattr(item, "status", "") == "done")
+            first = snap[0]
+            if running_n > 0:
+                accent = ft.Colors.GREEN
+                if len(snap) == 1:
+                    prog = getattr(first, "progress", None)
+                    label = (
+                        f"{first.name} {int(max(0.0, min(1.0, float(prog))) * 100)}%"
+                        if prog is not None
+                        else f"{first.name}"
+                    )
+                else:
+                    label = f"{running_n} 运行中"
+            elif done_n > 0:
+                accent = ft.Colors.PRIMARY
+                label = f"{first.name} 完成" if len(snap) == 1 else f"{len(snap)} 活动"
+            else:
+                accent = ft.Colors.SECONDARY
+                label = f"{first.name}" if len(snap) == 1 else f"{len(snap)} 常驻"
+
+            tip_parts = [f"{it.name}({getattr(it, 'badge_text', '')})" for it in snap[:4]]
+            if len(snap) > 4:
+                tip_parts.append(f"等 {len(snap)} 项")
+            tooltip = " · ".join(tip_parts) + " — 点击管理后台活动工具"
+
+            sig = (True, label, str(accent), tooltip)
+            if sig == self._active_tools_sig:
+                return
+            self._active_tools_sig = sig
+
+            self.active_tools_dot.bgcolor = accent
+            self.active_tools_label.value = label
+            self.active_tools_label.color = accent
+            self.active_tools_chip.bgcolor = ft.Colors.with_opacity(0.10, accent)
+            self.active_tools_chip.border = ft.Border.all(
+                0.75, ft.Colors.with_opacity(0.28, accent)
+            )
+            self.active_tools_chip.tooltip = tooltip
+            self.active_tools_chip.visible = True
+
+        if is_control_mounted(self.active_tools_chip):
+            try:
+                self.active_tools_chip.update()
+            except Exception:
+                pass
     
     def _toggle_theme(self, e: ft.ControlEvent) -> None:
         """切换主题模式。

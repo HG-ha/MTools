@@ -77,10 +77,10 @@ class SurfaceTextField(_SurfaceOpacity, ft.TextField):
 
 
 _DROPDOWN_OPTION_STYLE = ft.ButtonStyle(
-    padding=ft.Padding.symmetric(horizontal=16, vertical=12),
-    shape=ft.RoundedRectangleBorder(radius=7),
-    text_style=ft.TextStyle(size=13),
-    visual_density=ft.VisualDensity.COMFORTABLE,
+    padding=ft.Padding.symmetric(horizontal=10, vertical=2),
+    shape=ft.RoundedRectangleBorder(radius=6),
+    text_style=ft.TextStyle(size=12.5),
+    visual_density=ft.VisualDensity.COMPACT,
 )
 
 
@@ -90,6 +90,7 @@ class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
 
     def __init__(self, *args, **kwargs):
         self._explicit_menu_width = kwargs.get("menu_width") is not None
+        self._explicit_menu_height = kwargs.get("menu_height") is not None
         if isinstance(kwargs.get("width"), (int, float)) and 0 < kwargs["width"] < 92:
             kwargs["width"] = 92
         super().__init__(*args, **kwargs)
@@ -107,8 +108,13 @@ class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
                 max_units = units
 
         if not self._explicit_menu_width and isinstance(self.width, (int, float)) and self.width > 0:
-            comfortable_w = min(440, max(172, max_units * 8 + 64))
+            comfortable_w = min(400, max(136, int(max_units * 7.5 + 48)))
             self.menu_width = max(float(self.width), float(comfortable_w))
+
+        # Flutter DropdownMenu 的 menuHeight 为固定高度而非最大高度：
+        # 选项较少时不设 menu_height 以紧密贴合内容（消除底部大片空白），仅在长列表（> 8 项）时限制滚动高度。
+        if not self._explicit_menu_height:
+            self.menu_height = 300 if len(opts) > 8 else None
 
     def before_update(self):
         self._apply_comfortable_menu_metrics()

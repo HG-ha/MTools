@@ -204,8 +204,16 @@ class OpenApiMockView(ft.Container):
             await ft.Clipboard().set(self.output_field.value)
             self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=2000))
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(getattr(self.mock_server, "is_running", False))
+        detail = getattr(self, "_mock_url", "") or ""
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": f"Mock 服务 {detail}".strip() if running else "",
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.mock_server.stop()
         if self.on_back:
             self.on_back()
 

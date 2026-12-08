@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import FileWorkspaceColumn, workspace_switch
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import batch_file_workspace, tool_header
@@ -231,7 +231,7 @@ class VideoConvertView(ft.Container):
         )
         
         # 转换选项开关
-        self.reencode_switch = ft.Switch(
+        self.reencode_switch = workspace_switch(
             label="重新编码 (默认仅改变容器格式)",
             value=False,
             tooltip="关闭时仅改变容器格式,速度快;开启时重新编码,可选择编码器",

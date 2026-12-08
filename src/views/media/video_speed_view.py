@@ -10,7 +10,7 @@ from typing import Callable, List, Optional
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import FileWorkspaceColumn
+from components.workspace_ui import FileWorkspaceColumn, workspace_switch
 from components.workspace_ui import workspace_text_field
 
 from components.workspace_ui import batch_file_workspace, tool_header
@@ -252,7 +252,7 @@ class VideoSpeedView(ft.Container):
         )
         
         # 音频选项
-        self.audio_adjust_switch = ft.Switch(
+        self.audio_adjust_switch = workspace_switch(
             label="同步调整音频速度",
             value=True,
             tooltip="关闭则保留原始音频（可能导致音画不同步）",

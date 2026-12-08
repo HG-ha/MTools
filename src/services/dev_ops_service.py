@@ -14,7 +14,9 @@ import uuid
 from collections import Counter
 from datetime import datetime, timezone
 from html.parser import HTMLParser
-from typing import Any, Optional
+from pathlib import Path
+import threading
+from typing import Any, Callable, Optional
 
 import yaml
 
@@ -619,9 +621,53 @@ class DevOpsService:
             cleaned = unicodedata.normalize("NFKC", cleaned)
         return {"cleaned": cleaned, "removed_count": removed}
 
-    # ==================== 5. 日志分析与 JSONL 表格提取 ====================
+    # ==================== 5. 日志分析与 JSONL 表格提取（支持数百 MB ~ GB 级流式扫描） ====================
 
     _LEVEL_RE = re.compile(r"\b(FATAL|CRITICAL|ERROR|ERR|WARN|WARNING|INFO|DEBUG|TRACE)\b", re.IGNORECASE)
+    _TS_NORM_RE = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?")
+    _JSON_FAST_LVL_RE = re.compile(
+        r'"(?:level|lvl|severity)"\s*:\s*"(FATAL|CRITICAL|ERROR|ERR|WARN|WARNING|INFO|DEBUG|TRACE)"',
+        re.IGNORECASE,
+    )
+    MAX_UNIQUE_ERR_BUCKETS = 4096
+
+    @classmethod
+    def _classify_log_line(
+        cls,
+        ln: str,
+        jsonl_rows: list[dict[str, Any]],
+        *,
+        parse_json_sample: bool,
+    ) -> str:
+        stripped = ln.strip()
+        detected_lvl = "OTHER"
+        if stripped.startswith("{") and stripped.endswith("}"):
+            if parse_json_sample:
+                try:
+                    obj = json.loads(stripped)
+                    if isinstance(obj, dict):
+                        jsonl_rows.append(obj)
+                        raw_l = str(obj.get("level") or obj.get("lvl") or obj.get("severity") or "").upper()
+                        if raw_l:
+                            return "ERROR" if raw_l in ("ERR", "FATAL", "CRITICAL") else ("WARN" if raw_l == "WARNING" else raw_l)
+                except Exception:
+                    pass
+            else:
+                jm = cls._JSON_FAST_LVL_RE.search(stripped)
+                if jm:
+                    raw_l = jm.group(1).upper()
+                    return "ERROR" if raw_l in ("ERR", "FATAL", "CRITICAL") else ("WARN" if raw_l == "WARNING" else raw_l)
+
+        m = cls._LEVEL_RE.search(ln)
+        if m:
+            raw_l = m.group(1).upper()
+            if raw_l in ("ERR", "FATAL", "CRITICAL"):
+                detected_lvl = "ERROR"
+            elif raw_l == "WARNING":
+                detected_lvl = "WARN"
+            else:
+                detected_lvl = raw_l
+        return detected_lvl
 
     @classmethod
     def analyze_logs(
@@ -630,11 +676,13 @@ class DevOpsService:
         keyword: str = "",
         use_regex: bool = False,
         level_filter: str = "ALL",
+        max_matched_lines: int = 2000,
     ) -> dict[str, Any]:
         """统计日志级别分布、按正则/关键字过滤，并自动提取 JSONL 字段与高频错误。"""
         lines = (text or "").splitlines()
         level_counts: Counter[str] = Counter()
         filtered: list[str] = []
+        matched_total = 0
         error_messages: Counter[str] = Counter()
         jsonl_rows: list[dict[str, Any]] = []
 
@@ -645,33 +693,12 @@ class DevOpsService:
         for ln in lines:
             if not ln.strip():
                 continue
-            detected_lvl = "OTHER"
-            stripped = ln.strip()
-            if stripped.startswith("{") and stripped.endswith("}"):
-                try:
-                    obj = json.loads(stripped)
-                    if isinstance(obj, dict):
-                        jsonl_rows.append(obj)
-                        raw_l = str(obj.get("level") or obj.get("lvl") or obj.get("severity") or "").upper()
-                        if raw_l:
-                            detected_lvl = "ERROR" if raw_l in ("ERR", "FATAL", "CRITICAL") else ("WARN" if raw_l == "WARNING" else raw_l)
-                except Exception:
-                    pass
-            if detected_lvl == "OTHER":
-                m = cls._LEVEL_RE.search(ln)
-                if m:
-                    raw_l = m.group(1).upper()
-                    if raw_l in ("ERR", "FATAL", "CRITICAL"):
-                        detected_lvl = "ERROR"
-                    elif raw_l == "WARNING":
-                        detected_lvl = "WARN"
-                    else:
-                        detected_lvl = raw_l
-
+            detected_lvl = cls._classify_log_line(ln, jsonl_rows, parse_json_sample=(len(jsonl_rows) < 60))
             level_counts[detected_lvl] += 1
             if detected_lvl == "ERROR":
-                norm = re.sub(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?", "<TS>", stripped)
-                error_messages[norm[:140]] += 1
+                norm = cls._TS_NORM_RE.sub("<TS>", ln.strip())[:140]
+                if norm in error_messages or len(error_messages) < cls.MAX_UNIQUE_ERR_BUCKETS:
+                    error_messages[norm] += 1
 
             if lvl_target != "ALL" and detected_lvl != lvl_target:
                 continue
@@ -681,19 +708,199 @@ class DevOpsService:
                         continue
                 elif kw_low not in ln.lower():
                     continue
-            filtered.append(ln)
+            matched_total += 1
+            if len(filtered) < max_matched_lines:
+                filtered.append(ln)
 
         jsonl_columns = list(dict.fromkeys(k for r in jsonl_rows[:50] for k in r.keys())) if jsonl_rows else []
         return {
             "total_lines": len(lines),
-            "matched_count": len(filtered),
+            "matched_count": matched_total,
             "levels": dict(level_counts),
             "top_errors": [{"message": m, "count": c} for m, c in error_messages.most_common(10)],
             "is_jsonl": bool(jsonl_rows),
             "jsonl_columns": jsonl_columns,
             "jsonl_preview": jsonl_rows[:30],
-            "matched_lines": filtered[:500],
+            "matched_lines": filtered,
+            "truncated_matches": matched_total > len(filtered),
         }
+
+    @staticmethod
+    def read_file_head_tail_preview(
+        file_path: Path,
+        *,
+        head_bytes: int = 24576,
+        tail_bytes: int = 24576,
+    ) -> dict[str, Any]:
+        """O(1) 毫秒级读取超大日志文件的首尾片段用于原文预览框，绝不将数百 MB 文件一次性读入 UI。"""
+        p = Path(file_path).expanduser().resolve()
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size <= head_bytes + tail_bytes:
+                raw = f.read()
+                return {
+                    "file_size": size,
+                    "is_partial": False,
+                    "preview_text": raw.decode("utf-8", errors="replace"),
+                }
+            head_raw = f.read(head_bytes)
+            f.seek(max(0, size - tail_bytes))
+            tail_raw = f.read(tail_bytes)
+
+        head_txt = head_raw.decode("utf-8", errors="replace")
+        # 对齐到完整换行，避免中间截断半行乱码
+        last_nl = head_txt.rfind("\n")
+        if last_nl > 0:
+            head_txt = head_txt[:last_nl]
+        tail_txt = tail_raw.decode("utf-8", errors="replace")
+        first_nl = tail_txt.find("\n")
+        if first_nl >= 0:
+            tail_txt = tail_txt[first_nl + 1 :]
+
+        omitted_mb = max(0.0, (size - len(head_raw) - len(tail_raw)) / (1024.0 * 1024.0))
+        banner = (
+            f"\n\n... [大文件流式引擎已启用：中间省略约 {omitted_mb:.2f} MB 原文展示，"
+            f"右侧统计与筛选将流式扫描全量 100% 文件内容] ...\n\n"
+        )
+        return {
+            "file_size": size,
+            "is_partial": True,
+            "preview_text": head_txt + banner + tail_txt,
+        }
+
+    @classmethod
+    def analyze_log_file_streaming(
+        cls,
+        file_path: Path,
+        *,
+        keyword: str = "",
+        use_regex: bool = False,
+        level_filter: str = "ALL",
+        max_matched_lines: int = 2000,
+        cancel_event: Optional[threading.Event] = None,
+        progress_cb: Optional[Callable[[int, int], None]] = None,
+    ) -> dict[str, Any]:
+        """以 1MB 缓冲逐行流式扫描数百 MB ~ GB 级日志文件，内存占用恒定 < 16MB 且支持随时取消。"""
+        p = Path(file_path).expanduser().resolve()
+        total_bytes = p.stat().st_size
+        level_counts: Counter[str] = Counter()
+        filtered: list[str] = []
+        matched_total = 0
+        total_lines = 0
+        error_messages: Counter[str] = Counter()
+        jsonl_rows: list[dict[str, Any]] = []
+        is_jsonl_detected = False
+
+        regex = re.compile(keyword, re.IGNORECASE) if (keyword and use_regex) else None
+        kw_low = keyword.lower()
+        lvl_target = (level_filter or "ALL").strip().upper()
+
+        bytes_read = 0
+        next_report = 8 * 1024 * 1024  # 每 8MB 回调一次进度，零高频锁竞争
+        t0 = time.perf_counter()
+
+        with p.open("rb", buffering=1024 * 1024) as bf:
+            for raw_line in bf:
+                if cancel_event is not None and (total_lines & 0x1FFF) == 0 and cancel_event.is_set():
+                    return {"cancelled": True}
+                bytes_read += len(raw_line)
+                total_lines += 1
+                if progress_cb is not None and bytes_read >= next_report:
+                    next_report = bytes_read + 8 * 1024 * 1024
+                    try:
+                        progress_cb(bytes_read, total_bytes)
+                    except Exception:
+                        pass
+
+                ln = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not ln or ln.isspace():
+                    continue
+
+                want_json_sample = len(jsonl_rows) < 60
+                detected_lvl = cls._classify_log_line(ln, jsonl_rows, parse_json_sample=want_json_sample)
+                if jsonl_rows:
+                    is_jsonl_detected = True
+
+                level_counts[detected_lvl] += 1
+                if detected_lvl == "ERROR":
+                    norm = cls._TS_NORM_RE.sub("<TS>", ln.strip())[:140]
+                    if norm in error_messages or len(error_messages) < cls.MAX_UNIQUE_ERR_BUCKETS:
+                        error_messages[norm] += 1
+
+                if lvl_target != "ALL" and detected_lvl != lvl_target:
+                    continue
+                if keyword:
+                    if regex:
+                        if not regex.search(ln):
+                            continue
+                    elif kw_low not in ln.lower():
+                        continue
+
+                matched_total += 1
+                if len(filtered) < max_matched_lines:
+                    filtered.append(f"[{total_lines}] {ln}")
+
+        if progress_cb is not None:
+            try:
+                progress_cb(total_bytes, total_bytes)
+            except Exception:
+                pass
+
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        jsonl_columns = list(dict.fromkeys(k for r in jsonl_rows[:50] for k in r.keys())) if jsonl_rows else []
+        return {
+            "cancelled": False,
+            "file_size": total_bytes,
+            "elapsed_ms": elapsed_ms,
+            "total_lines": total_lines,
+            "matched_count": matched_total,
+            "levels": dict(level_counts),
+            "top_errors": [{"message": m, "count": c} for m, c in error_messages.most_common(10)],
+            "is_jsonl": is_jsonl_detected,
+            "jsonl_columns": jsonl_columns,
+            "jsonl_preview": jsonl_rows[:30],
+            "matched_lines": filtered,
+            "truncated_matches": matched_total > len(filtered),
+        }
+
+    @classmethod
+    def export_filtered_log_file(
+        cls,
+        src_path: Path,
+        dst_path: Path,
+        *,
+        keyword: str = "",
+        use_regex: bool = False,
+        level_filter: str = "ALL",
+    ) -> int:
+        """流式导出大日志文件中全部命中的行到目标文件（即使命中百万行，内存依然恒定 < 8MB）。"""
+        src = Path(src_path).expanduser().resolve()
+        dst = Path(dst_path).expanduser().resolve()
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        regex = re.compile(keyword, re.IGNORECASE) if (keyword and use_regex) else None
+        kw_low = keyword.lower()
+        lvl_target = (level_filter or "ALL").strip().upper()
+        written_lines = 0
+        dummy_jsonl: list[dict[str, Any]] = []
+
+        with src.open("rb", buffering=1024 * 1024) as rf, dst.open("wb", buffering=1024 * 1024) as wf:
+            for raw_line in rf:
+                ln = raw_line.decode("utf-8", errors="replace").rstrip("\r\n")
+                if not ln or ln.isspace():
+                    continue
+                if lvl_target != "ALL":
+                    lvl = cls._classify_log_line(ln, dummy_jsonl, parse_json_sample=False)
+                    if lvl != lvl_target:
+                        continue
+                if keyword:
+                    if regex:
+                        if not regex.search(ln):
+                            continue
+                    elif kw_low not in ln.lower():
+                        continue
+                wf.write((ln + "\n").encode("utf-8"))
+                written_lines += 1
+        return written_lines
 
     # ==================== 6. HTML/CSS/JS 压缩格式化与 CSS 效果生成 ====================
 

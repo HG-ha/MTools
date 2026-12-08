@@ -8,6 +8,7 @@ import re
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     compact_choices,
@@ -108,7 +109,7 @@ class RegexTesterView(ft.Container):
                             hint_text=r"例如: (\d{3})-(\d{4})",
                             expand=True,
                             text_size=13,
-                            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                             on_change=lambda _: self._on_test(),
                         ),
                         workspace_text_field(
@@ -117,7 +118,7 @@ class RegexTesterView(ft.Container):
                             hint_text="填写后右侧实时预览替换结果",
                             width=255,
                             text_size=13,
-                            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                             on_change=lambda _: self._on_test(),
                         ),
                     ],
@@ -368,7 +369,7 @@ class RegexTesterView(ft.Container):
                                             ),
                                         ]
                                     ),
-                                    ft.Text(replaced_text[:4000], size=12, font_family="Menlo,Consolas,monospace", selectable=True),
+                                    ft.Text(replaced_text[:4000], size=12, font_family=MONO_FONT_FAMILY, selectable=True),
                                 ],
                                 spacing=4,
                             ),
@@ -401,7 +402,7 @@ class RegexTesterView(ft.Container):
                                     match.group(0),
                                     selectable=True,
                                     color=ft.Colors.BLUE,
-                                    font_family="Consolas,monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                 ),
                                 padding=5,
                                 bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.BLUE),
@@ -426,7 +427,7 @@ class RegexTesterView(ft.Container):
                                         f"  组 {j}: {group}",
                                         size=12,
                                         color=ft.Colors.PURPLE,
-                                        font_family="Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                     )
                                 )
                         if groups_info:

@@ -1046,13 +1046,126 @@ class ScreenRecordView(ft.Container):
                                   col={"xs": 12, "md": 5},
                                   horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         video_area.col = {"xs": 12, "md": 7}
+        self._mac_perm_text = ft.Text("", size=11.5, expand=True)
+        self._mac_perm_drag_btn = ft.FilledButton(
+            "悬浮拖入授权",
+            icon=ft.Icons.DRAG_INDICATOR_ROUNDED,
+            tooltip="弹出置顶拖入助手，按住图标直接拖进 macOS 屏幕录制列表",
+            on_click=self._on_mac_open_drag_helper,
+            visible=False,
+        )
+        self._mac_perm_screen_btn = ft.OutlinedButton(
+            "屏幕录制设置",
+            icon=ft.Icons.SCREEN_SHARE_OUTLINED,
+            on_click=self._on_mac_grant_screen_perm,
+            visible=False,
+        )
+        self._mac_perm_mic_btn = ft.OutlinedButton(
+            "授权麦克风",
+            icon=ft.Icons.MIC_NONE,
+            on_click=self._on_mac_grant_mic_perm,
+            visible=False,
+        )
+        self.mac_perm_banner = ft.Container(
+            visible=False,
+            padding=ft.Padding.symmetric(horizontal=12, vertical=8),
+            border_radius=8,
+            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.AMBER),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.38, ft.Colors.AMBER)),
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.PRIVACY_TIP_OUTLINED, size=17, color=ft.Colors.AMBER),
+                    self._mac_perm_text,
+                    ft.Row(
+                        [
+                            self._mac_perm_drag_btn,
+                            self._mac_perm_screen_btn,
+                            self._mac_perm_mic_btn,
+                            ft.TextButton("刷新状态", on_click=lambda e: self._refresh_macos_perm_banner(notify=True)),
+                        ],
+                        spacing=6,
+                        tight=True,
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+        self._refresh_macos_perm_banner(update=False)
+
         self.content = ft.Column([
             header,
+            self.mac_perm_banner,
             ft.Column([ft.ResponsiveRow([left_settings, video_area], spacing=24, run_spacing=16)],
                       expand=True, scroll=ft.ScrollMode.AUTO),
             ft.Row([self.recording_indicator, self.timer_text, self.status_text,
                     ft.Container(expand=True), self.record_btn], spacing=12),
-        ], expand=True, spacing=16)
+        ], expand=True, spacing=14)
+
+    def _refresh_macos_perm_banner(self, *, update: bool = True, notify: bool = False) -> None:
+        """刷新 macOS 屏幕录制与麦克风权限提示横幅。"""
+        if sys.platform != "darwin":
+            self.mac_perm_banner.visible = False
+            return
+        from utils.macos_permissions import (
+            get_responsible_app_info,
+            is_microphone_granted,
+            is_screen_recording_granted,
+        )
+
+        need_screen = not is_screen_recording_granted()
+        need_mic = bool(getattr(self, "record_mic", None) and self.record_mic.value) and not is_microphone_granted()
+        missing: list[str] = []
+        if need_screen:
+            missing.append("「屏幕录制」")
+        if need_mic:
+            missing.append("「麦克风」")
+        self._mac_perm_drag_btn.visible = need_screen
+        self._mac_perm_screen_btn.visible = need_screen
+        self._mac_perm_mic_btn.visible = need_mic
+        self.mac_perm_banner.visible = bool(missing)
+        if missing:
+            hint = get_responsible_app_info().get("hint") or ""
+            self._mac_perm_text.value = (
+                f"macOS 录屏前需先授予 {'、'.join(missing)} 权限，否则可能黑屏、无法框选区域或无法采集麦克风。"
+                + (f"\n{hint}" if hint else "")
+            )
+        if update:
+            try:
+                self._page.update()
+            except Exception:
+                pass
+        if notify:
+            if not missing:
+                self._show_message("macOS 录制所需权限已全部就绪", ft.Colors.GREEN)
+            else:
+                self._show_message(f"尚未获得 {'、'.join(missing)} 权限，请在系统设置中勾选后重试", ft.Colors.ORANGE)
+
+    def _on_mac_open_drag_helper(self, e=None) -> None:
+        from utils.macos_permission_helper import show_macos_permission_helper
+
+        if show_macos_permission_helper("screen_recording", auto_open_settings=True):
+            self._show_message("已启动置顶「拖入授权助手」并打开屏幕录制设置，按住图标直接拖入即可", ft.Colors.BLUE)
+
+    def _on_mac_grant_screen_perm(self, e=None) -> None:
+        from utils.macos_permissions import request_screen_recording_permission
+
+        ok = request_screen_recording_permission(open_settings=True)
+        self._refresh_macos_perm_banner(update=True)
+        self._show_message(
+            "屏幕录制权限已就绪" if ok else "已打开「屏幕录制」系统设置，勾选后点击「刷新状态」",
+            ft.Colors.GREEN if ok else ft.Colors.ORANGE,
+        )
+
+    def _on_mac_grant_mic_perm(self, e=None) -> None:
+        from utils.macos_permissions import request_microphone_permission
+
+        ok = request_microphone_permission(open_settings=True)
+        self._refresh_macos_perm_banner(update=True)
+        self._show_message(
+            "麦克风权限已就绪" if ok else "已请求麦克风权限并打开系统设置，勾选后点击「刷新状态」",
+            ft.Colors.GREEN if ok else ft.Colors.ORANGE,
+        )
 
     def _on_back_click(self, e=None) -> None:
         """处理返回按钮点击。"""
@@ -1089,6 +1202,17 @@ class ScreenRecordView(ft.Container):
 
     def _on_pick_area_click(self, e) -> None:
         """三合一选择录制区域：全屏/窗口/自定义区域。"""
+        if sys.platform == "darwin":
+            from utils.macos_permissions import (
+                is_screen_recording_granted,
+                request_screen_recording_permission,
+            )
+            if not is_screen_recording_granted():
+                request_screen_recording_permission(open_settings=True)
+                self._refresh_macos_perm_banner(update=True)
+                self._show_message("需要 macOS「屏幕录制」权限才能选择窗口与框选区域，已为您打开系统设置", ft.Colors.ORANGE)
+                return
+
         self.pick_area_btn.disabled = True
         self._page.update()
 
@@ -1140,6 +1264,18 @@ class ScreenRecordView(ft.Container):
         self.mic_device_dropdown.visible = e.control.value
         self.refresh_mic_btn.visible = e.control.value
         
+        # 如果勾选录制麦克风，在 macOS 上检查并主动请求麦克风权限
+        if e.control.value and sys.platform == "darwin":
+            from utils.macos_permissions import (
+                is_microphone_granted,
+                request_microphone_permission,
+            )
+            if not is_microphone_granted():
+                request_microphone_permission(open_settings=False)
+            self._refresh_macos_perm_banner(update=False)
+        elif sys.platform == "darwin":
+            self._refresh_macos_perm_banner(update=False)
+
         # 如果勾选录制麦克风，加载设备列表
         if e.control.value and not self.mic_device_dropdown.options:
             self._load_audio_devices()
@@ -1561,6 +1697,25 @@ class ScreenRecordView(ft.Container):
     async def _on_start_recording(self, e) -> None:
         """开始录制。"""
         try:
+            # macOS 录制前权限预检（屏幕录制 + 若勾选麦克风则同时校验麦克风权限）
+            if sys.platform == "darwin":
+                from utils.macos_permissions import (
+                    is_microphone_granted,
+                    is_screen_recording_granted,
+                    request_microphone_permission,
+                    request_screen_recording_permission,
+                )
+                if not is_screen_recording_granted():
+                    request_screen_recording_permission(open_settings=True)
+                    self._refresh_macos_perm_banner(update=True)
+                    self._show_message("开始录制前需先授予 macOS「屏幕录制」权限，已为您打开系统设置", ft.Colors.ORANGE)
+                    return
+                if self.record_mic.value and not is_microphone_granted():
+                    request_microphone_permission(open_settings=True)
+                    self._refresh_macos_perm_banner(update=True)
+                    self._show_message("录制麦克风需先授予 macOS「麦克风」权限，已为您打开系统设置", ft.Colors.ORANGE)
+                    return
+
             # 再次检查 FFmpeg 可用性
             is_available, _ = self.ffmpeg_service.is_ffmpeg_available()
             if not is_available:

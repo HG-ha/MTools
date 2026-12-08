@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -69,14 +70,14 @@ class HexInspectorView(ft.Container):
             multiline=True,
             read_only=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
         self.inspector_output = workspace_text_field(
             label="魔数识别 / 偏移数值解码 / 搜索命中",
             multiline=True,
             read_only=True,
             expand=True,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
 
         path_row = ft.Row(

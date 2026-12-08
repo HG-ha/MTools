@@ -21,10 +21,12 @@ import webbrowser
 from typing import Any, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.extension_manager import show_extension_manager
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     empty_state_box,
     segmented_tabs,
@@ -1504,7 +1506,7 @@ class LocalAiView(ft.Container):
             value=str(srv_cfg.get("port", 11435)),
             width=135,
         )
-        self.api_lan_switch = ft.Switch(
+        self.api_lan_switch = workspace_switch(
             label="允许局域网其他设备访问 (0.0.0.0)",
             value=bool(srv_cfg.get("allow_lan", False)),
             on_change=self._on_save_api_server_settings,
@@ -1603,7 +1605,7 @@ class LocalAiView(ft.Container):
         )
 
         # 卡片 2：服务自启与内存驻留策略（系统开机自启统一收口至全局「设置 -> 通用」）
-        self.auto_api_switch = ft.Switch(
+        self.auto_api_switch = workspace_switch(
             label="打开软件时自动启动本地 API 服务",
             value=bool(srv_cfg.get("auto_start_server", False)),
             on_change=self._on_save_startup_policy,
@@ -1811,7 +1813,7 @@ class LocalAiView(ft.Container):
             value=str(lp.get("temperature", 0.7)),
             width=125,
         )
-        self.param_fa_switch = ft.Switch(
+        self.param_fa_switch = workspace_switch(
             label="开启 Flash Attention 加速",
             value=bool(lp.get("flash_attn", True)),
         )
@@ -2084,7 +2086,7 @@ class LocalAiView(ft.Container):
                     padding=ft.Padding.symmetric(horizontal=10, vertical=8),
                     content=ft.Row(
                         controls=[
-                            ft.Switch(
+                            workspace_switch(
                                 value=bool(srv.get("enabled", True)),
                                 on_change=lambda ev, s_id=sid: self._on_toggle_ext_mcp_enabled(s_id, bool(ev.control.value)),
                             ),
@@ -2444,7 +2446,7 @@ class LocalAiView(ft.Container):
                                 controls=[
                                     ft.Row(
                                         controls=[
-                                            ft.Text(str(p["name"]), size=13, weight=ft.FontWeight.W_600, font_family="monospace", color=ft.Colors.PRIMARY),
+                                            ft.Text(str(p["name"]), size=13, weight=ft.FontWeight.W_600, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY),
                                             status_pill(str(p["type"]), tone="neutral"),
                                             req_pill,
                                             ft.Text(f"默认/推荐: {p['default']}", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
@@ -2495,7 +2497,7 @@ class LocalAiView(ft.Container):
                         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                         border_radius=8,
                         padding=12,
-                        content=ft.Text(code_txt, size=12, font_family="monospace", selectable=True),
+                        content=ft.Text(code_txt, size=12, font_family=MONO_FONT_FAMILY, selectable=True),
                     ),
                 ]
 
@@ -4853,7 +4855,7 @@ class LocalAiView(ft.Container):
                                 content=ft.Text(
                                     ticket.preview or "(无附加参数)",
                                     size=11,
-                                    font_family="monospace",
+                                    font_family=MONO_FONT_FAMILY,
                                     selectable=True,
                                 ),
                             ),

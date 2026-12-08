@@ -124,6 +124,7 @@ class DevToolsView(ft.Container):
         self.mqtt_client_view: Optional[ft.Container] = None
         self.mtr_tool_view: Optional[ft.Container] = None
         self.github_accel_view: Optional[ft.Container] = None
+        self.ftp_server_view: Optional[ft.Container] = None
         
         # 记录当前显示的视图（用于状态恢复）
         self.current_sub_view: Optional[ft.Container] = None
@@ -667,11 +668,11 @@ class DevToolsView(ft.Container):
                     on_click=self._open_mermaid_table,
                     tool_id="dev.mermaid_table",
                 ),
-                # 远程连接管理 (SSH / RDP / VNC)
+                # 远程连接管理 (SSH / FTP / RDP / VNC / IPMI / Serial)
                 self._create_card(
                     icon=ft.Icons.SETTINGS_REMOTE,
                     title="远程连接",
-                    description="统一管理 SSH / RDP / VNC 主机、探活、SSH 隧道与一键拉起",
+                    description="统一管理 SSH / FTP / RDP / VNC / IPMI / 串口终端与调试",
                     gradient_colors=("#2B5876", "#4E4376"),
                     on_click=self._open_remote_manager,
                     tool_id="dev.remote_manager",
@@ -743,10 +744,19 @@ class DevToolsView(ft.Container):
                 self._create_card(
                     icon=ft.Icons.ROCKET_LAUNCH_OUTLINED,
                     title="GitHub 加速",
-                    description="免装根证书本地 DoH+TLS 直连代理、全域名优选 Hosts 与一键 Git 加速",
+                    description="常驻后台免证书 DoH+TLS 直连代理、全域名优选 Hosts 与一键 Git 加速",
                     gradient_colors=("#24292E", "#0366D6"),
                     on_click=self._open_github_accel,
                     tool_id="dev.github_accel",
+                ),
+                # 本地常驻 FTP / TFTP 服务器
+                self._create_card(
+                    icon=ft.Icons.FOLDER_SHARED_OUTLINED,
+                    title="FTP / TFTP 服务",
+                    description="一键托管本地目录为常驻 FTP 与 TFTP (UDP 固件刷机) 服务器",
+                    gradient_colors=("#0F766E", "#14B8A6"),
+                    on_click=self._open_ftp_server,
+                    tool_id="dev.ftp_server",
                 ),
             ],
             wrap=True,
@@ -842,6 +852,7 @@ class DevToolsView(ft.Container):
             ("MQTT 客户端", set(), None, None, False),
             ("MTR 路由追踪", set(), None, None, False),
             ("GitHub 加速", set(), None, None, False),
+            ("FTP / TFTP 服务", _any_file, self._open_ftp_server, "ftp_server_view", True),
         ]
         
         # 卡片布局参数
@@ -1636,11 +1647,22 @@ class DevToolsView(ft.Container):
         self._hide_search_button()
         if self.github_accel_view is None:
             from views.dev_tools.github_accel_view import GithubAccelView
-            self.github_accel_view = GithubAccelView(self._saved_page, on_back=self._back_to_main)
+            self.github_accel_view = GithubAccelView(self._saved_page, self.config_service, on_back=self._back_to_main)
         if self.parent_container:
             self.current_sub_view = self.github_accel_view
             self.current_sub_view_type = "github_accel"
             self.parent_container.content = self.github_accel_view
+        self._safe_page_update()
+
+    def _open_ftp_server(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.ftp_server_view is None:
+            from views.dev_tools.ftp_server_view import FtpServerView
+            self.ftp_server_view = FtpServerView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.ftp_server_view
+            self.current_sub_view_type = "ftp_server"
+            self.parent_container.content = self.ftp_server_view
         self._safe_page_update()
     
     def _dispose_current_sub_view(self) -> None:
@@ -1706,15 +1728,24 @@ class DevToolsView(ft.Container):
                 "mqtt_client": "mqtt_client_view",
                 "mtr_tool": "mtr_tool_view",
                 "github_accel": "github_accel_view",
+                "ftp_server": "ftp_server_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
             if view_attr:
                 view_instance = getattr(self, view_attr, None)
-                if view_instance and hasattr(view_instance, "cleanup"):
-                    try:
-                        view_instance.cleanup()
-                    except Exception:
-                        pass
+                if view_instance is not None:
+                    from services.active_tools_service import ActiveToolsManager
+                    if ActiveToolsManager.instance().try_retain(
+                        self, "dev", self.current_sub_view_type, view_instance, view_attr
+                    ):
+                        self.current_sub_view = None
+                        self.current_sub_view_type = None
+                        return
+                    if hasattr(view_instance, "cleanup"):
+                        try:
+                            view_instance.cleanup()
+                        except Exception:
+                            pass
                 setattr(self, view_attr, None)
         elif self.current_sub_view is not None and hasattr(self.current_sub_view, "cleanup"):
             try:
@@ -1839,6 +1870,7 @@ class DevToolsView(ft.Container):
             "mqtt_client": self._open_mqtt_client,
             "mtr_tool": self._open_mtr_tool,
             "github_accel": self._open_github_accel,
+            "ftp_server": self._open_ftp_server,
         }
         
         # 查找并调用对应的方法

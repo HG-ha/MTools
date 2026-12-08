@@ -7,8 +7,10 @@ import json
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitColumn,
     ResizableSplitRow,
     StructuredResultPanel,
@@ -279,7 +281,7 @@ class McpInspectorView(ft.Container):
             multiline=True,
             expand=True,
             visible=False,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
 
         invoker_panel = workspace_panel(
@@ -569,7 +571,7 @@ class McpInspectorView(ft.Container):
                                         title,
                                         size=13,
                                         weight=ft.FontWeight.W_600 if is_sel else ft.FontWeight.W_500,
-                                        font_family="Menlo,Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                         expand=True,
                                         no_wrap=True,
                                         overflow=ft.TextOverflow.ELLIPSIS,
@@ -637,7 +639,7 @@ class McpInspectorView(ft.Container):
                         options=[ft.dropdown.Option(v, v) for v in f["enum"]],
                     )
                 elif ftype == "boolean":
-                    sw = ft.Switch(value=bool(dval) if dval is not None else False)
+                    sw = workspace_switch(value=bool(dval) if dval is not None else False)
                     ctrl = ft.Container(
                         content=ft.Row(
                             [
@@ -668,7 +670,7 @@ class McpInspectorView(ft.Container):
                         min_lines=2,
                         max_lines=4,
                         fit_parent_size=False,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=12),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
                     )
                 else:
                     ctrl = workspace_text_field(
@@ -833,7 +835,7 @@ class McpInspectorView(ft.Container):
                 content=ft.Text(
                     body_txt or raw_full,
                     size=12,
-                    font_family="Menlo,Consolas,monospace",
+                    font_family=MONO_FONT_FAMILY,
                     selectable=True,
                 ),
                 bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),

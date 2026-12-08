@@ -10,6 +10,7 @@ from typing import Callable, Optional
 
 import flet as ft
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     tool_header,
     workspace_dropdown,
@@ -56,7 +57,7 @@ class CryptoToolView(ft.Container):
         self.iv_input = ft.Ref[ft.TextField]()
         self.input_text = ft.Ref[ft.TextField]()
         self.output_text = ft.Ref[ft.TextField]()
-        self.upper_switch = ft.Switch(value=False, scale=0.8, on_change=lambda _: self._auto_hash_if_applicable())
+        self.upper_switch = workspace_switch(value=False, scale=0.8, on_change=lambda _: self._auto_hash_if_applicable())
 
         self._build_ui()
     

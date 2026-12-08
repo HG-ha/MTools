@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 import flet as ft
 from components.surface import SurfaceContainer
 from components.model_controls import ModelToolView, attach_model_management, model_action
-from components.workspace_ui import ResizableSplitRow, FileWorkspaceColumn
+from components.workspace_ui import ResizableSplitRow, FileWorkspaceColumn, workspace_switch
 from components.workspace_ui import workspace_dropdown, workspace_text_field
 
 from components.workspace_ui import tool_header, workspace_panel
@@ -116,7 +116,7 @@ class ImageDepthView(ModelToolView):
         self.model_status_icon = ft.Icon(ft.Icons.HOURGLASS_EMPTY, size=20, color=ft.Colors.ON_SURFACE_VARIANT)
         self.model_status_text = ft.Text("正在检查模型...", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
         saved_color = bool(self.config_service.get_config_value("depth_colorize", False))
-        self.color_switch = ft.Switch(
+        self.color_switch = workspace_switch(
             label="彩色深度图",
             value=saved_color,
             on_change=self._on_color_change,

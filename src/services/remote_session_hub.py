@@ -24,6 +24,9 @@ from typing import Any, Callable, Optional
 
 from cryptography import x509
 
+from services.ftp_tftp_service import FtpClientSession
+from services.ipmi_bmc_service import IpmiBmcSession
+from services.serial_port_service import SerialPortSession
 from services.ssh_pty_service import SshPtySession
 from services.vnc_rfb_service import RfbVncSession
 from utils.lifecycle import AppLifecycleRegistry
@@ -337,42 +340,75 @@ class RemoteTabEntry:
     """单个打开的远程工作台标签页状态（纯数据 + 协议会话，不含任何 UI 控件对象）。"""
 
     tab_id: str
-    protocol: str  # "ssh" | "vnc" | "rdp"
+    protocol: str  # "ssh" | "ftp" | "vnc" | "rdp" | "ipmi" | "serial"
     title: str
     host_item: dict[str, Any]
     ssh_session: Optional[SshPtySession] = None
+    ftp_session: Optional[FtpClientSession] = None
     vnc_session: Optional[RfbVncSession] = None
     rdp_session: Optional[RdpManagedSession] = None
-    # SSH 文件浏览器状态
+    ipmi_session: Optional[IpmiBmcSession] = None
+    serial_session: Optional[SerialPortSession] = None
+    # SSH / FTP 远程文件浏览器状态与目录缓存
     file_panel_visible: bool = False
     remote_cwd: str = "~"
     remote_entries: list[dict[str, Any]] = field(default_factory=list)
-    # VNC 与 SSH 交互模式状态
+    dir_cache: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    show_hidden_files: bool = True
+    file_filter: str = ""
+    file_loading: bool = False
+    # VNC 与 SSH 交互模式状态（SSH 默认直接进入实时交互终端模式）
     vnc_interactive: bool = True
     vnc_kbd_capture: bool = True
-    ssh_raw_kbd: bool = False
+    ssh_raw_kbd: bool = True
+    # IPMI / BMC 子页签与筛选状态
+    ipmi_sub_tab: str = "overview"  # "overview" | "sensors" | "sel" | "sol"
+    ipmi_sensor_filter: str = "all"
+    ipmi_sensor_query: str = ""
+    ipmi_sel_query: str = ""
+    # Serial 串口工作台模式与草稿
+    serial_view_mode: str = "terminal"  # "terminal" | "hex"
+    serial_raw_kbd: bool = True
+    serial_send_draft: str = ""
+    serial_cyclic_ms: str = "1000"
 
     @property
     def is_alive(self) -> bool:
         if self.protocol == "ssh" and self.ssh_session:
             return self.ssh_session.is_running
+        if self.protocol == "ftp" and self.ftp_session:
+            return self.ftp_session.is_running
         if self.protocol == "vnc" and self.vnc_session:
             return self.vnc_session.is_running
         if self.protocol == "rdp" and self.rdp_session:
             return bool((self.rdp_session.inspect_result or {}).get("ok")) or bool(self.rdp_session.last_launch_message)
+        if self.protocol == "ipmi" and self.ipmi_session:
+            return self.ipmi_session.is_running
+        if self.protocol == "serial" and self.serial_session:
+            return self.serial_session.is_running
         return False
 
     def close_resources(self) -> None:
         if self.ssh_session is not None:
             self.ssh_session.close()
             self.ssh_session = None
+        if self.ftp_session is not None:
+            self.ftp_session.close()
+            self.ftp_session = None
         if self.vnc_session is not None:
             self.vnc_session.close()
             self.vnc_session = None
         if self.rdp_session is not None:
             self.rdp_session.close()
             self.rdp_session = None
+        if self.ipmi_session is not None:
+            self.ipmi_session.close()
+            self.ipmi_session = None
+        if self.serial_session is not None:
+            self.serial_session.close()
+            self.serial_session = None
         self.remote_entries.clear()
+        self.dir_cache.clear()
 
 
 class RemoteSessionHub:
@@ -411,15 +447,27 @@ class RemoteSessionHub:
             for entry in self._tabs.values():
                 if entry.ssh_session is not None:
                     entry.ssh_session.set_ui_listener(None)
+                if entry.ftp_session is not None:
+                    entry.ftp_session.set_ui_listener(None)
                 if entry.vnc_session is not None:
                     entry.vnc_session.set_ui_listener(None)
+                if entry.ipmi_session is not None:
+                    entry.ipmi_session.set_ui_listener(None)
+                if entry.serial_session is not None:
+                    entry.serial_session.set_ui_listener(None)
 
     def _bind_entry_listener(self, tab_id: str, entry: RemoteTabEntry) -> None:
         if self._view_notifier is None:
             if entry.ssh_session:
                 entry.ssh_session.set_ui_listener(None)
+            if entry.ftp_session:
+                entry.ftp_session.set_ui_listener(None)
             if entry.vnc_session:
                 entry.vnc_session.set_ui_listener(None)
+            if entry.ipmi_session:
+                entry.ipmi_session.set_ui_listener(None)
+            if entry.serial_session:
+                entry.serial_session.set_ui_listener(None)
             return
 
         def _notify(tid: str = tab_id) -> None:
@@ -432,8 +480,14 @@ class RemoteSessionHub:
 
         if entry.ssh_session is not None:
             entry.ssh_session.set_ui_listener(_notify)
+        if entry.ftp_session is not None:
+            entry.ftp_session.set_ui_listener(_notify)
         if entry.vnc_session is not None:
             entry.vnc_session.set_ui_listener(_notify)
+        if entry.ipmi_session is not None:
+            entry.ipmi_session.set_ui_listener(_notify)
+        if entry.serial_session is not None:
+            entry.serial_session.set_ui_listener(_notify)
 
     def list_tabs(self) -> list[RemoteTabEntry]:
         with self._lock:
@@ -479,8 +533,17 @@ class RemoteSessionHub:
             )
             if proto == "ssh":
                 entry.ssh_session = SshPtySession(host_item, session_id=tab_id, custom_argv=custom_ssh_argv)
+            elif proto == "ftp":
+                init_dir = str((host_item.get("ftp_options") or {}).get("initial_dir") or "/")
+                entry.remote_cwd = init_dir or "/"
+                entry.file_panel_visible = True
+                entry.ftp_session = FtpClientSession(host_item, session_id=tab_id)
             elif proto == "vnc":
                 entry.vnc_session = RfbVncSession(host_item, session_id=tab_id, ssh_jump_host=ssh_jump_host)
+            elif proto == "ipmi":
+                entry.ipmi_session = IpmiBmcSession(host_item, session_id=tab_id)
+            elif proto == "serial":
+                entry.serial_session = SerialPortSession(host_item, session_id=tab_id)
             else:
                 entry.rdp_session = RdpManagedSession(host_item, session_id=tab_id, ssh_jump_host=ssh_jump_host)
 

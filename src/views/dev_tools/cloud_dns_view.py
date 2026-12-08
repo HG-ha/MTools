@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -114,30 +115,30 @@ class CloudDnsView(ft.Container):
         )
 
         self.account_dd = workspace_dropdown(
-            label="云账号",
+            hint_text="选择云账号",
             value="",
-            width=205,
+            width=195,
             options=[],
             on_select=lambda _: self._load_zones(),
         )
         self.zone_dd = workspace_dropdown(
-            label="域名",
+            hint_text="选择域名",
             value="",
-            width=175,
+            width=170,
             options=[],
             on_select=lambda _: self._load_records(),
         )
         self.type_dd = workspace_dropdown(
-            label="类型",
             value="ALL",
-            width=105,
-            options=[ft.dropdown.Option("ALL", "全部")]
+            width=108,
+            options=[ft.dropdown.Option("ALL", "全部类型")]
             + [ft.dropdown.Option(t, t) for t in SUPPORTED_RECORD_TYPES],
             on_select=lambda _: self._render_records(),
         )
         self.search_tf = workspace_text_field(
-            label="搜索主机记录 / 记录值",
-            width=185,
+            hint_text="搜索主机记录 / 记录值...",
+            prefix_icon=ft.Icons.SEARCH,
+            width=210,
             on_change=lambda _: self._render_records(),
         )
         self.status_text = ft.Text(
@@ -493,7 +494,7 @@ class CloudDnsView(ft.Container):
                         ft.Text(
                             val_str,
                             size=12,
-                            font_family="monospace",
+                            font_family=MONO_FONT_FAMILY,
                             color=ft.Colors.ON_SURFACE_VARIANT,
                             selectable=True,
                             expand=True,
@@ -570,7 +571,7 @@ class CloudDnsView(ft.Container):
                                         ],
                                         spacing=6,
                                     ),
-                                    ft.Text(val_str, size=11, font_family="monospace", selectable=True, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(val_str, size=11, font_family=MONO_FONT_FAMILY, selectable=True, color=ft.Colors.ON_SURFACE_VARIANT),
                                 ],
                                 spacing=3,
                             ),
@@ -868,7 +869,7 @@ class CloudDnsView(ft.Container):
             multiline=True,
             min_lines=12,
             max_lines=16,
-            text_style=ft.TextStyle(font_family="monospace", size=12),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
         parse_info = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
 

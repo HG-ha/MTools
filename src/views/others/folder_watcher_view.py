@@ -8,6 +8,7 @@ from typing import Callable, Optional
 import flet as ft
 
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     empty_state_box,
     status_pill,
@@ -265,7 +266,7 @@ class FolderWatcherView(ft.Container):
                     border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.ON_SURFACE)),
                     content=ft.Row(
                         controls=[
-                            ft.Switch(
+                            workspace_switch(
                                 value=bool(r.get("enabled", True)),
                                 on_change=lambda e, rid=r["id"]: self._toggle_rule(rid, bool(e.control.value)),
                             ),
@@ -322,8 +323,19 @@ class FolderWatcherView(ft.Container):
         self.log_output.value = "\n".join(self.service.get_logs())
         self._safe_update()
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(
+            getattr(self.service, "is_running", False)
+            or getattr(self.service, "_running", False)
+            or (getattr(self.start_btn, "disabled", False) and not getattr(self.stop_btn, "disabled", True))
+        )
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": "目录监听运行中" if running else "",
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.service.stop()
         if self.on_back:
             self.on_back()
 

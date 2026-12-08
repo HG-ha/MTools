@@ -136,6 +136,7 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "dev.mqtt_client": ("mtools_dev", "mqtt_client"),
     "dev.mtr_tool": ("mtools_dev", "mtr_tool"),
     "dev.github_accel": ("mtools_dev", "github_accel"),
+    "dev.ftp_server": ("mtools_dev", "ftp_server"),
     # 其他 30
     "others.windows_update": ("mtools_others", "windows_update"),
     "others.image_to_url": ("mtools_others", "image_to_url"),
@@ -167,4 +168,6 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "others.excel_tool": ("mtools_others", "excel_tool"),
     "others.system_monitor": ("mtools_others", "system_monitor"),
     "others.pptx_epub_tool": ("mtools_others", "pptx_epub_tool"),
+    "others.notepad": ("mtools_others", "notepad"),
+    "others.reminder": ("mtools_others", "reminder"),
 }

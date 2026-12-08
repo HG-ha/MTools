@@ -10,10 +10,13 @@ from datetime import datetime, timedelta, timezone
 from typing import Callable, Optional
 
 import flet as ft
-from components.workspace_ui import compact_scroll_sections
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from constants.fonts import MONO_FONT_FAMILY
+from components.workspace_ui import (
+    tool_header,
+    workspace_dropdown,
+    workspace_panel,
+    workspace_text_field,
+)
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 
@@ -79,12 +82,12 @@ class TimestampToolView(ft.Container):
         
         now_init = datetime.now()
         # 当前时间显示（点击数值即可一键复制）
-        current_time_section = ft.Container(
-            content=ft.Column(
+        current_time_section = workspace_panel(
+            ft.Column(
                 controls=[
                     ft.Row(
                         [
-                            ft.Text("当前时间", weight=ft.FontWeight.BOLD, size=16),
+                            ft.Text("当前时间", weight=ft.FontWeight.W_600, size=15),
                             ft.Text("点击任意数值立即复制", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                         ],
                         spacing=10,
@@ -94,84 +97,85 @@ class TimestampToolView(ft.Container):
                             ft.Container(
                                 content=ft.Column(
                                     controls=[
-                                        ft.Text("日期时间", size=12, color=ft.Colors.GREY),
+                                        ft.Text("日期时间", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ft.Text(
                                             ref=self.current_time_display,
                                             value=now_init.strftime("%Y-%m-%d %H:%M:%S"),
                                             size=17,
                                             weight=ft.FontWeight.BOLD,
                                             color=ft.Colors.BLUE,
-                                            font_family="monospace",
+                                            font_family=MONO_FONT_FAMILY,
                                         ),
                                     ],
                                     spacing=2,
                                 ),
                                 ink=True,
-                                border_radius=6,
-                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                border_radius=7,
+                                bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.BLUE),
+                                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
                                 tooltip="点击复制当前日期时间",
                                 on_click=lambda _: self._page.run_task(self._copy_text, self.current_time_display.current.value),
                             ),
                             ft.Container(
                                 content=ft.Column(
                                     controls=[
-                                        ft.Text("时间戳 (10位秒)", size=12, color=ft.Colors.GREY),
+                                        ft.Text("时间戳 (10位秒)", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ft.Text(
                                             ref=self.current_timestamp_display,
                                             value=str(int(now_init.timestamp())),
                                             size=17,
                                             weight=ft.FontWeight.BOLD,
                                             color=ft.Colors.GREEN,
-                                            font_family="monospace",
+                                            font_family=MONO_FONT_FAMILY,
                                         ),
                                     ],
                                     spacing=2,
                                 ),
                                 ink=True,
-                                border_radius=6,
-                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                border_radius=7,
+                                bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.GREEN),
+                                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
                                 tooltip="点击复制 10 位秒级时间戳",
                                 on_click=lambda _: self._page.run_task(self._copy_text, self.current_timestamp_display.current.value),
                             ),
                             ft.Container(
                                 content=ft.Column(
                                     controls=[
-                                        ft.Text("时间戳 (13位毫秒)", size=12, color=ft.Colors.GREY),
+                                        ft.Text("时间戳 (13位毫秒)", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ft.Text(
                                             ref=self.current_ms_display,
                                             value=str(int(now_init.timestamp() * 1000)),
                                             size=17,
                                             weight=ft.FontWeight.BOLD,
                                             color=ft.Colors.TEAL,
-                                            font_family="monospace",
+                                            font_family=MONO_FONT_FAMILY,
                                         ),
                                     ],
                                     spacing=2,
                                 ),
                                 ink=True,
-                                border_radius=6,
-                                padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                border_radius=7,
+                                bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.TEAL),
+                                padding=ft.Padding.symmetric(horizontal=12, vertical=8),
                                 tooltip="点击复制 13 位毫秒级时间戳",
                                 on_click=lambda _: self._page.run_task(self._copy_text, self.current_ms_display.current.value),
                             ),
                         ],
-                        spacing=PADDING_MEDIUM,
+                        spacing=12,
+                        run_spacing=8,
                         wrap=True,
                     ),
                 ],
-                spacing=5,
+                spacing=10,
             ),
-            padding=PADDING_SMALL,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
-            bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.PRIMARY),
+            padding=14,
         )
-        
+
         # 时间戳转日期时间
-        timestamp_to_datetime_section = ft.Container(
-            content=ft.Column(
+        timestamp_to_datetime_section = workspace_panel(
+            ft.Column(
                 controls=[
-                    ft.Text("时间戳 → 日期时间", weight=ft.FontWeight.BOLD, size=15),
+                    ft.Text("时间戳 → 日期时间", weight=ft.FontWeight.W_600, size=14.5),
                     ft.Row(
                         controls=[
                             workspace_text_field(
@@ -186,20 +190,21 @@ class TimestampToolView(ft.Container):
                             workspace_dropdown(
                                 ref=self.timestamp_unit,
                                 label="单位",
-                                width=120,
+                                width=110,
                                 options=[
                                     ft.dropdown.Option("秒"),
                                     ft.dropdown.Option("毫秒"),
                                 ],
                                 value="秒",
                             ),
-                            ft.Button(
-                                content="转换",
+                            ft.FilledButton(
+                                "转换",
                                 icon=ft.Icons.ARROW_FORWARD,
                                 on_click=self._convert_timestamp_to_datetime,
                             ),
                         ],
                         spacing=PADDING_SMALL,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
                     ),
                     workspace_text_field(
                         ref=self.datetime_result,
@@ -212,18 +217,18 @@ class TimestampToolView(ft.Container):
                         ),
                     ),
                 ],
-                spacing=5,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            padding=PADDING_SMALL,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
+            padding=14,
+            expand=1,
         )
-        
+
         # 日期时间转时间戳
-        datetime_to_timestamp_section = ft.Container(
-            content=ft.Column(
+        datetime_to_timestamp_section = workspace_panel(
+            ft.Column(
                 controls=[
-                    ft.Text("日期时间 → 时间戳", weight=ft.FontWeight.BOLD, size=15),
+                    ft.Text("日期时间 → 时间戳", weight=ft.FontWeight.W_600, size=14.5),
                     ft.Row(
                         controls=[
                             workspace_text_field(
@@ -234,13 +239,14 @@ class TimestampToolView(ft.Container):
                                 on_change=lambda _: self._convert_datetime_to_timestamp(None, quiet=True),
                                 on_submit=self._convert_datetime_to_timestamp,
                             ),
-                            ft.Button(
-                                content="转换",
+                            ft.FilledButton(
+                                "转换",
                                 icon=ft.Icons.ARROW_FORWARD,
                                 on_click=self._convert_datetime_to_timestamp,
                             ),
                         ],
                         spacing=PADDING_SMALL,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
                     ),
                     workspace_text_field(
                         ref=self.timestamp_result,
@@ -253,18 +259,18 @@ class TimestampToolView(ft.Container):
                         ),
                     ),
                 ],
-                spacing=5,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            padding=PADDING_SMALL,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
+            padding=14,
+            expand=1,
         )
-        
+
         # 时间计算
-        time_calc_section = ft.Container(
-            content=ft.Column(
+        time_calc_section = workspace_panel(
+            ft.Column(
                 controls=[
-                    ft.Text("时间计算", weight=ft.FontWeight.BOLD, size=15),
+                    ft.Text("时间计算", weight=ft.FontWeight.W_600, size=14.5),
                     workspace_text_field(
                         ref=self.calc_start_date,
                         label="起始日期时间",
@@ -291,7 +297,7 @@ class TimestampToolView(ft.Container):
                             workspace_dropdown(
                                 ref=self.calc_unit,
                                 label="单位",
-                                width=120,
+                                width=110,
                                 options=[
                                     ft.dropdown.Option("秒"),
                                     ft.dropdown.Option("分钟"),
@@ -300,13 +306,14 @@ class TimestampToolView(ft.Container):
                                 ],
                                 value="天",
                             ),
-                            ft.Button(
-                                content="计算",
+                            ft.FilledButton(
+                                "计算",
                                 icon=ft.Icons.CALCULATE,
                                 on_click=self._calculate_time,
                             ),
                         ],
                         spacing=PADDING_SMALL,
+                        vertical_alignment=ft.CrossAxisAlignment.END,
                     ),
                     workspace_text_field(
                         ref=self.calc_result,
@@ -319,48 +326,37 @@ class TimestampToolView(ft.Container):
                         ),
                     ),
                 ],
-                spacing=5,
+                spacing=12,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            padding=PADDING_SMALL,
-            border=ft.Border.all(1, ft.Colors.OUTLINE),
-            border_radius=8,
+            padding=14,
         )
-        
-        for section in (timestamp_to_datetime_section, datetime_to_timestamp_section, time_calc_section):
-            section.content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
-            for row in section.content.controls:
-                if isinstance(row, ft.Row) and not any(c.expand for c in row.controls):
-                    row.wrap = True
+
         # 布局
         content_area = ft.Column(
             controls=[
                 current_time_section,
-                ft.Container(height=PADDING_SMALL),
                 ft.Row(
                     controls=[
-                        ft.Container(content=timestamp_to_datetime_section, expand=1),
-                        ft.Container(content=datetime_to_timestamp_section, expand=1),
+                        timestamp_to_datetime_section,
+                        datetime_to_timestamp_section,
                     ],
-                    spacing=PADDING_MEDIUM,
+                    spacing=12,
+                    vertical_alignment=ft.CrossAxisAlignment.START,
                 ),
-                ft.Container(height=PADDING_SMALL),
                 time_calc_section,
             ],
-            spacing=0,
+            spacing=12,
             expand=True,
             scroll=ft.ScrollMode.AUTO,
         )
-        
-        # 主列
-        compact_scroll_sections(content_area)
-        compact_scroll_sections(ft.Column([timestamp_to_datetime_section, datetime_to_timestamp_section]))
+
         main_column = ft.Column(
             controls=[
                 header,
-                ft.Divider(),
                 content_area,
             ],
-            spacing=0,
+            spacing=10,
             expand=True,
         )
         

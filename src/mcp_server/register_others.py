@@ -39,7 +39,7 @@ def _mtools_others_impl():
             "archive_tool", "dir_sync", "disk_analyzer", "file_encrypt", "pii_redact", "snippet_vault", "unit_calc",
             "clipboard_history", "folder_watcher", "fulltext_search", "data_chart", "shamir_secret", "hosts_timezone",
             "lan_transfer", "excel_tool",
-            "system_monitor", "pptx_epub_tool",
+            "system_monitor", "pptx_epub_tool", "notepad", "reminder",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -129,6 +129,14 @@ def _mtools_others_impl():
         monitor_op: Literal["snapshot", "interfaces", "processes"] = "snapshot",
         sort_by: Literal["cpu", "memory"] = "cpu",
         pptx_epub_op: Literal["inspect", "to_markdown", "extract_media", "md_to_pptx"] = "inspect",
+        note_op: Literal["list", "get", "create", "update", "delete", "pin", "export"] = "list",
+        note_id: str = "",
+        reminder_op: Literal["list", "create", "toggle", "snooze", "delete", "history", "test_notify"] = "list",
+        reminder_id: str = "",
+        schedule_type: Literal["countdown", "once", "interval", "daily", "weekdays", "cron"] = "countdown",
+        duration_seconds: int = 300,
+        time_of_day: str = "09:00",
+        cron_expr: str = "",
     ) -> str:
         """其他工具：图床/文件上传/ICP 查询/证件照/翻译/Windows 更新管理。"""
         try:
@@ -534,6 +542,87 @@ def _mtools_others_impl():
                         return ok({"output_path": str(out), "markdown": doc_info["markdown"]})
                     return ok({"markdown": doc_info["markdown"]})
                 return ok(doc_info)
+            if action == "notepad":
+                from services.notepad_service import NotepadService
+
+                nsvc = NotepadService.instance(cfg)
+                if note_op == "list":
+                    return ok({"notes": nsvc.list_notes(query=query, color_tag=tags), "active_id": nsvc.active_id})
+                if note_op == "get":
+                    target_id = note_id or nsvc.active_id
+                    found = nsvc.get_note(target_id) if target_id else nsvc.get_or_create_active_note()
+                    return ok({"note": found}) if found else fail(f"未找到笔记: {target_id}")
+                if note_op == "create":
+                    created = nsvc.create_note(title=title, content=text, color_tag=tags or "default")
+                    return ok({"note": created})
+                if note_op == "update":
+                    target_id = note_id or nsvc.active_id
+                    if not target_id:
+                        return fail("请提供 note_id")
+                    upd = nsvc.update_note(
+                        target_id,
+                        title=title if title else None,
+                        content=text,
+                        color_tag=tags if tags else None,
+                    )
+                    return ok({"note": upd}) if upd else fail(f"未找到笔记: {target_id}")
+                if note_op == "pin":
+                    target_id = note_id or nsvc.active_id
+                    upd = nsvc.toggle_pin(target_id) if target_id else None
+                    return ok({"note": upd}) if upd else fail(f"未找到笔记: {target_id}")
+                if note_op == "delete":
+                    if not note_id:
+                        return fail("请提供 note_id")
+                    return ok({"deleted": nsvc.delete_note(note_id), "note_id": note_id})
+                if note_op == "export":
+                    target_id = note_id or nsvc.active_id
+                    if not target_id or not output_path.strip():
+                        return fail("请提供 note_id 与 output_path")
+                    out = nsvc.export_note(target_id, Path(output_path).expanduser().resolve())
+                    return ok({"output_path": str(out)})
+                return fail(f"未知 note_op: {note_op}")
+            if action == "reminder":
+                from services.reminder_service import ReminderService
+
+                rsvc = ReminderService.instance(cfg)
+                if reminder_op == "list":
+                    return ok({"reminders": rsvc.list_reminders(), "active_count": rsvc.active_pending_count()})
+                if reminder_op == "history":
+                    return ok({"history": rsvc.list_history()})
+                if reminder_op == "create":
+                    created = rsvc.create_reminder(
+                        title=title or "定时提醒",
+                        message=text,
+                        schedule_type=schedule_type,
+                        duration_seconds=int(duration_seconds),
+                        interval_seconds=max(10, int(duration_seconds)),
+                        time_of_day=time_of_day,
+                        target_date=start_date,
+                        cron_expr=cron_expr,
+                    )
+                    return ok({"reminder": created})
+                if reminder_op == "toggle":
+                    if not reminder_id:
+                        return fail("请提供 reminder_id")
+                    upd = rsvc.toggle_reminder(reminder_id)
+                    return ok({"reminder": upd}) if upd else fail(f"未找到提醒: {reminder_id}")
+                if reminder_op == "snooze":
+                    if not reminder_id:
+                        return fail("请提供 reminder_id")
+                    mins = max(1, int(duration_seconds // 60) if duration_seconds >= 60 else 5)
+                    upd = rsvc.snooze_reminder(reminder_id, minutes=mins)
+                    return ok({"reminder": upd}) if upd else fail(f"未找到提醒: {reminder_id}")
+                if reminder_op == "delete":
+                    if not reminder_id:
+                        return fail("请提供 reminder_id")
+                    return ok({"deleted": rsvc.delete_reminder(reminder_id), "reminder_id": reminder_id})
+                if reminder_op == "test_notify":
+                    res = rsvc.send_test_notification(
+                        title=title or "MTools 定时提醒",
+                        message=text or "桌面通知送达成功",
+                    )
+                    return ok({"delivery": res})
+                return fail(f"未知 reminder_op: {reminder_op}")
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

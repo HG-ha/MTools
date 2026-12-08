@@ -10,7 +10,9 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
+    workspace_switch,
     ResizableSplitRow,
     tool_header,
     workspace_dropdown,
@@ -91,7 +93,7 @@ class WebSocketClientView(ft.Container):
         self.is_dragging = False
         self._disposed = False
         self._hb_running = False
-        self.heartbeat_switch = ft.Switch(
+        self.heartbeat_switch = workspace_switch(
             label="心跳 (5s)",
             value=False,
             tooltip="连接期间每 5 秒自动发送一次 ping 保活帧",
@@ -718,7 +720,7 @@ class WebSocketClientView(ft.Container):
                         ],
                         spacing=3,
                     ),
-                    ft.Text(text, size=13, selectable=True, font_family="Consolas,monospace"),
+                    ft.Text(text, size=13, selectable=True, font_family=MONO_FONT_FAMILY),
                 ],
                 spacing=2,
             ),
@@ -752,7 +754,7 @@ class WebSocketClientView(ft.Container):
                         ],
                         spacing=3,
                     ),
-                    ft.Text(text, size=13, selectable=True, font_family="Consolas,monospace"),
+                    ft.Text(text, size=13, selectable=True, font_family=MONO_FONT_FAMILY),
                 ],
                 spacing=2,
             ),

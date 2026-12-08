@@ -76,9 +76,9 @@ def test_zero_new_dependencies_and_157_tools_wired() -> None:
     register_dev_mcp(_DummyMcp())
 
     all_tools = get_all_tools()
-    assert len(all_tools) == 157
-    assert len(TOOL_ID_MAP) == 157
-    assert all_tool_count() == 157
+    assert len(all_tools) == 160
+    assert len(TOOL_ID_MAP) == 160
+    assert all_tool_count() == 160
 
     for tid in ("dev.mtr_tool", "dev.github_accel"):
         assert tid in {t.tool_id for t in all_tools}

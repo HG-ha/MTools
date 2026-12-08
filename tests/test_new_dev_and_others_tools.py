@@ -221,7 +221,7 @@ class NewDevAndOthersToolsTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 157)
+        self.assertEqual(all_tool_count(), 160)
         new_tool_ids = (
             "image.face_blur", "image.qrcode_decode", "image.doc_scan", "image.app_icon",
             "image.screenshot_beautify", "image.dedup",

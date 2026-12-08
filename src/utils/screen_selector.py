@@ -694,8 +694,12 @@ def _select_macos(hint_main: str, hint_sub: str, return_window_title: bool) -> R
 
     # ── 权限检查 ──
     try:
-        if not CGPreflightScreenCaptureAccess():
-            CGRequestScreenCaptureAccess()
+        from utils.macos_permissions import (
+            is_screen_recording_granted,
+            request_screen_recording_permission,
+        )
+        if not is_screen_recording_granted():
+            request_screen_recording_permission(open_settings=True)
             logger.warning("需要屏幕录制权限，请在「系统设置 → 隐私与安全性 → 屏幕录制」中授权后重试")
             return None
     except Exception:

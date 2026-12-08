@@ -15,6 +15,7 @@ from typing import Any, Callable, Optional
 import flet as ft
 
 from components.workspace_ui import (
+    workspace_switch,
     FileWorkspaceColumn,
     ResizableSplitRow,
     empty_state_box,
@@ -469,7 +470,7 @@ class VisualPipelineBuilder(ft.Column):
         if ctrl == "switch":
             return ft.Row(
                 controls=[
-                    ft.Switch(
+                    workspace_switch(
                         label=label,
                         value=bool(cur_val),
                         tooltip=desc,

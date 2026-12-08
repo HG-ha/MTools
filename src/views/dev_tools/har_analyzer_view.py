@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
@@ -282,7 +283,7 @@ class HarAnalyzerView(ft.Container):
             min_lines=10,
             max_lines=14,
             fit_parent_size=False,
-            text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace", size=11),
+            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=11),
         )
 
         def _confirm(_e=None) -> None:
@@ -429,14 +430,14 @@ class HarAnalyzerView(ft.Container):
                             ft.Row(
                                 [
                                     status_pill(str(st or "ERR"), tone=tone),
-                                    ft.Text(e["method"], size=11, weight=ft.FontWeight.W_700, font_family="Menlo,Consolas,monospace"),
+                                    ft.Text(e["method"], size=11, weight=ft.FontWeight.W_700, font_family=MONO_FONT_FAMILY),
                                     ft.Text(
                                         e["path"],
                                         size=12,
                                         expand=True,
                                         no_wrap=True,
                                         overflow=ft.TextOverflow.ELLIPSIS,
-                                        font_family="Menlo,Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                     ),
                                     ft.Text(e["transfer_human"], size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                                     ft.Text(
@@ -444,7 +445,7 @@ class HarAnalyzerView(ft.Container):
                                         size=11,
                                         weight=ft.FontWeight.W_600 if e.get("is_slow") else None,
                                         color=ft.Colors.AMBER if e.get("is_slow") else ft.Colors.ON_SURFACE,
-                                        font_family="Menlo,Consolas,monospace",
+                                        font_family=MONO_FONT_FAMILY,
                                     ),
                                 ],
                                 spacing=6,
@@ -534,7 +535,7 @@ class HarAnalyzerView(ft.Container):
                 rows.append(ft.Text(f"请求体 ({e.get('request_mime') or 'raw'})", size=12, weight=ft.FontWeight.W_600))
                 rows.append(
                     ft.Container(
-                        content=ft.Text(e["request_body"][:15000], size=11, font_family="Menlo,Consolas,monospace", selectable=True),
+                        content=ft.Text(e["request_body"][:15000], size=11, font_family=MONO_FONT_FAMILY, selectable=True),
                         bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                         border_radius=8,
                         padding=8,
@@ -567,7 +568,7 @@ class HarAnalyzerView(ft.Container):
                 )
                 rows.append(
                     ft.Container(
-                        content=ft.Text(pretty[:20000], size=11, font_family="Menlo,Consolas,monospace", selectable=True),
+                        content=ft.Text(pretty[:20000], size=11, font_family=MONO_FONT_FAMILY, selectable=True),
                         bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
                         border_radius=8,
                         padding=8,

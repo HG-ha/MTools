@@ -239,8 +239,19 @@ class ReverseProxyView(ft.Container):
         if self._selected and self._selected.get("curl"):
             send_to_tool(self._page, "dev.curl_convert", text=self._selected["curl"])
 
+    def get_keepalive_status(self) -> dict:
+        running = bool(
+            getattr(self.proxy, "is_running", False)
+            or getattr(self.proxy, "_server", None) is not None
+        )
+        detail = getattr(self, "_proxy_url", "") or ""
+        return {
+            "active": running,
+            "status": "running" if running else "idle",
+            "detail": f"反向代理 {detail}".strip() if running else "",
+        }
+
     def _on_back_click(self, e=None) -> None:
-        self.proxy.stop()
         if self.on_back:
             self.on_back()
 

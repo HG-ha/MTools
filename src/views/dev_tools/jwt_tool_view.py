@@ -12,6 +12,7 @@ from datetime import datetime
 from typing import Callable, Optional
 
 import flet as ft
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import ResizableSplitRow, status_pill, tool_header, workspace_panel, workspace_text_field
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -144,7 +145,7 @@ class JwtToolView(ft.Container):
                         multiline=True,
                         min_lines=4,
                         text_size=12,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
@@ -176,7 +177,7 @@ class JwtToolView(ft.Container):
                         multiline=True,
                         min_lines=8,
                         text_size=12,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,
@@ -209,7 +210,7 @@ class JwtToolView(ft.Container):
                         min_lines=2,
                         read_only=True,
                         text_size=12,
-                        text_style=ft.TextStyle(font_family="Menlo,Consolas,monospace"),
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     ),
                     border=ft.Border.all(1, ft.Colors.OUTLINE),
                     border_radius=8,

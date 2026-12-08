@@ -48,13 +48,13 @@ class ICPQueryView(ft.Container):
         self.last_page_size: int = 10
 
         self.columns_config = [
-            {"id": "index", "label": "序号", "flex": 1, "align": ft.MainAxisAlignment.CENTER},
-            {"id": "unit", "label": "主办单位名称", "flex": 3, "align": ft.MainAxisAlignment.START},
-            {"id": "nature", "label": "单位性质", "flex": 2, "align": ft.MainAxisAlignment.CENTER},
+            {"id": "index", "label": "序号", "width": 54, "align": ft.MainAxisAlignment.CENTER},
+            {"id": "unit", "label": "主办单位名称", "flex": 4, "align": ft.MainAxisAlignment.START},
+            {"id": "nature", "label": "单位性质", "width": 90, "align": ft.MainAxisAlignment.CENTER},
             {"id": "licence", "label": "备案/许可证号", "flex": 3, "align": ft.MainAxisAlignment.START},
-            {"id": "service", "label": "网站/APP名称", "flex": 3, "align": ft.MainAxisAlignment.START},
-            {"id": "home", "label": "首页网址", "flex": 3, "align": ft.MainAxisAlignment.START},
-            {"id": "time", "label": "审核时间", "flex": 2, "align": ft.MainAxisAlignment.CENTER},
+            {"id": "service", "label": "网站/APP名称", "flex": 2, "align": ft.MainAxisAlignment.START},
+            {"id": "home", "label": "首页网址", "flex": 2, "align": ft.MainAxisAlignment.START},
+            {"id": "time", "label": "审核时间", "width": 156, "align": ft.MainAxisAlignment.CENTER},
         ]
 
         self._last_result_data: Optional[Dict[str, Any]] = None
@@ -101,7 +101,6 @@ class ICPQueryView(ft.Container):
                 ft.dropdown.Option("kapp", "快应用"),
             ],
             width=150,
-            height=40,
             tooltip="查询类型",
             on_select=self._on_query_type_changed,
         )
@@ -111,23 +110,22 @@ class ICPQueryView(ft.Container):
             multiline=False,
             on_submit=self._on_query_click,
             expand=True,
-            height=40,
             tooltip="查询关键词",
         )
 
         self._page_num_input = workspace_text_field(
             hint_text="1", value="1", tooltip="页码",
-            width=88, height=40, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+            width=88, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
             on_submit=self._on_query_click,
         )
         self._page_size_input = workspace_text_field(
             hint_text="10", value="10", tooltip="每页数量",
-            width=100, height=40, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
+            width=100, dense=True, keyboard_type=ft.KeyboardType.NUMBER,
             on_submit=self._on_query_click,
         )
 
         self.query_button = ft.FilledButton(
-            "查询", icon=ft.Icons.SEARCH, height=40, on_click=self._on_query_click,
+            "查询", icon=ft.Icons.SEARCH, on_click=self._on_query_click,
         )
         self.clear_button = ft.TextButton("清空", icon=ft.Icons.CLEAR, on_click=self._on_clear_click)
 
@@ -160,22 +158,28 @@ class ICPQueryView(ft.Container):
         header_row = SurfaceContainer(
             content=ft.Row(
                 controls=[
-                    ft.Container(
-                        content=ft.Text(col["label"], weight=ft.FontWeight.W_500, size=13),
-                        expand=col["flex"],
-                        alignment=(
-                            ft.Alignment.CENTER
-                            if col["align"] == ft.MainAxisAlignment.CENTER
-                            else ft.Alignment.CENTER_LEFT
+                    self._build_table_cell(
+                        col,
+                        ft.Text(
+                            col["label"],
+                            weight=ft.FontWeight.W_600,
+                            size=12.5,
+                            no_wrap=True,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            text_align=(
+                                ft.TextAlign.CENTER
+                                if col["align"] == ft.MainAxisAlignment.CENTER
+                                else ft.TextAlign.LEFT
+                            ),
                         ),
-                        padding=ft.Padding.only(left=8) if col["align"] == ft.MainAxisAlignment.START else None,
                     )
                     for col in self.columns_config
                 ],
                 spacing=0,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGHEST,
-            padding=ft.Padding.symmetric(vertical=10),
+            padding=ft.Padding.symmetric(vertical=10, horizontal=8),
             border=ft.Border.only(bottom=ft.border.BorderSide(1, ft.Colors.OUTLINE_VARIANT)),
         )
 
@@ -419,6 +423,20 @@ class ICPQueryView(ft.Container):
             except Exception as exc:
                 logger.error(f"获取详情失败 data_id={data_id}: {exc}")
 
+    def _build_table_cell(self, col: Dict[str, Any], content: ft.Control) -> ft.Container:
+        """表头与数据行共用的统一列单元格容器，确保列宽、左右内边距与垂直居中完全一致。"""
+        is_center = col["align"] == ft.MainAxisAlignment.CENTER
+        kwargs: Dict[str, Any] = {
+            "content": content,
+            "alignment": ft.Alignment.CENTER if is_center else ft.Alignment.CENTER_LEFT,
+            "padding": ft.Padding.symmetric(horizontal=6),
+        }
+        if "width" in col:
+            kwargs["width"] = col["width"]
+        else:
+            kwargs["expand"] = col.get("flex", 1)
+        return ft.Container(**kwargs)
+
     def _update_result_table(self, result: Dict[str, Any]) -> None:
         self.result_list.controls.clear()
         data_list, total, current_page, total_pages, page_size, _ = self._extract_result_data(result)
@@ -454,41 +472,48 @@ class ICPQueryView(ft.Container):
             cells = []
             for col in self.columns_config:
                 col_id = col["id"]
-                value = row_data.get(col_id, "-")
+                value = str(row_data.get(col_id, "-") or "-")
+                is_center = col["align"] == ft.MainAxisAlignment.CENTER
+                t_align = ft.TextAlign.CENTER if is_center else ft.TextAlign.LEFT
 
                 if col_id == "home" and value != "-":
-                    content = ft.GestureDetector(
+                    content: ft.Control = ft.GestureDetector(
+                        mouse_cursor=ft.MouseCursor.CLICK,
                         content=ft.Text(
-                            value, size=12, color=ft.Colors.PRIMARY,
-                            max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-                            tooltip=value, selectable=True,
+                            value,
+                            size=12,
+                            color=ft.Colors.PRIMARY,
+                            max_lines=1,
+                            no_wrap=True,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                            text_align=t_align,
+                            tooltip=value,
+                            selectable=True,
                         ),
                         on_tap=lambda _, url=value: self._on_url_click(url),
                     )
                 else:
-                    max_lines = 2 if col_id in ("unit", "service", "time") else 1
+                    # 全部列统一单行等高（避免 Flutter SelectableText(maxLines=2) 预留空二行导致行内上下错位）
                     content = ft.Text(
-                        value, size=12, max_lines=max_lines,
+                        value,
+                        size=12,
+                        max_lines=1,
+                        no_wrap=True,
                         overflow=ft.TextOverflow.ELLIPSIS,
-                        tooltip=value, selectable=True,
+                        text_align=t_align,
+                        tooltip=value,
+                        selectable=True,
                     )
 
-                cells.append(
-                    ft.Container(
-                        content=content,
-                        expand=col["flex"],
-                        alignment=(
-                            ft.Alignment.CENTER
-                            if col["align"] == ft.MainAxisAlignment.CENTER
-                            else ft.Alignment.CENTER_LEFT
-                        ),
-                        padding=ft.Padding.only(left=8) if col["align"] == ft.MainAxisAlignment.START else None,
-                    )
-                )
+                cells.append(self._build_table_cell(col, content))
 
             row_container = ft.Container(
-                content=ft.Row(controls=cells, spacing=0),
-                padding=ft.Padding.symmetric(vertical=12, horizontal=4),
+                content=ft.Row(
+                    controls=cells,
+                    spacing=0,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                padding=ft.Padding.symmetric(vertical=10, horizontal=8),
                 border=ft.Border.only(bottom=ft.border.BorderSide(0.5, ft.Colors.OUTLINE_VARIANT)),
                 bgcolor=(
                     ft.Colors.SURFACE if idx % 2 == 0
@@ -503,7 +528,8 @@ class ICPQueryView(ft.Container):
         if url and url != "-":
             try:
                 import webbrowser
-                webbrowser.open(url)
+                target = url if "://" in url else f"https://{url}"
+                webbrowser.open(target)
             except Exception as e:
                 self._show_snack(f"打开链接失败: {e}", error=True)
 
