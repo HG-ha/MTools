@@ -105,6 +105,7 @@ class SvgToolView(ft.Container):
                 ft.Container(self.rm_empty_g_cb, width=116),
                 ft.OutlinedButton("打开 SVG", icon=ft.Icons.UPLOAD_FILE, on_click=self._on_pick_file),
                 ft.FilledButton("处理", icon=ft.Icons.COMPRESS, on_click=lambda e: self._process()),
+                ft.OutlinedButton("大图预览", icon=ft.Icons.ZOOM_IN_ROUNDED, on_click=self._on_preview_svg),
                 ft.OutlinedButton("导出 SVG", icon=ft.Icons.SAVE_ALT, on_click=self._on_save),
                 ft.OutlinedButton("复制", icon=ft.Icons.COPY, on_click=self._on_copy),
             ],
@@ -129,6 +130,17 @@ class SvgToolView(ft.Container):
             expand=True,
             spacing=8,
         )
+
+    def _on_preview_svg(self, e: ft.ControlEvent) -> None:
+        mode = self.mode_dropdown.value or "optimize"
+        candidate = (self.output_field.value or "").strip() if mode == "optimize" else ""
+        if "<svg" not in candidate.lower():
+            candidate = (self.input_field.value or "").strip()
+        if "<svg" not in candidate.lower():
+            self._page.show_dialog(ft.SnackBar(ft.Text("请先粘贴或打开有效的 SVG 源码"), duration=2000))
+            return
+        from components.media_previewer import open_svg_preview
+        open_svg_preview(self._page, candidate, title="SVG 矢量预览")
 
     def _process(self) -> None:
         raw = self.input_field.value or ""

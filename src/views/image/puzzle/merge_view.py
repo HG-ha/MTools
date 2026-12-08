@@ -238,7 +238,7 @@ class ImagePuzzleMergeView(ft.Container):
         )
         self.source_image = ft.Image("", fit=ft.BoxFit.CONTAIN, visible=False)
         self.result_canvas = ft.Container(self.preview_image_widget, visible=False, alignment=ft.Alignment.CENTER,
-                                          on_click=self._on_preview_click, tooltip="用系统查看器打开拼接预览")
+                                          on_click=self._on_preview_click, tooltip="点击在软件内全屏查看大图")
         self.preview_button = ft.OutlinedButton("生成预览", icon=ft.Icons.PREVIEW,
                                                disabled=True, on_click=self._on_generate_preview)
         self.save_button = ft.FilledButton("保存结果", icon=ft.Icons.SAVE_OUTLINED,
@@ -1210,59 +1210,43 @@ class ImagePuzzleMergeView(ft.Container):
             self._show_snackbar(f"保存 GIF 失败: {e}", ft.Colors.RED)
     
     def _on_preview_click(self, e: ft.ControlEvent) -> None:
-        """点击预览图片，用系统查看器打开。"""
+        """点击预览图片，在软件内全屏预览灯箱打开。"""
         if not self.preview_image:
             return
-        
         try:
-            import tempfile
-            import subprocess
-            import platform
-            
-            # 检查是否为 GIF 动画（帧列表）
-            is_gif_animation = isinstance(self.preview_image, list)
-            
-            if is_gif_animation:
-                # 创建临时 GIF 文件
-                with tempfile.NamedTemporaryFile(suffix='.gif', delete=False) as tmp_file:
-                    tmp_path = tmp_file.name
-                    
-                    # 转换帧为 RGB
-                    rgb_frames = []
-                    for frame in self.preview_image:
-                        if frame.mode == 'RGBA':
-                            rgb_frame = Image.new('RGB', frame.size, (255, 255, 255))
-                            rgb_frame.paste(frame, mask=frame.split()[3])
-                            rgb_frames.append(rgb_frame)
-                        elif frame.mode != 'RGB':
-                            rgb_frames.append(frame.convert('RGB'))
-                        else:
-                            rgb_frames.append(frame)
-                    
-                    # 保存为 GIF
-                    if rgb_frames:
-                        rgb_frames[0].save(
-                            tmp_path,
-                            save_all=True,
-                            append_images=rgb_frames[1:],
-                            duration=100,
-                            loop=0,
-                            optimize=False,
-                        )
+            import io
+            from components.media_previewer import open_image_preview
+
+            widget_src = getattr(self.preview_image_widget, "src", "") or ""
+            if isinstance(widget_src, str) and widget_src and Path(widget_src).is_file():
+                open_image_preview(self._page, widget_src, title="图片拼接预览")
+                return
+
+            buf = io.BytesIO()
+            if isinstance(self.preview_image, list):
+                rgb_frames = []
+                for frame in self.preview_image:
+                    if frame.mode == 'RGBA':
+                        rgb_frame = Image.new('RGB', frame.size, (255, 255, 255))
+                        rgb_frame.paste(frame, mask=frame.split()[3])
+                        rgb_frames.append(rgb_frame)
+                    elif frame.mode != 'RGB':
+                        rgb_frames.append(frame.convert('RGB'))
+                    else:
+                        rgb_frames.append(frame)
+                if rgb_frames:
+                    rgb_frames[0].save(
+                        buf,
+                        format="GIF",
+                        save_all=True,
+                        append_images=rgb_frames[1:],
+                        duration=100,
+                        loop=0,
+                        optimize=False,
+                    )
             else:
-                # 创建临时 PNG 文件
-                with tempfile.NamedTemporaryFile(suffix='.png', delete=False) as tmp_file:
-                    tmp_path = tmp_file.name
-                    self.preview_image.save(tmp_path, 'PNG')
-            
-            # 用系统默认程序打开
-            system = platform.system()
-            if system == "Windows":
-                os.startfile(tmp_path)
-            elif system == "Darwin":  # macOS
-                subprocess.run(['open', tmp_path])
-            else:  # Linux
-                subprocess.run(['xdg-open', tmp_path])
+                self.preview_image.save(buf, format="PNG")
+            open_image_preview(self._page, buf.getvalue(), title="图片拼接预览")
         except Exception as ex:
             self._show_snackbar(f"打开图片失败: {ex}", ft.Colors.RED)
     

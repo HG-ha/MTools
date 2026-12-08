@@ -150,9 +150,21 @@ class ClipboardHistoryView(ft.Container):
             src="",
             fit=ft.BoxFit.CONTAIN,
             border_radius=8,
-            expand=True,
         )
         self.image_meta_txt = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+
+        def _open_clip_preview(_=None) -> None:
+            src = self.image_preview_ctrl.src
+            if not src:
+                return
+            from components.media_previewer import open_image_preview
+            open_image_preview(
+                self._page,
+                src,
+                title="剪贴板图片预览",
+                subtitle=self.image_meta_txt.value or "",
+            )
+
         self.image_preview_box = ft.Container(
             visible=False,
             expand=True,
@@ -167,6 +179,11 @@ class ClipboardHistoryView(ft.Container):
                             ft.Icon(ft.Icons.IMAGE_OUTLINED, size=16, color=ft.Colors.PRIMARY),
                             self.image_meta_txt,
                             ft.Container(expand=True),
+                            ft.OutlinedButton(
+                                "大图预览",
+                                icon=ft.Icons.ZOOM_IN_ROUNDED,
+                                on_click=_open_clip_preview,
+                            ),
                             ft.FilledTonalButton(
                                 "复制图片",
                                 icon=ft.Icons.COPY,
@@ -181,7 +198,15 @@ class ClipboardHistoryView(ft.Container):
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    self.image_preview_ctrl,
+                    ft.Container(
+                        content=self.image_preview_ctrl,
+                        alignment=ft.Alignment.CENTER,
+                        expand=True,
+                        ink=True,
+                        border_radius=8,
+                        tooltip="点击全屏查看大图（支持缩放与旋转）",
+                        on_click=_open_clip_preview,
+                    ),
                 ],
                 spacing=10,
                 expand=True,

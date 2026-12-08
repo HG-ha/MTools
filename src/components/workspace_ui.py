@@ -341,10 +341,29 @@ def image_picker_prompt(label, hint, on_select):
     ], alignment=ft.MainAxisAlignment.CENTER, horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8)
 
 
-def image_canvas(image, **kwargs) -> ft.Container:
+def image_canvas(
+    image,
+    *,
+    previewable: bool = True,
+    preview_title: str = "",
+    **kwargs,
+) -> ft.Container:
     """Fit an image to a bounded workspace instead of a fixed pixel box."""
     image.width = image.height = None
     image.fit = ft.BoxFit.CONTAIN
+    if previewable and "on_click" not in kwargs:
+        def _open_preview(e: ft.ControlEvent, img=image, ttl=preview_title) -> None:
+            src = getattr(img, "src", None)
+            if not src or not getattr(img, "visible", True):
+                return
+            page = getattr(e, "page", None) or getattr(img, "page", None)
+            if page is None:
+                return
+            from components.media_previewer import open_image_preview
+            open_image_preview(page, src, title=ttl)
+
+        kwargs["on_click"] = _open_preview
+        kwargs.setdefault("tooltip", "点击全屏查看大图（支持缩放与旋转）")
     return ft.Container(
         ft.Stack([ft.Container(image, alignment=ft.Alignment.CENTER)],
                  fit=ft.StackFit.EXPAND, expand=True),
@@ -1398,8 +1417,19 @@ class WorkspacePreviewPanel(SurfaceContainer):
     ) -> None:
         self._title_text = ft.Text(title, size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT)
         self._meta_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._preview_title = title
         self.preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, visible=False)
-        self._canvas = image_canvas(self.preview_image)
+        self._zoom_btn = ft.IconButton(
+            icon=ft.Icons.ZOOM_IN_ROUNDED,
+            icon_size=16,
+            width=26,
+            height=26,
+            padding=0,
+            tooltip="全屏查看大图（支持缩放与旋转）",
+            visible=False,
+            on_click=self._on_open_preview,
+        )
+        self._canvas = image_canvas(self.preview_image, preview_title=title)
         self._canvas.visible = False
         self._empty = empty_state_box(empty_icon, empty_title, empty_hint, expand=True)
         super().__init__(
@@ -1407,7 +1437,8 @@ class WorkspacePreviewPanel(SurfaceContainer):
             content=ft.Column(
                 controls=[
                     ft.Row(
-                        [self._title_text, ft.Container(expand=True), self._meta_text],
+                        [self._title_text, ft.Container(expand=True), self._meta_text, self._zoom_btn],
+                        spacing=4,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     self._empty,
@@ -1426,16 +1457,28 @@ class WorkspacePreviewPanel(SurfaceContainer):
             visible=visible,
         )
 
+    def _on_open_preview(self, e: ft.ControlEvent) -> None:
+        src = getattr(self.preview_image, "src", None)
+        if not src or not self.preview_image.visible:
+            return
+        page = getattr(e, "page", None) or getattr(self, "page", None)
+        if page is None:
+            return
+        from components.media_previewer import open_image_preview
+        open_image_preview(page, src, title=self._preview_title, subtitle=self._meta_text.value or "")
+
     def set_image(self, src, meta: str = "") -> None:
         self.preview_image.src = src
         self.preview_image.visible = True
         self._canvas.visible = True
+        self._zoom_btn.visible = True
         self._empty.visible = False
         self._meta_text.value = meta
 
     def clear(self, meta: str = "") -> None:
         self.preview_image.visible = False
         self._canvas.visible = False
+        self._zoom_btn.visible = False
         self._empty.visible = True
         self._meta_text.value = meta
 

@@ -144,12 +144,46 @@ class ImageDepthView(ModelToolView):
         self.process_button = ft.Container(content=ft.FilledButton("开始估计", icon=ft.Icons.LAYERS,
                                                                  on_click=self._on_process, disabled=True))
         self.cancel_button = ft.TextButton("取消", on_click=self._on_cancel, visible=False)
-        self.preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, expand=True, visible=False)
+        self.preview_image = ft.Image(src="", fit=ft.BoxFit.CONTAIN, visible=False)
         self.preview_label = ft.Text("深度图预览", size=13, weight=ft.FontWeight.W_500)
         self.preview_placeholder = ft.Container(content=ft.Text("处理后显示深度图", color=ft.Colors.ON_SURFACE_VARIANT),
                                                 alignment=ft.Alignment.CENTER, expand=True)
+
+        def _open_depth_preview(_=None) -> None:
+            if not self.preview_image.visible or not self.preview_image.src:
+                return
+            from components.media_previewer import open_image_preview
+            open_image_preview(self._page, self.preview_image.src, title="深度图预览")
+
+        self.preview_image_box = ft.Container(
+            content=self.preview_image,
+            alignment=ft.Alignment.CENTER,
+            expand=True,
+            visible=False,
+            ink=True,
+            border_radius=8,
+            tooltip="点击全屏查看深度图（支持缩放与旋转）",
+            on_click=_open_depth_preview,
+        )
         self.preview_panel = workspace_panel(ft.Column([
-            self.preview_label, self.preview_placeholder, self.preview_image,
+            ft.Row(
+                [
+                    self.preview_label,
+                    ft.Container(expand=True),
+                    ft.IconButton(
+                        icon=ft.Icons.ZOOM_IN_ROUNDED,
+                        icon_size=16,
+                        width=28,
+                        height=28,
+                        padding=0,
+                        tooltip="全屏查看深度图",
+                        on_click=_open_depth_preview,
+                    ),
+                ],
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            self.preview_placeholder,
+            self.preview_image_box,
         ], expand=True, spacing=8), expand=3)
         self.preview_panel.visible = False
         file_panel = workspace_panel(ft.Column([
@@ -371,6 +405,7 @@ class ImageDepthView(ModelToolView):
         self.selected_files.clear()
         self.progress_bar.visible = self.progress_text.visible = False
         self.preview_image.visible = False
+        self.preview_image_box.visible = False
         self._job_preview = None
         self._update_file_list()
 
@@ -494,7 +529,7 @@ class ImageDepthView(ModelToolView):
                 if self._job_preview is not None:
                     self.preview_image.src, self.preview_label.value = self._job_preview
                     self._job_preview = None
-                    self.preview_image.visible = self.preview_panel.visible = True
+                    self.preview_image.visible = self.preview_image_box.visible = self.preview_panel.visible = True
                     self.preview_placeholder.visible = False
                     self.safe_update_controls(self.preview_panel)
                 await asyncio.sleep(0.3)
@@ -525,7 +560,7 @@ class ImageDepthView(ModelToolView):
                 if self._job_preview is not None:
                     self.preview_image.src, self.preview_label.value = self._job_preview
                     self._job_preview = None
-                    self.preview_image.visible = self.preview_panel.visible = True
+                    self.preview_image.visible = self.preview_image_box.visible = self.preview_panel.visible = True
                     self.preview_placeholder.visible = False
                 self._update_process_button()
                 self.safe_update_controls()

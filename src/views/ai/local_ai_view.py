@@ -25,6 +25,14 @@ import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 
 from components.extension_manager import show_extension_manager
+from components.media_previewer import (
+    close_media_preview,
+    open_image_preview,
+    open_media_preview,
+    open_svg_preview,
+    open_video_preview,
+    wrap_preview_trigger,
+)
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
     workspace_switch,
@@ -3387,6 +3395,7 @@ class LocalAiView(ft.Container):
                     f"参考图: {p.name}",
                     lambda: self._remove_attachment("init", ""),
                     icon=ft.Icons.BRUSH_OUTLINED,
+                    on_preview=lambda path=self._pending_init_image: open_image_preview(self._saved_page, path, title=f"参考图 · {Path(path).name}"),
                 )
             )
         for img in list(self._pending_images):
@@ -3396,6 +3405,7 @@ class LocalAiView(ft.Container):
                     p.name,
                     lambda path=img: self._remove_attachment("img", path),
                     icon=ft.Icons.IMAGE_OUTLINED,
+                    on_preview=lambda path=img: open_image_preview(self._saved_page, path, title=Path(path).name),
                 )
             )
         for doc in list(self._pending_docs):
@@ -3411,7 +3421,7 @@ class LocalAiView(ft.Container):
         self.attachments_row.controls = chips
         self.attachments_row.visible = bool(chips)
 
-    def _make_attachment_chip(self, label: str, on_remove, *, icon=None) -> ft.Container:
+    def _make_attachment_chip(self, label: str, on_remove, *, icon=None, on_preview=None) -> ft.Container:
         row_items: list[ft.Control] = []
         if icon is not None:
             row_items.append(ft.Icon(icon, size=13, color=ft.Colors.ON_SURFACE_VARIANT))
@@ -3437,6 +3447,9 @@ class LocalAiView(ft.Container):
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=6,
             padding=ft.Padding.only(left=8, right=3, top=2, bottom=2),
+            ink=on_preview is not None,
+            tooltip="点击查看大图" if on_preview is not None else None,
+            on_click=(lambda _: on_preview()) if on_preview is not None else None,
         )
 
     def _remove_attachment(self, kind: str, path: str) -> None:
@@ -3973,6 +3986,189 @@ class LocalAiView(ft.Container):
         self.prompt_input.value = prompt_txt
         self._safe_update()
 
+    def _collect_session_media_gallery(self) -> list[dict[str, Any]]:
+        """收集当前会话中所有可预览的图片与 SVG 矢量图，供软件内灯箱多图翻页。"""
+        gallery: list[dict[str, Any]] = []
+        session = self._current_session()
+        for m in session.get("messages") or []:
+            if m.get("role") == "user":
+                for ip in m.get("images") or []:
+                    if ip and Path(str(ip)).is_file():
+                        gallery.append({
+                            "src": str(ip),
+                            "path": str(ip),
+                            "title": Path(str(ip)).name,
+                            "is_svg": str(ip).lower().endswith(".svg"),
+                            "svg_code": "",
+                            "kind": "upload",
+                        })
+                init_p = str(m.get("init_image") or "")
+                if init_p and Path(init_p).is_file():
+                    gallery.append({
+                        "src": init_p,
+                        "path": init_p,
+                        "title": f"参考图 · {Path(init_p).name}",
+                        "is_svg": init_p.lower().endswith(".svg"),
+                        "svg_code": "",
+                        "kind": "init",
+                    })
+            else:
+                gen_img = str(m.get("image_path") or "")
+                if gen_img and Path(gen_img).is_file():
+                    gallery.append({
+                        "src": gen_img,
+                        "path": gen_img,
+                        "title": Path(gen_img).name,
+                        "subtitle": str(m.get("meta") or ""),
+                        "is_svg": False,
+                        "svg_code": "",
+                        "kind": "generated_image",
+                    })
+                svg_code = str(m.get("svg_code") or "")
+                if svg_code:
+                    svg_p = str(m.get("svg_path") or "")
+                    preview_src: Any = svg_p if (svg_p and Path(svg_p).is_file()) else svg_code.encode("utf-8")
+                    gallery.append({
+                        "src": preview_src,
+                        "path": svg_p if (svg_p and Path(svg_p).is_file()) else "",
+                        "title": Path(svg_p).name if (svg_p and Path(svg_p).is_file()) else "SVG 矢量图",
+                        "subtitle": _inspect_svg_preview_meta(svg_code),
+                        "is_svg": True,
+                        "svg_code": svg_code,
+                        "kind": "generated_svg",
+                    })
+        return gallery
+
+    def _build_lightbox_actions_for_item(self, item: dict[str, Any]) -> list[ft.Control]:
+        """根据灯箱当前展示的媒体项动态构建底部操作按钮。"""
+        if item.get("is_svg") and item.get("svg_code"):
+            svg_code = str(item["svg_code"])
+            svg_p = str(item.get("path") or "")
+            btns: list[ft.Control] = [
+                ft.FilledTonalButton(
+                    "保存 SVG",
+                    icon=ft.Icons.SAVE_ALT_ROUNDED,
+                    on_click=lambda _, s=svg_code: self._saved_page.run_task(self._save_svg_as, s),
+                ),
+                ft.OutlinedButton(
+                    "复制源码",
+                    icon=ft.Icons.CONTENT_COPY_ROUNDED,
+                    on_click=lambda _, s=svg_code: self._saved_page.run_task(self._copy_text, s),
+                ),
+            ]
+            if svg_p and Path(svg_p).is_file():
+                btns.append(
+                    ft.OutlinedButton(
+                        "打开位置",
+                        icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                        on_click=lambda _, p=svg_p: reveal_in_file_manager(p),
+                    )
+                )
+            btns.append(
+                ft.OutlinedButton(
+                    "编辑与压缩",
+                    icon=ft.Icons.POLYLINE_OUTLINED,
+                    on_click=lambda _, s=svg_code: (close_media_preview(self._saved_page), send_to_tool(self._saved_page, "others.svg_tool", text=s)),
+                )
+            )
+            return btns
+
+        p_str = str(item.get("path") or "")
+        if not (p_str and Path(p_str).is_file()):
+            return []
+        btns = [
+            ft.FilledTonalButton(
+                "保存图片",
+                icon=ft.Icons.SAVE_ALT_ROUNDED,
+                on_click=lambda _, p=p_str: self._saved_page.run_task(self._save_generated_image_as, p),
+            ),
+            ft.OutlinedButton(
+                "打开位置",
+                icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                on_click=lambda _, p=p_str: reveal_in_file_manager(p),
+            ),
+            ft.OutlinedButton(
+                "高清放大",
+                icon=ft.Icons.AUTO_FIX_HIGH_OUTLINED,
+                on_click=lambda _, p=p_str: (close_media_preview(self._saved_page), send_to_tool(self._saved_page, "image.enhance", files=[Path(p)])),
+            ),
+            ft.OutlinedButton(
+                "一键抠图",
+                icon=ft.Icons.CONTENT_CUT_ROUNDED,
+                on_click=lambda _, p=p_str: (close_media_preview(self._saved_page), send_to_tool(self._saved_page, "image.background", files=[Path(p)])),
+            ),
+        ]
+        return btns
+
+    def _open_session_image_preview(self, *, path: str = "", svg_code: str = "", title: str = "") -> None:
+        gallery = self._collect_session_media_gallery()
+        idx = 0
+        matched = False
+        for i, item in enumerate(gallery):
+            if svg_code and item.get("is_svg") and item.get("svg_code") == svg_code:
+                idx = i
+                matched = True
+                break
+            if path and item.get("path") == path:
+                idx = i
+                matched = True
+                break
+        if matched and gallery:
+            cur = gallery[idx]
+            open_image_preview(
+                self._saved_page,
+                cur["src"],
+                title=cur["title"],
+                subtitle=cur.get("subtitle", ""),
+                is_svg=bool(cur.get("is_svg")),
+                svg_code=str(cur.get("svg_code") or ""),
+                bg_mode="light" if cur.get("is_svg") else "dark",
+                gallery=gallery,
+                initial_index=idx,
+                actions_builder=self._build_lightbox_actions_for_item,
+            )
+            return
+        if svg_code:
+            open_svg_preview(
+                self._saved_page,
+                svg_code,
+                svg_path=path,
+                title=title or "SVG 矢量预览",
+                actions_builder=self._build_lightbox_actions_for_item,
+            )
+        elif path:
+            open_image_preview(
+                self._saved_page,
+                path,
+                title=title or Path(path).name,
+                actions_builder=self._build_lightbox_actions_for_item,
+            )
+
+    def _open_video_preview(self, video_path: str) -> None:
+        open_video_preview(
+            self._saved_page,
+            video_path,
+            title=Path(video_path).name,
+            on_open_external=lambda p=video_path: LocalAiEngineService.play_local_media(p),
+            actions=[
+                ft.OutlinedButton(
+                    "打开位置",
+                    icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                    on_click=lambda _, p=video_path: reveal_in_file_manager(p),
+                ),
+                ft.OutlinedButton(
+                    "视频插帧",
+                    icon=ft.Icons.VIDEO_SETTINGS_OUTLINED,
+                    on_click=lambda _, p=video_path: (close_media_preview(self._saved_page), send_to_tool(self._saved_page, "video.interpolation", files=[Path(p)])),
+                ),
+                ft.OutlinedButton(
+                    "视频增强",
+                    icon=ft.Icons.AUTO_FIX_HIGH_OUTLINED,
+                    on_click=lambda _, p=video_path: (close_media_preview(self._saved_page), send_to_tool(self._saved_page, "video.enhance", files=[Path(p)])),
+                ),
+            ],
+        )
+
     def _build_message_bubble(self, msg: dict[str, Any]) -> ft.Control:
         role = msg.get("role", "user")
         if role == "user":
@@ -3981,7 +4177,16 @@ class LocalAiView(ft.Container):
             if imgs:
                 items.append(
                     ft.Row(
-                        [ft.Image(src=ip, width=88, height=88, fit=ft.BoxFit.COVER, border_radius=6) for ip in imgs],
+                        [
+                            ft.Container(
+                                content=ft.Image(src=ip, width=88, height=88, fit=ft.BoxFit.COVER, border_radius=6),
+                                border_radius=6,
+                                ink=True,
+                                tooltip="点击查看大图",
+                                on_click=lambda _, p=ip: self._open_session_image_preview(path=p),
+                            )
+                            for ip in imgs
+                        ],
                         spacing=6,
                         wrap=True,
                     )
@@ -3996,10 +4201,17 @@ class LocalAiView(ft.Container):
                     )
                 )
             if msg.get("init_image") and Path(msg["init_image"]).is_file():
+                init_p = str(msg["init_image"])
                 items.append(
                     ft.Row(
                         [
-                            ft.Image(src=msg["init_image"], width=68, height=68, fit=ft.BoxFit.COVER, border_radius=6),
+                            ft.Container(
+                                content=ft.Image(src=init_p, width=68, height=68, fit=ft.BoxFit.COVER, border_radius=6),
+                                border_radius=6,
+                                ink=True,
+                                tooltip="点击查看参考图大图",
+                                on_click=lambda _, p=init_p: self._open_session_image_preview(path=p),
+                            ),
                             status_pill("参考图", tone="warn"),
                         ],
                         spacing=6,
@@ -4206,15 +4418,19 @@ class LocalAiView(ft.Container):
             body_items.append(
                 ft.Column(
                     controls=[
-                        ft.Container(
-                            content=ft.Image(src=gen_img, height=290, fit=ft.BoxFit.CONTAIN, border_radius=8),
-                            bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                            border_radius=8,
-                            padding=6,
+                        wrap_preview_trigger(
+                            ft.Image(src=gen_img, height=290, fit=ft.BoxFit.CONTAIN, border_radius=8),
+                            on_click=lambda _, p=gen_img: self._open_session_image_preview(path=p),
+                            badge_text="查看大图",
+                            tooltip="点击在软件内全屏查看大图（支持滚轮缩放、旋转与画布切换）",
                         ),
                         ft.Row(
                             controls=[
+                                ft.FilledTonalButton(
+                                    "大图预览",
+                                    icon=ft.Icons.ZOOM_IN_ROUNDED,
+                                    on_click=lambda _, p=gen_img: self._open_session_image_preview(path=p),
+                                ),
                                 ft.FilledTonalButton(
                                     "保存图片",
                                     icon=ft.Icons.SAVE_ALT_ROUNDED,
@@ -4274,12 +4490,12 @@ class LocalAiView(ft.Container):
             vid_controls: list[ft.Control] = []
             if preview_img_src:
                 vid_controls.append(
-                    ft.Container(
-                        content=ft.Image(src=preview_img_src, height=185, fit=ft.BoxFit.CONTAIN, border_radius=8),
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                        border_radius=8,
-                        padding=6,
+                    wrap_preview_trigger(
+                        ft.Image(src=preview_img_src, height=185, fit=ft.BoxFit.CONTAIN, border_radius=8),
+                        on_click=lambda _, p=gen_vid: self._open_video_preview(p),
+                        badge_text="软件内播放",
+                        badge_icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
+                        tooltip="点击在软件内直接播放与逐帧预览",
                     )
                 )
             vid_controls.append(
@@ -4296,7 +4512,7 @@ class LocalAiView(ft.Container):
                                     ft.Column(
                                         [
                                             ft.Row([ft.Text(vid_p.name, size=13, weight=ft.FontWeight.W_600), status_pill("AI 视频", tone="warn")], spacing=6),
-                                            ft.Text("视频已生成完毕，可点击播放预览、打开文件夹，或流转至插帧与超分增强", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                            ft.Text("视频已生成完毕，可直接在软件内预览、使用系统播放器有声播放，或流转至插帧与超分增强", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ],
                                         spacing=2,
                                         expand=True,
@@ -4308,8 +4524,13 @@ class LocalAiView(ft.Container):
                             ft.Row(
                                 controls=[
                                     ft.FilledTonalButton(
-                                        "播放视频",
+                                        "软件内预览",
                                         icon=ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED,
+                                        on_click=lambda _, p=gen_vid: self._open_video_preview(p),
+                                    ),
+                                    ft.OutlinedButton(
+                                        "系统播放",
+                                        icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
                                         on_click=lambda _, p=gen_vid: LocalAiEngineService.play_local_media(p),
                                     ),
                                     ft.OutlinedButton(
@@ -4430,6 +4651,28 @@ class LocalAiView(ft.Container):
                     sz_str = _fmt_size(p_obj.stat().st_size)
                 except OSError:
                     sz_str = ""
+                file_row_btns: list[ft.Control] = []
+                if p_obj.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".svg", ".mp4", ".mov", ".mkv", ".webm", ".avi"}:
+                    file_row_btns.append(
+                        ft.FilledTonalButton(
+                            "预览",
+                            icon=ft.Icons.VISIBILITY_OUTLINED,
+                            on_click=lambda _, path_s=fp: open_media_preview(
+                                self._saved_page,
+                                path_s,
+                                on_open_external=(lambda p=path_s: LocalAiEngineService.play_local_media(p))
+                                if Path(path_s).suffix.lower() in {".mp4", ".mov", ".mkv", ".webm", ".avi"}
+                                else None,
+                            ),
+                        )
+                    )
+                file_row_btns.append(
+                    ft.OutlinedButton(
+                        "打开位置",
+                        icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                        on_click=lambda _, path_s=fp: reveal_in_file_manager(path_s),
+                    )
+                )
                 file_cards.append(
                     ft.Container(
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
@@ -4448,11 +4691,7 @@ class LocalAiView(ft.Container):
                                     tight=True,
                                     expand=True,
                                 ),
-                                ft.OutlinedButton(
-                                    "打开位置",
-                                    icon=ft.Icons.FOLDER_OPEN_OUTLINED,
-                                    on_click=lambda _, path_s=fp: reveal_in_file_manager(path_s),
-                                ),
+                                *file_row_btns,
                             ],
                             spacing=8,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -4495,6 +4734,11 @@ class LocalAiView(ft.Container):
 
             svg_actions: list[ft.Control] = [
                 ft.FilledTonalButton(
+                    "大图预览",
+                    icon=ft.Icons.ZOOM_IN_ROUNDED,
+                    on_click=lambda _, s=svg_code, p=svg_path: self._open_session_image_preview(path=p, svg_code=s),
+                ),
+                ft.FilledTonalButton(
                     "保存 SVG",
                     icon=ft.Icons.SAVE_ALT_ROUNDED,
                     on_click=lambda _, s=svg_code: self._saved_page.run_task(self._save_svg_as, s),
@@ -4524,8 +4768,8 @@ class LocalAiView(ft.Container):
             body_items.append(
                 ft.Column(
                     controls=[
-                        ft.Container(
-                            content=ft.Image(
+                        wrap_preview_trigger(
+                            ft.Image(
                                 src=preview_src,
                                 width=300,
                                 height=300,
@@ -4546,9 +4790,10 @@ class LocalAiView(ft.Container):
                                     horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                                 ),
                             ),
+                            on_click=lambda _, s=svg_code, p=svg_path: self._open_session_image_preview(path=p, svg_code=s),
+                            badge_text="矢量放大",
+                            tooltip="点击在软件内全屏预览 SVG（支持 12 倍无损缩放、切换画布背景与查看源码）",
                             bgcolor="#FFFFFF",
-                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                            border_radius=8,
                             padding=10,
                             alignment=ft.Alignment.CENTER,
                         ),

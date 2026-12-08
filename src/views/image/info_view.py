@@ -119,6 +119,14 @@ class ImageInfoView(ft.Container):
         
         self.image_preview.width = self.image_preview.height = None
         preview_stack.fit = ft.StackFit.EXPAND
+        def _on_preview_area_click(e: ft.ControlEvent) -> None:
+            if self.image_preview.visible and self.image_preview.src:
+                from components.media_previewer import open_image_preview
+                title = self.current_file.name if getattr(self, "current_file", None) else "图片预览"
+                open_image_preview(self._page, self.image_preview.src, title=title)
+            else:
+                self._page.run_task(self._on_select_file, e)
+
         preview_container: ft.Container = SurfaceContainer(
             content=preview_stack,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -128,8 +136,8 @@ class ImageInfoView(ft.Container):
             expand=True,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             ink=True,
-            on_click=self._on_select_file,
-            tooltip="点击选择或更换图片",
+            on_click=_on_preview_area_click,
+            tooltip="点击查看大图（未加载时点击选择图片）",
         )
 
         # 信息显示区域
