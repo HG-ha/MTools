@@ -9,11 +9,12 @@
 <img src="./src/assets/icon.png" alt="MTools Logo" width="128" height="128">
 
 # MTools
-一款**全能、离线优先、支持本地 GPU 加速**的跨平台开源桌面工具箱
+一款**全能、离线优先、Agent 友好、支持本地 GPU 加速**的跨平台开源桌面工具箱
 
 [![Python](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![Flet](https://img.shields.io/badge/Flet-1.0.5-brightgreen.svg)](https://flet.dev/)
 [![Tools](https://img.shields.io/badge/Tools-160%2B-blueviolet.svg)](https://github.com/HG-ha/MTools)
+[![MCP](https://img.shields.io/badge/MCP-Agent%20Friendly-008080.svg)](./docs/mcp.md)
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Downloads](https://img.shields.io/github/downloads/HG-ha/MTools/total?style=flat-square)](https://github.com/HG-ha/MTools/releases)
