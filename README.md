@@ -42,34 +42,32 @@
 </picture>
 </a><br>
 <b><a href="https://www.dkdun.cn/">林枫云 www.dkdun.cn</a></b> — 提供稳定的云服务器资源，支持本项目运行
+</div>
 
-<br>
-
-<details>
-<summary>更多合作伙伴与 AI API 服务商（Atlas Cloud / DMC / 辰亥聚合 API / 霸天 AI）</summary>
-
-<br>
-
+<div align="center">
+<table>
+<tr>
+<td align="center" width="50%">
 <a href="https://www.atlascloud.ai/">
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="./assets/atlas_cloud_logo_white.svg">
 <source media="(prefers-color-scheme: light)" srcset="./assets/atlas_cloud_logo.svg">
-<img src="./assets/atlas_cloud_logo.svg" alt="Atlas Cloud" width="150">
+<img src="./assets/atlas_cloud_logo.svg" alt="Atlas Cloud" width="120">
 </picture>
 </a><br>
-<b><a href="https://www.atlascloud.ai/">Atlas Cloud</a></b> — 一个 API 接入 300+ 大模型，OpenAI 兼容，适用于字幕修复、AI 翻译等功能<br>
-Base URL：<code>https://api.atlascloud.ai/v1</code> · <a href="./docs/ai_providers.md">配置说明</a>
-<br><br>
+<sub><b><a href="https://www.atlascloud.ai/">Atlas Cloud</a></b> · 一个 API 接入 300+ 大模型（<code>https://api.atlascloud.ai/v1</code>）· <a href="./docs/ai_providers.md">配置说明</a></sub>
+</td>
+<td align="center" width="50%">
 <a href="https://dmc.cc/">
-<img src="./assets/dmc_logo.png" alt="DMC" height="38">
+<img src="./assets/dmc_logo.png" alt="DMC" height="28">
 </a><br>
-<b><a href="https://dmc.cc/">DMC dmc.cc</a></b> — 国产开源大模型 API，OpenAI 兼容，适用于字幕修复、AI 翻译等功能
-<br><br>
-<b><a href="https://sub2api.chenhaibot.com/">辰亥聚合 API</a></b> — AI API 中转服务，欢迎体验。
-<br><br>
-<b><a href="https://batianai.cc/">霸天 AI</a></b> — 多模型 API 中转服务，欢迎体验。
-
-</details>
+<sub><b><a href="https://dmc.cc/">DMC dmc.cc</a></b> · 国产开源大模型 API，OpenAI 兼容，适用于字幕修复与 AI 翻译</sub>
+</td>
+</tr>
+</table>
+<sub>
+<b><a href="https://sub2api.chenhaibot.com/">辰亥聚合 API</a></b> — AI API 中转服务 · <b><a href="https://batianai.cc/">霸天 AI</a></b> — 多模型 API 中转服务
+</sub>
 </div>
 
 ---
