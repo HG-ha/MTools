@@ -705,7 +705,10 @@ class MainView(ft.Column):
         # 延迟挂载：仅在进入设置页时把大组件树挂回页面
         if self.content_container.content is not None:
             from components.model_controls import ModelToolView
-            if isinstance(self.content_container.content, ModelToolView):
+            if (
+                isinstance(self.content_container.content, ModelToolView)
+                and not getattr(self.content_container.content, "_model_task_active", False)
+            ):
                 self.content_container.content = None
         self.settings_layer.content = self.settings_view
         self.settings_layer.visible = True
@@ -1462,10 +1465,8 @@ class MainView(ft.Column):
         if skipped_version == update_info.latest_version:
             return  # 用户已选择跳过此版本
         
-        # 构建更新日志内容（最多显示500字符）
-        release_notes = update_info.release_notes or "暂无更新说明"
-        if len(release_notes) > 500:
-            release_notes = release_notes[:500] + "..."
+        # 完整保留更新日志内容，在可滚动容器中展示
+        release_notes = (update_info.release_notes or "").strip() or "暂无更新说明"
         
         # 创建进度条
         progress_bar = ft.ProgressBar(value=0, visible=False)
@@ -1490,10 +1491,10 @@ class MainView(ft.Column):
             content="稍后提醒",
         )
         
-        # 创建对话框
+        # 创建对话框（单层 ListView 保障完整日志流畅滚动）
         dialog = ft.AlertDialog(
             modal=True,
-            title=ft.Text(f"🎉 发现新版本 {update_info.latest_version}"),
+            title=ft.Text(f"发现新版本 {update_info.latest_version}"),
             content=ft.Container(
                 content=ft.Column(
                     controls=[
@@ -1502,10 +1503,10 @@ class MainView(ft.Column):
                             size=14,
                             weight=ft.FontWeight.W_500,
                         ),
-                        ft.Container(height=8),
+                        ft.Container(height=6),
                         ft.Text("更新内容:", size=13, weight=ft.FontWeight.W_500),
                         ft.Container(
-                            content=ft.Column(
+                            content=ft.ListView(
                                 controls=[
                                     ft.Markdown(
                                         value=release_notes,
@@ -1514,23 +1515,23 @@ class MainView(ft.Column):
                                         on_tap_link=lambda e: webbrowser.open(e.data),
                                     ),
                                 ],
-                                scroll=ft.ScrollMode.AUTO,
-                                expand=True,
+                                padding=ft.Padding.all(12),
+                                spacing=4,
                             ),
                             bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
+                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                             border_radius=8,
-                            padding=12,
-                            width=400,
-                            height=300,
+                            width=540,
+                            height=360,
                         ),
-                        ft.Container(height=8),
+                        ft.Container(height=6),
                         progress_bar,
                         progress_text,
                     ],
                     spacing=4,
                     tight=True,
                 ),
-                width=420,
+                width=540,
             ),
             actions=[
                 auto_update_btn,

@@ -490,13 +490,13 @@ class ImageDepthView(ModelToolView):
                     self.progress_bar.value = done / total if total else None
                     self.progress_text.value = label
                     previous = state
-                    self._page.update(self.progress_bar, self.progress_text)
+                    self.safe_update_controls(self.progress_bar, self.progress_text)
                 if self._job_preview is not None:
                     self.preview_image.src, self.preview_label.value = self._job_preview
                     self._job_preview = None
                     self.preview_image.visible = self.preview_panel.visible = True
                     self.preview_placeholder.visible = False
-                    self._page.update(self.preview_panel)
+                    self.safe_update_controls(self.preview_panel)
                 await asyncio.sleep(0.3)
 
         poll_task = asyncio.create_task(_poll())
@@ -528,7 +528,7 @@ class ImageDepthView(ModelToolView):
                     self.preview_image.visible = self.preview_panel.visible = True
                     self.preview_placeholder.visible = False
                 self._update_process_button()
-                self.update()
+                self.safe_update_controls()
 
     def _on_cancel(self, e=None):
         self.should_cancel = True

@@ -360,7 +360,16 @@ def _mtools_video_impl():
                 return ok({"output_path": str(out)}) if ok2 else fail("去字幕失败")
             if action == "interpolation":
                 out = resolve_output(src, output_path or None, suffix=".mp4")
-                meta = video_interpolate(cfg, ff, src, out, multiplier, model_key, scene_detect=scene_detect)
+                meta = video_interpolate(
+                    cfg,
+                    ff,
+                    src,
+                    out,
+                    multiplier,
+                    model_key,
+                    scene_detect=scene_detect,
+                    target_fps=float(fps or 0.0),
+                )
                 return ok({"output_path": str(out), **(meta or {})})
             if action == "enhance":
                 out = resolve_output(src, output_path or None, suffix=".mp4")

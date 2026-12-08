@@ -921,10 +921,7 @@ class VideoEnhanceView(ModelToolView):
                 last_progress = (value, text)
                 self.progress_bar.value = value
                 self.progress_text.value = text
-                try:
-                    self._page.update(self.progress_bar, self.progress_text)
-                except Exception:
-                    pass
+                self.safe_update_controls(self.progress_bar, self.progress_text)
         
         try:
             success_count = await process_future
@@ -1018,10 +1015,11 @@ class VideoEnhanceView(ModelToolView):
         button.disabled = self._model_task_active
         self.cancel_button.visible = False
         
-        try:
-            self._page.update()
-        except Exception:
-            pass
+        if self._attached:
+            try:
+                self._page.update()
+            except Exception:
+                pass
         
         if self.should_cancel:
             self._show_snackbar(f"处理已取消，已完成 {success_count} 个文件", ft.Colors.ORANGE)
@@ -1119,10 +1117,9 @@ class VideoEnhanceView(ModelToolView):
         except Exception:
             pass
     
-    def will_unmount(self):
-        super().will_unmount()
+    def _request_active_cancel(self):
         enhancer = self.enhancer
-        if self._model_task_active and enhancer is not None:
+        if enhancer is not None and hasattr(enhancer, "request_cancel"):
             enhancer.request_cancel()
 
     def _release_sessions(self):

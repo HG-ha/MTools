@@ -38,11 +38,12 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from services.gguf_model_service import GgufModelService, resolve_model_io_modalities
+from services.gguf_model_service import GgufModelService, is_image_to_svg_model, resolve_model_io_modalities
 from services.local_ai_engine_service import (
     LocalAiEngineService,
     _enrich_record_gguf_meta,
     format_ctx_label,
+    prepare_unlimited_svg_messages,
 )
 from utils.lifecycle import AppLifecycleRegistry
 
@@ -157,8 +158,12 @@ def build_model_api_spec(
     lp = dict(launch_params or {})
     eff_ctx = int(lp.get("ctx_size") or 8192)
     eff_max_tokens = int(lp.get("max_tokens", 4096))
+    is_img2svg = is_image_to_svg_model(rec)
     rec_temp = meta.get("sampling_temp")
-    default_temp = round(float(rec_temp), 2) if rec_temp is not None else float(lp.get("temperature", 0.7))
+    if is_img2svg:
+        default_temp = 0.0
+    else:
+        default_temp = round(float(rec_temp), 2) if rec_temp is not None else float(lp.get("temperature", 0.7))
 
     traits: list[dict[str, str]] = [
         {"label": "调用接口", "value": f"POST {endpoint}"},
@@ -206,20 +211,30 @@ def build_model_api_spec(
             {"name": "keep_alive", "type": "integer", "required": False, "default": f"{lp.get('keep_alive_minutes', 15)}m", "range": "0 = 请求结束立即释放内存", "description": "推理完成后是否立即卸载模型释放显存/内存"},
         ]
         notes.append("该接口底层直接转发至 llama-server，所有 llama.cpp 原生扩展字段（如 grammar、json_schema、mirostat、n_Keep 等）均100%无损透传。")
+        if is_img2svg:
+            notes.append("该模型为图转矢量 SVG 专用视觉模型：网关会自动将输入图片做透明转白底并填充至 2048×2048 灰底画布，按单轮 SVG: 协议转发，建议 temperature=0（图标/线稿/图表）或 0.3~0.6（插画/照片）。")
         notes.append(f"同时兼容 Ollama 协议：POST {gateway_root}/api/chat 与 POST {gateway_root}/api/generate（支持 options.temperature / options.num_predict 等）。")
 
-        sample_msg_content: Any = (
-            [
+        if is_img2svg:
+            sample_msg_content: Any = [
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,<BASE64_IMAGE>"}},
+                {"type": "text", "text": "SVG:"},
+            ]
+        elif has_img_in:
+            sample_msg_content = [
                 {"type": "text", "text": "请描述这张图片的内容并提取关键文字"},
                 {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,<BASE64_IMAGE>"}},
             ]
-            if has_img_in
-            else ("请设计一个极简风格的云端同步 SVG 图标" if cap == "svg" else "你好，请用三句话总结本地部署大模型的优势。")
-        )
+        else:
+            sample_msg_content = (
+                "请设计一个极简风格的云端同步 SVG 图标"
+                if cap == "svg"
+                else "你好，请用三句话总结本地部署大模型的优势。"
+            )
         req_payload = {
             "model": mid,
             "messages": [{"role": "user", "content": sample_msg_content}],
-            "max_tokens": 2048 if eff_max_tokens <= 0 else eff_max_tokens,
+            "max_tokens": (16384 if is_img2svg else 2048) if eff_max_tokens <= 0 else eff_max_tokens,
             "temperature": default_temp,
             "stream": False,
         }
@@ -1101,6 +1116,19 @@ class LocalAiApiServer:
 
         # 如请求携带 keep_alive=0，回答完毕后立即卸载释放内存
         keep_alive = body.pop("keep_alive", None)
+        if path == "/v1/chat/completions" and is_image_to_svg_model(rec):
+            body = dict(body)
+            try:
+                body["messages"] = prepare_unlimited_svg_messages(list(body.get("messages") or []))
+            except ValueError as ve:
+                handler._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
+                return
+            body.setdefault("temperature", 0.0)
+            body.setdefault("top_p", 1.0)
+            body.setdefault("top_k", 0)
+            body.setdefault("min_p", 0.0)
+            body.setdefault("repeat_penalty", 1.0)
+            body.pop("chat_template_kwargs", None)
         upstream_url = f"{upstream_base}{path[3:]}"  # /v1/chat/completions -> /chat/completions
         is_stream = bool(body.get("stream", False)) and path == "/v1/chat/completions"
 

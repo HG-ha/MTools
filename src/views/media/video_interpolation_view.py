@@ -11,7 +11,7 @@ from typing import Callable, List, Optional
 
 import flet as ft
 from components.surface import SurfaceContainer
-from components.workspace_ui import compact_choices, workspace_switch
+from components.workspace_ui import compact_choices, segmented_tabs, workspace_switch
 from components.model_controls import ModelToolView, attach_model_management, model_action
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
@@ -68,6 +68,7 @@ class VideoInterpolationView(ModelToolView):
         self.on_back: Optional[Callable] = on_back
         
         self.selected_files: List[Path] = []
+        self._file_fps_map: dict[Path, float] = {}
         self.interpolator: Optional[FrameInterpolationService] = None
         self.is_processing: bool = False
         self.should_cancel: bool = False
@@ -98,6 +99,7 @@ class VideoInterpolationView(ModelToolView):
         attach_model_management(self, "interpolation")
         if hasattr(self, "_model_selectors"):
             self._model_selectors.extend([
+                self.target_fps_radio, self.custom_target_fps_field,
                 self.fps_multiplier_radio, self.custom_multiplier_field, self.scene_detect_switch,
                 self.quality_slider, self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
             ])
@@ -268,6 +270,55 @@ class VideoInterpolationView(ModelToolView):
         
         # 初始化模型状态（异步检查）
         
+        # 插帧模式：指定目标帧率 / 按倍率
+        saved_rate_mode = str(self.config_service.get_config_value("video_interpolation_rate_mode", "target_fps") or "target_fps")
+        if saved_rate_mode not in ("target_fps", "multiplier"):
+            saved_rate_mode = "target_fps"
+        self._rate_mode: str = saved_rate_mode
+
+        saved_target_fps = float(self.config_service.get_config_value("video_interpolation_target_fps", 60.0) or 60.0)
+        saved_target_fps_mode = str(self.config_service.get_config_value("video_interpolation_target_fps_mode", "") or "")
+        preset_fps_values = (30.0, 60.0, 90.0, 120.0)
+        if saved_target_fps_mode in ("30", "60", "90", "120", "custom"):
+            target_radio_value = saved_target_fps_mode
+        elif saved_target_fps in preset_fps_values:
+            target_radio_value = str(int(saved_target_fps))
+        else:
+            target_radio_value = "custom"
+
+        self.target_fps_radio = ft.RadioGroup(
+            content=compact_choices([
+                ft.Radio(value="30", label="30 fps"),
+                ft.Radio(value="60", label="60 fps"),
+                ft.Radio(value="90", label="90 fps"),
+                ft.Radio(value="120", label="120 fps"),
+                ft.Radio(value="custom", label="自定义"),
+            ]),
+            value=target_radio_value,
+            on_change=self._on_target_fps_mode_change,
+        )
+
+        self.custom_target_fps_field = workspace_text_field(
+            label="自定义目标帧率 (1 - 240，如 48、59.94、144)",
+            value=self._format_fps_value(saved_target_fps) if target_radio_value == "custom" else "60",
+            width=280,
+            disabled=target_radio_value != "custom",
+            on_change=self._on_custom_target_fps_change,
+            keyboard_type=ft.KeyboardType.NUMBER,
+            dense=True,
+            text_size=13,
+        )
+
+        self.target_fps_panel = ft.Column(
+            controls=[
+                self.target_fps_radio,
+                self.custom_target_fps_field,
+            ],
+            spacing=PADDING_SMALL,
+            visible=(self._rate_mode == "target_fps"),
+            tight=True,
+        )
+
         # 插帧倍率选择
         saved_multiplier = self.config_service.get_config_value("video_interpolation_multiplier", 2.0)
         saved_mode = self.config_service.get_config_value("video_interpolation_mode", "preset")
@@ -296,16 +347,35 @@ class VideoInterpolationView(ModelToolView):
         self.custom_multiplier_field = workspace_text_field(
             label="自定义倍数 (例如: 1.5, 2.5, 5)",
             value=str(saved_multiplier) if radio_value == "custom" else "2.0",
-            width=250,
+            width=280,
             disabled=radio_value != "custom",
             on_change=self._on_custom_multiplier_change,
             keyboard_type=ft.KeyboardType.NUMBER,
             dense=True,
             text_size=13,
         )
+
+        self.multiplier_panel = ft.Column(
+            controls=[
+                self.fps_multiplier_radio,
+                self.custom_multiplier_field,
+            ],
+            spacing=PADDING_SMALL,
+            visible=(self._rate_mode == "multiplier"),
+            tight=True,
+        )
+
+        self._rate_mode_tabs, self._set_rate_mode_tab = segmented_tabs(
+            [
+                ("target_fps", "指定帧率", ft.Icons.SPEED_ROUNDED),
+                ("multiplier", "按倍率", ft.Icons.TRENDING_UP_ROUNDED),
+            ],
+            active_key=self._rate_mode,
+            on_change=self._on_rate_mode_change,
+        )
         
         self.multiplier_hint_text = ft.Text(
-            self._get_multiplier_hint(saved_multiplier),
+            self._build_rate_hint_text(),
             size=11,
             color=ft.Colors.PRIMARY,
             weight=ft.FontWeight.W_500,
@@ -322,20 +392,27 @@ class VideoInterpolationView(ModelToolView):
         interpolation_section = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("插帧设置", size=14, weight=ft.FontWeight.W_500),
-                    ft.Text("帧率倍数:", size=13),
-                    self.fps_multiplier_radio,
-                    ft.Container(height=PADDING_SMALL // 2),
-                    self.custom_multiplier_field,
+                    ft.Row(
+                        controls=[
+                            ft.Text("插帧设置", size=14, weight=ft.FontWeight.W_500),
+                            ft.Container(expand=True),
+                            self._rate_mode_tabs,
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self.target_fps_panel,
+                    self.multiplier_panel,
                     self.multiplier_hint_text,
                     self.scene_detect_switch,
                     ft.Row(
                         controls=[
                             ft.Icon(ft.Icons.INFO_OUTLINE, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
                             ft.Text(
-                                "帧率越高视频越流畅，开启智能转场保护可避免镜头切换处果冻残影",
+                                "支持任意原帧率精准插帧至目标帧率，开启智能转场保护可避免切镜果冻残影",
                                 size=11,
                                 color=ft.Colors.ON_SURFACE_VARIANT,
+                                expand=True,
                             ),
                         ],
                         spacing=8,
@@ -534,6 +611,7 @@ class VideoInterpolationView(ModelToolView):
         attach_model_management(self, "interpolation")
         if hasattr(self, "_model_selectors"):
             self._model_selectors.extend([
+                self.target_fps_radio, self.custom_target_fps_field,
                 self.fps_multiplier_radio, self.custom_multiplier_field, self.scene_detect_switch,
                 self.quality_slider, self.output_format_dropdown, self.output_mode_radio, self.output_dir_field,
             ])
@@ -687,10 +765,18 @@ class VideoInterpolationView(ModelToolView):
                         if video_stream:
                             width = video_stream.get('width', '?')
                             height = video_stream.get('height', '?')
-                            fps_str = video_stream.get('r_frame_rate', '?/1')
+                            fps_str = next(
+                                (
+                                    video_stream.get(k)
+                                    for k in ('avg_frame_rate', 'r_frame_rate')
+                                    if video_stream.get(k) not in (None, 'N/A', '0/0', '0/1', '0')
+                                ),
+                                '?/1',
+                            )
                             try:
-                                fps_parts = fps_str.split('/')
-                                fps = int(fps_parts[0]) / int(fps_parts[1])
+                                fps_parts = str(fps_str).split('/')
+                                fps = int(fps_parts[0]) / int(fps_parts[1]) if len(fps_parts) == 2 else float(fps_parts[0])
+                                self._file_fps_map[file_path] = fps
                                 info_parts.append(f"{width}x{height}")
                                 info_parts.append(f"{fps:.2f}fps")
                             except Exception:
@@ -776,6 +862,13 @@ class VideoInterpolationView(ModelToolView):
                         )
                     )
         
+        selected_set = set(self.selected_files)
+        for stale in [k for k in list(self._file_fps_map) if k not in selected_set]:
+            self._file_fps_map.pop(stale, None)
+        if hasattr(self, "multiplier_hint_text"):
+            self.multiplier_hint_text.value = self._build_rate_hint_text()
+            self.multiplier_hint_text.color = ft.Colors.PRIMARY
+
         try:
             self._page.update()
         except Exception:
@@ -817,13 +910,108 @@ class VideoInterpolationView(ModelToolView):
             self.output_dir_field.value = folder_path
             self._page.update()
     
+    @staticmethod
+    def _format_fps_value(fps_val: float) -> str:
+        val = float(fps_val)
+        return str(int(round(val))) if abs(val - round(val)) < 1e-4 else f"{val:g}"
+
+    def _get_current_target_fps(self) -> float:
+        """获取当前指定的目标帧率 (fps)。"""
+        mode = self.target_fps_radio.value
+        if mode == "custom":
+            try:
+                return float(self.custom_target_fps_field.value)
+            except Exception:
+                return 60.0
+        return float(mode or 60.0)
+
+    def _get_target_fps_hint(self, target_fps: float) -> str:
+        """生成指定帧率模式下的智能预览提示（已选视频时展示实际原帧率与换算倍率）。"""
+        fps_label = self._format_fps_value(target_fps)
+        detected = [self._file_fps_map[p] for p in self.selected_files if p in self._file_fps_map and self._file_fps_map[p] > 0]
+        if len(detected) == 1:
+            src_fps = detected[0]
+            if abs(src_fps - target_fps) <= 0.05:
+                return f"目标 {fps_label} fps · 当前视频已是 {src_fps:.2f} fps（将无损保留原帧）"
+            ratio = target_fps / src_fps
+            if ratio > 1.0:
+                return f"目标 {fps_label} fps · 当前视频 {src_fps:.2f} fps → {fps_label} fps（约 {ratio:.2f}x 插帧）"
+            return f"目标 {fps_label} fps · 当前视频 {src_fps:.2f} fps → {fps_label} fps（降帧转换，保持原时长）"
+        if len(detected) > 1:
+            lo, hi = min(detected), max(detected)
+            rng = f"{lo:.2f}" if abs(hi - lo) < 0.05 else f"{lo:.2f}~{hi:.2f}"
+            return f"目标 {fps_label} fps · 已选 {len(detected)} 个视频（{rng} fps）将统一转换至 {fps_label} fps"
+        return f"目标 {fps_label} fps · 任意原帧率（如 23.976 / 24 / 25 / 30 fps）均可精准直达 {fps_label} fps"
+
     def _get_multiplier_hint(self, multiplier: float) -> str:
         """获取倍数提示文本。"""
+        detected = [self._file_fps_map[p] for p in self.selected_files if p in self._file_fps_map and self._file_fps_map[p] > 0]
+        if len(detected) == 1:
+            src_fps = detected[0]
+            return f"{multiplier:g}x 倍率 · 当前视频 {src_fps:.2f} fps → {src_fps * multiplier:.2f} fps"
         examples = []
         for fps in [24, 25, 30, 60]:
             target = int(fps * multiplier)
             examples.append(f"{fps}→{target}")
-        return f"{multiplier}x 倍率示例: {', '.join(examples)} fps"
+        return f"{multiplier:g}x 倍率示例: {', '.join(examples)} fps"
+
+    def _build_rate_hint_text(self) -> str:
+        if getattr(self, "_rate_mode", "target_fps") == "target_fps":
+            return self._get_target_fps_hint(self._get_current_target_fps())
+        return self._get_multiplier_hint(self._get_current_multiplier())
+
+    def _on_rate_mode_change(self, new_mode: str) -> None:
+        """切换『指定帧率』与『按倍率』模式。"""
+        if new_mode not in ("target_fps", "multiplier") or new_mode == self._rate_mode:
+            return
+        self._rate_mode = new_mode
+        self._set_rate_mode_tab(new_mode)
+        self.target_fps_panel.visible = (new_mode == "target_fps")
+        self.multiplier_panel.visible = (new_mode == "multiplier")
+        self.multiplier_hint_text.value = self._build_rate_hint_text()
+        self.multiplier_hint_text.color = ft.Colors.PRIMARY
+        self.config_service.set_config_value("video_interpolation_rate_mode", new_mode)
+        try:
+            self._page.update()
+        except Exception:
+            pass
+
+    def _on_target_fps_mode_change(self, e: ft.ControlEvent) -> None:
+        """指定目标帧率选项变化事件。"""
+        mode = e.control.value
+        if mode == "custom":
+            self.custom_target_fps_field.disabled = False
+            target_fps = self._get_current_target_fps()
+        else:
+            self.custom_target_fps_field.disabled = True
+            target_fps = float(mode)
+        self.multiplier_hint_text.value = self._get_target_fps_hint(target_fps)
+        self.multiplier_hint_text.color = ft.Colors.PRIMARY
+        self.config_service.set_config_value("video_interpolation_target_fps", target_fps)
+        self.config_service.set_config_value("video_interpolation_target_fps_mode", mode)
+        try:
+            self._page.update()
+        except Exception:
+            pass
+
+    def _on_custom_target_fps_change(self, e: ft.ControlEvent) -> None:
+        """自定义目标帧率输入变化事件。"""
+        raw = (e.control.value or "").strip()
+        try:
+            target_fps = float(raw)
+            if not (1.0 <= target_fps <= 240.0):
+                raise ValueError("out of range")
+            self.multiplier_hint_text.value = self._get_target_fps_hint(target_fps)
+            self.multiplier_hint_text.color = ft.Colors.PRIMARY
+            self.config_service.set_config_value("video_interpolation_target_fps", target_fps)
+            self.config_service.set_config_value("video_interpolation_target_fps_mode", "custom")
+        except ValueError:
+            self.multiplier_hint_text.value = "请输入有效的目标帧率 (1 - 240 fps，如 48、59.94、60、120)"
+            self.multiplier_hint_text.color = ft.Colors.ERROR
+        try:
+            self._page.update()
+        except Exception:
+            pass
     
     def _get_current_multiplier(self) -> float:
         """获取当前选择的倍数。"""
@@ -851,6 +1039,7 @@ class VideoInterpolationView(ModelToolView):
         
         # 更新提示文本
         self.multiplier_hint_text.value = self._get_multiplier_hint(multiplier)
+        self.multiplier_hint_text.color = ft.Colors.PRIMARY
         
         # 保存配置
         self.config_service.set_config_value("video_interpolation_multiplier", multiplier)
@@ -876,6 +1065,7 @@ class VideoInterpolationView(ModelToolView):
             
             # 更新提示文本
             self.multiplier_hint_text.value = self._get_multiplier_hint(multiplier)
+            self.multiplier_hint_text.color = ft.Colors.PRIMARY
             
             # 保存配置
             self.config_service.set_config_value("video_interpolation_multiplier", multiplier)
@@ -913,6 +1103,25 @@ class VideoInterpolationView(ModelToolView):
         if not self.interpolator:
             self._show_snackbar("模型未加载", ft.Colors.RED)
             return
+
+        if self._rate_mode == "target_fps":
+            if self.target_fps_radio.value == "custom":
+                try:
+                    tf = float((self.custom_target_fps_field.value or "").strip())
+                    if not (1.0 <= tf <= 240.0):
+                        raise ValueError
+                except ValueError:
+                    self._show_snackbar("请输入有效的目标帧率 (1 - 240 fps)", ft.Colors.ORANGE)
+                    return
+        else:
+            if self.fps_multiplier_radio.value == "custom":
+                try:
+                    mul = float((self.custom_multiplier_field.value or "").strip())
+                    if not (1.0 <= mul <= 10.0):
+                        raise ValueError
+                except ValueError:
+                    self._show_snackbar("请输入有效的插帧倍率 (1.0 - 10.0)", ft.Colors.ORANGE)
+                    return
         
         # 确定输出目录
         if self.output_mode_radio.value == "custom":
@@ -992,17 +1201,16 @@ class VideoInterpolationView(ModelToolView):
                 if self._pending_task_progress is not None:
                     value, text, current_file, stage = self._pending_task_progress
                     self._pending_task_progress = None
-                    if not self.is_destroyed and not self._left_tool:
+                    if not self.is_destroyed:
                         self.progress_bar.value = value
                         self.progress_text.value = text
                         if current_file:
                             self.current_file_text.value = f"当前文件: {current_file}"
                         if stage:
                             self.stage_text.value = stage
-                        try:
-                            self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
-                        except Exception:
-                            pass
+                        self.safe_update_controls(
+                            self.progress_bar, self.progress_text, self.current_file_text, self.stage_text
+                        )
                 while self._pending_snackbars:
                     msg, color = self._pending_snackbars.pop(0)
                     self._show_snackbar(msg, color)
@@ -1011,23 +1219,24 @@ class VideoInterpolationView(ModelToolView):
             if self._pending_task_progress is not None:
                 value, text, current_file, stage = self._pending_task_progress
                 self._pending_task_progress = None
-                if not self.is_destroyed and not self._left_tool:
+                if not self.is_destroyed:
                     self.progress_bar.value = value
                     self.progress_text.value = text
                     if current_file:
                         self.current_file_text.value = f"当前文件: {current_file}"
                     if stage:
                         self.stage_text.value = stage
-                    try:
-                        self._page.update(self.progress_bar, self.progress_text, self.current_file_text, self.stage_text)
-                    except Exception:
-                        pass
+                    self.safe_update_controls(
+                        self.progress_bar, self.progress_text, self.current_file_text, self.stage_text
+                    )
             while self._pending_snackbars:
                 msg, color = self._pending_snackbars.pop(0)
                 self._show_snackbar(msg, color)
         
         def _do_process():
             nonlocal success_count
+            use_target_fps = (self._rate_mode == "target_fps")
+            target_fps_val = self._get_current_target_fps() if use_target_fps else None
             multiplier = self._get_current_multiplier()
             quality = int(self.quality_slider.value)
             output_format = self.output_format_dropdown.value
@@ -1052,7 +1261,8 @@ class VideoInterpolationView(ModelToolView):
                         quality,
                         output_format,
                         idx,
-                        total_files
+                        total_files,
+                        target_fps=target_fps_val,
                     )
                     
                     success_count += 1
@@ -1084,23 +1294,26 @@ class VideoInterpolationView(ModelToolView):
         quality: int,
         output_format: str,
         current_idx: int = 1,
-        total_count: int = 1
+        total_count: int = 1,
+        target_fps: Optional[float] = None,
     ) -> None:
         """处理单个视频。
         
         Args:
             input_path: 输入视频路径
             output_dir: 输出目录（None表示保存到源文件目录）
-            multiplier: 插帧倍率
+            multiplier: 插帧倍率（target_fps 为 None 时生效）
             quality: 输出质量(CRF)
             output_format: 输出格式
             current_idx: 当前文件索引
             total_count: 总文件数
+            target_fps: 目标帧率（设置后按目标帧率直接插帧/转换）
         """
         suffix = input_path.suffix if output_format == "same" else f".{output_format}"
         directory = output_dir if output_dir is not None else input_path.parent
+        name_tag = f"_{self._format_fps_value(target_fps)}fps" if target_fps is not None else "_interpolated"
         output_path = get_unique_path(
-            directory / f"{input_path.stem}_interpolated{suffix}",
+            directory / f"{input_path.stem}{name_tag}{suffix}",
             add_sequence=self.config_service.get_config_value("output_add_sequence", False),
         )
 
@@ -1111,7 +1324,7 @@ class VideoInterpolationView(ModelToolView):
             return self.should_cancel or self._left_tool
 
         def transform(frames, output_fps):
-            if multiplier == 1:
+            if target_fps is None and multiplier == 1:
                 yield from frames
             else:
                 yield from self.interpolator.interpolate_video_frames(
@@ -1137,7 +1350,9 @@ class VideoInterpolationView(ModelToolView):
                               f"正在处理 ({current_idx}/{total_count})", input_path.name, "准备视频解码和编码…")
         process_video_frames(
             self.ffmpeg_service, input_path, output_path, transform,
-            fps_multiplier=multiplier, crf=quality,
+            fps_multiplier=multiplier,
+            target_fps=target_fps,
+            crf=quality,
             deinterlace=True,
             use_gpu=self.config_service.get_config_value("gpu_acceleration", True),
             progress=progress, cancelled=cancelled,
@@ -1181,10 +1396,11 @@ class VideoInterpolationView(ModelToolView):
         button.disabled = False
         self.cancel_button.visible = False
         
-        try:
-            self._page.update()
-        except Exception:
-            pass
+        if self._attached:
+            try:
+                self._page.update()
+            except Exception:
+                pass
         
         if self.should_cancel:
             self._show_snackbar(f"处理已取消，已完成 {success_count} 个文件", ft.Colors.ORANGE)

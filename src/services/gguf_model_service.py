@@ -199,12 +199,13 @@ OFFICIAL_SEED_REPOS: list[dict[str, Any]] = [
     {
         "repo_id": "markldn/Unlimited-SVG-GGUF",
         "source": "huggingface",
-        "title": "Unlimited 矢量图标生成",
+        "title": "Unlimited-SVG 图转矢量",
         "org": "markldn",
         "capability": "svg",
-        "downloads": 21700,
+        "has_mmproj": True,
+        "downloads": 26300,
         "rec_bytes": 3951234080,
-        "summary": "一句话生成干净可缩放的矢量图标与扁平插画，可直接保存为 SVG",
+        "summary": "上传图片、图标、线稿或截图，离线精准重绘为可编辑的 SVG 矢量图",
     },
     {
         "repo_id": "unsloth/Qwen4-35B-A3B-GGUF",
@@ -836,6 +837,41 @@ def resolve_dynamic_capability(
     return fallback
 
 
+def is_image_to_svg_model(item: Optional[dict[str, Any]]) -> bool:
+    """判断模型是否为「图转矢量 SVG」专用视觉模型（如 baidu/Unlimited-SVG / markldn/Unlimited-SVG-GGUF）。
+
+    此类模型基于 DeepSeek-OCR 视觉编码器，要求单轮输入预处理后的图片 + 极简提示词 `SVG:`，
+    而不接受系统提示词或多轮纯文字闲聊。
+    """
+    if not isinstance(item, dict):
+        return False
+    cap = str(item.get("capability") or "").strip().lower()
+    low = " ".join(
+        str(item.get(k) or "")
+        for k in ("repo_id", "title", "id", "model_path", "remote_rel_path")
+    ).lower()
+    if any(k in low for k in ("unlimited-svg", "unlimited_svg", "unlimitedsvg", "image-to-svg", "img2svg")):
+        return True
+    if cap != "svg":
+        return False
+    meta = item.get("gguf_meta") or item.get("_gguf_meta") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    arch = str(meta.get("architecture") or "").strip().lower()
+    proj = str(meta.get("projector_type") or "").strip().lower()
+    tags = {str(t).strip().lower() for t in (meta.get("tags") or item.get("tags") or []) if t}
+    has_mmproj = bool(
+        item.get("has_mmproj")
+        or item.get("mmproj")
+        or str(item.get("mmproj_path") or "").strip()
+    )
+    if has_mmproj or arch == "deepseek2-ocr" or proj == "deepseekocr":
+        return True
+    if bool(tags & {"image-text-to-text", "vision-language", "deepseek-ocr"}):
+        return True
+    return False
+
+
 def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
     """精准解析模型的输入模态与输出模态（如 文字/图片/视频/语音 输入 -> 文字/图片/视频/语音/音乐/SVG 输出）。
 
@@ -902,7 +938,8 @@ def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
         inputs = ["文字"]
         outputs = ["音乐"]
     elif cap == "svg":
-        inputs = ["文字"]
+        is_img2svg = is_image_to_svg_model({**item, "capability": cap, "has_mmproj": has_mmproj})
+        inputs = ["图片"] if is_img2svg else ["文字"]
         outputs = ["SVG"]
     elif cap == "vision":
         inputs = ["文字", "图片"]
@@ -1428,6 +1465,16 @@ class GgufModelService:
                                 "has_mmproj": bool(v.get("has_mmproj")),
                                 "_size_probed": True,
                             })
+                    elif str(v.get("capability") or "") == "svg":
+                        re_io = resolve_model_io_modalities({
+                            "repo_id": kl,
+                            "capability": "svg",
+                            "has_mmproj": bool(v.get("has_mmproj")),
+                            "_size_probed": True,
+                        })
+                        if (v.get("io_modalities") or {}).get("inputs") != re_io.get("inputs"):
+                            v = dict(v)
+                            v["io_modalities"] = re_io
                     out[kl] = v
                 return out
         except Exception:

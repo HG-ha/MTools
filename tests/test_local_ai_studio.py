@@ -3070,22 +3070,194 @@ def test_model_capability_inference_modelscope_tags_and_stale_cache_healing(tmp_
     assert svc.list_installed_models()[0]["capability"] == "chat"
 
 
+def test_unlimited_svg_image_to_svg_protocol_and_ui_helpers(tmp_path: Path) -> None:
+    """回归：Unlimited-SVG 精准识别为图转矢量视觉模型，执行 2048x2048 灰底预处理、单轮 SVG: 协议、零误杀多路径 SVG 与产物管理。"""
+    import base64
+    import io
+    from PIL import Image
 
+    from services.gguf_model_service import (
+        GgufModelService,
+        OFFICIAL_SEED_REPOS,
+        is_image_to_svg_model,
+        resolve_model_io_modalities,
+    )
+    from services.local_ai_api_server import build_model_api_spec
+    from services.local_ai_engine_service import (
+        LocalAiEngineService,
+        encode_image_for_unlimited_svg,
+        prepare_unlimited_svg_messages,
+    )
+    from views.ai.local_ai_view import _inspect_svg_preview_meta, _strip_svg_block_from_markdown
 
+    # 1. 官方种子列表与模态解析：Unlimited-SVG 为 图片 -> SVG，普通文本代码模型切为 svg 时保持 文字 -> SVG
+    seed_svg = next(r for r in OFFICIAL_SEED_REPOS if r["repo_id"] == "markldn/Unlimited-SVG-GGUF")
+    assert is_image_to_svg_model(seed_svg) is True
+    io_seed = resolve_model_io_modalities(seed_svg)
+    assert io_seed["inputs"] == ["图片"]
+    assert io_seed["outputs"] == ["SVG"]
 
+    text_svg_rec = {
+        "id": "qwen/Qwen3-Coder-7B:Q4_K_M",
+        "repo_id": "qwen/Qwen3-Coder-7B-GGUF",
+        "title": "Qwen3-Coder-7B",
+        "capability": "svg",
+        "gguf_meta": {"architecture": "qwen3"},
+    }
+    assert is_image_to_svg_model(text_svg_rec) is False
+    io_text_svg = resolve_model_io_modalities(text_svg_rec)
+    assert io_text_svg["inputs"] == ["文字"]
+    assert io_text_svg["outputs"] == ["SVG"]
 
+    # 旧缓存中把 Unlimited-SVG 标为 文字输入 时自动自愈为 图片输入
+    svc = GgufModelService(tmp_path / "data")
+    svc._record_repo_meta(
+        "markldn/Unlimited-SVG-GGUF",
+        "svg",
+        True,
+        {"capability": "svg", "inputs": ["文字"], "outputs": ["SVG"]},
+        resident_bytes=3951234080,
+    )
+    healed_cache = svc._load_meta_cache()
+    assert healed_cache["markldn/unlimited-svg-gguf"]["io_modalities"]["inputs"] == ["图片"]
 
+    # 2. 图片预处理：透明底先合成纯白底（不变黑），再居中 pad 至 2048x2048 灰底 (127, 127, 127)
+    rgba_im = Image.new("RGBA", (200, 100), (0, 0, 0, 0))
+    for x in range(80, 120):
+        for y in range(30, 70):
+            rgba_im.putpixel((x, y), (220, 30, 30, 255))
+    src_png = tmp_path / "icon.png"
+    rgba_im.save(src_png, format="PNG")
 
+    uri = encode_image_for_unlimited_svg(src_png)
+    assert uri.startswith("data:image/png;base64,")
+    decoded = Image.open(io.BytesIO(base64.b64decode(uri.split(",", 1)[1])))
+    assert decoded.size == (2048, 2048)
+    # 顶部 padding 区为中性灰 (127, 127, 127)
+    assert decoded.getpixel((1024, 10)) == (127, 127, 127)
+    # 原图透明背景处已被合成为纯白 (255, 255, 255)
+    assert decoded.getpixel((50, 1024)) == (255, 255, 255)
+    # 原图中心红色区域保持红色
+    r_c, g_c, b_c = decoded.getpixel((1024, 1024))
+    assert r_c > 200 and g_c < 50 and b_c < 50
 
+    # 同样支持 data URI 二次规整
+    uri_from_data = encode_image_for_unlimited_svg(uri)
+    assert uri_from_data.startswith("data:image/png;base64,")
 
+    # 3. 协议规整：剔除 system 与历史多轮消息，仅保留最新带图消息 + "SVG:"
+    prepared = prepare_unlimited_svg_messages([
+        {"role": "system", "content": "You are an expert vector graphics designer."},
+        {"role": "user", "content": "生成一个火箭图标"},
+        {"role": "assistant", "content": "[0, 128]X"},
+        {"role": "user", "content": "帮我转矢量", "images": [str(src_png)]},
+    ])
+    assert len(prepared) == 1
+    assert prepared[0]["role"] == "user"
+    assert prepared[0]["content"][0]["type"] == "image_url"
+    assert prepared[0]["content"][0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert prepared[0]["content"][1] == {"type": "text", "text": "SVG:"}
 
+    with pytest.raises(ValueError, match="图转矢量"):
+        prepare_unlimited_svg_messages([{"role": "user", "content": "只发文字没有图"}])
 
+    # 4. 流式推理：校验采样参数并确保多路径相似 <path> 不会被数字掩码复读截断器误杀
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    eng._llama_port = 18080
 
+    class _AliveProc:
+        def poll(self):
+            return None
 
+    eng._llama_proc = _AliveProc()
+    eng._loaded_model = {
+        "id": "markldn/Unlimited-SVG-GGUF:Q8_0",
+        "title": "Unlimited-SVG-GGUF (Q8_0)",
+        "repo_id": "markldn/Unlimited-SVG-GGUF",
+        "capability": "svg",
+        "mmproj_path": str(tmp_path / "mmproj.gguf"),
+        "gguf_meta": {"architecture": "deepseek2-ocr", "context_length": 32768},
+    }
 
+    # 构造 12 条结构高度相似但坐标递增的 <path>（若开启数字掩码复读检测必被误杀）
+    many_paths = "\n".join(
+        f'  <path fill="#{10 + i:02x}{20 + i:02x}{30 + i:02x}" d="M{100 + i * 10} {120 + i * 10}L{300 + i * 10} {120 + i * 10}L{300 + i * 10} {260 + i * 10}L{100 + i * 10} {260 + i * 10}Z"/>'
+        for i in range(12)
+    )
+    full_svg = f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">\n{many_paths}\n</svg>'
+    captured_payload: dict = {}
 
+    class _FakeStreamResp:
+        status_code = 200
 
+        def __enter__(self):
+            return self
 
+        def __exit__(self, *args):
+            return False
 
+        def iter_lines(self):
+            step = 18
+            for off in range(0, len(full_svg), step):
+                chunk = full_svg[off : off + step]
+                yield "data: " + json.dumps({"choices": [{"delta": {"content": chunk}}]})
+            yield "data: [DONE]"
 
+    class _FakeClient:
+        def __init__(self, *args, **kwargs):
+            pass
 
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def stream(self, method, url, json=None):
+            captured_payload.update(json or {})
+            return _FakeStreamResp()
+
+    with patch("services.local_ai_engine_service.httpx.Client", _FakeClient):
+        res = eng.stream_chat_completion(
+            [
+                {"role": "system", "content": "should be stripped"},
+                {"role": "user", "content": "", "images": [str(src_png)]},
+            ],
+            temperature=0.0,
+            max_tokens=0,
+            enable_thinking=True,
+        )
+
+    assert captured_payload["temperature"] == 0.0
+    assert captured_payload["top_p"] == 1.0
+    assert captured_payload["top_k"] == 0
+    assert captured_payload["min_p"] == 0.0
+    assert captured_payload["repeat_penalty"] == 1.0
+    assert captured_payload["max_tokens"] == -1
+    assert "chat_template_kwargs" not in captured_payload
+    assert len(captured_payload["messages"]) == 1
+    assert captured_payload["messages"][0]["content"][1] == {"type": "text", "text": "SVG:"}
+    assert res["svg_code"] == full_svg
+
+    # 5. API 文档与 SVG 产物保存/元信息/清理校验
+    spec = build_model_api_spec(
+        eng._loaded_model,
+        base_url="http://127.0.0.1:18765/v1",
+    )
+    assert spec["traits"][1]["value"] == "图片"
+    assert "SVG:" in spec["examples"]["python"]
+
+    saved_svg_path = eng.save_svg_artifact(res["svg_code"])
+    assert Path(saved_svg_path).is_file()
+    assert Path(saved_svg_path).read_text(encoding="utf-8") == full_svg
+    meta_str = _inspect_svg_preview_meta(full_svg)
+    assert "1024×1024" in meta_str and "12 个矢量元素" in meta_str
+    assert _strip_svg_block_from_markdown(f"```xml\n{full_svg}\n```", full_svg) == ""
+    assert _strip_svg_block_from_markdown(f"完成：\n{full_svg}", full_svg) == "完成："
+
+    media_del, _ = eng.list_session_managed_artifacts(
+        removed_sessions=[{"messages": [{"svg_path": saved_svg_path}]}],
+        remaining_sessions=[],
+    )
+    assert Path(saved_svg_path).resolve() in media_del

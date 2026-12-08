@@ -556,3 +556,73 @@ class VideoExportTests(unittest.TestCase):
                 self.assertEqual(process_video_frames(ff, source, output, transform, use_gpu=False), 5)
             self.assertEqual(calls, [1])
             self.assertEqual(len(ff.safe_probe(str(output))["streams"]), 1)
+
+    def test_target_fps_upsample_downsample_and_passthrough(self):
+        """验证指定目标帧率模式：24->60fps 非整数插帧、60->24fps 降帧、24->24fps 零推理直通以及 NTSC 精确解析。"""
+        from services.video_frames import parse_target_fps_fraction
+
+        self.assertEqual(parse_target_fps_fraction(60), Fraction(60, 1))
+        self.assertEqual(parse_target_fps_fraction(23.976), Fraction(24000, 1001))
+        self.assertEqual(parse_target_fps_fraction(29.97), Fraction(30000, 1001))
+        self.assertEqual(parse_target_fps_fraction(59.94), Fraction(60000, 1001))
+        with self.assertRaises(ValueError):
+            parse_target_fps_fraction(0)
+        with self.assertRaises(ValueError):
+            parse_target_fps_fraction(300)
+
+        ff = self.ff
+        service = FrameInterpolationService()
+        service.sess = object()
+        service._prepare_frame = lambda frame, multiple=32: frame.copy()
+        interp_calls: list[float] = []
+
+        def fake_interp(a, b, t, h, w):
+            interp_calls.append(t)
+            return np.rint(a * (1 - t) + b * t).astype(np.uint8)
+
+        service._interpolate_prepared = fake_interp
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_24 = Path(tmp) / "in_24.mp4"
+            out_60 = Path(tmp) / "out_60.mp4"
+            out_same = Path(tmp) / "out_24.mp4"
+            src_60 = Path(tmp) / "in_60.mp4"
+            out_down = Path(tmp) / "out_down_24.mp4"
+
+            # 1 秒 24fps 视频 -> 指定 60fps（精确 60 帧）
+            subprocess.run([ff.get_ffmpeg_path(), "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=24:duration=1", "-c:v", "libx264", str(src_24)], check=True)
+            interp_calls.clear()
+            cnt_60 = process_video_frames(
+                ff, src_24, out_60,
+                lambda frames, fps: service.interpolate_video_frames(frames, fps),
+                target_fps=60, use_gpu=False,
+            )
+            self.assertEqual(cnt_60, 60)
+            self.assertGreater(len(interp_calls), 0)
+            probed_60 = ff.safe_probe(str(out_60))
+            vstream_60 = next(s for s in probed_60["streams"] if s["codec_type"] == "video")
+            self.assertEqual(Fraction(vstream_60["avg_frame_rate"]), Fraction(60, 1))
+
+            # 24fps -> 指定 24fps：零 RIFE 推理直通
+            interp_calls.clear()
+            cnt_same = process_video_frames(
+                ff, src_24, out_same,
+                lambda frames, fps: service.interpolate_video_frames(frames, fps),
+                target_fps=24, use_gpu=False,
+            )
+            self.assertEqual(cnt_same, 24)
+            self.assertEqual(len(interp_calls), 0)
+
+            # 1 秒 60fps 视频 -> 指定 24fps 降帧（精确 24 帧，native 与 pipe 均不报错）
+            subprocess.run([ff.get_ffmpeg_path(), "-loglevel", "error", "-f", "lavfi", "-i",
+                            "testsrc2=size=64x48:rate=60:duration=1", "-c:v", "libx264", str(src_60)], check=True)
+            cnt_down = process_video_frames(
+                ff, src_60, out_down,
+                lambda frames, fps: service.interpolate_video_frames(frames, fps),
+                target_fps=24, use_gpu=False,
+            )
+            self.assertEqual(cnt_down, 24)
+            probed_down = ff.safe_probe(str(out_down))
+            vstream_down = next(s for s in probed_down["streams"] if s["codec_type"] == "video")
+            self.assertEqual(Fraction(vstream_down["avg_frame_rate"]), Fraction(24, 1))

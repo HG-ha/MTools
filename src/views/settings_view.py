@@ -4049,10 +4049,8 @@ class SettingsView(ft.Container):
         Args:
             update_info: 更新信息
         """
-        # 创建更新说明文本
-        release_notes = update_info.release_notes or "暂无更新说明"
-        if len(release_notes) > 500:
-            release_notes = release_notes[:500] + "..."
+        # 完整保留更新说明，支持自由滚动浏览
+        release_notes = (update_info.release_notes or "").strip() or "暂无更新说明"
         
         # 创建进度条
         progress_bar = ft.ProgressBar(value=0, visible=False)
@@ -4083,37 +4081,40 @@ class SettingsView(ft.Container):
             on_click=lambda _: self._close_dialog(dialog),
         )
         
-        # 创建对话框
+        # 创建对话框（单层 ListView 避免外层与内层嵌套滚动冲突）
         dialog = ft.AlertDialog(
             title=ft.Text(f"发现新版本 {update_info.latest_version}"),
-            content=ft.Column(
-                controls=[
-                    ft.Text("更新说明:", weight=ft.FontWeight.BOLD, size=14),
-                    ft.Container(
-                        content=ft.Column(
-                            controls=[
-                                ft.Markdown(
-                                    value=release_notes,
-                                    selectable=True,
-                                    extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                                    on_tap_link=lambda e: webbrowser.open(e.data),
-                                ),
-                            ],
-                            scroll=ft.ScrollMode.AUTO,
-                            expand=True,
+            content=ft.Container(
+                width=540,
+                content=ft.Column(
+                    controls=[
+                        ft.Text("更新说明:", weight=ft.FontWeight.BOLD, size=14),
+                        ft.Container(
+                            content=ft.ListView(
+                                controls=[
+                                    ft.Markdown(
+                                        value=release_notes,
+                                        selectable=True,
+                                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                                        on_tap_link=lambda e: webbrowser.open(e.data),
+                                    ),
+                                ],
+                                padding=ft.Padding.all(12),
+                                spacing=4,
+                            ),
+                            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
+                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                            border_radius=BORDER_RADIUS_MEDIUM,
+                            width=540,
+                            height=360,
                         ),
-                        padding=PADDING_SMALL,
-                        bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
-                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                        border_radius=BORDER_RADIUS_MEDIUM,
-                        height=300,
-                    ),
-                    ft.Container(height=PADDING_SMALL),
-                    progress_bar,
-                    progress_text,
-                ],
-                tight=True,
-                scroll=ft.ScrollMode.AUTO,
+                        ft.Container(height=PADDING_SMALL),
+                        progress_bar,
+                        progress_text,
+                    ],
+                    tight=True,
+                    spacing=6,
+                ),
             ),
             actions=[
                 auto_update_btn,

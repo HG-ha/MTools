@@ -18,6 +18,7 @@ import threading
 import time
 import uuid
 import webbrowser
+import xml.etree.ElementTree as ET
 from typing import Any, Optional
 
 import flet as ft
@@ -45,6 +46,7 @@ from services.gguf_model_service import (
     _is_ple_or_ngram_gguf,
     evaluate_model_fit_detail,
     inspect_gguf_file,
+    is_image_to_svg_model,
     resolve_model_io_modalities,
 )
 from services.auto_start_service import AutoStartService
@@ -145,6 +147,56 @@ _QUANT_CLEAN_RE = re.compile(
     r"([-_\s]*(?:GGUF|I?Q\d(?:_[A-Z0-9]+)*|BF16|FP16|F16|F32|PQ\d_\d|PTQ\d_\d))+$",
     re.IGNORECASE,
 )
+
+
+def _inspect_svg_preview_meta(svg_code: str) -> str:
+    """解析 SVG 尺寸、图形元素数量与字节大小，用于预览卡片元信息栏展示。"""
+    parts: list[str] = []
+    try:
+        root = ET.fromstring(svg_code)
+        vb = (root.attrib.get("viewBox") or "").strip().split()
+        if len(vb) == 4:
+            parts.append(f"{vb[2]}×{vb[3]}")
+        else:
+            w = (root.attrib.get("width") or "").strip()
+            h = (root.attrib.get("height") or "").strip()
+            if w and h:
+                parts.append(f"{w}×{h}")
+        shape_tags = {"path", "circle", "rect", "ellipse", "polygon", "polyline", "line", "text", "image"}
+        elem_cnt = sum(
+            1
+            for el in root.iter()
+            if (el.tag.rsplit("}", 1)[-1].lower() if "}" in el.tag else el.tag.lower()) in shape_tags
+        )
+        if elem_cnt > 0:
+            parts.append(f"{elem_cnt} 个矢量元素")
+    except Exception:
+        pass
+    raw_bytes = len(svg_code.encode("utf-8", errors="ignore"))
+    if raw_bytes >= 1024:
+        parts.append(f"{raw_bytes / 1024.0:.1f} KB")
+    elif raw_bytes > 0:
+        parts.append(f"{raw_bytes} B")
+    return " · ".join(parts) if parts else "SVG 矢量图"
+
+
+def _strip_svg_block_from_markdown(ans_txt: str, svg_code: str) -> str:
+    """当消息已提取完整 SVG 预览卡片时，剔除正文中的大段原始 <svg> XML 代码，仅保留伴随文字说明。"""
+    if not ans_txt or not svg_code:
+        return ans_txt
+    cleaned = re.sub(
+        r"```(?:svg|xml|html)?\s*<svg\b[^>]*>.*?</svg>\s*```",
+        "",
+        ans_txt,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"<svg\b[^>]*>.*?</svg>",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return cleaned.strip()
 
 
 def _friendly_model_name(raw: str) -> str:
@@ -1058,6 +1110,40 @@ class LocalAiView(ft.Container):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
+        # 图转矢量 SVG（如 Unlimited-SVG）专用工具栏
+        self.svg_temp_dropdown = workspace_dropdown(
+            label="重绘风格",
+            width=240,
+            value="0.0",
+            options=[
+                ft.dropdown.Option("0.0", "精准还原 (图标/线稿/图表 · T=0)"),
+                ft.dropdown.Option("0.3", "均衡重绘 (扁平插画 · T=0.3)"),
+                ft.dropdown.Option("0.6", "自然变化 (照片/复杂画面 · T=0.6)"),
+            ],
+        )
+        self.svg_pick_img_btn = ft.OutlinedButton(
+            "选择待矢量化图片",
+            icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
+            tooltip="上传或更换需要重绘为 SVG 矢量图的图片（支持 PNG/JPG/WebP/BMP）",
+            on_click=self._on_pick_images,
+        )
+        self.svg_img2svg_bar = ft.Row(
+            controls=[
+                self.svg_temp_dropdown,
+                self.svg_pick_img_btn,
+                ft.Text(
+                    "单图直转 · 自动白底合成并对齐 2048×2048 画布",
+                    size=11,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                ),
+            ],
+            spacing=8,
+            run_spacing=6,
+            wrap=True,
+            visible=False,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
         # 主输入框
         self.prompt_input = workspace_text_field(
             hint_text="输入问题，或直接拖入图片与文档…",
@@ -1201,6 +1287,7 @@ class LocalAiView(ft.Container):
                     self.video_gen_bar,
                     self.tts_bar,
                     self.music_bar,
+                    self.svg_img2svg_bar,
                     self.attachments_row,
                     self.prompt_input,
                     ft.Row(
@@ -2703,7 +2790,7 @@ class LocalAiView(ft.Container):
                 ft.dropdown.Option("video_gen", "视频生成 (文字/图片输入 -> 视频输出)"),
                 ft.dropdown.Option("tts", "语音生成 (文字/语音输入 -> 语音输出)"),
                 ft.dropdown.Option("music_gen", "音乐创作 (文字输入 -> 音乐输出)"),
-                ft.dropdown.Option("svg", "矢量图标 (文字输入 -> SVG 输出)"),
+                ft.dropdown.Option("svg", "矢量图 (图转 SVG / 文生 SVG)"),
             ],
         )
         meta = _enrich_record_gguf_meta(model_record)
@@ -3051,6 +3138,7 @@ class LocalAiView(ft.Container):
         is_vid_gen = cap == "video_gen"
         is_tts = cap == "tts"
         is_music = cap == "music_gen"
+        is_img2svg = bool(rec and is_image_to_svg_model(rec))
         is_vision = "图片" in in_mods and cap in ("vision", "chat")
         supports_vid_in = "视频" in in_mods and is_vision
         is_media_gen = cap in ("image_gen", "video_gen", "tts", "music_gen")
@@ -3061,18 +3149,23 @@ class LocalAiView(ft.Container):
         self.tts_bar.visible = is_tts
         self.pick_speaker_btn.visible = is_tts and ("语音" in in_mods)
         self.music_bar.visible = is_music
+        self.svg_img2svg_bar.visible = is_img2svg
         self.think_chip.visible = cap in ("chat", "vision")
         self.web_search_chip.visible = cap in ("chat", "vision")
         self.max_tokens_menu.visible = cap in ("chat", "vision", "svg")
         self._refresh_max_tokens_chip_label()
         self.attach_img_btn.visible = not is_media_gen
-        self.attach_img_btn.content = "图片/视频" if supports_vid_in else "图片"
+        self.attach_img_btn.content = "图片/视频" if supports_vid_in else ("上传图片" if is_img2svg else "图片")
         self.attach_img_btn.tooltip = (
             "添加图片或短视频进行视觉理解与问答"
             if supports_vid_in
-            else "添加图片进行视觉理解与文字提取"
+            else (
+                "上传或更换需要转换为 SVG 矢量图的图片（支持 PNG/JPG/WebP/BMP）"
+                if is_img2svg
+                else "添加图片进行视觉理解与文字提取"
+            )
         )
-        self.attach_doc_btn.visible = not is_media_gen
+        self.attach_doc_btn.visible = (not is_media_gen) and (not is_img2svg)
         self.ocr_quick_btn.visible = is_vision
         self.tts_ref_text_tf.visible = is_tts and ("语音" in in_mods) and bool(self._pending_speaker_audio)
 
@@ -3111,8 +3204,12 @@ class LocalAiView(ft.Container):
             self.send_btn.content = "发送"
             self.send_btn.icon = ft.Icons.ARROW_UPWARD_ROUNDED
         elif cap == "svg":
-            self.prompt_input.hint_text = "描述你想生成的图标内容与风格，例如：简约蓝色云朵同步图标…"
-            self.send_btn.content = "生成图标"
+            if is_img2svg:
+                self.prompt_input.hint_text = "请点击上方按钮或直接拖入图片（该模型为图转矢量专用，无需输入文字，选好图片直接点「转为 SVG」即可）…"
+                self.send_btn.content = "转为 SVG"
+            else:
+                self.prompt_input.hint_text = "描述你想生成的图标内容与风格，例如：简约蓝色云朵同步图标…"
+                self.send_btn.content = "生成图标"
             self.send_btn.icon = ft.Icons.POLYLINE_ROUNDED
         else:
             self.prompt_input.hint_text = "输入问题，或拖入文档进行总结分析…"
@@ -3139,30 +3236,47 @@ class LocalAiView(ft.Container):
         self._web_label.weight = ft.FontWeight.W_600 if self._enable_web_search else ft.FontWeight.W_400
         self._safe_update(self.web_search_chip)
 
+    def _effective_max_tokens_for_model(self, rec: Optional[dict[str, Any]] = None) -> int:
+        target = rec if rec is not None else self._active_model_record()
+        mid = str((target or {}).get("id") or self._selected_model_id or "")
+        if target and is_image_to_svg_model(target):
+            ov = self.engine_service.get_model_override(mid)
+            if "max_tokens" in ov:
+                return int(ov["max_tokens"])
+            # 复杂矢量图常输出 10K~30K tokens，未设专属覆盖时默认自动不限（用满 32K 上下文余量）
+            return 0
+        return int(self.engine_service.get_launch_params(mid).get("max_tokens", 4096))
+
     def _refresh_max_tokens_chip_label(self) -> None:
         if not hasattr(self, "_max_tokens_label"):
             return
-        cur_mtok = int(self.engine_service.get_launch_params(self._selected_model_id).get("max_tokens", 4096))
+        cur_mtok = self._effective_max_tokens_for_model()
         self._max_tokens_label.value = f"输出 {format_max_tokens_label(cur_mtok)}"
 
     def _apply_max_tokens_from_studio(self, tokens_val: int) -> None:
-        """从对话输入框快捷胶囊修改最大输出长度：同步更新全局默认（及当前模型若已设专属覆盖则一并更新）。"""
-        self.engine_service.save_global_launch_params({"max_tokens": int(tokens_val)})
-        if self._selected_model_id:
+        """从对话输入框快捷胶囊修改最大输出长度：图转矢量模型写入专属覆盖，避免影响日常对话默认 4K。"""
+        rec = self._active_model_record()
+        if rec and is_image_to_svg_model(rec) and self._selected_model_id:
             ov = self.engine_service.get_model_override(self._selected_model_id)
-            if "max_tokens" in ov:
-                ov["max_tokens"] = int(tokens_val)
-                self.engine_service.save_model_override(self._selected_model_id, ov)
-        if hasattr(self, "param_max_tokens_dropdown"):
-            presets = {"0", "1024", "2048", "4096", "8192", "16384", "32768"}
-            s_val = "0" if tokens_val <= 0 else str(tokens_val)
-            if s_val in presets:
-                self.param_max_tokens_dropdown.value = s_val
-                self.param_max_tokens_custom_tf.visible = False
-            else:
-                self.param_max_tokens_dropdown.value = "custom"
-                self.param_max_tokens_custom_tf.value = s_val
-                self.param_max_tokens_custom_tf.visible = True
+            ov["max_tokens"] = int(tokens_val)
+            self.engine_service.save_model_override(self._selected_model_id, ov)
+        else:
+            self.engine_service.save_global_launch_params({"max_tokens": int(tokens_val)})
+            if self._selected_model_id:
+                ov = self.engine_service.get_model_override(self._selected_model_id)
+                if "max_tokens" in ov:
+                    ov["max_tokens"] = int(tokens_val)
+                    self.engine_service.save_model_override(self._selected_model_id, ov)
+            if hasattr(self, "param_max_tokens_dropdown"):
+                presets = {"0", "1024", "2048", "4096", "8192", "16384", "32768"}
+                s_val = "0" if tokens_val <= 0 else str(tokens_val)
+                if s_val in presets:
+                    self.param_max_tokens_dropdown.value = s_val
+                    self.param_max_tokens_custom_tf.visible = False
+                else:
+                    self.param_max_tokens_dropdown.value = "custom"
+                    self.param_max_tokens_custom_tf.value = s_val
+                    self.param_max_tokens_custom_tf.visible = True
         self._refresh_max_tokens_chip_label()
         lbl = "自动不限（填满上下文余量）" if tokens_val <= 0 else f"{format_max_tokens_label(tokens_val)} ({tokens_val} tokens)"
         self._toast(f"单次最大输出长度已设为：{lbl}")
@@ -3174,7 +3288,7 @@ class LocalAiView(ft.Container):
     def _open_custom_max_tokens_dialog(self) -> None:
         if not self._saved_page:
             return
-        cur_mtok = int(self.engine_service.get_launch_params(self._selected_model_id).get("max_tokens", 4096))
+        cur_mtok = self._effective_max_tokens_for_model()
         tf = workspace_text_field(
             label="单次最大输出 Token 数（填 0 表示自动不限，支持 6k / 12000 等格式）",
             hint_text="例如：6144、12k 或 0",
@@ -3357,20 +3471,30 @@ class LocalAiView(ft.Container):
     async def _on_pick_images(self, e=None) -> None:
         rec = self._active_model_record()
         io_spec = resolve_model_io_modalities(rec) if rec else {"inputs": ["文字"]}
-        allow_video = "视频" in (io_spec.get("inputs") or [])
+        is_img2svg = bool(rec and is_image_to_svg_model(rec))
+        allow_video = (not is_img2svg) and ("视频" in (io_spec.get("inputs") or []))
         exts = ["png", "jpg", "jpeg", "webp", "bmp"] + (["mp4", "mov", "mkv", "webm"] if allow_video else [])
         files = await pick_files(
             self._saved_page,
-            dialog_title="选择图片或视频" if allow_video else "选择图片",
+            dialog_title=(
+                "选择待矢量化的图片"
+                if is_img2svg
+                else ("选择图片或视频" if allow_video else "选择图片")
+            ),
             allowed_extensions=exts,
-            allow_multiple=True,
+            allow_multiple=not is_img2svg,
         )
         if not files:
             return
-        for f in files:
-            fp = getattr(f, "path", None)
-            if fp and fp not in self._pending_images:
-                self._pending_images.append(fp)
+        if is_img2svg:
+            fp = getattr(files[0], "path", None)
+            if fp:
+                self._pending_images = [fp]
+        else:
+            for f in files:
+                fp = getattr(f, "path", None)
+                if fp and fp not in self._pending_images:
+                    self._pending_images.append(fp)
         if "图片" not in (io_spec.get("inputs") or []):
             self._toast("当前模型仅支持纯文字输入，如需识别图片或视频请切换支持「图片 / 视频输入」的模型")
         self._render_attachments_bar()
@@ -3425,8 +3549,11 @@ class LocalAiView(ft.Container):
                 except Exception as exc:
                     self._toast(f"导入失败: {exc}", error=True)
             elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
+                cur_rec = self._active_model_record()
                 if self._active_capability() == "image_gen":
                     self._pending_init_image = str(p)
+                elif cur_rec and is_image_to_svg_model(cur_rec):
+                    self._pending_images = [str(p)]
                 elif str(p) not in self._pending_images:
                     self._pending_images.append(str(p))
             else:
@@ -3714,9 +3841,76 @@ class LocalAiView(ft.Container):
 
         io_spec = resolve_model_io_modalities(rec)
         cap = str(io_spec.get("capability") or rec.get("capability") or "chat")
+        is_img2svg = is_image_to_svg_model(rec)
         _, _, cap_icon = CAPABILITY_META.get(cap, CAPABILITY_META["chat"])
         starters = STARTER_PROMPTS.get(cap, STARTER_PROMPTS["chat"])
         clean_name = _friendly_model_name(str(rec.get("title") or ""))
+
+        if is_img2svg:
+            scene_hints = [
+                ("图标与 Logo 矢量化", "上传 PNG/JPG 图标或标志，精准还原清晰可无限缩放的矢量路径（建议 T=0）"),
+                ("图表 / 架构图 / 线稿", "将截图中的流程图、几何草图与文字标签重绘为可编辑的 SVG 图层"),
+                ("插画与照片转矢量", "将彩色扁平插画或风景照片转为多层矢量色块，复杂场景可调高重绘温度"),
+            ]
+            hint_cards = [
+                SurfaceContainer(
+                    surface_role="card",
+                    content=ft.Column(
+                        [
+                            ft.Text(title, size=12, weight=ft.FontWeight.W_600),
+                            ft.Text(desc, size=11, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=3, overflow=ft.TextOverflow.ELLIPSIS),
+                        ],
+                        spacing=3,
+                        tight=True,
+                    ),
+                    width=215,
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                    border_radius=8,
+                    padding=10,
+                    ink=True,
+                    on_click=self._on_pick_images,
+                )
+                for title, desc in scene_hints
+            ]
+            return ft.Column(
+                controls=[
+                    ft.Row(
+                        [
+                            ft.Icon(cap_icon, size=21, color=ft.Colors.PRIMARY),
+                            ft.Text(clean_name, size=16, weight=ft.FontWeight.W_600),
+                            *_build_io_pills(rec),
+                        ],
+                        spacing=8,
+                        tight=True,
+                        wrap=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Text(
+                        "上传或直接拖入一张图片，离线重绘为可编辑的 SVG 矢量图（该模型仅接收图片输入）",
+                        size=12,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        text_align=ft.TextAlign.CENTER,
+                    ),
+                    ft.FilledButton(
+                        "上传图片开始矢量化",
+                        icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
+                        on_click=self._on_pick_images,
+                    ),
+                    ft.Row(
+                        controls=hint_cards,
+                        spacing=8,
+                        run_spacing=8,
+                        wrap=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                    ),
+                ],
+                spacing=12,
+                tight=True,
+                alignment=ft.MainAxisAlignment.CENTER,
+                horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+            )
 
         starter_cards: list[ft.Control] = []
         for title, prompt_txt in starters:
@@ -3972,14 +4166,38 @@ class LocalAiView(ft.Container):
                 )
             )
 
+        svg_code = str(msg.get("svg_code") or "")
         ans_txt = str(msg.get("content") or "")
-        if ans_txt:
+        display_ans_txt = _strip_svg_block_from_markdown(ans_txt, svg_code) if svg_code else ans_txt
+        if display_ans_txt:
             body_items.append(
                 ft.Markdown(
-                    ans_txt,
+                    display_ans_txt,
                     selectable=True,
                     extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
                     code_theme=ft.MarkdownCodeTheme.ATOM_ONE_DARK if self._is_dark_mode() else ft.MarkdownCodeTheme.ATOM_ONE_LIGHT,
+                )
+            )
+        if msg.get("svg_truncated") and not svg_code:
+            body_items.append(
+                ft.Container(
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                    border=ft.Border.all(1, ft.Colors.TERTIARY),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                    content=ft.Row(
+                        [
+                            ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=16, color=ft.Colors.TERTIARY),
+                            ft.Text(
+                                "本次生成的 SVG 未完整闭合 </svg>（可能达到输出长度上限或提前停止），请确认左下角输出长度为「不限」后重试。",
+                                size=11,
+                                color=ft.Colors.ON_SURFACE,
+                                expand=True,
+                            ),
+                        ],
+                        spacing=6,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
                 )
             )
 
@@ -4243,28 +4461,135 @@ class LocalAiView(ft.Container):
                 )
             body_items.append(ft.Column(file_cards, spacing=5, tight=True))
 
-        svg_code = str(msg.get("svg_code") or "")
         if svg_code:
-            body_items.append(
-                ft.Row(
-                    controls=[
-                        ft.FilledTonalButton(
-                            "保存图标 (.svg)",
-                            icon=ft.Icons.SAVE_ALT_ROUNDED,
-                            on_click=lambda _, s=svg_code: self._saved_page.run_task(self._save_svg_as, s),
-                        ),
-                        ft.OutlinedButton(
-                            "编辑与压缩",
-                            icon=ft.Icons.POLYLINE_OUTLINED,
-                            on_click=lambda _, s=svg_code: send_to_tool(self._saved_page, "others.svg_tool", text=s),
-                        ),
-                    ],
-                    spacing=6,
-                    wrap=True,
+            svg_path = str(msg.get("svg_path") or "")
+            if not (svg_path and Path(svg_path).is_file()):
+                try:
+                    svg_path = self.engine_service.save_svg_artifact(svg_code)
+                    if svg_path:
+                        msg["svg_path"] = svg_path
+                except Exception:
+                    svg_path = ""
+            preview_src: Any = svg_path if (svg_path and Path(svg_path).is_file()) else svg_code.encode("utf-8")
+            svg_meta_txt = _inspect_svg_preview_meta(svg_code)
+
+            svg_src_body = ft.Container(
+                content=ft.Text(
+                    svg_code if len(svg_code) <= 12000 else (svg_code[:12000] + "\n…（源码较长，已截断预览，请点击「复制源码」或「保存 SVG」获取完整内容）"),
+                    size=11,
+                    font_family=MONO_FONT_FAMILY,
+                    selectable=True,
+                    color=ft.Colors.ON_SURFACE,
+                ),
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                border_radius=6,
+                padding=8,
+                visible=bool(msg.get("_svg_src_open", False)),
+            )
+
+            def _toggle_svg_src(_e, box=svg_src_body, m=msg) -> None:
+                box.visible = not box.visible
+                m["_svg_src_open"] = box.visible
+                self._safe_update(box)
+
+            svg_actions: list[ft.Control] = [
+                ft.FilledTonalButton(
+                    "保存 SVG",
+                    icon=ft.Icons.SAVE_ALT_ROUNDED,
+                    on_click=lambda _, s=svg_code: self._saved_page.run_task(self._save_svg_as, s),
+                ),
+                ft.OutlinedButton(
+                    "复制源码",
+                    icon=ft.Icons.CONTENT_COPY_ROUNDED,
+                    on_click=lambda _, s=svg_code: self._saved_page.run_task(self._copy_text, s),
+                ),
+            ]
+            if svg_path and Path(svg_path).is_file():
+                svg_actions.append(
+                    ft.OutlinedButton(
+                        "打开位置",
+                        icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                        on_click=lambda _, p=svg_path: reveal_in_file_manager(p),
+                    )
+                )
+            svg_actions.append(
+                ft.OutlinedButton(
+                    "编辑与压缩",
+                    icon=ft.Icons.POLYLINE_OUTLINED,
+                    on_click=lambda _, s=svg_code: send_to_tool(self._saved_page, "others.svg_tool", text=s),
                 )
             )
 
-        if ans_txt:
+            body_items.append(
+                ft.Column(
+                    controls=[
+                        ft.Container(
+                            content=ft.Image(
+                                src=preview_src,
+                                width=300,
+                                height=300,
+                                fit=ft.BoxFit.CONTAIN,
+                                error_content=ft.Column(
+                                    [
+                                        ft.Icon(ft.Icons.POLYLINE_OUTLINED, size=30, color=ft.Colors.ON_SURFACE_VARIANT),
+                                        ft.Text(
+                                            "当前 SVG 含扩展滤镜或复杂语法，请点击下方「保存 SVG」在浏览器查看",
+                                            size=11,
+                                            color=ft.Colors.ON_SURFACE_VARIANT,
+                                            text_align=ft.TextAlign.CENTER,
+                                        ),
+                                    ],
+                                    spacing=6,
+                                    tight=True,
+                                    alignment=ft.MainAxisAlignment.CENTER,
+                                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                            ),
+                            bgcolor="#FFFFFF",
+                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                            border_radius=8,
+                            padding=10,
+                            alignment=ft.Alignment.CENTER,
+                        ),
+                        ft.Row(
+                            controls=[
+                                status_pill("SVG 矢量图", tone="ok"),
+                                ft.Text(svg_meta_txt, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                ft.Container(expand=True),
+                                ft.Container(
+                                    content=ft.Row(
+                                        [
+                                            ft.Icon(ft.Icons.CODE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
+                                            ft.Text(f"查看源码 ({len(svg_code):,} 字符)", size=11, color=ft.Colors.PRIMARY),
+                                        ],
+                                        spacing=4,
+                                        tight=True,
+                                    ),
+                                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                                    border_radius=6,
+                                    padding=ft.Padding.symmetric(horizontal=8, vertical=4),
+                                    ink=True,
+                                    on_click=_toggle_svg_src,
+                                ),
+                            ],
+                            spacing=6,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        svg_src_body,
+                        ft.Row(
+                            controls=svg_actions,
+                            spacing=6,
+                            run_spacing=4,
+                            wrap=True,
+                        ),
+                    ],
+                    spacing=6,
+                    tight=True,
+                )
+            )
+
+        if display_ans_txt:
             body_items.append(
                 ft.Row(
                     controls=[
@@ -4408,14 +4733,20 @@ class LocalAiView(ft.Container):
 
         text = (self.prompt_input.value or "").strip()
         cap = str(rec.get("capability") or "chat")
+        is_img2svg = is_image_to_svg_model(rec)
+        if is_img2svg and not self._pending_images:
+            self._toast("该模型为「图转矢量 SVG」专用视觉模型，请先上传或拖入一张图片", error=True)
+            if self._saved_page:
+                self._saved_page.run_task(self._on_pick_images)
+            return
         if not text and not self._pending_images and not self._pending_docs:
             return
 
         user_msg: dict[str, Any] = {
             "role": "user",
-            "content": text,
+            "content": (text or "转为 SVG 矢量图") if is_img2svg else text,
             "images": list(self._pending_images),
-            "docs": list(self._pending_docs),
+            "docs": [] if is_img2svg else list(self._pending_docs),
             "init_image": self._pending_init_image if cap in ("image_gen", "video_gen") else "",
         }
         if cap == "tts" and self._pending_speaker_audio:
@@ -4453,7 +4784,11 @@ class LocalAiView(ft.Container):
             and loaded_now.get("id") == rec.get("id")
         )
         if is_warm_chat:
-            init_status = "正在思考…" if self._enable_thinking else "正在回复…"
+            init_status = (
+                "正在编码图片并绘制矢量路径…"
+                if is_img2svg
+                else ("正在思考…" if self._enable_thinking else "正在回复…")
+            )
         elif cap in ("image_gen", "video_gen", "tts", "music_gen"):
             init_status = "正在准备生成环境…"
         else:
@@ -4667,16 +5002,20 @@ class LocalAiView(ft.Container):
                 name="local-ai-audiogen",
             ).start()
         else:
-            sys_prompt = ROLE_PRESETS.get(self._role_key, ROLE_PRESETS["general"])[1]
-            if cap == "svg":
-                sys_prompt = (
-                    "You are an expert vector graphics designer. Output clean, self-contained, valid <svg>...</svg> "
-                    "markup with explicit viewBox and harmonious colors."
-                )
-            history_wire = [{"role": "system", "content": sys_prompt}]
-            for m in session["messages"][-12:]:
-                if m.get("role") in ("user", "assistant"):
-                    history_wire.append(m)
+            if is_img2svg:
+                # Unlimited-SVG 为纯图转矢量视觉模型，chat_template 无 role 分隔符，严格单轮仅发当前带图消息
+                history_wire = [user_msg]
+            else:
+                sys_prompt = ROLE_PRESETS.get(self._role_key, ROLE_PRESETS["general"])[1]
+                if cap == "svg":
+                    sys_prompt = (
+                        "You are an expert vector graphics designer. Output clean, self-contained, valid <svg>...</svg> "
+                        "markup with explicit viewBox and harmonious colors."
+                    )
+                history_wire = [{"role": "system", "content": sys_prompt}]
+                for m in session["messages"][-12:]:
+                    if m.get("role") in ("user", "assistant"):
+                        history_wire.append(m)
 
             threading.Thread(
                 target=self._run_chat_stream_worker,
@@ -4715,6 +5054,7 @@ class LocalAiView(ft.Container):
         last_ui_push = 0.0
         saw_first_ans = False
         web_sources: list[dict[str, str]] = []
+        is_img2svg = is_image_to_svg_model(rec)
         try:
             def _on_env_prog(ratio: float, msg_txt: str) -> None:
                 live_prog.visible = True
@@ -4722,7 +5062,7 @@ class LocalAiView(ft.Container):
                 live_status_txt.value = msg_txt
                 self._safe_update(self.messages_col)
 
-            if self._enable_web_search and wire_messages and wire_messages[-1].get("role") == "user":
+            if (not is_img2svg) and self._enable_web_search and wire_messages and wire_messages[-1].get("role") == "user":
                 user_query = str(wire_messages[-1].get("content") or "").strip()
                 if user_query:
                     live_status_txt.value = "正在联网搜索实时网页…"
@@ -4746,7 +5086,11 @@ class LocalAiView(ft.Container):
                 self._safe_update()
 
             live_prog.visible = False
-            live_status_txt.value = "正在思考…" if self._enable_thinking else "正在回复…"
+            live_status_txt.value = (
+                "正在编码 2048×2048 图片并绘制矢量路径…"
+                if is_img2svg
+                else ("正在思考…" if self._enable_thinking else "正在回复…")
+            )
             self._safe_update(self.messages_col)
 
             def _clean_live_preview_text(raw_ans: str) -> str:
@@ -4764,18 +5108,30 @@ class LocalAiView(ft.Container):
                 tps = pkt.get("tps") or 0
                 now = time.monotonic()
                 is_milestone = (last_ui_push == 0.0) or (bool(ans) and not saw_first_ans)
-                if not is_milestone and (now - last_ui_push) < 0.045:
+                if not is_milestone and (now - last_ui_push) < (0.12 if is_img2svg else 0.045):
                     return
                 last_ui_push = now
-                if th:
+                if th and not is_img2svg:
                     live_think_box.visible = True
                     live_think_txt.value = f"…{th[-600:]}" if len(th) > 600 else th
                 if ans:
                     saw_first_ans = True
                     live_ans_md.visible = True
-                    live_ans_md.value = ans
+                    if is_img2svg:
+                        tail = ans[-900:] if len(ans) > 900 else ans
+                        prefix = "<!-- 实时生成中，完成后自动渲染矢量预览 -->\n" if len(ans) > 900 else ""
+                        live_ans_md.value = f"```xml\n{prefix}{tail}\n```"
+                    else:
+                        live_ans_md.value = ans
                 spd_txt = f" · {tps} 字/秒" if tps else ""
-                live_status_txt.value = ("正在输出…" if ans else "正在思考…") + spd_txt
+                if is_img2svg:
+                    live_status_txt.value = (
+                        f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符{spd_txt}"
+                        if ans
+                        else "正在编码图片并准备矢量输出…"
+                    )
+                else:
+                    live_status_txt.value = ("正在输出…" if ans else "正在思考…") + spd_txt
                 self._safe_update(self.messages_col)
 
             def _on_step_event(evt: dict[str, Any]) -> None:
@@ -4875,7 +5231,7 @@ class LocalAiView(ft.Container):
                 self._safe_update(self.messages_col)
 
             lp_cur = self.engine_service.get_launch_params(rec["id"])
-            eff_max_tok = int(lp_cur.get("max_tokens", 4096))
+            eff_max_tok = self._effective_max_tokens_for_model(rec)
             if str(rec.get("capability") or "chat") != "svg":
                 res = self.agent_harness.run_turn(
                     wire_messages,
@@ -4889,23 +5245,39 @@ class LocalAiView(ft.Container):
                     on_confirm_request=_on_confirm_request,
                 )
             else:
+                if is_img2svg:
+                    try:
+                        svg_temp = float(self.svg_temp_dropdown.value or "0.0")
+                    except (TypeError, ValueError):
+                        svg_temp = 0.0
+                else:
+                    svg_temp = float(lp_cur.get("temperature", 0.7))
                 res = self.engine_service.stream_chat_completion(
                     wire_messages,
-                    temperature=float(lp_cur.get("temperature", 0.7)),
+                    temperature=svg_temp,
                     max_tokens=eff_max_tok,
-                    enable_thinking=self._enable_thinking,
+                    enable_thinking=False if is_img2svg else self._enable_thinking,
                     cancel_event=cancel_ev,
                     on_chunk=_on_chunk,
                 )
 
             elapsed_s = round(time.perf_counter() - t_start, 1)
             ans_final = res["answer"] or ("*(已停止生成)*" if cancel_ev.is_set() else "")
+            svg_final = str(res.get("svg_code") or "")
+            svg_saved_path = ""
+            if svg_final:
+                try:
+                    svg_saved_path = self.engine_service.save_svg_artifact(svg_final)
+                except Exception:
+                    svg_saved_path = ""
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "model": _friendly_model_name(rec["title"]),
                 "thinking": res["thinking"],
                 "content": ans_final,
-                "svg_code": res["svg_code"],
+                "svg_code": svg_final,
+                "svg_path": svg_saved_path,
+                "svg_truncated": bool(is_img2svg and not svg_final and "<svg" in ans_final.lower()),
                 "sources": web_sources,
                 "metrics": f"用时 {elapsed_s} 秒",
             }

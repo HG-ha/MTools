@@ -189,11 +189,41 @@ class _PipeFrames:
         return frame
 
 
+_NTSC_FPS_FRACTIONS: tuple[tuple[float, Fraction], ...] = (
+    (23.976, Fraction(24000, 1001)),
+    (29.97, Fraction(30000, 1001)),
+    (47.952, Fraction(48000, 1001)),
+    (59.94, Fraction(60000, 1001)),
+    (119.88, Fraction(120000, 1001)),
+    (239.76, Fraction(240000, 1001)),
+)
+
+
+def parse_target_fps_fraction(target_fps: float | int | str | Fraction) -> Fraction:
+    """解析目标帧率为精确有理数 Fraction（自动对齐常见 NTSC 帧率并限制合法范围 1~240 fps）。"""
+    if isinstance(target_fps, Fraction):
+        val = float(target_fps)
+        if not isfinite(val) or not 1.0 <= val <= 240.0:
+            raise ValueError("目标帧率必须在 1 到 240 fps 之间")
+        return target_fps
+    try:
+        val = float(target_fps)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("目标帧率必须是有效数字") from exc
+    if not isfinite(val) or not 1.0 <= val <= 240.0:
+        raise ValueError("目标帧率必须在 1 到 240 fps 之间")
+    for approx, exact in _NTSC_FPS_FRACTIONS:
+        if abs(val - approx) < 5e-4:
+            return exact
+    return Fraction(str(val)).limit_denominator(10_000)
+
+
 def process_video_frames(
     ff: FFmpegService, source: Path, destination: Path,
     transform: Callable[[Iterable[np.ndarray], float | Fraction], Iterable[np.ndarray | TimedFrame]],
     *, scale=1.0, crf=23, use_gpu=True, progress=None, max_frames=0, cancelled=None,
     fps_multiplier=1.0,
+    target_fps: float | int | Fraction | None = None,
     deinterlace=False,
 ):
     """Decode, transform and encode once. Publish only a complete video, with source audio."""
@@ -213,9 +243,12 @@ def process_video_frames(
                 if stream.get(k) not in (None, "N/A", "0/0", "0/1", "0")), None)
     if not fps or fps <= 0:
         raise ValueError("无法读取视频帧率")
-    if not isfinite(float(fps_multiplier)) or not 1 <= fps_multiplier <= 10:
-        raise ValueError("插帧倍率必须在 1 到 10 之间")
-    output_fps = fps * Fraction(str(fps_multiplier)).limit_denominator(10_000) if fps_multiplier != 1 else None
+    if target_fps is not None:
+        output_fps = parse_target_fps_fraction(target_fps)
+    else:
+        if not isfinite(float(fps_multiplier)) or not 1 <= fps_multiplier <= 10:
+            raise ValueError("插帧倍率必须在 1 到 10 之间")
+        output_fps = fps * Fraction(str(fps_multiplier)).limit_denominator(10_000) if fps_multiplier != 1 else None
     duration = stream.get("duration") or info.get("format", {}).get("duration") or 0
     count_hint = stream.get("nb_frames") or ""
     total = int(count_hint) if str(count_hint).isdigit() else 0

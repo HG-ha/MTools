@@ -422,6 +422,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
             stack.callback(transformed_frames.close)
 
         count = 0
+        saw_timed = False
         try:
             for transformed in transformed_frames:
                 if dec_err[0] is not None:
@@ -429,6 +430,8 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 if enc_err[0] is not None:
                     raise enc_err[0]
                 timed = isinstance(transformed, TimedFrame)
+                if timed:
+                    saw_timed = True
                 pixels = transformed.pixels if timed else transformed
                 if pixels.dtype != np.uint8 or pixels.shape != (height, width, 3):
                     raise ValueError("处理后的帧尺寸或格式错误")
@@ -457,7 +460,7 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 raise dec_err[0]
             if enc_err[0] is not None:
                 raise enc_err[0]
-            if not count or frames.timings or next(frames, None) is not None:
+            if not count or (not saw_timed and frames.timings) or next(frames, None) is not None:
                 raise ValueError("处理后的帧数与输入不一致")
             if output_fps and count != ceil((frames.timestamp_fraction + frames.duration_fraction) * output_fps):
                 raise ValueError("插帧输出帧数与源时间轴不一致")

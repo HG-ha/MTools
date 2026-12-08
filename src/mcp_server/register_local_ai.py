@@ -462,12 +462,18 @@ def register(mcp) -> None:
                 return ok({"loaded": target_rec["id"], **info})
 
             if action == "chat":
-                if not prompt.strip() and not image_path.strip() and not doc_path.strip():
-                    return fail("chat 需要提供 prompt、image_path 或 doc_path")
+                from services.gguf_model_service import is_image_to_svg_model
                 from services.local_ai_engine_service import format_web_search_prompt, search_web_context
 
+                is_img2svg = is_image_to_svg_model(target_rec)
+                if is_img2svg:
+                    if not image_path.strip():
+                        return fail("该模型为「图转矢量 SVG」专用视觉模型，请通过 image_path 传入待矢量化的图片路径")
+                elif not prompt.strip() and not image_path.strip() and not doc_path.strip():
+                    return fail("chat 需要提供 prompt、image_path 或 doc_path")
+
                 eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
-                sources = search_web_context(prompt.strip()) if (web_search and prompt.strip()) else []
+                sources = search_web_context(prompt.strip()) if (not is_img2svg and web_search and prompt.strip()) else []
                 final_prompt = format_web_search_prompt(prompt.strip(), sources) if sources else prompt
                 user_msg: dict[str, Any] = {"role": "user", "content": final_prompt}
                 if image_path.strip():
@@ -475,8 +481,12 @@ def register(mcp) -> None:
                 if doc_path.strip():
                     user_msg["docs"] = [doc_path.strip()]
                 lp = eng_svc.get_launch_params(str(target_rec.get("id") or ""))
-                eff_temp = float(temperature) if temperature >= 0.0 else float(lp.get("temperature", 0.7))
-                eff_max_tok = int(max_tokens) if max_tokens >= 0 else int(lp.get("max_tokens", 4096))
+                if is_img2svg:
+                    eff_temp = float(temperature) if temperature >= 0.0 else 0.0
+                    eff_max_tok = int(max_tokens) if max_tokens >= 0 else 0
+                else:
+                    eff_temp = float(temperature) if temperature >= 0.0 else float(lp.get("temperature", 0.7))
+                    eff_max_tok = int(max_tokens) if max_tokens >= 0 else int(lp.get("max_tokens", 4096))
                 if enable_agent and str(target_rec.get("capability") or "chat") not in ("svg",):
                     from services.local_ai_agent_harness import LocalAgentHarness
 
@@ -495,7 +505,12 @@ def register(mcp) -> None:
                         max_tokens=eff_max_tok,
                         enable_thinking=enable_thinking,
                     )
-                return ok({"model": target_rec["title"], "model_id": target_rec["id"], "sources": sources, **res})
+                extra_out: dict[str, Any] = {}
+                if res.get("svg_code"):
+                    svg_p = eng_svc.save_svg_artifact(res["svg_code"])
+                    if svg_p:
+                        extra_out["svg_path"] = svg_p
+                return ok({"model": target_rec["title"], "model_id": target_rec["id"], "sources": sources, **extra_out, **res})
 
             if action == "generate_image":
                 if not prompt.strip():

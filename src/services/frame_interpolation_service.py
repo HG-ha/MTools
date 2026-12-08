@@ -486,12 +486,17 @@ class FrameInterpolationService:
                     timestep = float((timestamp - previous_time) / (current_time - previous_time))
                     pixels = previous if timestep < 0.5 else current
                 else:
-                    if previous_input is None:
-                        previous_input = self._prepare_frame(previous[:, :, ::-1])
-                    if current_input is None:
-                        current_input = self._prepare_frame(current[:, :, ::-1])
                     timestep = float((timestamp - previous_time) / (current_time - previous_time))
-                    pixels = self._interpolate_prepared(previous_input, current_input, timestep, h, w)[:, :, ::-1]
+                    if timestep <= 1e-3:
+                        pixels = previous
+                    elif timestep >= 1.0 - 1e-3:
+                        pixels = current
+                    else:
+                        if previous_input is None:
+                            previous_input = self._prepare_frame(previous[:, :, ::-1])
+                        if current_input is None:
+                            current_input = self._prepare_frame(current[:, :, ::-1])
+                        pixels = self._interpolate_prepared(previous_input, current_input, timestep, h, w)[:, :, ::-1]
                 yield TimedFrame(pixels, timestamp, Fraction(1, 1) / rate)
                 tick += 1
             previous, previous_time = current, current_time

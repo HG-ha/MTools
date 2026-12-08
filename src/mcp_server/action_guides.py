@@ -144,9 +144,9 @@ TOOL_GUIDES: dict[str, dict[str, Any]] = {
     "video.interpolation": _g(
         "AI 视频插帧",
         ["input_path"],
-        ["output_path", "multiplier", "model_key", "scene_detect"],
-        {"input_path": "C:/a.mp4", "multiplier": 2.0, "model_key": "rife49_fast", "scene_detect": True},
-        "支持任意倍率（如 2.0 / 2.5）、转场防伪影与保留音轨；默认使用 FP16 极速版 rife49_fast",
+        ["output_path", "fps", "multiplier", "model_key", "scene_detect"],
+        {"input_path": "C:/a.mp4", "fps": 60, "model_key": "rife49_fast", "scene_detect": True},
+        "优先传 fps 指定目标帧率（如 60 / 120 / 59.94，自动适配任意原帧率）；也支持 multiplier 倍率、转场防伪影与保留音轨；默认 FP16 极速版 rife49_fast",
     ),
     "video.subtitle_remove": _g(
         "去字幕/水印", ["input_path"],

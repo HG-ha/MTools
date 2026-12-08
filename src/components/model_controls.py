@@ -109,7 +109,7 @@ def model_action(process):
                 control.disabled = was_disabled
             if view._dispose_pending:
                 view.cleanup()
-            elif view._left_tool:
+            elif view._left_tool or not view._attached:
                 view.release_models()
             if not view._disposed:
                 button.disabled = not view.has_input()
@@ -117,7 +117,11 @@ def model_action(process):
                 if cur_prog == "正在准备模型…" or cur_prog.startswith(("下载 ", "正在加载模型")):
                     view.progress_text.visible = False
                     view.progress_bar.visible = False
-                view._page.update()
+                if view._attached:
+                    try:
+                        view._page.update()
+                    except Exception:
+                        pass
     return run
 
 
@@ -133,6 +137,27 @@ class ModelToolView(ft.Container):
             return bool((self.text_input.value or "").strip())
         return bool(self.selected_files)
 
+    def safe_update_controls(self, *controls: ft.Control) -> None:
+        """仅在视图当前仍挂载于页面树时推送控件刷新，避免切换标签离页后对游离控件发送无效补丁。"""
+        if self._disposed or not self._attached:
+            return
+        page = getattr(self, "_page", None)
+        if page is None:
+            return
+        is_real_page = isinstance(page, ft.BasePage)
+        try:
+            if controls:
+                targets = [
+                    c for c in controls
+                    if c is not None and (not is_real_page or getattr(c, "page", None) is not None)
+                ]
+                if targets:
+                    page.update(*targets)
+            elif not is_real_page or getattr(self, "page", None) is not None:
+                page.update(self) if is_real_page else page.update()
+        except Exception:
+            pass
+
     def show_model_progress(self, message):
         already_visible = bool(self.progress_text.visible and self.progress_bar.visible and self.progress_bar.value is None)
         self.progress_text.value = message
@@ -140,6 +165,8 @@ class ModelToolView(ft.Container):
         self.progress_bar.value = None
         if hasattr(self, "progress_container"):
             self.progress_container.visible = True
+        if not self._attached:
+            return
         if already_visible:
             try:
                 if self.progress_text.page is not None:
@@ -147,7 +174,10 @@ class ModelToolView(ft.Container):
                     return
             except Exception:
                 pass
-        self._page.update()
+        try:
+            self._page.update()
+        except Exception:
+            pass
 
     async def confirm_download(self, specs):
         answer = asyncio.get_running_loop().create_future()
@@ -178,6 +208,9 @@ class ModelToolView(ft.Container):
     async def prepare_models(self):
         """Some tools already initialize their service inside the inference worker."""
 
+    def _request_active_cancel(self):
+        """子类可覆写：仅在真正销毁/取消任务（cleanup）时通知底层引擎中止当前推理。"""
+
     def release_models(self):
         if self._resident_ids:
             self._release_sessions()
@@ -185,23 +218,41 @@ class ModelToolView(ft.Container):
 
     def did_mount(self):
         self._attached = True
+        if not self._dispose_pending and not self._disposed:
+            self._left_tool = False
 
     def will_unmount(self):
+        # 切换左侧导航标签或由 ActiveToolsManager 后台保活时都会触发 will_unmount：
+        # 仅标记暂时离页并关闭未决的下载弹窗；运行中的任务继续后台执行，切回后可无缝恢复实时进度。
+        self._attached = False
+        answer = getattr(self, "_download_answer", None)
+        if answer is not None and not answer.done():
+            answer.set_result(False)
+            try:
+                self._page.pop_dialog()
+            except Exception:
+                pass
+        if not self._model_task_active:
+            self.release_models()
+
+    def cleanup(self):
         self._attached = False
         self._left_tool = True
         answer = getattr(self, "_download_answer", None)
         if answer is not None and not answer.done():
             answer.set_result(False)
-            self._page.pop_dialog()
-        if not self._model_task_active:
-            self.release_models()
-
-    def cleanup(self):
-        self.will_unmount()
+            try:
+                self._page.pop_dialog()
+            except Exception:
+                pass
         if self._model_task_active:
             self._dispose_pending = True
             if hasattr(self, "should_cancel"):
                 self.should_cancel = True
+            try:
+                self._request_active_cancel()
+            except Exception:
+                pass
             return
         if not self._disposed:
             self._disposed = True

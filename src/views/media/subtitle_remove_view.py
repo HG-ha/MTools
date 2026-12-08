@@ -404,7 +404,11 @@ class SubtitleRemoveView(ModelToolView):
         
         # 更新处理按钮状态
         self._update_process_button_state()
-        self._page.update()
+        if getattr(self, "_attached", True):
+            try:
+                self._page.update()
+            except Exception:
+                pass
     
     def _on_mask_type_change(self, e: ft.ControlEvent) -> None:
         """遮挡类型变化事件。"""
@@ -1089,7 +1093,11 @@ class SubtitleRemoveView(ModelToolView):
     
     def _check_model_status(self) -> None:
         self._update_process_button_state()
-        self._page.update()
+        if getattr(self, "_attached", True):
+            try:
+                self._page.update()
+            except Exception:
+                pass
     
     def _update_process_button_state(self) -> None:
         self.process_btn.content.disabled = self.is_processing or not self.selected_files
@@ -1265,7 +1273,10 @@ class SubtitleRemoveView(ModelToolView):
                         self.progress_bar.value = bar_val
                     if text_val is not None:
                         self.progress_text.value = text_val
-                    self._page.update()
+                    if hasattr(self, "safe_update_controls"):
+                        self.safe_update_controls(self.progress_bar, self.progress_text)
+                    elif getattr(self, "_attached", True):
+                        self._page.update()
                     self._pending_progress = None
                 await asyncio.sleep(0.3)
         
@@ -1321,7 +1332,11 @@ class SubtitleRemoveView(ModelToolView):
             self.progress_text.color = ft.Colors.ERROR
         
         self._update_process_button_state()
-        self._page.update()
+        if getattr(self, "_attached", True):
+            try:
+                self._page.update()
+            except Exception:
+                pass
     
     def add_files(self, files: list) -> None:
         """从拖放添加文件。"""

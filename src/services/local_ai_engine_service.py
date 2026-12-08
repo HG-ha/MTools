@@ -38,7 +38,7 @@ import xml.etree.ElementTree as ET
 from typing import Any, Callable, Optional
 
 import httpx
-from PIL import Image
+from PIL import Image, ImageOps
 
 from services.extension_store import get_extension_store
 from utils.lifecycle import AppLifecycleRegistry
@@ -91,6 +91,123 @@ def encode_image_for_vlm(image_path: Path, *, max_side: int = 1536) -> str:
         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
         buf.close()
     return f"data:image/jpeg;base64,{b64}"
+
+
+def encode_image_for_unlimited_svg(
+    image_source: Path | bytes | str,
+    *,
+    canvas_size: int = 2048,
+) -> str:
+    """按 baidu/Unlimited-SVG 官方推理规范预处理图片并编码为无损 PNG Data URI。
+
+    处理步骤：
+    1. 应用 EXIF 方向校正；
+    2. 将透明通道（RGBA / LA / PA / transparency）先合成到纯白底，避免透明图标变黑；
+    3. 保持原始宽高比，使用双三次插值居中填充至 2048×2048 中灰画布 (127, 127, 127)。
+    """
+    raw_bytes: Optional[bytes] = None
+    src_path: Optional[Path] = None
+    if isinstance(image_source, (bytes, bytearray)):
+        raw_bytes = bytes(image_source)
+    elif isinstance(image_source, Path):
+        src_path = image_source
+    else:
+        s = str(image_source or "").strip()
+        if s.startswith("data:image/") and ";base64," in s:
+            b64_part = s.split(";base64,", 1)[1]
+            raw_bytes = base64.b64decode(b64_part)
+        elif s.startswith("file://"):
+            from urllib.parse import unquote, urlparse
+
+            parsed = urlparse(s)
+            src_path = Path(unquote(parsed.path))
+        else:
+            src_path = Path(s)
+
+    open_target: Any = io.BytesIO(raw_bytes) if raw_bytes is not None else src_path
+    with Image.open(open_target) as raw_im:
+        im = ImageOps.exif_transpose(raw_im)
+        if im.mode in ("RGBA", "LA", "PA") or "transparency" in im.info:
+            rgba = im.convert("RGBA")
+            white = Image.new("RGB", rgba.size, (255, 255, 255))
+            white.paste(rgba, mask=rgba.getchannel("A"))
+            rgb = white
+        else:
+            rgb = im.convert("RGB")
+        padded = ImageOps.pad(
+            rgb,
+            (int(canvas_size), int(canvas_size)),
+            method=Image.Resampling.BICUBIC,
+            color=(127, 127, 127),
+        )
+        buf = io.BytesIO()
+        padded.save(buf, format="PNG")
+        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+        buf.close()
+    return f"data:image/png;base64,{b64}"
+
+
+def prepare_unlimited_svg_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """将任意对话消息规整为 Unlimited-SVG 专用单轮多模态请求。
+
+    Unlimited-SVG 的 GGUF chat_template 为纯内容拼接（无 role 标记），
+    必须剔除 system 提示词与历史多轮对话，仅发送经 2048×2048 灰底预处理的图片 + 固定触发词 `SVG:`。
+    """
+    _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+    chosen_uri = ""
+
+    for m in reversed(messages or []):
+        if not isinstance(m, dict):
+            continue
+        if m.get("role") == "system":
+            continue
+        # 1. 优先读取桌面端结构化本地图片路径列表
+        local_imgs = [
+            Path(p)
+            for p in (m.get("images") or [])
+            if p and Path(p).is_file() and Path(p).suffix.lower() not in _video_exts
+        ]
+        if local_imgs:
+            chosen_uri = encode_image_for_unlimited_svg(local_imgs[0])
+            break
+        # 2. 兼容 OpenAI 标准多模态 content 数组（data URI / 本地路径 / 远程 URL）
+        raw_content = m.get("content")
+        if isinstance(raw_content, list):
+            for part in raw_content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") != "image_url":
+                    continue
+                img_obj = part.get("image_url")
+                url_val = str(img_obj.get("url") if isinstance(img_obj, dict) else (img_obj or "")).strip()
+                if not url_val:
+                    continue
+                if url_val.startswith("data:image/") and ";base64," in url_val:
+                    chosen_uri = encode_image_for_unlimited_svg(url_val)
+                    break
+                if url_val.startswith("file://") or Path(url_val).is_file():
+                    chosen_uri = encode_image_for_unlimited_svg(url_val)
+                    break
+                if url_val.startswith(("http://", "https://")):
+                    chosen_uri = url_val
+                    break
+            if chosen_uri:
+                break
+
+    if not chosen_uri:
+        raise ValueError(
+            "当前模型为「图转矢量 SVG」专用视觉模型，不支持纯文字生成，请先上传或拖入一张图片后再试。"
+        )
+
+    return [
+        {
+            "role": "user",
+            "content": [
+                {"type": "image_url", "image_url": {"url": chosen_uri}},
+                {"type": "text", "text": "SVG:"},
+            ],
+        }
+    ]
 
 
 def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_side: int = 896) -> list[str]:
@@ -711,7 +828,7 @@ class LocalAiEngineService:
             out_studio = Path(self.config_service.get_output_dir()) / "ai_studio"
             for sess in data:
                 for msg in sess.get("messages") or []:
-                    for path_key in ("image_path", "video_path", "audio_path"):
+                    for path_key in ("image_path", "video_path", "audio_path", "svg_path"):
                         ip = str(msg.get(path_key) or "")
                         if ip and not Path(ip).is_file():
                             rebased = out_studio / Path(ip.replace("\\", "/")).name
@@ -741,7 +858,7 @@ class LocalAiEngineService:
         still_used: set[Path] = set()
         for sess in remaining_sessions:
             for msg in sess.get("messages") or []:
-                for k in ("image_path", "video_path", "audio_path"):
+                for k in ("image_path", "video_path", "audio_path", "svg_path"):
                     raw = str(msg.get(k) or "").strip()
                     if raw:
                         try:
@@ -754,7 +871,7 @@ class LocalAiEngineService:
         seen: set[Path] = set()
         for sess in removed_sessions:
             for msg in sess.get("messages") or []:
-                for k in ("image_path", "video_path", "audio_path"):
+                for k in ("image_path", "video_path", "audio_path", "svg_path"):
                     raw = str(msg.get(k) or "").strip()
                     if not raw:
                         continue
@@ -878,6 +995,17 @@ class LocalAiEngineService:
         _terminate_proc_tree(sp)
         _terminate_proc_tree(tp)
 
+    def save_svg_artifact(self, svg_code: str) -> str:
+        """将生成的 SVG 源码落盘至 ai_studio 输出目录，便于气泡原生预览与会话持久化。"""
+        code = (svg_code or "").strip()
+        if not code:
+            return ""
+        out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
+        out_dir.mkdir(parents=True, exist_ok=True)
+        out_path = out_dir / f"svg_{int(time.time())}_{uuid.uuid4().hex[:6]}.svg"
+        out_path.write_text(code, encoding="utf-8")
+        return str(out_path)
+
     def load_model(self, model_record: dict[str, Any], *, ctx_size: Optional[int] = None) -> dict[str, Any]:
         """挂载指定模型：生图/视频/语音/生曲按需单次调用；语言/多模态模型按配置参数拉起常驻 llama-server。"""
         cap = str(model_record.get("capability") or "chat")
@@ -885,7 +1013,12 @@ class LocalAiEngineService:
         if not model_path.is_file():
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
 
-        from services.gguf_model_service import _SHARD_RE, _is_ple_or_ngram_gguf, check_missing_gguf_shards
+        from services.gguf_model_service import (
+            _SHARD_RE,
+            _is_ple_or_ngram_gguf,
+            check_missing_gguf_shards,
+            is_image_to_svg_model,
+        )
 
         missing_shards = check_missing_gguf_shards(str(model_path), model_record)
         if missing_shards:
@@ -918,11 +1051,22 @@ class LocalAiEngineService:
 
         mid = str(model_record.get("id") or "")
         meta = _enrich_record_gguf_meta(model_record)
+        is_img2svg = is_image_to_svg_model(model_record)
+        if is_img2svg:
+            mmproj_req = str(model_record.get("mmproj_path") or "").strip()
+            if not mmproj_req or not Path(mmproj_req).is_file():
+                raise RuntimeError(
+                    "该「图转矢量 SVG」模型缺少配套视觉投影文件 (mmproj-*.gguf)，"
+                    "请前往「我的模型」点击「补全分卷」补充下载后再试。"
+                )
         lp = self.get_launch_params(mid)
         comp = self.resolve_compute_policy(mid)
         has_user_ctx_override = (ctx_size is not None) or ("ctx_size" in self.get_model_override(mid))
         eff_ctx = int(ctx_size) if ctx_size is not None else int(lp.get("ctx_size", 8192))
         native_ctx = int(meta.get("context_length") or 0)
+        if is_img2svg and not has_user_ctx_override and native_ctx >= 16384 and 0 < eff_ctx < min(native_ctx, 32768):
+            # Unlimited-SVG 视觉前缀约 1200 tokens，复杂矢量图常输出 10K~30K tokens，未设专属覆盖时自动抬升至原生 32K 上下文
+            eff_ctx = min(native_ctx, 32768)
         if eff_ctx > 0 and native_ctx > 0 and not has_user_ctx_override and eff_ctx > native_ctx:
             eff_ctx = native_ctx
         ctx_arg = "0" if eff_ctx <= 0 else str(max(256, eff_ctx))
@@ -1095,6 +1239,7 @@ class LocalAiEngineService:
         cancel_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
+        from services.gguf_model_service import is_image_to_svg_model
         from services.local_ai_agent_harness import detect_tail_repetition, repair_llm_json
 
         base = self.api_base_url
@@ -1106,88 +1251,107 @@ class LocalAiEngineService:
         loaded_arch = str(loaded_meta.get("architecture") or "").lower()
         loaded_low = f"{loaded_rec.get('id', '')} {loaded_rec.get('title', '')}".lower()
         is_qwen_think_family = ("qwen3" in loaded_arch or "qwen3" in loaded_low or "qwen4" in loaded_low)
+        is_img2svg = is_image_to_svg_model(loaded_rec)
+        is_svg_cap = is_img2svg or (str(loaded_rec.get("capability") or "") == "svg")
 
         # 组装标准 OpenAI 多模态与 Tool-Call 消息结构
         wire_messages: list[dict[str, Any]] = []
-        for idx, m in enumerate(messages):
-            role = m.get("role", "user")
-            if role == "tool":
-                wire_messages.append({
-                    "role": "tool",
-                    "tool_call_id": str(m.get("tool_call_id") or ""),
-                    "name": str(m.get("name") or ""),
-                    "content": str(m.get("content") or ""),
-                })
-                continue
-            if role == "assistant" and m.get("tool_calls"):
-                wire_messages.append({
-                    "role": "assistant",
-                    "content": str(m.get("content") or ""),
-                    "tool_calls": list(m["tool_calls"]),
-                })
-                continue
+        if is_img2svg:
+            wire_messages = prepare_unlimited_svg_messages(messages)
+        else:
+            for idx, m in enumerate(messages):
+                role = m.get("role", "user")
+                if role == "tool":
+                    wire_messages.append({
+                        "role": "tool",
+                        "tool_call_id": str(m.get("tool_call_id") or ""),
+                        "name": str(m.get("name") or ""),
+                        "content": str(m.get("content") or ""),
+                    })
+                    continue
+                if role == "assistant" and m.get("tool_calls"):
+                    wire_messages.append({
+                        "role": "assistant",
+                        "content": str(m.get("content") or ""),
+                        "tool_calls": list(m["tool_calls"]),
+                    })
+                    continue
 
-            raw_content = m.get("content")
-            if isinstance(raw_content, list):
-                wire_messages.append({"role": role, "content": raw_content})
-                continue
-            text = str(raw_content or "")
-            if idx == len(messages) - 1 and role == "user" and not enable_thinking and is_qwen_think_family:
-                # 仅对支持 /no_think 软指令的 Qwen3+ 架构附加，避免污染其他非预设模型提示词
-                if "/no_think" not in text:
-                    text = f"{text}\n/no_think"
+                raw_content = m.get("content")
+                if isinstance(raw_content, list):
+                    wire_messages.append({"role": role, "content": raw_content})
+                    continue
+                text = str(raw_content or "")
+                if idx == len(messages) - 1 and role == "user" and not enable_thinking and is_qwen_think_family:
+                    # 仅对支持 /no_think 软指令的 Qwen3+ 架构附加，避免污染其他非预设模型提示词
+                    if "/no_think" not in text:
+                        text = f"{text}\n/no_think"
 
-            _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
-            all_media = [Path(p) for p in (m.get("images") or []) if Path(p).is_file()]
-            vid_paths = [Path(p) for p in (m.get("videos") or []) if Path(p).is_file()] + [
-                p for p in all_media if p.suffix.lower() in _video_exts
-            ]
-            img_paths = [p for p in all_media if p.suffix.lower() not in _video_exts]
-            doc_paths = [Path(p) for p in (m.get("docs") or []) if Path(p).is_file()]
-            if doc_paths:
-                doc_blocks = []
-                for dp in doc_paths:
-                    try:
-                        doc_blocks.append(f"【参考文档：{dp.name}】\n{extract_document_text(dp)}")
-                    except Exception as exc:
-                        doc_blocks.append(f"【文档 {dp.name} 解析失败: {exc}】")
-                text = "\n\n".join(doc_blocks) + ("\n\n" + text if text else "")
-
-            if img_paths or vid_paths:
-                parts: list[dict[str, Any]] = [
-                    {"type": "image_url", "image_url": {"url": encode_image_for_vlm(ip)}}
-                    for ip in img_paths
+                _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+                all_media = [Path(p) for p in (m.get("images") or []) if Path(p).is_file()]
+                vid_paths = [Path(p) for p in (m.get("videos") or []) if Path(p).is_file()] + [
+                    p for p in all_media if p.suffix.lower() in _video_exts
                 ]
-                for vp in vid_paths:
-                    for frame_uri in extract_video_frames_for_vlm(vp):
-                        parts.append({"type": "image_url", "image_url": {"url": frame_uri}})
-                default_q = "请详细分析这段视频画面。" if vid_paths and not img_paths else "请详细分析这张图片。"
-                parts.append({"type": "text", "text": text or default_q})
-                wire_messages.append({"role": role, "content": parts})
-            else:
-                wire_messages.append({"role": role, "content": text})
+                img_paths = [p for p in all_media if p.suffix.lower() not in _video_exts]
+                doc_paths = [Path(p) for p in (m.get("docs") or []) if Path(p).is_file()]
+                if doc_paths:
+                    doc_blocks = []
+                    for dp in doc_paths:
+                        try:
+                            doc_blocks.append(f"【参考文档：{dp.name}】\n{extract_document_text(dp)}")
+                        except Exception as exc:
+                            doc_blocks.append(f"【文档 {dp.name} 解析失败: {exc}】")
+                    text = "\n\n".join(doc_blocks) + ("\n\n" + text if text else "")
+
+                if img_paths or vid_paths:
+                    parts: list[dict[str, Any]] = [
+                        {"type": "image_url", "image_url": {"url": encode_image_for_vlm(ip)}}
+                        for ip in img_paths
+                    ]
+                    for vp in vid_paths:
+                        for frame_uri in extract_video_frames_for_vlm(vp):
+                            parts.append({"type": "image_url", "image_url": {"url": frame_uri}})
+                    default_q = "请详细分析这段视频画面。" if vid_paths and not img_paths else "请详细分析这张图片。"
+                    parts.append({"type": "text", "text": text or default_q})
+                    wire_messages.append({"role": role, "content": parts})
+                else:
+                    wire_messages.append({"role": role, "content": text})
 
         eff_max_tokens = -1 if int(max_tokens or 0) <= 0 else max(64, int(max_tokens))
-        quant_up = str(loaded_rec.get("quant") or "").upper()
-        is_low_bit_quant = any(tag in quant_up for tag in ("IQ1", "IQ2", "Q2"))
-        eff_top_k = int(loaded_meta.get("sampling_top_k") or 0) or (20 if is_low_bit_quant else 40)
-        eff_top_p = float(loaded_meta.get("sampling_top_p") or 0.0) or 0.95
-        eff_min_p = float(loaded_meta.get("sampling_min_p") or 0.0) or (0.02 if is_low_bit_quant else 0.01)
+        if is_img2svg:
+            # 严格遵循 baidu/Unlimited-SVG 推荐采样：零重复惩罚、禁用 top_k/min_p 截断、不传 thinking kwargs
+            payload: dict[str, Any] = {
+                "model": loaded_rec.get("title", "local-gguf"),
+                "messages": wire_messages,
+                "temperature": max(0.0, float(temperature)),
+                "max_tokens": eff_max_tokens,
+                "top_p": 1.0,
+                "top_k": 0,
+                "min_p": 0.0,
+                "repeat_penalty": 1.0,
+                "stream": True,
+            }
+        else:
+            quant_up = str(loaded_rec.get("quant") or "").upper()
+            is_low_bit_quant = any(tag in quant_up for tag in ("IQ1", "IQ2", "Q2"))
+            eff_top_k = int(loaded_meta.get("sampling_top_k") or 0) or (20 if is_low_bit_quant else 40)
+            eff_top_p = float(loaded_meta.get("sampling_top_p") or 0.0) or 0.95
+            eff_min_p = float(loaded_meta.get("sampling_min_p") or 0.0) or (0.02 if is_low_bit_quant else 0.01)
 
-        payload: dict[str, Any] = {
-            "model": loaded_rec.get("title", "local-gguf"),
-            "messages": wire_messages,
-            "temperature": float(temperature),
-            "max_tokens": eff_max_tokens,
-            "top_k": eff_top_k,
-            "top_p": eff_top_p,
-            "min_p": eff_min_p,
-            "stream": True,
-            "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
-        }
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+            payload = {
+                "model": loaded_rec.get("title", "local-gguf"),
+                "messages": wire_messages,
+                "temperature": float(temperature),
+                "max_tokens": eff_max_tokens,
+                "top_k": eff_top_k,
+                "top_p": eff_top_p,
+                "min_p": eff_min_p,
+                "stream": True,
+                "chat_template_kwargs": {"enable_thinking": bool(enable_thinking)},
+            }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
 
         t0 = time.perf_counter()
         ttft_ms = 0.0
@@ -1200,7 +1364,8 @@ class LocalAiEngineService:
             self._active_generations += 1
             self._last_active_ts = time.monotonic()
         try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=120.0, write=15.0, pool=5.0)) as client:
+            read_timeout = 300.0 if is_img2svg else 120.0
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
                 def _stream_once(req_payload: dict[str, Any]) -> tuple[int, str]:
                     nonlocal ttft_ms, token_chunks
                     reasoning_buf.clear()
@@ -1255,8 +1420,8 @@ class LocalAiEngineService:
                                     slot["function"]["arguments"] += str(fn_d["arguments"])
 
                             joined_content = "".join(content_buf)
-                            # 小模型流式末尾死循环复读实时截断保护
-                            if c_tok and (token_chunks % 36 == 0) and len(joined_content) >= 480:
+                            # 小模型流式末尾死循环复读实时截断保护（SVG 含大量相似坐标 <path>，禁用数字掩码复读截断避免误杀）
+                            if (not is_svg_cap) and c_tok and (token_chunks % 36 == 0) and len(joined_content) >= 480:
                                 trimmed = detect_tail_repetition(joined_content)
                                 if trimmed is not None:
                                     content_buf.clear()
@@ -1321,9 +1486,10 @@ class LocalAiEngineService:
                 self._active_generations = max(0, self._active_generations - 1)
 
         joined_final = "".join(content_buf)
-        trimmed_final = detect_tail_repetition(joined_final)
-        if trimmed_final is not None:
-            joined_final = trimmed_final
+        if not is_svg_cap:
+            trimmed_final = detect_tail_repetition(joined_final)
+            if trimmed_final is not None:
+                joined_final = trimmed_final
         inline_think, clean_ans = split_think_and_answer(joined_final)
         final_think = ("\n".join(filter(None, ["".join(reasoning_buf).strip(), inline_think]))).strip()
         final_ans = clean_ans if ("<think>" in joined_final) else joined_final

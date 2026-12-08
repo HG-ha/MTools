@@ -784,10 +784,7 @@ class ImageEnhanceView(ModelToolView):
                     self._pending_progress = None
                     self.progress_bar.value = vals[0]
                     self.progress_text.value = vals[1]
-                    try:
-                        self._page.update(self.progress_bar, self.progress_text)
-                    except Exception:
-                        pass
+                    self.safe_update_controls(self.progress_bar, self.progress_text)
                 await asyncio.sleep(0.25)
 
         def _cancelled() -> bool:
@@ -950,10 +947,11 @@ class ImageEnhanceView(ModelToolView):
         button = self.process_button.content
         button.disabled = self._model_task_active
         
-        try:
-            self._page.update()
-        except Exception:
-            pass
+        if self._attached:
+            try:
+                self._page.update()
+            except Exception:
+                pass
         
         if self.should_cancel:
             self._show_snackbar(f"已取消处理，已完成 {success_count} 张图片", ft.Colors.ORANGE)
@@ -1058,10 +1056,9 @@ class ImageEnhanceView(ModelToolView):
         except Exception:
             pass
     
-    def will_unmount(self):
-        super().will_unmount()
+    def _request_active_cancel(self):
         enhancer = self.enhancer
-        if self._model_task_active and enhancer is not None and hasattr(enhancer, "request_cancel"):
+        if enhancer is not None and hasattr(enhancer, "request_cancel"):
             enhancer.request_cancel()
 
     def _release_sessions(self):

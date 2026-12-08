@@ -318,13 +318,17 @@ def video_interpolate(
     multiplier: float = 2.0,
     model_key: str = "",
     scene_detect: bool = True,
+    target_fps: float = 0.0,
 ) -> dict:
     from constants import DEFAULT_INTERPOLATION_MODEL_KEY, FRAME_INTERPOLATION_MODELS
     from services.frame_interpolation_service import FrameInterpolationService
-    from services.video_frames import process_video_frames
+    from services.video_frames import parse_target_fps_fraction, process_video_frames
 
-    if multiplier <= 1.0:
-        raise ValueError("插帧倍率 multiplier 必须大于 1.0")
+    use_target_fps = float(target_fps or 0.0) > 0.0
+    if use_target_fps:
+        parse_target_fps_fraction(float(target_fps))
+    elif multiplier <= 1.0:
+        raise ValueError("插帧倍率 multiplier 必须大于 1.0（或通过 fps 指定 1~240 的目标帧率）")
     raw_key = (model_key or cfg.get_config_value("interpolation_model_key", DEFAULT_INTERPOLATION_MODEL_KEY)).strip()
     key_lookup = {k.lower(): k for k in FRAME_INTERPOLATION_MODELS}
     key = key_lookup.get(raw_key.lower(), raw_key)
@@ -351,10 +355,16 @@ def video_interpolate(
             output_path,
             lambda frames, fps: svc.interpolate_video_frames(frames, fps, scene_detect=scene_detect),
             fps_multiplier=float(multiplier),
+            target_fps=float(target_fps) if use_target_fps else None,
             deinterlace=True,
             use_gpu=cfg.get_config_value("gpu_acceleration", True),
         )
-        return {"model_key": key, "multiplier": float(multiplier), "scene_detect": bool(scene_detect)}
+        res = {"model_key": key, "scene_detect": bool(scene_detect)}
+        if use_target_fps:
+            res["target_fps"] = float(target_fps)
+        else:
+            res["multiplier"] = float(multiplier)
+        return res
     finally:
         svc.unload_model()
 
