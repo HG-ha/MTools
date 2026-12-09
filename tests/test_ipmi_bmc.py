@@ -499,7 +499,9 @@ def test_ipmi2_rmcp_full_lifecycle_power_sensors_sel_fru_boot_and_sol() -> None:
             sess.send_sol(b"uname -a\r")
             sess.send_sol(b"", send_break=True)
             deadline = time.monotonic() + 2.0
-            while time.monotonic() < deadline and "BMC-SOL> uname -a" not in sess.sol_screen.render_text():
+            while time.monotonic() < deadline and (
+                "BMC-SOL> uname -a" not in sess.sol_screen.render_text() or srv.sol_breaks < 1
+            ):
                 time.sleep(0.05)
             assert "BMC-SOL> uname -a" in sess.sol_screen.render_text()
             assert srv.sol_breaks >= 1

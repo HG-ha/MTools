@@ -490,8 +490,11 @@ def detect_cua_driver_binary() -> Optional[Path]:
     if which_p:
         candidates.insert(0, Path(which_p))
     for p in candidates:
-        if p.is_file():
-            return p
+        try:
+            if p.is_file():
+                return p
+        except OSError:
+            continue
     return None
 
 

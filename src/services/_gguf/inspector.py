@@ -1,0 +1,593 @@
+# -*- coding: utf-8 -*-
+"""GGUF 二进制文件头零依赖高速解析与动态模态架构识别。"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from stat import S_ISREG as stat_is_reg
+import struct
+import threading
+from typing import Any, Callable, Optional
+from ._compat import resolve_external_diffusion_companions
+from .catalog import (
+    _MUSIC_GEN_TAGS,
+    _TTS_TAGS,
+    _VIDEO_GEN_TAGS,
+    _IMAGE_GEN_TAGS,
+    _normalize_tags,
+    infer_repo_capability,
+    _GGUF_SCALAR_SIZES,
+    _GGUF_VIDEO_ARCHS,
+    _GGUF_IMAGE_ARCHS,
+    _GGUF_TTS_ARCHS,
+    _GEN_AUDIO_PROJECTORS,
+    _INPUT_AUDIO_PROJECTORS,
+    _is_ple_or_ngram_gguf,
+)
+
+
+_GGUF_HEADER_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
+
+
+_GGUF_CACHE_LOCK = threading.Lock()
+
+
+def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 2560) -> dict[str, Any]:
+    """零依赖毫秒级解析任意 .gguf 二进制文件头与张量签名，动态识别架构、上下文、模板与多模态/扩散布局。"""
+    p = Path(file_path)
+    out: dict[str, Any] = {
+        "valid_gguf": False,
+        "architecture": "",
+        "gguf_type": "",
+        "name": "",
+        "model_hint": "",
+        "tags": [],
+        "languages": [],
+        "context_length": 0,
+        "has_chat_template": False,
+        "supports_thinking_kwarg": False,
+        "has_vision_encoder": False,
+        "has_audio_encoder": False,
+        "has_gen_audio_encoder": False,
+        "has_input_audio_encoder": False,
+        "has_speaker_encoder": False,
+        "projector_type": "",
+        "vision_max_pixels": 0,
+        "vision_image_size": 0,
+        "vision_patch_size": 0,
+        "vision_merge_size": 1,
+        "vision_max_tiles": 0,
+        "vision_query_num": 0,
+        "diffusion_layout": "",
+        "tensor_family": "",
+        "patch_in_channels": 0,
+        "has_guidance_embed": False,
+        "has_5d_video_tensors": False,
+        "has_ref_image_tensors": False,
+        "has_img_emb_tensors": False,
+        "has_flf_tensors": False,
+        "has_vace_tensors": False,
+        "has_vid_audio_tensors": False,
+        "embedded_voices": [],
+        "aux_role": "",
+    }
+    cache_key: Optional[tuple[str, int, int, int, int]] = None
+    try:
+        st = p.stat()
+        if not stat_is_reg(st.st_mode) or st.st_size < 28:
+            return out
+        cache_key = (str(p), st.st_mtime_ns, st.st_size, max_kv, max_tensors)
+        with _GGUF_CACHE_LOCK:
+            hit = _GGUF_HEADER_CACHE.get(cache_key)
+            if hit is not None:
+                return dict(hit)
+        with p.open("rb") as f:
+            if f.read(4) != b"GGUF":
+                return out
+            ver, n_tensors, n_kv = struct.unpack("<IQQ", f.read(20))
+            if ver not in (1, 2, 3) or n_kv > 100_000 or n_tensors > 200_000:
+                return out
+
+            def _read_exact(n: int) -> bytes:
+                b = f.read(n)
+                if len(b) != n:
+                    raise struct.error("truncated gguf header")
+                return b
+
+            def _read_str(decode: bool = True) -> str:
+                (ln,) = struct.unpack("<Q", _read_exact(8))
+                if not decode or ln > 8_388_608:
+                    if ln > 0:
+                        f.seek(ln, 1)
+                    return ""
+                return _read_exact(ln).decode("utf-8", errors="replace")
+
+            def _skip_str_array(count: int) -> None:
+                """大块缓冲跳过 15万~25万词表/BPE 字符串数组，避免几十万次小块 read 与 UTF-8 解码。"""
+                chunk_sz = 2_097_152
+                buf = b""
+                pos = 0
+                buf_len = 0
+                rem = count
+                while rem > 0:
+                    if buf_len - pos < 8:
+                        tail = buf[pos:] if pos < buf_len else b""
+                        more = f.read(chunk_sz)
+                        if not more and len(tail) < 8:
+                            raise struct.error("truncated gguf string array")
+                        buf = tail + more
+                        pos = 0
+                        buf_len = len(buf)
+                    slen = int.from_bytes(buf[pos : pos + 8], "little")
+                    pos += 8
+                    avail = buf_len - pos
+                    if slen <= avail:
+                        pos += slen
+                    else:
+                        f.seek(slen - avail, 1)
+                        buf = b""
+                        pos = 0
+                        buf_len = 0
+                    rem -= 1
+                if pos < buf_len:
+                    f.seek(-(buf_len - pos), 1)
+
+            def _read_val(vtype: int, keep: bool = True) -> Any:
+                if vtype == 0:
+                    return struct.unpack("<B", _read_exact(1))[0]
+                if vtype == 1:
+                    return struct.unpack("<b", _read_exact(1))[0]
+                if vtype == 2:
+                    return struct.unpack("<H", _read_exact(2))[0]
+                if vtype == 3:
+                    return struct.unpack("<h", _read_exact(2))[0]
+                if vtype == 4:
+                    return struct.unpack("<I", _read_exact(4))[0]
+                if vtype == 5:
+                    return struct.unpack("<i", _read_exact(4))[0]
+                if vtype == 6:
+                    return struct.unpack("<f", _read_exact(4))[0]
+                if vtype == 7:
+                    return struct.unpack("<?", _read_exact(1))[0]
+                if vtype == 8:
+                    return _read_str(decode=keep)
+                if vtype == 9:
+                    atype, alen = struct.unpack("<IQ", _read_exact(12))
+                    if not keep or alen > 48:
+                        elem_sz = _GGUF_SCALAR_SIZES.get(atype)
+                        if elem_sz is not None:
+                            f.seek(alen * elem_sz, 1)
+                        elif atype == 8 and alen > 64:
+                            _skip_str_array(alen)
+                        else:
+                            for _ in range(alen):
+                                _read_val(atype, keep=False)
+                        return []
+                    return [_read_val(atype, keep=True) for _ in range(alen)]
+                if vtype == 10:
+                    return struct.unpack("<Q", _read_exact(8))[0]
+                if vtype == 11:
+                    return struct.unpack("<q", _read_exact(8))[0]
+                if vtype == 12:
+                    return struct.unpack("<d", _read_exact(8))[0]
+                raise ValueError(f"unsupported gguf value type: {vtype}")
+
+            meta: dict[str, Any] = {}
+            reached_tensors = True
+            for idx in range(n_kv):
+                if idx >= max_kv:
+                    # 继续跳过剩余 KV 以便采样头部张量名（上限 2048 项防极端超大头）
+                    if n_kv > 2048:
+                        reached_tensors = False
+                        break
+                    _read_str(decode=False)
+                    (vt,) = struct.unpack("<I", _read_exact(4))
+                    _read_val(vt, keep=False)
+                    continue
+                k = _read_str(decode=True)
+                (vt,) = struct.unpack("<I", _read_exact(4))
+                if vt == 9:
+                    keep_arr = k in ("general.tags", "general.languages")
+                    meta[k] = _read_val(vt, keep=keep_arr)
+                else:
+                    meta[k] = _read_val(vt, keep=True)
+
+            tensor_samples: list[tuple[str, tuple[int, ...]]] = []
+            if reached_tensors:
+                for _ in range(min(n_tensors, max_tensors)):
+                    try:
+                        tname = _read_str()
+                        (ndims,) = struct.unpack("<I", _read_exact(4))
+                        dims = struct.unpack(f"<{ndims}Q", _read_exact(8 * ndims))
+                        _read_exact(12)  # tensor_type (uint32) + offset (uint64)
+                        tensor_samples.append((tname, dims))
+                    except Exception:
+                        break
+    except Exception:
+        return out
+
+    out["valid_gguf"] = True
+    out["n_tensors"] = int(n_tensors)
+    out["n_kv"] = int(n_kv)
+    arch = str(meta.get("general.architecture") or "").strip().lower()
+    gtype = str(meta.get("general.type") or "").strip().lower()
+    gname = str(meta.get("general.name") or meta.get("general.basename") or "").strip()
+    out["architecture"] = arch
+    out["gguf_type"] = gtype
+    out["name"] = gname
+    if isinstance(meta.get("general.tags"), list):
+        out["tags"] = [str(x).lower() for x in meta["general.tags"] if x]
+    if isinstance(meta.get("general.languages"), list):
+        out["languages"] = [str(x).lower() for x in meta["general.languages"] if x]
+
+    ctx_val = meta.get(f"{arch}.context_length") if arch else None
+    if ctx_val is None:
+        for k, v in meta.items():
+            if k.endswith(".context_length") and isinstance(v, int):
+                ctx_val = v
+                break
+    out["context_length"] = int(ctx_val) if isinstance(ctx_val, int) and ctx_val > 0 else 0
+
+    raw_tpl = meta.get("tokenizer.chat_template")
+    if isinstance(raw_tpl, str) and raw_tpl.strip():
+        out["has_chat_template"] = True
+        out["supports_thinking_kwarg"] = ("enable_thinking" in raw_tpl) or ("<think>" in raw_tpl)
+
+    s_topk = meta.get("general.sampling.top_k")
+    if isinstance(s_topk, int) and s_topk > 0:
+        out["sampling_top_k"] = int(s_topk)
+    s_topp = meta.get("general.sampling.top_p")
+    if isinstance(s_topp, (int, float)) and 0.0 < float(s_topp) <= 1.0:
+        out["sampling_top_p"] = round(float(s_topp), 4)
+    s_minp = meta.get("general.sampling.min_p")
+    if isinstance(s_minp, (int, float)) and 0.0 <= float(s_minp) < 1.0:
+        out["sampling_min_p"] = round(float(s_minp), 4)
+
+    raw_vis = bool(meta.get("clip.has_vision_encoder"))
+    raw_aud = bool(meta.get("clip.has_audio_encoder"))
+    raw_gen_aud = bool(meta.get("clip.has_gen_audio_encoder") or meta.get("clip.gen.audio.projector_type"))
+    proj_vis = str(meta.get("clip.projector_type") or "").strip().lower()
+    proj_aud = str(meta.get("clip.audio.projector_type") or "").strip().lower()
+    proj_gen = str(meta.get("clip.gen.audio.projector_type") or "").strip().lower()
+    out["projector_type"] = proj_vis or proj_aud or proj_gen
+    model_hint = str(meta.get("model") or meta.get("general.basename") or "").strip().lower()
+    out["model_hint"] = model_hint
+
+    is_gen_aud = bool(
+        raw_gen_aud
+        or proj_gen.endswith("_gen")
+        or proj_aud.endswith("_gen")
+        or proj_gen in _GEN_AUDIO_PROJECTORS
+        or proj_aud in _GEN_AUDIO_PROJECTORS
+        or "spkenc" in proj_aud
+    )
+    is_in_aud = bool(
+        (proj_aud in _INPUT_AUDIO_PROJECTORS or "audio-text-to-text" in out["tags"])
+        and not is_gen_aud
+    )
+    out["has_vision_encoder"] = raw_vis
+    out["has_audio_encoder"] = bool(raw_aud or raw_gen_aud)
+    out["has_gen_audio_encoder"] = bool(is_gen_aud or (raw_aud and not raw_vis and not is_in_aud))
+    out["has_input_audio_encoder"] = bool(is_in_aud or (raw_aud and raw_vis and not is_gen_aud))
+
+    out["vision_max_pixels"] = int(meta.get("clip.vision.image_max_pixels") or 0)
+    out["vision_image_size"] = int(meta.get("clip.vision.image_size") or meta.get("clip.vision.preproc_image_size") or 0)
+    out["vision_patch_size"] = int(meta.get("clip.vision.patch_size") or 0)
+    out["vision_merge_size"] = max(
+        1,
+        int(meta.get("clip.vision.spatial_merge_size") or meta.get("clip.vision.merge_size") or 1),
+    )
+    out["vision_max_tiles"] = int(
+        meta.get("clip.vision.preproc_max_tiles") or meta.get("clip.vision.max_slice_nums") or 0
+    )
+    out["vision_query_num"] = int(meta.get("clip.minicpmv_query_num") or 0)
+
+    tnames = [t[0] for t in tensor_samples]
+    has_token_embd = any(t.startswith(("token_embd.", "tok_embeddings.")) for t in tnames)
+    has_first_stage = any(t.startswith(("first_stage_model.", "vae.")) for t in tnames)
+    has_cond_stage = any(t.startswith(("cond_stage_model.", "text_encoders.")) for t in tnames)
+    has_dit_blocks = any(
+        t.startswith((
+            "double_blocks.", "single_blocks.", "joint_blocks.", "model.diffusion_model.",
+            "patch_embedding.", "patch_embed.", "blocks.0.", "transformer_blocks.",
+            "time_embed.", "img_in.", "txt_in.", "emb_in.image", "video_patch_proj.",
+            "vace_blocks.", "z_image.", "z_image_l2p.", "qwen_image.", "ming_image.",
+            "llada_image.", "boogu.", "cap_embedder.", "context_refiner.", "noise_refiner.",
+        ))
+        for t in tnames
+    )
+    out["has_guidance_embed"] = any("guidance" in t.lower() for t in tnames)
+    out["has_5d_video_tensors"] = any(len(dims) >= 5 for _, dims in tensor_samples)
+
+    patch_in_ch = 0
+    for t, dims in tensor_samples:
+        if ("patch_embedding.weight" in t or "patch_embed.proj.weight" in t) and len(dims) == 5:
+            patch_in_ch = int(dims[3])
+            break
+    out["patch_in_channels"] = patch_in_ch
+
+    # 扩散与视频张量家族签名（零文件名依赖识别 Z-Image / Z-Image-L2P / Flux.2~3 / Qwen-Image / MiniMax-H3 / Wan 变体）
+    t_family = ""
+    if arch == "z_image_l2p" or any(t.startswith("z_image_l2p.") for t in tnames):
+        t_family = "z_image_l2p"
+    elif arch == "ming_image" or any(t.startswith("ming_image.") for t in tnames):
+        t_family = "ming_image"
+    elif (
+        arch == "z_image"
+        or any(t.startswith("z_image.") for t in tnames)
+        or (any(t.startswith("cap_embedder.") for t in tnames) and any("noise_refiner" in t for t in tnames))
+    ):
+        t_family = "z_image"
+    elif arch in ("qwen_image", "qwen_image_layered") or any(t.startswith(("qwen_image.", "boogu.")) for t in tnames):
+        t_family = "qwen_image"
+    elif any(t.startswith(("video_patch_proj.", "model.diffusion_model.video_patch_proj.")) for t in tnames) and any(
+        t.startswith(("audio_patch_proj.", "model.diffusion_model.audio_patch_proj.")) for t in tnames
+    ):
+        t_family = "minimax_h3_av"
+    elif (
+        any(".image_cond" in t or t.startswith("ref_time_in.") for t in tnames)
+        or model_hint.startswith(("f3-image", "f2-image", "flux-3", "flux-2"))
+    ):
+        t_family = "flux_edit"
+    out["tensor_family"] = t_family
+
+    out["has_ref_image_tensors"] = bool(
+        t_family in ("qwen_image", "flux_edit")
+        or any(
+            any(k in t for k in ("ref_image_patch_embedder", "ref_image_refiner", ".image_cond", "ref_time_in."))
+            for t in tnames
+        )
+    )
+    out["has_img_emb_tensors"] = bool(
+        patch_in_ch >= 32
+        or any(
+            t.startswith(("img_emb.", "img_embedder.", "net.img_embedder.", "model.diffusion_model.img_emb."))
+            or any(k in t for k in (".img_emb.", ".k_img.", ".v_img.", "norm_k_img"))
+            for t in tnames
+        )
+    )
+    out["has_flf_tensors"] = any("img_emb.emb_pos" in t or "flf_" in t for t in tnames)
+    out["has_vace_tensors"] = any(
+        t.startswith(("vace_blocks.", "vace_patch_embedding")) or ".vace_blocks." in t
+        for t in tnames
+    )
+    out["has_vid_audio_tensors"] = any(
+        any(
+            k in t
+            for k in (
+                "audio_injector", "casual_audio_encoder", "audio_proj_out",
+                "trainable_cond_mask", "wav2vec2.encoder",
+            )
+        )
+        for t in tnames
+    )
+
+    voices: list[str] = []
+    for t in tnames:
+        if t.startswith("voice."):
+            parts = t.split(".")
+            if len(parts) >= 2 and parts[1] not in voices:
+                voices.append(parts[1])
+    out["embedded_voices"] = voices
+
+    has_spk_kv = any(k.startswith("clip.audio.spk.") or "spk_emb" in k.lower() for k in meta)
+    has_spk_tag = "voice-cloning" in out["tags"]
+    has_spk_proj = ("spkenc" in proj_aud) or any(
+        tok in (proj_gen or proj_aud)
+        for tok in ("chatterbox", "qwen3tts", "pockettts", "voxcpm", "zonos", "fish", "outetts", "cosyvoice", "spark", "f5")
+    )
+    has_spk_tensor = any(
+        t.startswith(("a.spk.", "a.ve.", "spk.", "spk_enc.", "speaker_encoder."))
+        or any(tok in t.lower() for tok in ("spkenc", "speaker_emb", "ref_enc"))
+        for t in tnames
+    )
+    has_dual_tts_enc = bool(raw_gen_aud and raw_aud)
+    out["has_speaker_encoder"] = bool(has_spk_kv or has_spk_tag or has_spk_proj or has_spk_tensor or has_dual_tts_enc)
+
+    fname_low = p.name.lower()
+    # 识别附属组件角色 (mmproj / ple / vae / t5xxl / clip_l / clip_g / clip_vision)
+    is_mmproj_hdr = (
+        gtype == "mmproj"
+        or "mmproj" in fname_low
+        or (
+            arch == "clip"
+            and (bool(out["projector_type"]) or out["has_gen_audio_encoder"] or out["has_input_audio_encoder"])
+        )
+    )
+    if is_mmproj_hdr:
+        out["aux_role"] = (
+            "mmproj_audio"
+            if (out["has_gen_audio_encoder"] and not out["has_vision_encoder"])
+            else "mmproj_vision"
+        )
+    elif _is_ple_or_ngram_gguf(fname_low) or (
+        "per_layer_token_embd.weight" in tnames
+        and int(n_tensors) <= 4
+        and out["context_length"] == 0
+    ):
+        out["aux_role"] = "ple"
+    elif arch in ("pig", "vae", "taesd") or (
+        not has_token_embd
+        and not has_dit_blocks
+        and any(t.startswith(("decoder.conv", "encoder.conv", "conv1.", "decoder.head")) for t in tnames)
+    ):
+        out["aux_role"] = "vae"
+        out["diffusion_layout"] = "vae"
+    elif arch in ("t5encoder", "t5", "umt5"):
+        out["aux_role"] = "t5xxl"
+    elif arch == "clip" and gtype != "mmproj":
+        if out["has_vision_encoder"] or "vision" in fname_low:
+            out["aux_role"] = "clip_vision"
+        elif "clip_g" in fname_low or "bigg" in fname_low:
+            out["aux_role"] = "clip_g"
+        else:
+            out["aux_role"] = "clip_l"
+    elif has_first_stage or has_cond_stage:
+        out["diffusion_layout"] = "bundled"
+    elif arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS or (has_dit_blocks and not has_token_embd):
+        out["diffusion_layout"] = "standalone_dit"
+
+    if cache_key is not None:
+        with _GGUF_CACHE_LOCK:
+            if len(_GGUF_HEADER_CACHE) >= 512:
+                _GGUF_HEADER_CACHE.clear()
+            _GGUF_HEADER_CACHE[cache_key] = dict(out)
+    return out
+
+
+def resolve_dynamic_capability(
+    repo_or_name: str,
+    *,
+    main_meta: Optional[dict[str, Any]] = None,
+    mmproj_meta: Optional[dict[str, Any]] = None,
+    has_mmproj_file: bool = False,
+) -> str:
+    """结合 GGUF 二进制头元数据与名称标签，动态推断任意非预设模型的真实模态能力。"""
+    m = main_meta or {}
+    mm = mmproj_meta or {}
+    arch = str(m.get("architecture") or "").lower()
+    all_tags = set(_normalize_tags([*(m.get("tags") or []), *(mm.get("tags") or [])]))
+    combined_name = f"{repo_or_name} {m.get('name', '')} {mm.get('name', '')} {mm.get('projector_type', '')}".lower()
+    name_hint = infer_repo_capability(combined_name, list(all_tags))
+
+    # 1. 根据 GGUF 头部 tags、投影器类型与音频/视觉/扩散张量签名精确判定
+    mm_proj = str(mm.get("projector_type") or "").lower()
+    t_family = str(m.get("tensor_family") or "").lower()
+    if (
+        bool(all_tags & _MUSIC_GEN_TAGS)
+        or mm_proj in ("yue2_gen", "music3", "acestep")
+        or any(k in combined_name for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen"))
+    ):
+        return "music_gen"
+    if (
+        arch in _GGUF_TTS_ARCHS
+        or bool(all_tags & _TTS_TAGS)
+        or (
+            (mm.get("has_gen_audio_encoder") or mm.get("has_audio_encoder"))
+            and not mm.get("has_vision_encoder")
+            and not mm.get("has_input_audio_encoder")
+        )
+    ):
+        return "tts"
+    if (
+        arch in _GGUF_VIDEO_ARCHS
+        or t_family == "minimax_h3_av"
+        or m.get("has_vace_tensors")
+        or m.get("has_flf_tensors")
+        or m.get("has_vid_audio_tensors")
+        or (bool(all_tags & _VIDEO_GEN_TAGS) and name_hint != "image_gen")
+        or (
+            m.get("diffusion_layout") in ("bundled", "standalone_dit")
+            and (m.get("has_5d_video_tensors") or name_hint == "video_gen")
+        )
+    ):
+        return "video_gen"
+    if (
+        arch in _GGUF_IMAGE_ARCHS
+        or bool(t_family)
+        or m.get("has_ref_image_tensors")
+        or bool(all_tags & _IMAGE_GEN_TAGS)
+        or m.get("diffusion_layout") in ("bundled", "standalone_dit")
+    ):
+        return "image_gen"
+    if name_hint == "svg":
+        return "svg"
+    if (
+        mm.get("has_vision_encoder")
+        or mm.get("has_input_audio_encoder")
+        or ("image-text-to-text" in all_tags and has_mmproj_file)
+        or ("audio-text-to-text" in all_tags and has_mmproj_file)
+    ):
+        return "vision"
+
+    # 2. 当二进制头未包含特定标签（或测试桩文件）时，回退至仓库/文件名启发式
+    fallback = name_hint
+    if fallback == "chat" and has_mmproj_file and not mm.get("has_gen_audio_encoder") and not (
+        mm.get("has_audio_encoder") and not mm.get("has_vision_encoder") and not mm.get("has_input_audio_encoder")
+    ):
+        return "vision"
+    if fallback == "vision" and m.get("valid_gguf") and not has_mmproj_file and not m.get("has_vision_encoder"):
+        return "chat"
+    return fallback
+
+
+def is_image_to_svg_model(item: Optional[dict[str, Any]]) -> bool:
+    """判断模型是否为「图转矢量 SVG」专用视觉模型（如 baidu/Unlimited-SVG / markldn/Unlimited-SVG-GGUF）。
+
+    此类模型基于 DeepSeek-OCR 视觉编码器，要求单轮输入预处理后的图片 + 极简提示词 `SVG:`，
+    而不接受系统提示词或多轮纯文字闲聊。
+    """
+    if not isinstance(item, dict):
+        return False
+    cap = str(item.get("capability") or "").strip().lower()
+    meta = item.get("gguf_meta") or item.get("_gguf_meta") or {}
+    if not isinstance(meta, dict):
+        meta = {}
+    low = " ".join(
+        [
+            *(str(item.get(k) or "") for k in ("repo_id", "title", "id", "model_path", "remote_rel_path")),
+            str(meta.get("name") or ""),
+        ]
+    ).lower()
+    if any(k in low for k in ("unlimited-svg", "unlimited_svg", "unlimitedsvg", "unlimited svg", "image-to-svg", "img2svg")):
+        return True
+    if cap != "svg":
+        return False
+    arch = str(meta.get("architecture") or "").strip().lower()
+    proj = str(meta.get("projector_type") or "").strip().lower()
+    tags = {str(t).strip().lower() for t in (meta.get("tags") or item.get("tags") or []) if t}
+    has_mmproj = bool(
+        item.get("has_mmproj")
+        or item.get("mmproj")
+        or str(item.get("mmproj_path") or "").strip()
+    )
+    if has_mmproj or arch == "deepseek2-ocr" or proj == "deepseekocr":
+        return True
+    if bool(tags & {"image-text-to-text", "vision-language", "deepseek-ocr"}):
+        return True
+    return False
+
+
+def _collect_local_binary_traits(
+    item: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], bool, bool, bool, bool]:
+    """统一读取本地已安装 GGUF 主权重与附属编码器的实时二进制特征（命中内存缓存 <0.01ms，兼容测试桩字典）。
+
+    返回 (main_meta, mm_meta, is_local, has_mmproj, has_clip_vis, has_llm_vis)。
+    """
+    is_local = bool(item.get("model_path"))
+    raw_meta = item.get("gguf_meta") or item.get("_gguf_meta")
+    main_meta: dict[str, Any] = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+    mm_meta: dict[str, Any] = {}
+    has_mmproj = bool(item.get("has_mmproj") or item.get("mmproj"))
+    has_clip_vis = bool(item.get("clip_vision") or item.get("clip_vision_path"))
+    has_llm_vis = bool(item.get("llm_vision") or item.get("llm_vision_path"))
+
+    if is_local:
+        mp = Path(str(item["model_path"]))
+        if mp.is_file():
+            live_m = inspect_gguf_file(mp)
+            if live_m.get("valid_gguf"):
+                main_meta = {**main_meta, **live_m}
+            elif main_meta.get("architecture") and "valid_gguf" not in main_meta:
+                main_meta = {"valid_gguf": True, **main_meta}
+        mm_raw = str(item.get("mmproj_path") or "").strip()
+        mm_file = Path(mm_raw) if mm_raw else None
+        has_mmproj = bool(mm_file and mm_file.is_file())
+        if has_mmproj and mm_file is not None:
+            live_mm = inspect_gguf_file(mm_file)
+            if live_mm.get("valid_gguf"):
+                mm_meta = live_mm
+            else:
+                aud_flag = bool(main_meta.get("has_audio_encoder"))
+                mm_meta = {
+                    "has_audio_encoder": aud_flag,
+                    "has_vision_encoder": not aud_flag,
+                }
+        cv_raw = str(item.get("clip_vision_path") or "").strip()
+        has_clip_vis = bool(cv_raw and Path(cv_raw).is_file())
+        lv_raw = str(item.get("llm_vision_path") or "").strip()
+        ext_comp = resolve_external_diffusion_companions(str(item.get("repo_id") or ""), mp.name)
+        has_llm_vis = bool(lv_raw and Path(lv_raw).is_file()) or bool(ext_comp.get("llm_vision"))
+
+    return main_meta, mm_meta, is_local, has_mmproj, has_clip_vis, has_llm_vis

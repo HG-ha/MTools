@@ -123,6 +123,7 @@ AUDITED_VIEW_MODULES = [
     "views.media.video_bgm_mix_view",
     "views.media.video_compose_fx_view",
     "views.media.video_contact_sheet_view",
+    "views.media.video_subtitle_view",
     "views.media.video_to_gif_view",
     "views.media.video_transform_view",
     "views.media.video_trim_merge_view",
@@ -157,6 +158,7 @@ AUDITED_VIEW_MODULES = [
     "views.others.workflow_view",
     # Top-level
     "views.recommendations_view",
+    "views.settings_view",
     "views.ai.local_ai_view",
 ]
 

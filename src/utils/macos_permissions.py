@@ -611,9 +611,9 @@ def inspect_app_bundle(bundle_path: str | Path) -> Optional[dict[str, Any]]:
     """读取一个 macOS .app 包的 Info.plist 元数据（名称、Bundle ID、版本）。"""
     bp = Path(bundle_path)
     info_plist = bp / "Contents" / "Info.plist"
-    if not bp.is_dir() or not info_plist.is_file():
-        return None
     try:
+        if not bp.is_dir() or not info_plist.is_file():
+            return None
         raw = plistlib.loads(info_plist.read_bytes())
     except Exception:
         return None
@@ -680,9 +680,9 @@ def detect_macos_app_conflicts(*, use_spotlight: bool = True) -> dict[str, Any]:
         Path.home() / "Desktop",
     )
     for root in scan_roots:
-        if not root.is_dir():
-            continue
         try:
+            if not root.is_dir():
+                continue
             for entry in root.iterdir():
                 if entry.suffix == ".app" and "mtools" in entry.name.lower():
                     candidates.append(entry)
