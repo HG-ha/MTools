@@ -30,12 +30,13 @@ import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
 import wave
 import xml.etree.ElementTree as ET
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 import httpx
 from PIL import Image, ImageOps
@@ -78,18 +79,41 @@ def extract_svg_block(text: str) -> str:
     return svg.strip()
 
 
+def _load_normalized_rgb_image(image_path: Path) -> Image.Image:
+    """加载本地图片并完成 EXIF 方向校正、透明通道纯白底合成与标准 RGB 转换。"""
+    with Image.open(image_path) as raw_im:
+        im = ImageOps.exif_transpose(raw_im)
+        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            rgba = im.convert("RGBA")
+            white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(white_bg, rgba).convert("RGB")
+        return im.convert("RGB")
+
+
+def compute_adaptive_vlm_image_max_side(base_max_side: int, total_visual_items: int) -> int:
+    """按单轮并发图片+视频帧总量阶梯式收敛单图长边，防止多图撑爆视觉 KV Cache。"""
+    n = max(1, int(total_visual_items))
+    base = max(512, int(base_max_side or 1536))
+    if n <= 2:
+        return base
+    if n <= 4:
+        return min(base, 1152)
+    if n <= 8:
+        return min(base, 896)
+    return min(base, 768)
+
+
 def encode_image_for_vlm(image_path: Path, *, max_side: int = 1536) -> str:
-    """将本地图片缩放至合理长边并编码为 JPEG Data URI，兼顾 OCR 清晰度与视觉 Token 开销。"""
-    with Image.open(image_path) as im:
-        rgb = im.convert("RGB")
-        w, h = rgb.size
-        if max(w, h) > max_side:
-            scale = max_side / float(max(w, h))
-            rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
-        buf = io.BytesIO()
-        rgb.save(buf, format="JPEG", quality=88)
-        b64 = base64.b64encode(buf.getvalue()).decode("ascii")
-        buf.close()
+    """将本地图片校正方向、白底去透明、缩放至合理长边并编码为 JPEG Data URI。"""
+    rgb = _load_normalized_rgb_image(Path(image_path))
+    w, h = rgb.size
+    if max(w, h) > max_side:
+        scale = max_side / float(max(w, h))
+        rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    rgb.save(buf, format="JPEG", quality=88)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    buf.close()
     return f"data:image/jpeg;base64,{b64}"
 
 
@@ -243,6 +267,335 @@ def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_s
     except Exception:
         pass
     return uris
+
+
+def prepare_reference_image_for_sd(
+    src_path: Path,
+    dst_dir: Path,
+    *,
+    role: str = "ref_images",
+    target_w: int = 0,
+    target_h: int = 0,
+    max_side: int = 1536,
+    idx: int = 0,
+) -> Path:
+    """将生图/生视频参考图片预处理为引擎合规的 RGB PNG（EXIF 回正、去透明、对齐潜空间宽高）。"""
+    p = Path(src_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"参考图片不存在: {p}")
+    try:
+        rgb = _load_normalized_rgb_image(p)
+    except Exception:
+        # 若为 Pillow 未内置解码器的扩展格式或测试桩文件，直接透传原路径交由底层引擎解码
+        return p
+    if role in ("init_img", "first_frame", "end_frame") and target_w > 0 and target_h > 0:
+        if rgb.size != (int(target_w), int(target_h)):
+            rgb = ImageOps.fit(rgb, (int(target_w), int(target_h)), method=Image.Resampling.LANCZOS)
+    else:
+        w, h = rgb.size
+        cap_side = max(256, int(max_side or 1536))
+        if max(w, h) > cap_side:
+            sc = cap_side / float(max(w, h))
+            w = max(64, int(round((w * sc) / 16.0)) * 16)
+            h = max(64, int(round((h * sc) / 16.0)) * 16)
+            rgb = rgb.resize((w, h), Image.Resampling.LANCZOS)
+        else:
+            aw = max(64, int(round(w / 16.0)) * 16)
+            ah = max(64, int(round(h / 16.0)) * 16)
+            if (aw, ah) != (w, h):
+                rgb = rgb.resize((aw, ah), Image.Resampling.LANCZOS)
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    out_p = dst_dir / f"norm_{role}_{idx}.png"
+    rgb.save(out_p, format="PNG")
+    return out_p
+
+
+def prepare_reference_video_for_sd(
+    src_path: Path,
+    dst_dir: Path,
+    *,
+    role: str = "ref_videos",
+    target_w: int = 0,
+    target_h: int = 0,
+    target_fps: int = 24,
+    max_duration_s: float = 10.0,
+    ffmpeg_bin: Optional[Path] = None,
+    idx: int = 0,
+) -> Path:
+    """将生视频参考视频/控制视频规整为 sd-cli 兼容格式（限制安全时长、采样帧率与尺寸，或转换为帧序列目录）。"""
+    p = Path(src_path)
+    if p.is_dir():
+        return p
+    if not p.is_file():
+        raise FileNotFoundError(f"参考视频不存在: {p}")
+
+    # Ref2VA 优先使用 FFmpeg 转码为 <= max_duration_s、24fps 标准 H.264 MP4（保留内嵌音轨）
+    if role == "ref_videos" and ffmpeg_bin is not None and ffmpeg_bin.is_file():
+        out_mp4 = dst_dir / f"norm_refvid_{idx}.mp4"
+        fps_val = max(8, int(target_fps or 24))
+        vf_chain = f"fps={fps_val},scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/16)*16:ceil(ih/16)*16"
+        ff_cmd = [
+            str(ffmpeg_bin), "-y",
+            "-i", str(p),
+            "-t", f"{max(1.0, float(max_duration_s)):.2f}",
+            "-vf", vf_chain,
+            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+            "-c:a", "aac", "-ar", "24000", "-ac", "1",
+            str(out_mp4),
+        ]
+        res = subprocess.run(
+            ff_cmd,
+            capture_output=True,
+            timeout=90.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 0:
+            return out_mp4
+
+    # Control-Video（以及无 FFmpeg 时的 Ref2VA 兜底）：用 OpenCV 解码输出为有序帧目录（sd-cli 原生支持帧目录）
+    import cv2
+
+    cap = cv2.VideoCapture(str(p))
+    if not cap.isOpened():
+        cap.release()
+        raise ValueError(f"无法读取参考视频文件: {p.name}")
+    try:
+        src_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        if src_fps <= 0.5 or src_fps > 240.0:
+            src_fps = 24.0
+        out_fps = float(target_fps) if int(target_fps or 0) > 0 else min(24.0, src_fps)
+        max_out_frames = max(1, int(round(max(1.0, float(max_duration_s)) * out_fps)))
+        step = max(1.0, src_fps / max(1.0, out_fps))
+
+        frames_dir = dst_dir / f"norm_{role}_frames_{idx}"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        written = 0
+        src_idx = 0
+        next_pick = 0.0
+        while written < max_out_frames:
+            ok, bgr = cap.read()
+            if not ok or bgr is None:
+                break
+            if src_idx + 1e-6 >= next_pick:
+                rgb_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                im = Image.fromarray(rgb_arr)
+                if target_w > 0 and target_h > 0:
+                    im = ImageOps.fit(im, (int(target_w), int(target_h)), method=Image.Resampling.LANCZOS)
+                elif max(im.size) > 1024:
+                    sc = 1024.0 / float(max(im.size))
+                    nw = max(64, int(round((im.size[0] * sc) / 16.0)) * 16)
+                    nh = max(64, int(round((im.size[1] * sc) / 16.0)) * 16)
+                    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                im.save(frames_dir / f"frame_{written:04d}.png", format="PNG")
+                written += 1
+                next_pick += step
+            src_idx += 1
+    finally:
+        cap.release()
+
+    if written == 0:
+        raise ValueError(f"参考视频未提取到有效画面帧: {p.name}")
+    # MiniMax-H3 / LTX-2 引擎要求参考视频在 24fps 下至少包含 5 帧，对极短片段自动复制末帧补齐
+    if role == "ref_videos" and written < 5:
+        last_frame = frames_dir / f"frame_{written - 1:04d}.png"
+        for pad_i in range(written, 5):
+            shutil.copy2(last_frame, frames_dir / f"frame_{pad_i:04d}.png")
+    return frames_dir
+
+
+def probe_audio_duration_seconds(
+    audio_path: Path,
+    *,
+    ffprobe_bin: Optional[Path] = None,
+) -> float:
+    """快速探测本地音频时长（秒），优先使用 wave 标准库，回退 ffprobe。"""
+    p = Path(audio_path)
+    if not p.is_file():
+        return 0.0
+    if p.suffix.lower() == ".wav":
+        try:
+            with wave.open(str(p), "rb") as wf:
+                sr = wf.getframerate() or 0
+                if sr > 0:
+                    return round(wf.getnframes() / float(sr), 2)
+        except Exception:
+            pass
+    probe = ffprobe_bin
+    if probe is None:
+        sys_p = shutil.which("ffprobe")
+        if sys_p:
+            probe = Path(sys_p)
+    if probe is not None and probe.is_file():
+        try:
+            res = subprocess.run(
+                [
+                    str(probe), "-v", "quiet",
+                    "-print_format", "json",
+                    "-show_format", "-show_streams",
+                    str(p),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0 and res.stdout:
+                info = json.loads(res.stdout)
+                for st in info.get("streams") or []:
+                    if st.get("codec_type") == "audio" and st.get("duration"):
+                        return round(float(st["duration"]), 2)
+                if (info.get("format") or {}).get("duration"):
+                    return round(float(info["format"]["duration"]), 2)
+        except Exception:
+            pass
+    return 0.0
+
+
+def prepare_reference_audio(
+    src_path: Path,
+    dst_dir: Path,
+    *,
+    role: str = "speaker_clone",
+    min_duration_s: float = 0.8,
+    max_duration_s: float = 25.0,
+    target_sr: int = 24000,
+    ffmpeg_bin: Optional[Path] = None,
+    ffprobe_bin: Optional[Path] = None,
+    idx: int = 0,
+) -> tuple[Path, float, bool]:
+    """校验并规整参考音频：校验最小时长、超长自动截断，并统一转码为 16-bit 单声道 PCM WAV。
+
+    返回 (normalized_wav_path, final_duration_s, was_trimmed)。
+    """
+    p = Path(src_path)
+    if not p.is_file():
+        raise FileNotFoundError(f"参考音频不存在: {p}")
+
+    in_dur = probe_audio_duration_seconds(p, ffprobe_bin=ffprobe_bin)
+    if in_dur > 0 and min_duration_s > 0 and in_dur < min_duration_s:
+        raise ValueError(
+            f"参考音频「{p.name}」时长过短（仅 {in_dur:.1f} 秒，至少需要 {min_duration_s:g} 秒），请更换清晰音频样本。"
+        )
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    out_wav = dst_dir / f"norm_{role}_{idx}.wav"
+    cap_dur = float(max_duration_s) if float(max_duration_s or 0) > 0 else 0.0
+    was_trimmed = bool(cap_dur > 0 and in_dur > cap_dur + 0.05)
+    sr_out = max(8000, int(target_sr or 24000))
+
+    if ffmpeg_bin is not None and ffmpeg_bin.is_file():
+        ff_cmd = [str(ffmpeg_bin), "-y", "-i", str(p)]
+        if cap_dur > 0:
+            ff_cmd.extend(["-t", f"{cap_dur:.2f}"])
+        ff_cmd.extend(["-vn", "-ac", "1", "-ar", str(sr_out), "-c:a", "pcm_s16le", str(out_wav)])
+        res = subprocess.run(
+            ff_cmd,
+            capture_output=True,
+            timeout=45.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
+            final_dur = probe_audio_duration_seconds(out_wav, ffprobe_bin=ffprobe_bin) or min(in_dur or cap_dur, cap_dur or 999.0)
+            if min_duration_s > 0 and 0 < final_dur < min_duration_s:
+                raise ValueError(f"参考音频「{p.name}」有效时长不足 {min_duration_s:g} 秒。")
+            return out_wav, round(final_dur, 2), was_trimmed
+
+    # 纯标准库 WAV 处理兜底（无需 FFmpeg 也可清洗/裁剪标准 16-bit PCM WAV）
+    if p.suffix.lower() != ".wav":
+        raise EngineNotInstalledError(
+            "ffmpeg",
+            f"参考音频「{p.name}」为 {p.suffix.upper().lstrip('.')} 格式，需要本地 FFmpeg 组件自动转码为 WAV；请在「扩展管理」安装 FFmpeg 或直接上传 WAV 文件。",
+        )
+    try:
+        import array
+
+        with wave.open(str(p), "rb") as wf:
+            in_ch = wf.getnchannels() or 1
+            sampwidth = wf.getsampwidth() or 2
+            in_sr = wf.getframerate() or sr_out
+            max_frames_read = int(round(cap_dur * in_sr)) if cap_dur > 0 else wf.getnframes()
+            total_in_frames = wf.getnframes()
+            if cap_dur > 0 and total_in_frames > max_frames_read:
+                was_trimmed = True
+            read_n = min(total_in_frames, max_frames_read)
+            raw_bytes = wf.readframes(read_n)
+
+        actual_dur = round(read_n / float(in_sr), 2) if in_sr > 0 else 0.0
+        if min_duration_s > 0 and actual_dur < min_duration_s:
+            raise ValueError(
+                f"参考音频「{p.name}」时长过短（仅 {actual_dur:.1f} 秒，至少需要 {min_duration_s:g} 秒）。"
+            )
+        if sampwidth != 2:
+            shutil.copy2(p, out_wav)
+            return out_wav, actual_dur, False
+
+        samples = array.array("h")
+        samples.frombytes(raw_bytes)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        n_frames = len(samples) // max(1, in_ch)
+        if in_ch >= 2:
+            mono = [int((samples[i * in_ch] + samples[i * in_ch + 1]) // 2) for i in range(n_frames)]
+        else:
+            mono = list(samples[:n_frames])
+
+        if sr_out != in_sr and n_frames > 1:
+            out_len = max(1, int(round(n_frames * sr_out / float(in_sr))))
+            ratio = (n_frames - 1) / float(max(1, out_len - 1))
+            resampled: list[int] = []
+            for j in range(out_len):
+                pos = j * ratio
+                i0 = int(pos)
+                i1 = min(n_frames - 1, i0 + 1)
+                frac = pos - i0
+                val = int(round(mono[i0] * (1.0 - frac) + mono[i1] * frac))
+                resampled.append(max(-32768, min(32767, val)))
+            mono = resampled
+        else:
+            sr_out = in_sr
+
+        out_arr = array.array("h", mono)
+        if sys.byteorder != "little":
+            out_arr.byteswap()
+        with wave.open(str(out_wav), "wb") as out_wf:
+            out_wf.setnchannels(1)
+            out_wf.setsampwidth(2)
+            out_wf.setframerate(sr_out)
+            out_wf.writeframes(out_arr.tobytes())
+        return out_wav, round(len(mono) / float(sr_out), 2), was_trimmed
+    except ValueError:
+        raise
+    except Exception as exc:
+        raise ValueError(f"解析参考 WAV 音频失败 ({p.name}): {exc}") from exc
+
+
+def encode_audio_for_omni(
+    audio_path: Path,
+    *,
+    max_duration_s: float = 60.0,
+    ffmpeg_bin: Optional[Path] = None,
+    ffprobe_bin: Optional[Path] = None,
+) -> dict[str, Any]:
+    """将本地音频规整为 16kHz 单声道 WAV 并编码为 OpenAI / llama-server 兼容的 input_audio 块。"""
+    with tempfile.TemporaryDirectory(prefix="mtools_omni_aud_") as tmp_d:
+        norm_wav, _, _ = prepare_reference_audio(
+            Path(audio_path),
+            Path(tmp_d),
+            role="omni_audio",
+            min_duration_s=0.2,
+            max_duration_s=max_duration_s,
+            target_sr=16000,
+            ffmpeg_bin=ffmpeg_bin,
+            ffprobe_bin=ffprobe_bin,
+        )
+        b64 = base64.b64encode(norm_wav.read_bytes()).decode("ascii")
+    return {
+        "type": "input_audio",
+        "input_audio": {
+            "data": b64,
+            "format": "wav",
+        },
+    }
 
 
 def extract_document_text(file_path: Path, *, max_chars: int = 18000) -> str:
@@ -425,9 +778,9 @@ def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
     mp = Path(str(model_record.get("model_path") or ""))
     cached = model_record.get("gguf_meta")
     if isinstance(cached, dict):
-        if cached.get("_probed"):
+        if cached.get("_probed") and "tensor_family" in cached:
             return cached
-        if model_record.get("managed") and ("context_length" in cached or cached.get("architecture")):
+        if model_record.get("managed") and ("context_length" in cached or cached.get("architecture")) and not mp.is_file():
             cached = {"_probed": True, "valid_gguf": True, **cached}
             model_record["gguf_meta"] = cached
             return cached
@@ -468,7 +821,8 @@ def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
         "has_chat_template": bool(main_meta.get("has_chat_template", True if not main_meta.get("valid_gguf") else False)),
         "supports_thinking_kwarg": bool(main_meta.get("supports_thinking_kwarg", False)),
         "diffusion_layout": str(main_meta.get("diffusion_layout") or (cached or {}).get("diffusion_layout") or ""),
-        "has_guidance_embed": bool(main_meta.get("has_guidance_embed", False)),
+        "tensor_family": str(main_meta.get("tensor_family") or (cached or {}).get("tensor_family") or ""),
+        "has_guidance_embed": bool(main_meta.get("has_guidance_embed", (cached or {}).get("has_guidance_embed", False))),
         "languages": list(mm_meta.get("languages") or main_meta.get("languages") or []),
         "embedded_voices": list(mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or []),
         "sampling_top_k": int(main_meta.get("sampling_top_k") or (cached or {}).get("sampling_top_k") or 0),
@@ -491,7 +845,11 @@ def resolve_video_timing(
     arch = str(meta.get("architecture") or "").lower()
     low_name = f"{model_record.get('id', '')} {Path(str(model_record.get('model_path') or '')).name}".lower()
 
-    if arch in ("ltxv", "ltx") or "ltx" in low_name:
+    if (
+        arch in ("ltxv", "ltx", "ltx2")
+        or meta.get("tensor_family") == "minimax_h3_av"
+        or any(k in low_name for k in ("ltx", "minimax-h3", "minimax_h3"))
+    ):
         native_fps, stride = 24, 8
     elif arch == "mochi" or "mochi" in low_name:
         native_fps, stride = 24, 6
@@ -1239,7 +1597,7 @@ class LocalAiEngineService:
         cancel_event: Optional[threading.Event] = None,
         on_chunk: Optional[Callable[[dict[str, Any]], None]] = None,
     ) -> dict[str, Any]:
-        from services.gguf_model_service import is_image_to_svg_model
+        from services.gguf_model_service import is_image_to_svg_model, resolve_model_reference_policy
         from services.local_ai_agent_harness import detect_tail_repetition, repair_llm_json
 
         base = self.api_base_url
@@ -1253,13 +1611,19 @@ class LocalAiEngineService:
         is_qwen_think_family = ("qwen3" in loaded_arch or "qwen3" in loaded_low or "qwen4" in loaded_low)
         is_img2svg = is_image_to_svg_model(loaded_rec)
         is_svg_cap = is_img2svg or (str(loaded_rec.get("capability") or "") == "svg")
+        eff_ctx_now = int(self.get_launch_params(str(loaded_rec.get("id") or "")).get("ctx_size") or 0)
+        ref_policy = resolve_model_reference_policy(loaded_rec, ctx_size=eff_ctx_now)
+        ff_bin, fp_bin = self._resolve_ffmpeg_tools()
 
         # 组装标准 OpenAI 多模态与 Tool-Call 消息结构
         wire_messages: list[dict[str, Any]] = []
         if is_img2svg:
             wire_messages = prepare_unlimited_svg_messages(messages)
         else:
+            _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            _audio_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
             for idx, m in enumerate(messages):
+                is_latest_turn = idx == len(messages) - 1
                 role = m.get("role", "user")
                 if role == "tool":
                     wire_messages.append({
@@ -1282,36 +1646,97 @@ class LocalAiEngineService:
                     wire_messages.append({"role": role, "content": raw_content})
                     continue
                 text = str(raw_content or "")
-                if idx == len(messages) - 1 and role == "user" and not enable_thinking and is_qwen_think_family:
+                if is_latest_turn and role == "user" and not enable_thinking and is_qwen_think_family:
                     # 仅对支持 /no_think 软指令的 Qwen3+ 架构附加，避免污染其他非预设模型提示词
                     if "/no_think" not in text:
                         text = f"{text}\n/no_think"
 
-                _video_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
                 all_media = [Path(p) for p in (m.get("images") or []) if Path(p).is_file()]
                 vid_paths = [Path(p) for p in (m.get("videos") or []) if Path(p).is_file()] + [
                     p for p in all_media if p.suffix.lower() in _video_exts
                 ]
-                img_paths = [p for p in all_media if p.suffix.lower() not in _video_exts]
+                aud_paths = [Path(p) for p in (m.get("audios") or []) if Path(p).is_file()] + [
+                    p for p in all_media if p.suffix.lower() in _audio_exts
+                ]
+                img_paths = [
+                    p for p in all_media
+                    if p.suffix.lower() not in _video_exts and p.suffix.lower() not in _audio_exts
+                ]
+                vid_paths = list(dict.fromkeys(vid_paths))
+                aud_paths = list(dict.fromkeys(aud_paths))
+                img_paths = list(dict.fromkeys(img_paths))
+
+                max_docs = int(ref_policy.get("max_docs") or 0)
                 doc_paths = [Path(p) for p in (m.get("docs") or []) if Path(p).is_file()]
+                doc_paths = doc_paths[:max_docs] if max_docs > 0 else []
                 if doc_paths:
+                    per_doc_chars = max(4000, 24000 // max(1, len(doc_paths)))
                     doc_blocks = []
                     for dp in doc_paths:
                         try:
-                            doc_blocks.append(f"【参考文档：{dp.name}】\n{extract_document_text(dp)}")
+                            doc_blocks.append(f"【参考文档：{dp.name}】\n{extract_document_text(dp, max_chars=per_doc_chars)}")
                         except Exception as exc:
                             doc_blocks.append(f"【文档 {dp.name} 解析失败: {exc}】")
                     text = "\n\n".join(doc_blocks) + ("\n\n" + text if text else "")
 
-                if img_paths or vid_paths:
+                max_imgs = int(ref_policy.get("max_images") or 0)
+                max_vids = int(ref_policy.get("max_videos") or 0)
+                max_auds = int(ref_policy.get("max_audios") or 0)
+
+                if img_paths and max_imgs <= 0:
+                    if is_latest_turn and role == "user":
+                        raise ValueError("当前模型不支持图片输入，请切换支持「图片输入」的视觉模型后再试。")
+                    img_paths = []
+                elif len(img_paths) > max_imgs:
+                    img_paths = img_paths[:max_imgs]
+
+                if vid_paths and max_vids <= 0:
+                    if is_latest_turn and role == "user":
+                        raise ValueError("当前模型不支持视频参考输入，请切换支持视频理解的视觉模型（如 Qwen2.5/3-VL、Qwen3.5、MiniCPM-V/o）或改传静态图片。")
+                    vid_paths = []
+                elif len(vid_paths) > max_vids:
+                    vid_paths = vid_paths[:max_vids]
+
+                if aud_paths and max_auds <= 0:
+                    if is_latest_turn and role == "user":
+                        raise ValueError("当前模型不含原生音频理解投影器，不支持语音附件输入，请切换 Omni 全模态模型。")
+                    aud_paths = []
+                elif len(aud_paths) > max_auds:
+                    aud_paths = aud_paths[:max_auds]
+
+                if img_paths or vid_paths or aud_paths:
+                    vframe_budget = max(2, int(ref_policy.get("vlm_max_video_frames") or 4))
+                    per_vid_frames = max(2, vframe_budget // max(1, len(vid_paths))) if vid_paths else 0
+                    est_visual_total = len(img_paths) + len(vid_paths) * per_vid_frames
+                    eff_img_side = compute_adaptive_vlm_image_max_side(
+                        int(ref_policy.get("max_image_side") or 1536),
+                        est_visual_total,
+                    )
+                    eff_vid_side = min(896, eff_img_side)
+
                     parts: list[dict[str, Any]] = [
-                        {"type": "image_url", "image_url": {"url": encode_image_for_vlm(ip)}}
+                        {"type": "image_url", "image_url": {"url": encode_image_for_vlm(ip, max_side=eff_img_side)}}
                         for ip in img_paths
                     ]
                     for vp in vid_paths:
-                        for frame_uri in extract_video_frames_for_vlm(vp):
+                        for frame_uri in extract_video_frames_for_vlm(vp, max_frames=per_vid_frames, max_side=eff_vid_side):
                             parts.append({"type": "image_url", "image_url": {"url": frame_uri}})
-                    default_q = "请详细分析这段视频画面。" if vid_paths and not img_paths else "请详细分析这张图片。"
+                    max_aud_dur = float(ref_policy.get("max_audio_duration_s") or 60.0)
+                    for ap in aud_paths:
+                        parts.append(
+                            encode_audio_for_omni(
+                                ap,
+                                max_duration_s=max_aud_dur,
+                                ffmpeg_bin=ff_bin,
+                                ffprobe_bin=fp_bin,
+                            )
+                        )
+                    if vid_paths and not img_paths:
+                        default_q = "请详细分析这段视频画面。"
+                    elif aud_paths and not img_paths and not vid_paths:
+                        default_q = "请听取并理解这段音频内容。"
+                    else:
+                        default_q = "请详细分析这些图片。" if len(img_paths) > 1 else "请详细分析这张图片。"
                     parts.append({"type": "text", "text": text or default_q})
                     wire_messages.append({"role": role, "content": parts})
                 else:
@@ -1528,10 +1953,13 @@ class LocalAiEngineService:
         seed: int = -1,
         sampling_method: str = "",
         init_image: Optional[Path] = None,
+        ref_images: Optional[Sequence[Path | str]] = None,
         strength: float = 0.72,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
+        from services.gguf_model_service import GgufModelService, resolve_model_reference_policy
+
         sd_bin = self._resolve_engine_binary("sd_cpp")
         model_path = Path(str(model_record["model_path"]))
         if not model_path.is_file():
@@ -1540,20 +1968,25 @@ class LocalAiEngineService:
         width = max(128, min(2560, int(round(int(width) / 16.0)) * 16))
         height = max(128, min(2560, int(round(int(height) / 16.0)) * 16))
         steps = max(1, min(150, int(steps)))
+        strength = max(0.05, min(1.0, float(strength)))
+
+        raw_imgs: list[Path] = []
+        if init_image and Path(init_image).is_file():
+            raw_imgs.append(Path(init_image))
+        for rp in (ref_images or []):
+            if rp and Path(rp).is_file() and Path(rp) not in raw_imgs:
+                raw_imgs.append(Path(rp))
 
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
         out_path = out_dir / f"gen_{int(time.time())}_{actual_seed}.png"
 
-        # 对缺少配套 VAE / 文本编码器的已安装独立扩散模型（如 Flux.3 / Flux.2 / Z-Image / Flux.1），按需自动补齐并复用 _shared_aux/
-        has_init_img = bool(init_image and Path(init_image).is_file())
+        has_any_ref = bool(raw_imgs)
         try:
-            from services.gguf_model_service import GgufModelService
-
             model_record = GgufModelService.instance(self.config_service).ensure_diffusion_companions(
                 model_record,
-                need_vision=has_init_img,
+                need_vision=has_any_ref,
                 on_progress=on_progress,
                 cancel_event=cancel_event,
             )
@@ -1562,8 +1995,21 @@ class LocalAiEngineService:
         except Exception as comp_exc:
             raise RuntimeError(str(comp_exc)) from comp_exc
 
-        # 基于 GGUF 头张量签名与同目录/共享附属编码器动态适配任意生图架构（Flux.3 / Flux / SD3.5 / Chroma / Qwen-Image / SDXL 等）
         meta = _enrich_record_gguf_meta(model_record)
+        ref_policy = resolve_model_reference_policy(model_record)
+        max_ref_imgs = int(ref_policy.get("max_images") or 0)
+        img_role = str(ref_policy.get("image_role") or "none")
+        if raw_imgs and max_ref_imgs <= 0:
+            raise ValueError(f"当前模型（{model_record.get('title') or model_path.stem}）为纯文生图架构，不支持传入参考图或底图。")
+        if raw_imgs and len(raw_imgs) > max_ref_imgs:
+            if max_ref_imgs == 1:
+                raise ValueError(
+                    f"当前模型（{model_record.get('title') or model_path.stem}）最多仅支持 1 张参考底图重绘（不支持多参考图联合注入），请仅保留 1 张参考图。"
+                )
+            raise ValueError(
+                f"当前模型最多支持 {max_ref_imgs} 张参考图片（当前传入了 {len(raw_imgs)} 张），请精简参考图数量后再试。"
+            )
+
         arch = str(meta.get("architecture") or "").lower()
         layout = str(meta.get("diffusion_layout") or "")
         low_name = f"{model_record.get('id', '')} {model_path.name}".lower()
@@ -1578,7 +2024,6 @@ class LocalAiEngineService:
             p and Path(p).is_file()
             for p in (vae_path, te_path, llm_vis_path, clip_l_path, clip_g_path)
         )
-        # 多组件独立扩散模型（通常 6GB+）生图前释放常驻对话模型显存，防止统一内存争抢触发 OOM
         if has_split_aux or layout == "standalone_dit":
             self.unload_model()
 
@@ -1593,12 +2038,18 @@ class LocalAiEngineService:
         else:
             model_flag = "-m"
 
-        # 当调用方未显式指定 cfg_scale 时，根据 GGUF 架构与引导蒸馏特征自动匹配最优 CFG，防止非预设蒸馏/Flow 模型过曝
-        is_distilled_name = any(k in low_name for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "schnell", "lcm", "lightning", "hyper"))
+        is_distilled_name = any(
+            k in low_name
+            for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "z-image-turbo", "z_image_turbo", "-turbo", "_turbo", "schnell", "lcm", "lightning", "hyper")
+        )
         if cfg_scale is None or float(cfg_scale) <= 0:
             if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name:
                 eff_cfg = 1.0
-            elif arch in ("sd3", "qwen_image", "lumina2", "auraflow"):
+            elif (
+                arch in ("sd3", "qwen_image", "z_image", "lumina2", "auraflow")
+                or meta.get("tensor_family") in ("z_image", "qwen_image")
+                or any(k in low_name for k in ("z-image", "z_image"))
+            ):
                 eff_cfg = 4.0
             else:
                 eff_cfg = 7.0
@@ -1607,139 +2058,159 @@ class LocalAiEngineService:
         eff_steps = min(int(steps), 4) if ("sd_turbo" in low_name or "sd-turbo" in low_name) and int(steps) == 8 else int(steps)
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
-
-        def _build_cmd(flag: str) -> list[str]:
-            c = [
-                str(sd_bin),
-                "-M", "img_gen",
-                flag, str(model_path),
-                "-p", prompt,
-                "-W", str(int(width)),
-                "-H", str(int(height)),
-                "--steps", str(eff_steps),
-                "--cfg-scale", f"{eff_cfg:.2f}",
-                "-s", str(actual_seed),
-                "-o", str(out_path),
-            ]
-            if not comp["sd_use_gpu"]:
-                c.extend(["--backend", "cpu"])
-            elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
-                bk = str(comp["sd_backend"])
-                dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
-                c.extend(["--backend", dev_tag])
-            if int(comp["effective_threads"]) > 0:
-                c.extend(["-t", str(int(comp["effective_threads"]))])
-            if sampling_method.strip():
-                c.extend(["--sampling-method", sampling_method.strip()])
-            elif "lcm" in low_name:
-                c.extend(["--sampling-method", "lcm"])
-            elif "sd_turbo" in low_name or "sd-turbo" in low_name:
-                c.extend(["--sampling-method", "euler_a"])
-            if flag == "--diffusion-model":
-                if vae_path and Path(vae_path).is_file():
-                    c.extend(["--vae", vae_path])
-                if te_path and Path(te_path).is_file():
-                    c.extend([f"--{te_kind or 'llm'}", te_path])
-                if llm_vis_path and Path(llm_vis_path).is_file():
-                    c.extend(["--llm_vision", llm_vis_path])
-                if clip_l_path and Path(clip_l_path).is_file():
-                    c.extend(["--clip_l", clip_l_path])
-                if clip_g_path and Path(clip_g_path).is_file():
-                    c.extend(["--clip_g", clip_g_path])
-                if clip_vis_path and Path(clip_vis_path).is_file():
-                    c.extend(["--clip_vision", clip_vis_path])
-            if negative_prompt.strip():
-                c.extend(["-n", negative_prompt.strip()])
-            if has_init_img and init_image is not None:
-                is_ref_edit_model = any(
-                    k in low_name for k in ("flux-3", "flux3", "flux_3", "flux.3", "flux-2", "flux2", "flux_2", "flux.2", "kontext")
+        ref_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_sdimg_ref_"))
+        try:
+            norm_imgs: list[Path] = []
+            if raw_imgs:
+                per_img_max_side = (
+                    min(1024, int(ref_policy.get("max_image_side") or 1536))
+                    if len(raw_imgs) >= 3
+                    else int(ref_policy.get("max_image_side") or 1536)
                 )
-                if is_ref_edit_model:
-                    c.extend(["-r", str(init_image)])
-                else:
-                    c.extend(["-i", str(init_image), "--strength", f"{strength:.2f}"])
-            return c
+                for r_idx, rp in enumerate(raw_imgs):
+                    norm_imgs.append(
+                        prepare_reference_image_for_sd(
+                            rp,
+                            ref_tmp_dir,
+                            role=img_role,
+                            target_w=width,
+                            target_h=height,
+                            max_side=per_img_max_side,
+                            idx=r_idx,
+                        )
+                    )
 
-        t0 = time.perf_counter()
-        step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
-        if has_split_aux or layout == "standalone_dit":
-            # 确认是独立 DiT 时绝不回退 -m，避免把 DiT 误作整包/YAML 解析产生误导性报错
-            flag_candidates = ["--diffusion-model"]
-        elif layout == "bundled":
-            flag_candidates = ["-m"]
-        else:
-            flag_candidates = list(dict.fromkeys([model_flag, "-m", "--diffusion-model"]))
+            def _build_cmd(flag: str) -> list[str]:
+                c = [
+                    str(sd_bin),
+                    "-M", "img_gen",
+                    flag, str(model_path),
+                    "-p", prompt,
+                    "-W", str(int(width)),
+                    "-H", str(int(height)),
+                    "--steps", str(eff_steps),
+                    "--cfg-scale", f"{eff_cfg:.2f}",
+                    "-s", str(actual_seed),
+                    "-o", str(out_path),
+                ]
+                if not comp["sd_use_gpu"]:
+                    c.extend(["--backend", "cpu"])
+                elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
+                    bk = str(comp["sd_backend"])
+                    dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
+                    c.extend(["--backend", dev_tag])
+                if int(comp["effective_threads"]) > 0:
+                    c.extend(["-t", str(int(comp["effective_threads"]))])
+                if sampling_method.strip():
+                    c.extend(["--sampling-method", sampling_method.strip()])
+                elif "lcm" in low_name:
+                    c.extend(["--sampling-method", "lcm"])
+                elif "sd_turbo" in low_name or "sd-turbo" in low_name:
+                    c.extend(["--sampling-method", "euler_a"])
+                if flag == "--diffusion-model":
+                    if vae_path and Path(vae_path).is_file():
+                        c.extend(["--vae", vae_path])
+                    if te_path and Path(te_path).is_file():
+                        c.extend([f"--{te_kind or 'llm'}", te_path])
+                    if llm_vis_path and Path(llm_vis_path).is_file():
+                        c.extend(["--llm_vision", llm_vis_path])
+                    if clip_l_path and Path(clip_l_path).is_file():
+                        c.extend(["--clip_l", clip_l_path])
+                    if clip_g_path and Path(clip_g_path).is_file():
+                        c.extend(["--clip_g", clip_g_path])
+                    if clip_vis_path and Path(clip_vis_path).is_file():
+                        c.extend(["--clip_vision", clip_vis_path])
+                if negative_prompt.strip():
+                    c.extend(["-n", negative_prompt.strip()])
+                if norm_imgs:
+                    if img_role == "ref_images":
+                        for np_img in norm_imgs:
+                            c.extend(["-r", str(np_img)])
+                    else:
+                        c.extend(["-i", str(norm_imgs[0]), "--strength", f"{strength:.2f}"])
+                return c
 
-        for attempt_idx, m_flag in enumerate(flag_candidates):
-            cmd = _build_cmd(m_flag)
-            popen_kwargs: dict[str, Any] = {
-                "stdin": subprocess.DEVNULL,
-                "stdout": subprocess.PIPE,
-                "stderr": subprocess.STDOUT,
-                "env": _build_lib_env(sd_bin),
-                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            }
-            if sys.platform != "win32":
-                popen_kwargs["start_new_session"] = True
+            t0 = time.perf_counter()
+            step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
+            if has_split_aux or layout == "standalone_dit":
+                flag_candidates = ["--diffusion-model"]
+            elif layout == "bundled":
+                flag_candidates = ["-m"]
+            else:
+                flag_candidates = list(dict.fromkeys([model_flag, "-m", "--diffusion-model"]))
 
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            with self._lock:
-                self._sd_proc = proc
-
-            tail_logs: deque[str] = deque(maxlen=60)
-            try:
-                if proc.stdout is not None:
-                    buf = ""
-
-                    def _consume_sd_line(line_s: str) -> None:
-                        s = line_s.strip()
-                        if not s:
-                            return
-                        tail_logs.append(s)
-                        ms = step_re.search(s)
-                        if ms and on_progress:
-                            cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                            if tot_s <= max(steps * 2, 100):
-                                on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
-
-                    while True:
-                        if cancel_event and cancel_event.is_set():
-                            _terminate_proc_tree(proc)
-                            raise InterruptedError("已取消生图任务")
-                        ch = proc.stdout.read(128)
-                        if not ch:
-                            if buf.strip():
-                                _consume_sd_line(buf)
-                            break
-                        buf += ch.decode("utf-8", errors="replace")
-                        if "\n" in buf or "\r" in buf:
-                            parts = re.split(r"[\r\n]+", buf)
-                            buf = parts[-1]
-                            for seg in parts[:-1]:
-                                _consume_sd_line(seg)
-                proc.wait(timeout=5.0)
-            finally:
-                with self._lock:
-                    if self._sd_proc is proc:
-                        self._sd_proc = None
-                _terminate_proc_tree(proc)
-
-            if out_path.is_file() and out_path.stat().st_size > 0:
-                elapsed_s = round(time.perf_counter() - t0, 2)
-                return {
-                    "image_path": str(out_path),
-                    "width": width,
-                    "height": height,
-                    "steps": steps,
-                    "seed": actual_seed,
-                    "elapsed_s": elapsed_s,
+            for attempt_idx, m_flag in enumerate(flag_candidates):
+                cmd = _build_cmd(m_flag)
+                popen_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.PIPE,
+                    "stderr": subprocess.STDOUT,
+                    "env": _build_lib_env(sd_bin),
+                    "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 }
-            if attempt_idx + 1 < len(flag_candidates):
-                continue
-            err_summary = _extract_sd_root_error(list(tail_logs))
-            raise RuntimeError(f"生图执行失败:\n{err_summary or '未生成输出图片'}")
+                if sys.platform != "win32":
+                    popen_kwargs["start_new_session"] = True
 
-        raise RuntimeError("生图执行失败")
+                proc = subprocess.Popen(cmd, **popen_kwargs)
+                with self._lock:
+                    self._sd_proc = proc
+
+                tail_logs: deque[str] = deque(maxlen=60)
+                try:
+                    if proc.stdout is not None:
+                        buf = ""
+
+                        def _consume_sd_line(line_s: str) -> None:
+                            s = line_s.strip()
+                            if not s:
+                                return
+                            tail_logs.append(s)
+                            ms = step_re.search(s)
+                            if ms and on_progress:
+                                cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                                if tot_s <= max(steps * 2, 100):
+                                    on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
+
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                _terminate_proc_tree(proc)
+                                raise InterruptedError("已取消生图任务")
+                            ch = proc.stdout.read(128)
+                            if not ch:
+                                if buf.strip():
+                                    _consume_sd_line(buf)
+                                break
+                            buf += ch.decode("utf-8", errors="replace")
+                            if "\n" in buf or "\r" in buf:
+                                parts = re.split(r"[\r\n]+", buf)
+                                buf = parts[-1]
+                                for seg in parts[:-1]:
+                                    _consume_sd_line(seg)
+                    proc.wait(timeout=5.0)
+                finally:
+                    with self._lock:
+                        if self._sd_proc is proc:
+                            self._sd_proc = None
+                    _terminate_proc_tree(proc)
+
+                if out_path.is_file() and out_path.stat().st_size > 0:
+                    elapsed_s = round(time.perf_counter() - t0, 2)
+                    return {
+                        "image_path": str(out_path),
+                        "width": width,
+                        "height": height,
+                        "steps": steps,
+                        "seed": actual_seed,
+                        "elapsed_s": elapsed_s,
+                    }
+                if attempt_idx + 1 < len(flag_candidates):
+                    continue
+                err_summary = _extract_sd_root_error(list(tail_logs))
+                raise RuntimeError(f"生图执行失败:\n{err_summary or '未生成输出图片'}")
+
+            raise RuntimeError("生图执行失败")
+        finally:
+            shutil.rmtree(ref_tmp_dir, ignore_errors=True)
 
     # ── 本地 GGUF 文生视频 / 图生视频 (stable-diffusion.cpp -M vid_gen) ──
 
@@ -1759,9 +2230,17 @@ class LocalAiEngineService:
         seed: int = -1,
         sampling_method: str = "",
         init_image: Optional[Path] = None,
+        end_image: Optional[Path] = None,
+        ref_images: Optional[Sequence[Path | str]] = None,
+        ref_videos: Optional[Sequence[Path | str]] = None,
+        ref_audios: Optional[Sequence[Path | str]] = None,
+        driving_audio: Optional[Path] = None,
+        control_video: Optional[Path] = None,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
+        from services.gguf_model_service import resolve_model_reference_policy
+
         sd_bin = self._resolve_engine_binary("sd_cpp")
         model_path = Path(str(model_record["model_path"]))
         if not model_path.is_file():
@@ -1772,6 +2251,57 @@ class LocalAiEngineService:
         steps = max(1, min(100, int(steps)))
 
         meta = _enrich_record_gguf_meta(model_record)
+        ref_policy = resolve_model_reference_policy(model_record)
+        v_mode = str(ref_policy.get("mode") or "first_frame")
+        max_v_imgs = int(ref_policy.get("max_images") or 0)
+        max_v_vids = int(ref_policy.get("max_videos") or 0)
+        max_v_auds = int(ref_policy.get("max_audios") or 0)
+        title_for_err = str(model_record.get("title") or model_path.stem)
+
+        has_init = bool(init_image and Path(init_image).is_file())
+        has_end = bool(end_image and Path(end_image).is_file())
+        in_ref_imgs = [Path(p) for p in (ref_images or []) if p and Path(p).is_file()]
+        if v_mode == "ref2va" and has_init and Path(init_image) not in in_ref_imgs:
+            in_ref_imgs.insert(0, Path(init_image))
+            has_init = False
+        in_ref_vids = [Path(p) for p in (ref_videos or []) if p and (Path(p).is_file() or Path(p).is_dir())]
+        if control_video and (Path(control_video).is_file() or Path(control_video).is_dir()):
+            if v_mode == "ref2va" and Path(control_video) not in in_ref_vids:
+                in_ref_vids.append(Path(control_video))
+                control_video = None
+        has_ctrl_vid = bool(control_video and (Path(control_video).is_file() or Path(control_video).is_dir()))
+        if v_mode == "control_video" and not has_ctrl_vid and in_ref_vids:
+            control_video = in_ref_vids[0]
+            has_ctrl_vid = True
+            in_ref_vids = []
+
+        in_ref_auds = [Path(p) for p in (ref_audios or []) if p and Path(p).is_file()]
+        has_drv_aud = bool(driving_audio and Path(driving_audio).is_file())
+        if v_mode == "speech_to_video" and not has_drv_aud and in_ref_auds:
+            driving_audio = in_ref_auds[0]
+            has_drv_aud = True
+            in_ref_auds = []
+        elif v_mode == "ref2va" and has_drv_aud and Path(driving_audio) not in in_ref_auds:
+            in_ref_auds.insert(0, Path(driving_audio))
+            has_drv_aud = False
+
+        if max_v_imgs <= 0 and (has_init or has_end or in_ref_imgs):
+            raise ValueError(f"当前模型（{title_for_err}）为纯文生视频架构（T2V），不支持传入参考图片。")
+        if has_end and not ref_policy.get("supports_end_image"):
+            raise ValueError(f"当前模型（{title_for_err}）不支持尾帧图（--end-img），仅首尾帧变体（FLF2V / FL2VA）支持。")
+        if v_mode != "ref2va" and len(in_ref_imgs) > (1 if not has_init else 0):
+            raise ValueError(f"当前模型（{title_for_err}）最多支持 {max_v_imgs} 张参考图片。")
+        if v_mode == "ref2va" and len(in_ref_imgs) > max_v_imgs:
+            raise ValueError(f"当前模型最多支持 {max_v_imgs} 张参考图片（当前传入 {len(in_ref_imgs)} 张）。")
+        if (in_ref_vids or has_ctrl_vid) and max_v_vids <= 0:
+            raise ValueError(f"当前模型（{title_for_err}）不支持视频参考输入（仅 Ref2VA 或动作控制变体支持）。")
+        if len(in_ref_vids) > max_v_vids:
+            raise ValueError(f"当前模型最多支持 {max_v_vids} 段参考视频（当前传入 {len(in_ref_vids)} 段）。")
+        if (in_ref_auds or has_drv_aud) and max_v_auds <= 0:
+            raise ValueError(f"当前模型（{title_for_err}）不支持音频参考输入（仅 Ref2VA 或 S2V 音频驱动变体支持）。")
+        if len(in_ref_auds) > max_v_auds:
+            raise ValueError(f"当前模型最多支持 {max_v_auds} 段参考音频（当前传入 {len(in_ref_auds)} 段）。")
+
         arch = str(meta.get("architecture") or "").lower()
         layout = str(meta.get("diffusion_layout") or "")
         eff_frames, eff_fps, actual_duration_s = resolve_video_timing(
@@ -1781,18 +2311,15 @@ class LocalAiEngineService:
             fps=fps,
         )
 
-        # 为视频生成腾出充足内存
         self.unload_model()
 
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
 
-        # 检测本机或扩展管理中的 ffmpeg，存在则直接输出 .mp4，否则输出动态 .webp
-        ext_store = get_extension_store(self.config_service)
-        ff_info = ext_store.inspect("ffmpeg")
-        ffmpeg_bin_dir = str(Path(ff_info.path).parent) if (ff_info.state in ("installed", "external") and ff_info.path) else ""
-        has_ffmpeg = bool(ffmpeg_bin_dir or shutil.which("ffmpeg"))
+        ff_bin, fp_bin = self._resolve_ffmpeg_tools()
+        ffmpeg_bin_dir = str(ff_bin.parent) if ff_bin is not None else ""
+        has_ffmpeg = ff_bin is not None
         out_ext = ".mp4" if has_ffmpeg else ".webp"
         out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}{out_ext}"
 
@@ -1809,128 +2336,182 @@ class LocalAiEngineService:
         use_diff_flag = (layout != "bundled") and (has_split or layout == "standalone_dit")
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
-
-        cmd = [
-            str(sd_bin),
-            "-M", "vid_gen",
-            "--diffusion-model" if use_diff_flag else "-m", str(model_path),
-            "-p", prompt,
-            "-W", str(int(width)),
-            "-H", str(int(height)),
-            "--video-frames", str(int(eff_frames)),
-            "--fps", str(int(eff_fps)),
-            "--steps", str(int(steps)),
-            "--cfg-scale", f"{cfg_scale:.2f}",
-            "--sampling-method", (sampling_method.strip() or "euler"),
-            "-s", str(actual_seed),
-            "-o", str(out_path),
-        ]
-        if not comp["sd_use_gpu"]:
-            cmd.extend(["--backend", "cpu"])
-        elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
-            bk = str(comp["sd_backend"])
-            dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
-            cmd.extend(["--backend", dev_tag])
-        if int(comp["effective_threads"]) > 0:
-            cmd.extend(["-t", str(int(comp["effective_threads"]))])
-        # 512x512 以下免分块避免 3D CausalConv3D 重复重叠计算；高分辨率采用 512 分块 + 0.25 重叠兼顾显存与速度
-        if int(width) * int(height) > 512 * 512:
-            cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
-        if arch == "wan" or "wan" in model_path.name.lower():
-            cmd.extend(["--flow-shift", "3.0"])
-        if vae_path and Path(vae_path).is_file():
-            cmd.extend(["--vae", vae_path])
-        if te_path and Path(te_path).is_file():
-            cmd.extend([f"--{te_kind or 't5xxl'}", te_path])
-        if clip_l_path and Path(clip_l_path).is_file():
-            cmd.extend(["--clip_l", clip_l_path])
-        if clip_g_path and Path(clip_g_path).is_file():
-            cmd.extend(["--clip_g", clip_g_path])
-        if clip_vis_path and Path(clip_vis_path).is_file():
-            cmd.extend(["--clip_vision", clip_vis_path])
-        if negative_prompt.strip():
-            cmd.extend(["-n", negative_prompt.strip()])
-        if init_image and Path(init_image).is_file():
-            cmd.extend(["-i", str(init_image)])
-
-        env = _build_lib_env(sd_bin)
-        if ffmpeg_bin_dir:
-            sep = ";" if sys.platform == "win32" else ":"
-            env["PATH"] = f"{ffmpeg_bin_dir}{sep}{env.get('PATH', '')}"
-
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "env": env,
-            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        }
-        if sys.platform != "win32":
-            popen_kwargs["start_new_session"] = True
-
-        t0 = time.perf_counter()
-        step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
-        proc = subprocess.Popen(cmd, **popen_kwargs)
-        with self._lock:
-            self._sd_proc = proc
-
-        tail_logs: deque[str] = deque(maxlen=60)
-        sampling_done = False
+        ref_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_sdvid_ref_"))
         try:
-            if proc.stdout is not None:
-                buf = ""
+            cmd = [
+                str(sd_bin),
+                "-M", "vid_gen",
+                "--diffusion-model" if use_diff_flag else "-m", str(model_path),
+                "-p", prompt,
+                "-W", str(int(width)),
+                "-H", str(int(height)),
+                "--video-frames", str(int(eff_frames)),
+                "--fps", str(int(eff_fps)),
+                "--steps", str(int(steps)),
+                "--cfg-scale", f"{cfg_scale:.2f}",
+                "--sampling-method", (sampling_method.strip() or "euler"),
+                "-s", str(actual_seed),
+                "-o", str(out_path),
+            ]
+            if not comp["sd_use_gpu"]:
+                cmd.extend(["--backend", "cpu"])
+            elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
+                bk = str(comp["sd_backend"])
+                dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
+                cmd.extend(["--backend", dev_tag])
+            if int(comp["effective_threads"]) > 0:
+                cmd.extend(["-t", str(int(comp["effective_threads"]))])
+            if int(width) * int(height) > 512 * 512:
+                cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
+            if arch == "wan" or "wan" in model_path.name.lower():
+                cmd.extend(["--flow-shift", "3.0"])
+            if vae_path and Path(vae_path).is_file():
+                cmd.extend(["--vae", vae_path])
+            if te_path and Path(te_path).is_file():
+                cmd.extend([f"--{te_kind or 't5xxl'}", te_path])
+            if clip_l_path and Path(clip_l_path).is_file():
+                cmd.extend(["--clip_l", clip_l_path])
+            if clip_g_path and Path(clip_g_path).is_file():
+                cmd.extend(["--clip_g", clip_g_path])
+            if clip_vis_path and Path(clip_vis_path).is_file():
+                cmd.extend(["--clip_vision", clip_vis_path])
+            if negative_prompt.strip():
+                cmd.extend(["-n", negative_prompt.strip()])
 
-                def _consume_vid_line(line_s: str) -> None:
-                    nonlocal sampling_done
-                    s = line_s.strip()
-                    if not s:
-                        return
-                    tail_logs.append(s)
-                    ms = step_re.search(s)
-                    if ms and on_progress:
-                        cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                        if not sampling_done and tot_s == int(steps):
-                            on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
-                            if cur_s >= tot_s:
-                                sampling_done = True
-                        elif sampling_done and tot_s <= 64:
-                            on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
+            if v_mode == "ref2va":
+                for idx_i, rp in enumerate(in_ref_imgs):
+                    norm_i = prepare_reference_image_for_sd(
+                        rp, ref_tmp_dir, role="ref_images",
+                        max_side=int(ref_policy.get("max_image_side") or 1280), idx=idx_i,
+                    )
+                    cmd.extend(["-r", str(norm_i)])
+                for idx_v, vp in enumerate(in_ref_vids):
+                    norm_v = prepare_reference_video_for_sd(
+                        vp, ref_tmp_dir, role="ref_videos",
+                        target_fps=int(ref_policy.get("target_video_fps") or 24),
+                        max_duration_s=float(ref_policy.get("max_video_duration_s") or 10.0),
+                        ffmpeg_bin=ff_bin, idx=idx_v,
+                    )
+                    cmd.extend(["--ref-video", str(norm_v)])
+                for idx_a, ap in enumerate(in_ref_auds):
+                    norm_a, _, _ = prepare_reference_audio(
+                        ap, ref_tmp_dir, role="ref_audios",
+                        min_duration_s=float(ref_policy.get("min_audio_duration_s") or 0.5),
+                        max_duration_s=float(ref_policy.get("max_audio_duration_s") or 30.0),
+                        target_sr=24000, ffmpeg_bin=ff_bin, ffprobe_bin=fp_bin, idx=idx_a,
+                    )
+                    cmd.extend(["--ref-audio", str(norm_a)])
+            else:
+                eff_first = Path(init_image) if has_init else (in_ref_imgs[0] if in_ref_imgs else None)
+                if eff_first is not None:
+                    norm_first = prepare_reference_image_for_sd(
+                        eff_first, ref_tmp_dir, role="first_frame",
+                        target_w=width, target_h=height, idx=0,
+                    )
+                    cmd.extend(["-i", str(norm_first)])
+                if has_end and end_image is not None:
+                    norm_end = prepare_reference_image_for_sd(
+                        Path(end_image), ref_tmp_dir, role="end_frame",
+                        target_w=width, target_h=height, idx=1,
+                    )
+                    cmd.extend(["--end-img", str(norm_end)])
+                if has_ctrl_vid and control_video is not None:
+                    norm_cv = prepare_reference_video_for_sd(
+                        Path(control_video), ref_tmp_dir, role="control_video",
+                        target_w=width, target_h=height, target_fps=eff_fps,
+                        max_duration_s=float(ref_policy.get("max_video_duration_s") or 12.0),
+                        ffmpeg_bin=ff_bin, idx=0,
+                    )
+                    cmd.extend(["--control-video", str(norm_cv)])
+                if has_drv_aud and driving_audio is not None:
+                    norm_da, _, _ = prepare_reference_audio(
+                        Path(driving_audio), ref_tmp_dir, role="driving_audio",
+                        min_duration_s=float(ref_policy.get("min_audio_duration_s") or 0.5),
+                        max_duration_s=float(ref_policy.get("max_audio_duration_s") or 30.0),
+                        target_sr=16000, ffmpeg_bin=ff_bin, ffprobe_bin=fp_bin, idx=0,
+                    )
+                    cmd.extend(["--audio", str(norm_da)])
 
-                while True:
-                    if cancel_event and cancel_event.is_set():
-                        _terminate_proc_tree(proc)
-                        raise InterruptedError("已取消视频生成")
-                    ch = proc.stdout.read(128)
-                    if not ch:
-                        if buf.strip():
-                            _consume_vid_line(buf)
-                        break
-                    buf += ch.decode("utf-8", errors="replace")
-                    if "\n" in buf or "\r" in buf:
-                        parts = re.split(r"[\r\n]+", buf)
-                        buf = parts[-1]
-                        for seg in parts[:-1]:
-                            _consume_vid_line(seg)
-            proc.wait(timeout=10.0)
-        finally:
-            with self._lock:
-                if self._sd_proc is proc:
-                    self._sd_proc = None
-            _terminate_proc_tree(proc)
+            env = _build_lib_env(sd_bin)
+            if ffmpeg_bin_dir:
+                sep = ";" if sys.platform == "win32" else ":"
+                env["PATH"] = f"{ffmpeg_bin_dir}{sep}{env.get('PATH', '')}"
 
-        if out_path.is_file() and out_path.stat().st_size > 0:
-            return {
-                "video_path": str(out_path),
-                "width": width,
-                "height": height,
-                "frames": eff_frames,
-                "fps": eff_fps,
-                "seed": actual_seed,
-                "duration_s": actual_duration_s,
-                "elapsed_s": round(time.perf_counter() - t0, 1),
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "env": env,
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
             }
-        err_summary = _extract_sd_root_error(list(tail_logs))
-        raise RuntimeError(f"视频生成失败:\n{err_summary or '未生成输出视频文件'}")
+            if sys.platform != "win32":
+                popen_kwargs["start_new_session"] = True
+
+            t0 = time.perf_counter()
+            step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            with self._lock:
+                self._sd_proc = proc
+
+            tail_logs: deque[str] = deque(maxlen=60)
+            sampling_done = False
+            try:
+                if proc.stdout is not None:
+                    buf = ""
+
+                    def _consume_vid_line(line_s: str) -> None:
+                        nonlocal sampling_done
+                        s = line_s.strip()
+                        if not s:
+                            return
+                        tail_logs.append(s)
+                        ms = step_re.search(s)
+                        if ms and on_progress:
+                            cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                            if not sampling_done and tot_s == int(steps):
+                                on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
+                                if cur_s >= tot_s:
+                                    sampling_done = True
+                            elif sampling_done and tot_s <= 64:
+                                on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
+
+                    while True:
+                        if cancel_event and cancel_event.is_set():
+                            _terminate_proc_tree(proc)
+                            raise InterruptedError("已取消视频生成")
+                        ch = proc.stdout.read(128)
+                        if not ch:
+                            if buf.strip():
+                                _consume_vid_line(buf)
+                            break
+                        buf += ch.decode("utf-8", errors="replace")
+                        if "\n" in buf or "\r" in buf:
+                            parts = re.split(r"[\r\n]+", buf)
+                            buf = parts[-1]
+                            for seg in parts[:-1]:
+                                _consume_vid_line(seg)
+                proc.wait(timeout=10.0)
+            finally:
+                with self._lock:
+                    if self._sd_proc is proc:
+                        self._sd_proc = None
+                _terminate_proc_tree(proc)
+
+            if out_path.is_file() and out_path.stat().st_size > 0:
+                return {
+                    "video_path": str(out_path),
+                    "width": width,
+                    "height": height,
+                    "frames": eff_frames,
+                    "fps": eff_fps,
+                    "seed": actual_seed,
+                    "duration_s": actual_duration_s,
+                    "elapsed_s": round(time.perf_counter() - t0, 1),
+                }
+            err_summary = _extract_sd_root_error(list(tail_logs))
+            raise RuntimeError(f"视频生成失败:\n{err_summary or '未生成输出视频文件'}")
+        finally:
+            shutil.rmtree(ref_tmp_dir, ignore_errors=True)
 
     # ── 本地 GGUF 语音合成、零样本声音克隆与 AI 音乐生成 (llama-tts + FFmpeg 后处理) ──
 
@@ -2196,6 +2777,7 @@ class LocalAiEngineService:
             base_cmd.extend(["-s", str(int(seed))])
 
         opt_flags: list[str] = []
+        speaker_tmp_dir: Optional[Path] = None
         if cap == "music_gen":
             # 神经音频 Codec 约 50 tokens/秒：优先显式 max_tokens，其次按用户指定秒数换算，默认 15 秒 (750 tokens)
             if int(max_tokens or 0) > 0:
@@ -2213,13 +2795,34 @@ class LocalAiEngineService:
                 base_cmd.extend(["-c", str(max(4096, music_ctx))])
             base_cmd.extend(["-n", str(eff_music_tokens)])
         else:
-            # 按模型 GGUF 头原生 context_length 动态限定语音上下文，避免非预设模型上下文越界或超大 KV 占满显存
+            from services.gguf_model_service import resolve_model_reference_policy
+
+            aud_policy = resolve_model_reference_policy(model_record)
             tts_ctx = min(native_ctx, 4096) if native_ctx > 0 else 2048
             base_cmd.extend(["-c", str(max(512, tts_ctx))])
             if max_tokens > 0:
                 base_cmd.extend(["-n", str(max_tokens)])
             if speaker_file and Path(speaker_file).is_file():
-                base_cmd.extend(["--tts-speaker-file", str(speaker_file)])
+                if int(aud_policy.get("max_audios") or 0) <= 0:
+                    raise ValueError(
+                        f"当前语音模型（{model_record.get('title') or model_path.stem}）为固定音色模型，不支持上传外部参考音频克隆。"
+                    )
+                speaker_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_tts_spk_"))
+                try:
+                    norm_spk, _, _ = prepare_reference_audio(
+                        Path(speaker_file),
+                        speaker_tmp_dir,
+                        role="speaker_clone",
+                        min_duration_s=float(aud_policy.get("min_audio_duration_s") or 0.8),
+                        max_duration_s=float(aud_policy.get("max_audio_duration_s") or 25.0),
+                        target_sr=24000,
+                        ffmpeg_bin=ffmpeg_bin,
+                        ffprobe_bin=ffprobe_bin,
+                    )
+                except Exception:
+                    shutil.rmtree(speaker_tmp_dir, ignore_errors=True)
+                    raise
+                base_cmd.extend(["--tts-speaker-file", str(norm_spk)])
                 if speaker_text.strip():
                     opt_flags.extend(["--tts-speaker-text", speaker_text.strip()])
             elif voice.strip():
@@ -2251,32 +2854,35 @@ class LocalAiEngineService:
         tail_logs: deque[str] = deque(maxlen=45)
         cmd_variants = [base_cmd + opt_flags]
         if opt_flags:
-            # 若非预设模型底层不支持可选 --tts-lang / --tts-speaker-text / --tts-voice，自动无感剥离重试一次
             cmd_variants.append(base_cmd)
 
-        for attempt_cmd in cmd_variants:
-            tail_logs.clear()
-            proc = subprocess.Popen(attempt_cmd, **popen_kwargs)
-            with self._lock:
-                self._tts_proc = proc
-            try:
-                if proc.stdout is not None:
-                    for raw_line in iter(proc.stdout.readline, b""):
-                        if cancel_event and cancel_event.is_set():
-                            _terminate_proc_tree(proc)
-                            raise InterruptedError("已取消音频生成")
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if line:
-                            tail_logs.append(line)
-                proc.wait(timeout=10.0)
-            finally:
+        try:
+            for attempt_cmd in cmd_variants:
+                tail_logs.clear()
+                proc = subprocess.Popen(attempt_cmd, **popen_kwargs)
                 with self._lock:
-                    if self._tts_proc is proc:
-                        self._tts_proc = None
-                _terminate_proc_tree(proc)
+                    self._tts_proc = proc
+                try:
+                    if proc.stdout is not None:
+                        for raw_line in iter(proc.stdout.readline, b""):
+                            if cancel_event and cancel_event.is_set():
+                                _terminate_proc_tree(proc)
+                                raise InterruptedError("已取消音频生成")
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if line:
+                                tail_logs.append(line)
+                    proc.wait(timeout=10.0)
+                finally:
+                    with self._lock:
+                        if self._tts_proc is proc:
+                            self._tts_proc = None
+                    _terminate_proc_tree(proc)
 
-            if out_wav.is_file() and out_wav.stat().st_size > 128:
-                break
+                if out_wav.is_file() and out_wav.stat().st_size > 128:
+                    break
+        finally:
+            if speaker_tmp_dir is not None:
+                shutil.rmtree(speaker_tmp_dir, ignore_errors=True)
 
         if out_wav.is_file() and out_wav.stat().st_size > 128:
             native_sr, native_ch, native_dur = self._probe_audio_metadata(

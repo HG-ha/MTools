@@ -3261,3 +3261,556 @@ def test_unlimited_svg_image_to_svg_protocol_and_ui_helpers(tmp_path: Path) -> N
         remaining_sessions=[],
     )
     assert Path(saved_svg_path).resolve() in media_del
+
+
+def test_multimodal_reference_policies_all_model_families() -> None:
+    from services.gguf_model_service import resolve_model_io_modalities, resolve_model_reference_policy
+
+    # 1. Z-Image / Z-Image-Turbo：单底图重绘 init_img (限 1 张，不支持 -r)，Z-Image-L2P：纯文生图 (0 张)
+    z_turbo = resolve_model_reference_policy({
+        "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
+        "title": "Z-Image-Turbo",
+        "capability": "image_gen",
+    })
+    assert z_turbo["mode"] == "z_image_init"
+    assert z_turbo["image_role"] == "init_img"
+    assert z_turbo["max_images"] == 1
+    assert z_turbo["supports_strength"] is True
+
+    z_l2p = resolve_model_reference_policy({
+        "repo_id": "demo/Z-Image-L2P-GGUF",
+        "title": "z_image_l2p_q4",
+        "capability": "image_gen",
+    })
+    assert z_l2p["mode"] == "t2i_only"
+    assert z_l2p["max_images"] == 0
+
+    # 2. 多参考图编辑模型：Flux.3 Klein / Flux Kontext / Qwen-Image / MiniMax-H3-Image -> 1~4 张 ref_images (-r)
+    for rid in ("unsloth/flux-3-image-klein-GGUF", "city96/FLUX.1-Kontext-dev-gguf", "Qwen/Qwen-Image-Edit-GGUF", "MiniMaxAI/MiniMax-H3-Image-GGUF"):
+        pol = resolve_model_reference_policy({"repo_id": rid, "capability": "image_gen"})
+        assert pol["mode"] == "multi_ref_image"
+        assert pol["image_role"] == "ref_images"
+        assert pol["max_images"] == 4
+        assert pol["supports_strength"] is False
+
+    # 3. 视频模型全变体分流：T2V / I2V / FL2VA(首尾帧) / Ref2VA(全模态) / S2V(语音驱动) / VACE(控制视频)
+    t2v = resolve_model_reference_policy({"repo_id": "calcuis/wan2.1_t2v_1.3b_gguf", "capability": "video_gen"})
+    assert t2v["mode"] == "t2v_only" and t2v["max_images"] == 0 and t2v["max_videos"] == 0
+
+    fl2va = resolve_model_reference_policy({
+        "repo_id": "ChrisColeTech/minimax-h3-turbo-GGUF",
+        "title": "minimax_h3_fl2va_turbo_Q4_K_M.gguf",
+        "capability": "video_gen",
+    })
+    assert fl2va["mode"] == "first_last_frame"
+    assert fl2va["max_images"] == 2
+    assert fl2va["supports_end_image"] is True
+    assert fl2va["max_videos"] == 0
+
+    ref2va_rec = {"repo_id": "MiniMaxAI/MiniMax-H3-Ref2VA-GGUF", "capability": "video_gen"}
+    ref2va_io = resolve_model_io_modalities(ref2va_rec)
+    ref2va_pol = resolve_model_reference_policy(ref2va_rec)
+    assert ref2va_io["inputs"] == ["文字", "图片", "视频", "语音"]
+    assert ref2va_pol["mode"] == "ref2va"
+    assert ref2va_pol["max_images"] == 4 and ref2va_pol["max_videos"] == 2 and ref2va_pol["max_audios"] == 2
+
+    s2v_pol = resolve_model_reference_policy({"repo_id": "Wan-AI/Wan2.2-S2V-14B-GGUF", "capability": "video_gen"})
+    assert s2v_pol["mode"] == "speech_to_video"
+    assert s2v_pol["max_images"] == 1 and s2v_pol["supports_end_image"] is False
+    assert s2v_pol["max_audios"] == 1 and s2v_pol["audio_role"] == "driving_audio"
+
+    ctrl_pol = resolve_model_reference_policy({"repo_id": "Wan-AI/Wan2.1-VACE-1.3B-GGUF", "capability": "video_gen"})
+    assert ctrl_pol["mode"] == "control_video" and ctrl_pol["max_videos"] == 1 and ctrl_pol["video_role"] == "control_video"
+
+    # 4. 视觉 / Omni 模型按上下文窗口阶梯扩容 + 语音克隆 vs 固定音色 TTS
+    vl_4k = resolve_model_reference_policy({"repo_id": "Qwen/Qwen3-VL-4B-GGUF", "capability": "vision", "has_mmproj": True}, ctx_size=4096)
+    vl_128k = resolve_model_reference_policy({"repo_id": "Qwen/Qwen3-VL-4B-GGUF", "capability": "vision", "has_mmproj": True}, ctx_size=131072)
+    assert vl_4k["max_images"] == 2 and vl_4k["vlm_max_video_frames"] == 4
+    assert vl_128k["max_images"] == 12 and vl_128k["vlm_max_video_frames"] == 12
+
+    omni = resolve_model_reference_policy({"repo_id": "openbmb/MiniCPM-o-2_6-gguf", "capability": "vision", "has_mmproj": True}, ctx_size=32768)
+    assert omni["mode"] == "omni_chat" and omni["max_audios"] == 2 and omni["audio_role"] == "omni_audio"
+
+    kokoro = resolve_model_reference_policy({"repo_id": "ggml-org/Kokoro-82M-GGUF", "capability": "tts"})
+    chatterbox = resolve_model_reference_policy({"repo_id": "ggml-org/chatterbox-GGUF", "capability": "tts"})
+    assert kokoro["max_audios"] == 0
+    assert chatterbox["max_audios"] == 1 and chatterbox["max_audio_duration_s"] == 25.0
+
+
+def test_multimodal_asset_preprocessors_and_engine_cli_enforcement(tmp_path: Path) -> None:
+    import array
+    import io as _io
+    import wave as _wave
+    import cv2
+    import numpy as np
+    import pytest
+    from PIL import Image
+    from services.local_ai_engine_service import (
+        LocalAiEngineService,
+        compute_adaptive_vlm_image_max_side,
+        encode_audio_for_omni,
+        prepare_reference_audio,
+        prepare_reference_image_for_sd,
+        prepare_reference_video_for_sd,
+    )
+
+    # 1. 自适应多图长边阶梯
+    assert compute_adaptive_vlm_image_max_side(1536, 1) == 1536
+    assert compute_adaptive_vlm_image_max_side(1536, 4) == 1152
+    assert compute_adaptive_vlm_image_max_side(1536, 7) == 896
+    assert compute_adaptive_vlm_image_max_side(1536, 12) == 768
+
+    # 2. 参考图透明转白底 & 首尾帧精确对齐尺寸 & 多参考图 16px 对齐降采样
+    rgba_src = tmp_path / "src_rgba.png"
+    Image.new("RGBA", (1801, 901), (0, 0, 0, 0)).save(rgba_src)
+    norm_init = prepare_reference_image_for_sd(rgba_src, tmp_path / "out_i", role="init_img", target_w=768, target_h=512)
+    with Image.open(norm_init) as im_i:
+        assert im_i.mode == "RGB"
+        assert im_i.size == (768, 512)
+        assert im_i.getpixel((10, 10)) == (255, 255, 255)
+
+    norm_ref = prepare_reference_image_for_sd(rgba_src, tmp_path / "out_r", role="ref_images", max_side=1024)
+    with Image.open(norm_ref) as im_r:
+        assert im_r.mode == "RGB"
+        assert max(im_r.size) <= 1024
+        assert im_r.size[0] % 16 == 0 and im_r.size[1] % 16 == 0
+
+    # 3. 控制视频自动抽帧为帧序列目录
+    vid_in = tmp_path / "dance.mp4"
+    vw = cv2.VideoWriter(str(vid_in), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (160, 120))
+    for k in range(18):
+        vw.write(np.full((120, 160, 3), k * 10, dtype=np.uint8))
+    vw.release()
+    frames_dir = prepare_reference_video_for_sd(
+        vid_in, tmp_path / "out_v", role="control_video", target_w=128, target_h=96, target_fps=6, max_duration_s=1.0
+    )
+    assert frames_dir.is_dir()
+    extracted = sorted(frames_dir.glob("frame_*.png"))
+    assert 4 <= len(extracted) <= 7
+    with Image.open(extracted[0]) as f0:
+        assert f0.size == (128, 96)
+
+    # 4. 参考音频过短拦截 + 超长立体声 WAV 自动截取与单声道重采样 + Omni input_audio 编码
+    def _write_wav(p: Path, dur_s: float, sr: int = 16000, ch: int = 2) -> None:
+        n = int(round(dur_s * sr))
+        pcm = array.array("h", [1200] * (n * ch))
+        with _wave.open(str(p), "wb") as wf:
+            wf.setnchannels(ch)
+            wf.setsampwidth(2)
+            wf.setframerate(sr)
+            wf.writeframes(pcm.tobytes())
+
+    short_wav = tmp_path / "short.wav"
+    _write_wav(short_wav, 0.3)
+    with pytest.raises(ValueError, match="时长过短"):
+        prepare_reference_audio(short_wav, tmp_path / "aud_err", min_duration_s=0.8, max_duration_s=25.0)
+
+    long_wav = tmp_path / "long_stereo.wav"
+    _write_wav(long_wav, 30.0, sr=16000, ch=2)
+    norm_wav, out_dur, trimmed = prepare_reference_audio(
+        long_wav, tmp_path / "aud_ok", min_duration_s=0.8, max_duration_s=25.0, target_sr=24000
+    )
+    assert trimmed is True
+    assert 24.8 <= out_dur <= 25.2
+    with _wave.open(str(norm_wav), "rb") as wf_check:
+        assert wf_check.getnchannels() == 1
+        assert wf_check.getframerate() == 24000
+
+    omni_part = encode_audio_for_omni(long_wav, max_duration_s=4.0)
+    assert omni_part["type"] == "input_audio"
+    assert omni_part["input_audio"]["format"] == "wav"
+    assert len(omni_part["input_audio"]["data"]) > 200
+
+    # 5. sd-cli 命令组装与越界拦截：Z-Image-Turbo / Flux.3 多图 / FL2VA 首尾帧
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    fake_sd = tmp_path / "sd-cli"
+    fake_sd.write_text("#!/bin/sh\n", encoding="utf-8")
+    fake_model = tmp_path / "model.gguf"
+    fake_model.write_bytes(b"GGUF\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    img_a = tmp_path / "a.png"
+    img_b = tmp_path / "b.png"
+    img_c = tmp_path / "c.png"
+    for ip in (img_a, img_b, img_c):
+        Image.new("RGB", (256, 256), (90, 120, 150)).save(ip)
+
+    captured_cmds: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd, **kwargs):
+            captured_cmds.append(list(cmd))
+            if "-o" in cmd:
+                out_f = Path(cmd[cmd.index("-o") + 1])
+                out_f.parent.mkdir(parents=True, exist_ok=True)
+                out_f.write_bytes(b"ok")
+            self.stdin = None
+            self.stdout = _io.BytesIO(b"")
+            self.stderr = None
+            self.pid = 99999
+
+        def wait(self, timeout=None):
+            return 0
+
+        def poll(self):
+            return 0
+
+    z_rec = {
+        "id": "z-image-turbo",
+        "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
+        "title": "Z-Image-Turbo",
+        "capability": "image_gen",
+        "model_path": str(fake_model),
+        "vae_path": str(fake_model),
+        "te_path": str(fake_model),
+    }
+    flux3_rec = {
+        "id": "flux-3-image-klein",
+        "repo_id": "unsloth/flux-3-image-klein-GGUF",
+        "title": "flux-3-image-klein",
+        "capability": "image_gen",
+        "model_path": str(fake_model),
+        "vae_path": str(fake_model),
+        "te_path": str(fake_model),
+    }
+    fl2va_rec = {
+        "id": "minimax-h3-fl2va",
+        "repo_id": "ChrisColeTech/minimax-h3-turbo-GGUF",
+        "title": "minimax_h3_fl2va_turbo_Q4_K_M",
+        "capability": "video_gen",
+        "model_path": str(fake_model),
+        "vae_path": str(fake_model),
+        "te_path": str(fake_model),
+    }
+
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=fake_sd),
+        patch("services.gguf_model_service.GgufModelService.ensure_diffusion_companions", side_effect=lambda r, **kw: r),
+        patch("services.local_ai_engine_service.subprocess.Popen", _FakeProc),
+    ):
+        # Z-Image-Turbo：单图走 -i --strength 且 CFG 自动为 1.00；传 2 张参考图立即拦截
+        eng.generate_image(z_rec, "a cat", width=512, height=512, init_image=img_a, strength=0.65)
+        z_cmd = captured_cmds[-1]
+        assert z_cmd[z_cmd.index("--cfg-scale") + 1] == "1.00"
+        assert "-i" in z_cmd and "-r" not in z_cmd
+        assert z_cmd[z_cmd.index("--strength") + 1] == "0.65"
+
+        with pytest.raises(ValueError, match="仅支持 1 张参考底图"):
+            eng.generate_image(z_rec, "a cat", ref_images=[img_a, img_b])
+
+        # Flux.3 Klein：3 张参考图走连续 3 个 -r
+        eng.generate_image(flux3_rec, "combine style and character", width=512, height=512, ref_images=[img_a, img_b, img_c])
+        f3_cmd = captured_cmds[-1]
+        assert f3_cmd.count("-r") == 3
+        assert "-i" not in f3_cmd
+
+        # MiniMax-H3 FL2VA：首帧 -i + 尾帧 --end-img，且拒绝参考视频
+        eng.generate_video(fl2va_rec, "smooth transition", width=512, height=288, init_image=img_a, end_image=img_b)
+        fl_cmd = captured_cmds[-1]
+        assert "-i" in fl_cmd and "--end-img" in fl_cmd
+
+        with pytest.raises(ValueError, match="不支持视频参考输入"):
+            eng.generate_video(fl2va_rec, "bad video ref", ref_videos=[vid_in])
+
+
+def test_local_ai_view_dynamic_reference_slots_and_drop_enforcement(tmp_path: Path) -> None:
+    from PIL import Image
+
+    cfg = _TempConfig(tmp_path)
+    page = _fake_page()
+    page._surface_config = cfg
+    view = LocalAiView(page, cfg)
+
+    imgs = []
+    for i in range(5):
+        p = tmp_path / f"r_{i}.png"
+        Image.new("RGB", (64, 64), (i * 40, 100, 150)).save(p)
+        imgs.append(p)
+
+    # 1. Flux.3 多图参考模式下拖入 5 张图片自动保留前 4 张并隐藏重绘强度
+    flux_rec = {"id": "m_flux3", "repo_id": "unsloth/flux-3-image-klein-GGUF", "title": "flux-3-image-klein", "capability": "image_gen"}
+    with patch.object(view, "_active_model_record", return_value=flux_rec):
+        view._sync_composer_for_capability()
+        view.add_files(imgs)
+        assert len(view._pending_ref_images) == 4
+        assert view.img_strength_dropdown.visible is False
+        assert "4/4" in str(view.init_img_btn.content)
+
+    # 2. 切换到 Z-Image 时，待发送队列自动从 4 张收敛至 1 张并展示重绘强度选择框
+    z_rec = {"id": "m_zimg", "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF", "title": "Z-Image-Turbo", "capability": "image_gen"}
+    with patch.object(view, "_active_model_record", return_value=z_rec):
+        view._sync_composer_for_capability()
+        assert len(view._pending_ref_images) == 1
+        assert view.img_strength_dropdown.visible is True
+
+    # 3. 切换到 FL2VA 首尾帧视频模型：显示「首帧图」与「尾帧图」双按钮，拖入第 2 张图片自动填入尾帧槽位
+    fl2va_rec = {"id": "m_fl2va", "repo_id": "ChrisColeTech/minimax-h3-turbo-GGUF", "title": "minimax_h3_fl2va_turbo", "capability": "video_gen"}
+    with patch.object(view, "_active_model_record", return_value=fl2va_rec):
+        view._pending_ref_images.clear()
+        view._pending_end_image = ""
+        view._sync_composer_for_capability()
+        assert view.video_init_btn.visible is True
+        assert view.video_end_btn.visible is True
+        assert view.video_ref_vid_btn.visible is False
+        view.add_files([imgs[0], imgs[1]])
+        assert view._pending_ref_images == [str(imgs[0])]
+        assert view._pending_end_image == str(imgs[1])
+
+
+def test_zero_name_dynamic_gguf_binary_multimodal_adaptation(tmp_path: Path) -> None:
+    """验证完全未知命名/重命名的自定义 GGUF 模型仅凭二进制 KV 头与张量签名即可动态推导出精准多模态参考策略。"""
+    from services.gguf_model_service import resolve_model_reference_policy
+    from services.local_ai_engine_service import resolve_video_timing
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+
+    def _mk_dir(sub: str) -> Path:
+        d = tmp_path / sub
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    # 1. 匿名全模态 Omni 模型：双编码器 mmproj (vision + audio) + 紧凑视觉分块 (896 / (14*4) = 16x16 = 256 tokens/图)
+    d_omni = _mk_dir("anon_01")
+    (d_omni / "backbone_a.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "mystery_llm"), ("mystery_llm.context_length", 16384)],
+            [("token_embd.weight", (2048, 64000))],
+        )
+    )
+    (d_omni / "adapter_a.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [
+                ("general.architecture", "clip"),
+                ("general.type", "mmproj"),
+                ("clip.has_vision_encoder", True),
+                ("clip.has_audio_encoder", True),
+                ("clip.vision.image_size", 896),
+                ("clip.vision.patch_size", 14),
+                ("clip.vision.spatial_merge_size", 4),
+            ],
+            [("v.blk.0.weight", (1024, 1024)), ("a.blk.0.weight", (512, 512))],
+        )
+    )
+    rec_omni = svc.import_local_gguf(d_omni / "backbone_a.gguf")
+    assert rec_omni["capability"] == "vision"
+    assert rec_omni["io_modalities"]["inputs"] == ["文字", "图片", "视频", "语音"]
+    assert rec_omni["reference_policy"]["mode"] == "omni_chat"
+    assert rec_omni["reference_policy"]["est_tokens_per_image"] == 256
+    assert rec_omni["reference_policy"]["max_images"] == 12
+    assert rec_omni["reference_policy"]["max_audios"] == 2 or rec_omni["reference_policy"]["max_audios"] == 1
+
+    # 对比：高开销无空间合并 ViT (1024 / 14 -> >2500 tokens/图) 在 4096 上下文下自动动态收敛为最多 1 张图片防爆上下文
+    d_heavy_vl = _mk_dir("anon_01b")
+    (d_heavy_vl / "backbone_b.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "llama"), ("llama.context_length", 4096)],
+            [("token_embd.weight", (2048, 32000))],
+        )
+    )
+    (d_heavy_vl / "mmproj_b.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [
+                ("general.architecture", "clip"),
+                ("general.type", "mmproj"),
+                ("clip.has_vision_encoder", True),
+                ("clip.vision.image_size", 1024),
+                ("clip.vision.patch_size", 14),
+                ("clip.vision.spatial_merge_size", 1),
+            ],
+            [("v.blk.0.weight", (1024, 1024))],
+        )
+    )
+    rec_heavy = svc.import_local_gguf(d_heavy_vl / "backbone_b.gguf")
+    assert rec_heavy["reference_policy"]["max_images"] == 1
+
+    # 2. 匿名纯语音理解对话模型 (如 Voxtral / Qwen2-Audio)：仅输入音频投影，不误判为 TTS，自动隐藏图片按钮并开启语音输入
+    d_aud_llm = _mk_dir("anon_02")
+    (d_aud_llm / "core.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "llama"), ("llama.context_length", 8192)],
+            [("token_embd.weight", (2048, 32000))],
+        )
+    )
+    (d_aud_llm / "mmproj.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [
+                ("general.architecture", "clip"),
+                ("general.type", "mmproj"),
+                ("clip.has_audio_encoder", True),
+                ("clip.audio.projector_type", "voxtral"),
+            ],
+            [("a.blk.0.weight", (768, 768))],
+        )
+    )
+    rec_aud_llm = svc.import_local_gguf(d_aud_llm / "core.gguf")
+    assert rec_aud_llm["capability"] == "vision"
+    assert rec_aud_llm["io_modalities"]["inputs"] == ["文字", "语音"]
+    assert rec_aud_llm["reference_policy"]["mode"] == "audio_chat"
+    assert rec_aud_llm["reference_policy"]["max_images"] == 0
+    assert rec_aud_llm["reference_policy"]["max_audios"] == 1
+
+    # 3. 匿名扩散生图模型：靠张量签名区分 Z-Image (1张 init_img)、Z-Image-L2P (0张 t2i_only) 与多参考图 DiT (4张 ref_images)
+    d_z1 = _mk_dir("anon_03_z")
+    (d_z1 / "painter_v1.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [],
+            [("z_image.layers.0.weight", (3072, 3072)), ("z_image.noise_refiner.0.weight", (3072, 3072))],
+        )
+    )
+    rec_z1 = svc.import_local_gguf(d_z1 / "painter_v1.gguf")
+    assert rec_z1["capability"] == "image_gen"
+    assert rec_z1["reference_policy"]["mode"] == "z_image_init"
+    assert rec_z1["reference_policy"]["max_images"] == 1
+    assert rec_z1["reference_policy"]["image_role"] == "init_img"
+    assert rec_z1["reference_policy"]["supports_strength"] is True
+
+    d_zl2p = _mk_dir("anon_03_zl2p")
+    (d_zl2p / "painter_v2.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [],
+            [("z_image_l2p.layers.0.weight", (3072, 3072))],
+        )
+    )
+    rec_zl2p = svc.import_local_gguf(d_zl2p / "painter_v2.gguf")
+    assert rec_zl2p["capability"] == "image_gen"
+    assert rec_zl2p["io_modalities"]["inputs"] == ["文字"]
+    assert rec_zl2p["reference_policy"]["mode"] == "t2i_only"
+    assert rec_zl2p["reference_policy"]["max_images"] == 0
+
+    d_mref = _mk_dir("anon_03_mref")
+    (d_mref / "painter_v3.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "flux")],
+            [
+                ("single_blocks.0.linear1.weight", (3072, 12288)),
+                ("emb_in.image_cond.weight", (64, 3072)),
+                ("ref_time_in.in_layer.weight", (256, 3072)),
+            ],
+        )
+    )
+    rec_mref = svc.import_local_gguf(d_mref / "painter_v3.gguf")
+    assert rec_mref["capability"] == "image_gen"
+    assert rec_mref["reference_policy"]["mode"] == "multi_ref_image"
+    assert rec_mref["reference_policy"]["image_role"] == "ref_images"
+    assert rec_mref["reference_policy"]["max_images"] == 4
+    assert rec_mref["reference_policy"]["supports_strength"] is False
+
+    # 4. 匿名视频生成 DiT：靠张量与输入潜空间通道自动区分 T2V / I2V / FLF2V / VACE / S2V / LTX2(H3)
+    d_vt2v = _mk_dir("anon_04_t2v")
+    (d_vt2v / "motion_a.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "wan")],
+            [("patch_embedding.weight", (2, 2, 1, 16, 1536)), ("blocks.0.attn.weight", (1536, 1536))],
+        )
+    )
+    rec_vt2v = svc.import_local_gguf(d_vt2v / "motion_a.gguf")
+    assert rec_vt2v["capability"] == "video_gen"
+    assert rec_vt2v["reference_policy"]["mode"] == "t2v_only"
+    assert rec_vt2v["reference_policy"]["max_images"] == 0
+
+    d_vi2v = _mk_dir("anon_04_i2v")
+    (d_vi2v / "motion_b.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "wan")],
+            [("patch_embedding.weight", (2, 2, 1, 36, 1536)), ("img_emb.proj.0.weight", (1280, 1536))],
+        )
+    )
+    rec_vi2v = svc.import_local_gguf(d_vi2v / "motion_b.gguf")
+    assert rec_vi2v["reference_policy"]["mode"] == "first_frame"
+    assert rec_vi2v["reference_policy"]["max_images"] == 1
+
+    d_vflf = _mk_dir("anon_04_flf")
+    (d_vflf / "motion_c.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "wan")],
+            [("patch_embedding.weight", (2, 2, 1, 36, 1536)), ("img_emb.emb_pos", (514, 1280))],
+        )
+    )
+    rec_vflf = svc.import_local_gguf(d_vflf / "motion_c.gguf")
+    assert rec_vflf["reference_policy"]["mode"] == "first_last_frame"
+    assert rec_vflf["reference_policy"]["max_images"] == 2
+    assert rec_vflf["reference_policy"]["supports_end_image"] is True
+
+    d_vvace = _mk_dir("anon_04_vace")
+    (d_vvace / "motion_d.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "wan")],
+            [("patch_embedding.weight", (2, 2, 1, 16, 1536)), ("vace_blocks.0.attn.weight", (1536, 1536))],
+        )
+    )
+    rec_vvace = svc.import_local_gguf(d_vvace / "motion_d.gguf")
+    assert rec_vvace["reference_policy"]["mode"] == "control_video"
+    assert rec_vvace["reference_policy"]["max_videos"] == 1
+    assert rec_vvace["reference_policy"]["video_role"] == "control_video"
+
+    d_vs2v = _mk_dir("anon_04_s2v")
+    (d_vs2v / "motion_e.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "wan")],
+            [("patch_embedding.weight", (2, 2, 1, 16, 1536)), ("audio_injector.0.weight", (1536, 1536))],
+        )
+    )
+    rec_vs2v = svc.import_local_gguf(d_vs2v / "motion_e.gguf")
+    assert rec_vs2v["reference_policy"]["mode"] == "speech_to_video"
+    assert rec_vs2v["reference_policy"]["max_audios"] == 1
+    assert rec_vs2v["reference_policy"]["audio_role"] == "driving_audio"
+
+    d_vh3 = _mk_dir("anon_04_av")
+    (d_vh3 / "motion_f.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "ltx2")],
+            [
+                ("blocks.0.attn.weight", (5376, 5376)),
+                ("video_patch_proj.weight", (96, 5376)),
+                ("audio_patch_proj.weight", (32, 5376)),
+            ],
+        )
+    )
+    rec_vh3 = svc.import_local_gguf(d_vh3 / "motion_f.gguf")
+    assert rec_vh3["capability"] == "video_gen"
+    assert rec_vh3["reference_policy"]["mode"] == "first_last_frame"
+    assert rec_vh3["reference_policy"]["supports_end_image"] is True
+    assert resolve_video_timing(rec_vh3, duration_seconds=2.0) == (49, 24, 2.04)
+    # 挂载音频 VAE 权重后自动升级为全模态 Ref2VA
+    fake_avae = d_vh3 / "avae.safetensors"
+    fake_avae.write_bytes(b"AVAE")
+    pol_vh3_ref = resolve_model_reference_policy({**rec_vh3, "audio_vae_path": str(fake_avae)})
+    assert pol_vh3_ref["mode"] == "ref2va"
+    assert pol_vh3_ref["max_images"] == 4 and pol_vh3_ref["max_videos"] == 2 and pol_vh3_ref["max_audios"] == 2
+
+    # 5. 匿名 TTS 模型：靠 mmproj 说话人编码器张量与内嵌音色表区分声音克隆 vs 固定音色
+    d_tts_fix = _mk_dir("anon_05_fix")
+    (d_tts_fix / "synth_a.gguf").write_bytes(
+        _build_synthetic_gguf_bytes([("general.architecture", "llama")], [("token_embd.weight", (512, 4096))])
+    )
+    (d_tts_fix / "mmproj_a.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "clip"), ("general.type", "mmproj"), ("clip.has_gen_audio_encoder", True)],
+            [("a.gen.0.weight", (512, 512)), ("voice.narrator.emb", (1, 256))],
+        )
+    )
+    rec_tts_fix = svc.import_local_gguf(d_tts_fix / "synth_a.gguf")
+    assert rec_tts_fix["capability"] == "tts"
+    assert rec_tts_fix["reference_policy"]["mode"] == "fixed_voice"
+    assert rec_tts_fix["reference_policy"]["max_audios"] == 0
+
+    d_tts_cln = _mk_dir("anon_05_cln")
+    (d_tts_cln / "synth_b.gguf").write_bytes(
+        _build_synthetic_gguf_bytes([("general.architecture", "llama")], [("token_embd.weight", (512, 4096))])
+    )
+    (d_tts_cln / "mmproj_b.gguf").write_bytes(
+        _build_synthetic_gguf_bytes(
+            [
+                ("general.architecture", "clip"),
+                ("general.type", "mmproj"),
+                ("clip.has_gen_audio_encoder", True),
+                ("clip.audio.spk.block_count", 4),
+            ],
+            [("a.gen.0.weight", (512, 512)), ("a.spk.0.weight", (192, 192))],
+        )
+    )
+    rec_tts_cln = svc.import_local_gguf(d_tts_cln / "synth_b.gguf")
+    assert rec_tts_cln["capability"] == "tts"
+    assert rec_tts_cln["reference_policy"]["mode"] == "voice_clone"
+    assert rec_tts_cln["reference_policy"]["max_audios"] == 1
+    assert rec_tts_cln["reference_policy"]["audio_role"] == "speaker_clone"

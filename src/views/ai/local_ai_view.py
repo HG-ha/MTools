@@ -56,6 +56,7 @@ from services.gguf_model_service import (
     inspect_gguf_file,
     is_image_to_svg_model,
     resolve_model_io_modalities,
+    resolve_model_reference_policy,
 )
 from services.auto_start_service import AutoStartService
 from services.local_ai_agent_harness import (
@@ -75,6 +76,7 @@ from services.local_ai_engine_service import (
     parse_ctx_size_input,
     parse_max_tokens_input,
     format_web_search_prompt,
+    probe_audio_duration_seconds,
     search_web_context,
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES
@@ -93,17 +95,60 @@ CAPABILITY_META: dict[str, tuple[str, str, object]] = {
 }
 
 
+def _compact_ref_quota_label(pol: dict[str, Any]) -> str:
+    """将模型参考策略浓缩为短小直观的胶囊标签（用于模型广场、下载栏与我的模型卡片）。"""
+    mode = str(pol.get("mode") or "")
+    mi = int(pol.get("max_images") or 0)
+    mv = int(pol.get("max_videos") or 0)
+    ma = int(pol.get("max_audios") or 0)
+    if mode == "img2svg":
+        return "参考: 固定1张图"
+    if mode == "multi_ref_image":
+        return f"参考: 1~{mi}张图"
+    if mode in ("z_image_init", "single_init_image"):
+        return "参考: 底图×1"
+    if mode == "t2i_only":
+        return "纯文生图"
+    if mode == "t2v_only":
+        return "纯文生视频"
+    if mode == "first_last_frame":
+        return "参考: 首帧+尾帧"
+    if mode == "ref2va":
+        return f"参考: 图×{mi}·视频×{mv}·音频×{ma}"
+    if mode == "speech_to_video":
+        return "参考: 人物图×1+驱动音频×1"
+    if mode == "control_video":
+        return "参考: 首帧×1+控制视频×1"
+    if mode == "first_frame":
+        return "参考: 首帧×1"
+    if mode == "voice_clone":
+        return "参考: 人声×1(3~15s)"
+    if mode in ("vision_chat", "vision_video_chat", "omni_chat"):
+        segs = [f"图≤{mi}"]
+        if mv > 0:
+            segs.append(f"视频≤{mv}")
+        if ma > 0:
+            segs.append(f"语音≤{ma}")
+        return "参考: " + "·".join(segs)
+    return ""
+
+
 def _build_io_pills(item: dict[str, Any]) -> list[ft.Control]:
-    """根据模型的真实输入输出模态生成直观的『输入: ...』『输出: ...』双标识。"""
+    """根据模型的真实输入输出模态与多模态参考上限生成直观胶囊标识。"""
     io = resolve_model_io_modalities(item)
+    pol = resolve_model_reference_policy(item)
     in_mods = io["inputs"]
     out_mods = io["outputs"]
     in_tone = "ok" if len(in_mods) > 1 else "neutral"
     out_tone = "warn" if out_mods and out_mods[0] in ("图片", "视频", "音乐") else "info"
-    return [
+    pills: list[ft.Control] = [
         status_pill(f"输入: {' / '.join(in_mods)}", tone=in_tone),
         status_pill(f"输出: {' / '.join(out_mods)}", tone=out_tone),
     ]
+    quota_lbl = _compact_ref_quota_label(pol)
+    if quota_lbl:
+        pills.append(status_pill(quota_lbl, tone="neutral"))
+    return pills
 
 ROLE_PRESETS: dict[str, tuple[str, str]] = {
     "general": ("通用助手", "你是一个温和、严谨、表达清晰的 AI 助手。请直接给出准确易懂的回答。"),
@@ -327,9 +372,14 @@ class LocalAiView(ft.Container):
         self._current_session_id: str = self._sessions[0]["id"]
 
         self._pending_images: list[str] = []
+        self._pending_audios: list[str] = []
         self._pending_docs: list[str] = []
-        self._pending_init_image: str = ""
+        self._pending_ref_images: list[str] = []
+        self._pending_end_image: str = ""
+        self._pending_ref_videos: list[str] = []
+        self._pending_ref_audios: list[str] = []
         self._pending_speaker_audio: str = ""
+        self._pending_audio_durs: dict[str, float] = {}
 
         self._is_generating: bool = False
         self._is_loading_model: bool = False
@@ -557,10 +607,30 @@ class LocalAiView(ft.Container):
             self.model_dropdown.value = self._selected_model_id
         self._sync_composer_for_capability()
 
+    @property
+    def _pending_init_image(self) -> str:
+        return self._pending_ref_images[0] if self._pending_ref_images else ""
+
+    @_pending_init_image.setter
+    def _pending_init_image(self, val: str) -> None:
+        s = str(val or "").strip()
+        if not s:
+            self._pending_ref_images.clear()
+        else:
+            self._pending_ref_images = [s]
+
     def _active_model_record(self) -> Optional[dict[str, Any]]:
         if not self._selected_model_id:
             return None
         return self.gguf_service.get_installed_model(self._selected_model_id)
+
+    def _active_reference_policy(self, rec: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        target = rec if rec is not None else self._active_model_record()
+        if target is None:
+            return resolve_model_reference_policy({"capability": self._active_capability()})
+        mid = str(target.get("id") or "")
+        ctx_sz = int(self.engine_service.get_launch_params(mid).get("ctx_size") or 0) if mid else 0
+        return resolve_model_reference_policy(target, ctx_size=ctx_sz)
 
     def _active_capability(self) -> str:
         rec = self._active_model_record()
@@ -814,9 +884,22 @@ class LocalAiView(ft.Container):
         self.init_img_btn = ft.OutlinedButton(
             "参考图",
             icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
-            tooltip="上传一张参考图片，在其构图基础上生成新画面",
+            tooltip="上传参考图片生成新画面",
             on_click=self._on_pick_init_image,
         )
+        self.img_strength_dropdown = workspace_dropdown(
+            label="重绘幅度",
+            width=158,
+            value="0.72",
+            visible=False,
+            options=[
+                ft.dropdown.Option("0.45", "0.45 (保留原构图)"),
+                ft.dropdown.Option("0.65", "0.65 (均衡重绘)"),
+                ft.dropdown.Option("0.72", "0.72 (推荐幅度)"),
+                ft.dropdown.Option("0.85", "0.85 (大幅重构)"),
+            ],
+        )
+        self.img_ref_hint_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
         self.image_gen_bar = ft.Row(
             controls=[
                 self.aspect_dropdown,
@@ -825,6 +908,8 @@ class LocalAiView(ft.Container):
                 self.steps_dropdown,
                 self.img_custom_steps_tf,
                 self.init_img_btn,
+                self.img_strength_dropdown,
+                self.img_ref_hint_txt,
             ],
             spacing=8,
             run_spacing=6,
@@ -901,9 +986,31 @@ class LocalAiView(ft.Container):
         self.video_init_btn = ft.OutlinedButton(
             "首帧图片",
             icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
-            tooltip="可选：上传首帧图片生成动态视频（图生视频）",
+            tooltip="上传首帧图片生成动态视频",
             on_click=self._on_pick_init_image,
         )
+        self.video_end_btn = ft.OutlinedButton(
+            "尾帧图片",
+            icon=ft.Icons.FILTER_FRAMES_OUTLINED,
+            tooltip="上传结尾画面图片（首尾帧过渡生成视频）",
+            visible=False,
+            on_click=self._on_pick_end_image,
+        )
+        self.video_ref_vid_btn = ft.OutlinedButton(
+            "参考视频",
+            icon=ft.Icons.VIDEO_LIBRARY_OUTLINED,
+            tooltip="上传参考视频或动作控制视频（后台自动对齐帧率与安全时长）",
+            visible=False,
+            on_click=self._on_pick_ref_videos,
+        )
+        self.video_ref_aud_btn = ft.OutlinedButton(
+            "参考音频",
+            icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
+            tooltip="上传参考音频或人物驱动语音（后台自动转标准 WAV）",
+            visible=False,
+            on_click=self._on_pick_ref_audios,
+        )
+        self.vid_ref_hint_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
         self.video_gen_bar = ft.Row(
             controls=[
                 self.video_aspect_dropdown,
@@ -913,6 +1020,10 @@ class LocalAiView(ft.Container):
                 self.video_custom_sec_tf,
                 self.video_steps_dropdown,
                 self.video_init_btn,
+                self.video_end_btn,
+                self.video_ref_vid_btn,
+                self.video_ref_aud_btn,
+                self.vid_ref_hint_txt,
             ],
             spacing=8,
             run_spacing=6,
@@ -1177,6 +1288,13 @@ class LocalAiView(ft.Container):
             on_click=self._on_pick_images,
             tooltip="添加图片进行问答或文字提取",
         )
+        self.attach_audio_btn = ft.TextButton(
+            "语音",
+            icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
+            on_click=self._on_pick_omni_audios,
+            visible=False,
+            tooltip="添加语音片段供全模态模型听取理解",
+        )
         self.attach_doc_btn = ft.TextButton(
             "文档",
             icon=ft.Icons.ATTACH_FILE_ROUNDED,
@@ -1306,6 +1424,7 @@ class LocalAiView(ft.Container):
                                     self.web_search_chip,
                                     self.max_tokens_menu,
                                     self.attach_img_btn,
+                                    self.attach_audio_btn,
                                     self.attach_doc_btn,
                                     self.ocr_quick_btn,
                                 ],
@@ -3136,9 +3255,149 @@ class LocalAiView(ft.Container):
 
     # ── 能力自适应输入台与附件管理 ──
 
+    def _enforce_pending_limits_for_policy(self, policy: dict[str, Any]) -> None:
+        """切换模型后自动收敛待发送附件队列至新模型的参考上限，防止跨模型残留超额/不兼容素材。"""
+        cap = str(policy.get("capability") or "chat")
+        max_imgs = int(policy.get("max_images") or 0)
+        max_vids = int(policy.get("max_videos") or 0)
+        max_auds = int(policy.get("max_audios") or 0)
+        max_docs = int(policy.get("max_docs") or 0)
+
+        if cap in ("image_gen", "video_gen"):
+            ref_cap = 1 if policy.get("supports_end_image") else max_imgs
+            if ref_cap <= 0:
+                self._pending_ref_images.clear()
+            elif len(self._pending_ref_images) > ref_cap:
+                self._pending_ref_images = self._pending_ref_images[:ref_cap]
+            if not policy.get("supports_end_image"):
+                self._pending_end_image = ""
+            if max_vids <= 0:
+                self._pending_ref_videos.clear()
+            elif len(self._pending_ref_videos) > max_vids:
+                self._pending_ref_videos = self._pending_ref_videos[:max_vids]
+            if max_auds <= 0:
+                self._pending_ref_audios.clear()
+            elif len(self._pending_ref_audios) > max_auds:
+                self._pending_ref_audios = self._pending_ref_audios[:max_auds]
+        else:
+            _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            cur_vids = [p for p in self._pending_images if Path(p).suffix.lower() in _v_exts]
+            cur_imgs = [p for p in self._pending_images if Path(p).suffix.lower() not in _v_exts]
+            if max_imgs > 0:
+                cur_imgs = cur_imgs[:max_imgs]
+            elif cap == "svg":
+                cur_imgs = []
+            if max_vids > 0:
+                cur_vids = cur_vids[:max_vids]
+            else:
+                cur_vids = []
+            if max_imgs > 0 or max_vids > 0 or cap == "svg":
+                self._pending_images = cur_imgs + cur_vids
+            if max_auds <= 0:
+                self._pending_audios.clear()
+            elif len(self._pending_audios) > max_auds:
+                self._pending_audios = self._pending_audios[:max_auds]
+            if max_docs <= 0:
+                self._pending_docs.clear()
+            elif len(self._pending_docs) > max_docs:
+                self._pending_docs = self._pending_docs[:max_docs]
+
+        if cap == "tts" and max_auds <= 0:
+            self._pending_speaker_audio = ""
+
+    def _update_reference_button_badges(self, policy: Optional[dict[str, Any]] = None) -> None:
+        pol = policy if policy is not None else self._active_reference_policy()
+        cap = str(pol.get("capability") or "chat")
+        mode = str(pol.get("mode") or "")
+        max_imgs = int(pol.get("max_images") or 0)
+        max_vids = int(pol.get("max_videos") or 0)
+        max_auds = int(pol.get("max_audios") or 0)
+        max_docs = int(pol.get("max_docs") or 0)
+
+        if cap == "image_gen":
+            self.init_img_btn.visible = max_imgs > 0
+            n_ref = len(self._pending_ref_images)
+            if pol.get("image_role") == "ref_images":
+                self.init_img_btn.content = f"参考图 ({n_ref}/{max_imgs})" if n_ref > 0 else f"参考图 (最多{max_imgs}张)"
+                self.init_img_btn.tooltip = str(pol.get("summary") or "")
+                self.img_ref_hint_txt.value = "多图参考：可同时传角色/风格/构图"
+            elif max_imgs == 1:
+                self.init_img_btn.content = "参考底图 (已选1/1)" if n_ref > 0 else "参考底图 (限1张)"
+                self.init_img_btn.tooltip = str(pol.get("summary") or "")
+                self.img_ref_hint_txt.value = "单底图重绘" if mode != "z_image_init" else "Z-Image 限 1 张底图重绘"
+            else:
+                self.img_ref_hint_txt.value = "纯文生图模型（不支持参考图）"
+            self.img_strength_dropdown.visible = bool(pol.get("supports_strength") and n_ref > 0)
+
+        elif cap == "video_gen":
+            n_ref_i = len(self._pending_ref_images)
+            n_ref_v = len(self._pending_ref_videos)
+            n_ref_a = len(self._pending_ref_audios)
+            has_end = bool(self._pending_end_image)
+            self.video_init_btn.visible = max_imgs > 0
+            self.video_end_btn.visible = bool(pol.get("supports_end_image"))
+            self.video_ref_vid_btn.visible = max_vids > 0
+            self.video_ref_aud_btn.visible = max_auds > 0
+
+            if mode == "ref2va":
+                self.video_init_btn.content = f"参考图 ({n_ref_i}/{max_imgs})"
+                self.video_ref_vid_btn.content = f"参考视频 ({n_ref_v}/{max_vids})"
+                self.video_ref_aud_btn.content = f"参考音频 ({n_ref_a}/{max_auds})"
+                self.vid_ref_hint_txt.value = "Ref2VA 全模态参考（视频≤10s自动对齐24fps）"
+            elif mode == "first_last_frame":
+                self.video_init_btn.content = "首帧图 (已选)" if n_ref_i > 0 else "首帧图"
+                self.video_end_btn.content = "尾帧图 (已选)" if has_end else "尾帧图"
+                self.vid_ref_hint_txt.value = "首尾双帧过渡（限首帧+尾帧各1张，不支持参考视频）"
+            elif mode == "speech_to_video":
+                self.video_init_btn.content = "人物首帧 (已选)" if n_ref_i > 0 else "人物首帧"
+                self.video_ref_aud_btn.content = "驱动音频 (已选)" if n_ref_a > 0 else "驱动音频 (≤30s)"
+                self.vid_ref_hint_txt.value = "S2V 语音驱动（1张人物图 + 1段音频）"
+            elif mode == "control_video":
+                self.video_init_btn.content = "首帧图 (已选)" if n_ref_i > 0 else "首帧图"
+                self.video_ref_vid_btn.content = "控制视频 (已选)" if n_ref_v > 0 else "控制视频 (≤12s)"
+                self.vid_ref_hint_txt.value = "动作控制（视频自动转兼容帧序列）"
+            elif mode == "t2v_only":
+                self.vid_ref_hint_txt.value = "纯文生视频（不支持参考素材）"
+            else:
+                self.video_init_btn.content = "首帧图 (已选1/1)" if n_ref_i > 0 else "首帧图 (限1张)"
+                self.vid_ref_hint_txt.value = ""
+
+            for b in (self.video_init_btn, self.video_end_btn, self.video_ref_vid_btn, self.video_ref_aud_btn):
+                b.tooltip = str(pol.get("summary") or "")
+
+        else:
+            _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            n_v = sum(1 for p in self._pending_images if Path(p).suffix.lower() in _v_exts)
+            n_i = len(self._pending_images) - n_v
+            if mode == "img2svg":
+                self.attach_img_btn.content = "已选图片 (1/1)" if n_i > 0 else "上传图片 (限1张)"
+            elif max_imgs > 0:
+                base_lbl = "图片/视频" if max_vids > 0 else "图片"
+                if n_i > 0 or n_v > 0:
+                    cnt_s = f"{n_i}/{max_imgs}" + (f" · 视频{n_v}/{max_vids}" if max_vids > 0 and n_v > 0 else "")
+                    self.attach_img_btn.content = f"{base_lbl} ({cnt_s})"
+                else:
+                    self.attach_img_btn.content = f"{base_lbl} (≤{max_imgs})"
+            else:
+                self.attach_img_btn.content = "图片"
+            self.attach_img_btn.tooltip = str(pol.get("summary") or "")
+
+            self.attach_audio_btn.visible = (cap not in ("image_gen", "video_gen", "tts", "music_gen")) and (max_auds > 0)
+            if self.attach_audio_btn.visible:
+                n_a = len(self._pending_audios)
+                self.attach_audio_btn.content = f"语音 ({n_a}/{max_auds})" if n_a > 0 else f"语音 (≤{max_auds})"
+                self.attach_audio_btn.tooltip = f"添加语音输入（最多 {max_auds} 段，单段 ≤60 秒，自动转 16kHz WAV）"
+
+            if max_docs > 0:
+                n_d = len(self._pending_docs)
+                self.attach_doc_btn.content = f"文档 ({n_d}/{max_docs})" if n_d > 0 else "文档"
+                self.attach_doc_btn.tooltip = f"添加 PDF / Word / 代码文本（单轮最多 {max_docs} 份）"
+
     def _sync_composer_for_capability(self) -> None:
         rec = self._active_model_record()
         io_spec = resolve_model_io_modalities(rec) if rec else {"capability": self._active_capability(), "inputs": ["文字"], "outputs": ["文字"]}
+        ref_policy = self._active_reference_policy(rec)
+        self._enforce_pending_limits_for_policy(ref_policy)
         cap = str(io_spec.get("capability") or self._active_capability())
         in_mods = io_spec.get("inputs") or ["文字"]
 
@@ -3153,29 +3412,22 @@ class LocalAiView(ft.Container):
 
         self.image_gen_bar.visible = is_img_gen
         self.video_gen_bar.visible = is_vid_gen
-        self.video_init_btn.visible = is_vid_gen and ("图片" in in_mods)
         self.tts_bar.visible = is_tts
-        self.pick_speaker_btn.visible = is_tts and ("语音" in in_mods)
+        self.pick_speaker_btn.visible = is_tts and (int(ref_policy.get("max_audios") or 0) > 0)
+        self.pick_speaker_btn.content = "更换参考人声 (1/1)" if self._pending_speaker_audio else "上传参考人声 (3~15秒)"
+        self.pick_speaker_btn.tooltip = str(ref_policy.get("summary") or "")
         self.music_bar.visible = is_music
         self.svg_img2svg_bar.visible = is_img2svg
         self.think_chip.visible = cap in ("chat", "vision")
         self.web_search_chip.visible = cap in ("chat", "vision")
         self.max_tokens_menu.visible = cap in ("chat", "vision", "svg")
         self._refresh_max_tokens_chip_label()
-        self.attach_img_btn.visible = not is_media_gen
-        self.attach_img_btn.content = "图片/视频" if supports_vid_in else ("上传图片" if is_img2svg else "图片")
-        self.attach_img_btn.tooltip = (
-            "添加图片或短视频进行视觉理解与问答"
-            if supports_vid_in
-            else (
-                "上传或更换需要转换为 SVG 矢量图的图片（支持 PNG/JPG/WebP/BMP）"
-                if is_img2svg
-                else "添加图片进行视觉理解与文字提取"
-            )
-        )
-        self.attach_doc_btn.visible = (not is_media_gen) and (not is_img2svg)
+        self.attach_img_btn.visible = (not is_media_gen) and (int(ref_policy.get("max_images") or 0) > 0)
+        self.attach_audio_btn.visible = (not is_media_gen) and (int(ref_policy.get("max_audios") or 0) > 0)
+        self.attach_doc_btn.visible = (not is_media_gen) and (int(ref_policy.get("max_docs") or 0) > 0)
         self.ocr_quick_btn.visible = is_vision
-        self.tts_ref_text_tf.visible = is_tts and ("语音" in in_mods) and bool(self._pending_speaker_audio)
+        self.tts_ref_text_tf.visible = is_tts and (int(ref_policy.get("max_audios") or 0) > 0) and bool(self._pending_speaker_audio)
+        self._update_reference_button_badges(ref_policy)
 
         if is_img_gen:
             self.prompt_input.hint_text = "描述你想生成的画面内容，例如：夕阳下的海边灯塔，温暖水彩画风…"
@@ -3377,35 +3629,114 @@ class LocalAiView(ft.Container):
             self.prompt_input.value = "请完整提取图中的文字与表格内容，并按清晰易读的格式整理。"
         self._safe_update()
 
+    def _format_audio_chip_label(self, prefix: str, path_str: str, max_dur_s: float) -> str:
+        name = Path(path_str).name
+        dur = self._pending_audio_durs.get(path_str) or 0.0
+        if dur <= 0:
+            return f"{prefix}: {name}"
+        if max_dur_s > 0 and dur > max_dur_s + 0.1:
+            return f"{prefix}: {name} ({dur:.1f}s→截取{int(max_dur_s)}s)"
+        return f"{prefix}: {name} ({dur:.1f}s)"
+
+    def _validate_and_cache_audio_candidate(self, path_str: str, policy: dict[str, Any]) -> bool:
+        min_d = float(policy.get("min_audio_duration_s") or 0.0)
+        max_d = float(policy.get("max_audio_duration_s") or 0.0)
+        _, fp_bin = self.engine_service._resolve_ffmpeg_tools()
+        dur = probe_audio_duration_seconds(Path(path_str), ffprobe_bin=fp_bin)
+        if dur > 0:
+            self._pending_audio_durs[path_str] = dur
+            if min_d > 0 and dur < min_d:
+                self._toast(f"音频「{Path(path_str).name}」仅 {dur:.1f} 秒（至少需 {min_d:g} 秒），请更换清晰音频样本", error=True)
+                return False
+            if max_d > 0 and dur > max_d + 0.1:
+                self._toast(f"音频时长 {dur:.1f} 秒超出上限，推理时将自动截取前 {int(max_d)} 秒并转码为标准 WAV")
+        return True
+
     def _render_attachments_bar(self) -> None:
+        pol = self._active_reference_policy()
+        cap = str(pol.get("capability") or "chat")
+        v_mode = str(pol.get("mode") or "")
+        max_aud_d = float(pol.get("max_audio_duration_s") or 0.0)
         chips: list[ft.Control] = []
+
         if self._pending_speaker_audio:
-            p = Path(self._pending_speaker_audio)
             chips.append(
                 self._make_attachment_chip(
-                    f"参考人声: {p.name}",
+                    self._format_audio_chip_label("参考人声", self._pending_speaker_audio, max_aud_d or 25.0),
                     lambda: self._remove_attachment("speaker", ""),
                     icon=ft.Icons.MIC_NONE_ROUNDED,
                 )
             )
-        if self._pending_init_image:
-            p = Path(self._pending_init_image)
+        for idx_r, r_img in enumerate(list(self._pending_ref_images)):
+            p = Path(r_img)
+            if cap == "video_gen" and v_mode != "ref2va":
+                lbl = f"人物首帧: {p.name}" if v_mode == "speech_to_video" else f"首帧图: {p.name}"
+            elif pol.get("image_role") == "ref_images" and len(self._pending_ref_images) > 1:
+                lbl = f"参考图#{idx_r + 1}: {p.name}"
+            elif pol.get("image_role") == "init_img":
+                lbl = f"参考底图: {p.name}"
+            else:
+                lbl = f"参考图: {p.name}"
             chips.append(
                 self._make_attachment_chip(
-                    f"参考图: {p.name}",
-                    lambda: self._remove_attachment("init", ""),
+                    lbl,
+                    lambda path=r_img: self._remove_attachment("ref_img", path),
                     icon=ft.Icons.BRUSH_OUTLINED,
-                    on_preview=lambda path=self._pending_init_image: open_image_preview(self._saved_page, path, title=f"参考图 · {Path(path).name}"),
+                    on_preview=lambda path=r_img, t=lbl: open_image_preview(self._saved_page, path, title=t),
                 )
             )
-        for img in list(self._pending_images):
-            p = Path(img)
+        if self._pending_end_image:
+            ep = Path(self._pending_end_image)
+            chips.append(
+                self._make_attachment_chip(
+                    f"尾帧图: {ep.name}",
+                    lambda: self._remove_attachment("end_img", ""),
+                    icon=ft.Icons.FILTER_FRAMES_OUTLINED,
+                    on_preview=lambda path=self._pending_end_image: open_image_preview(self._saved_page, path, title=f"尾帧图 · {Path(path).name}"),
+                )
+            )
+        for rv in list(self._pending_ref_videos):
+            vp = Path(rv)
+            v_lbl = f"控制视频: {vp.name}" if v_mode == "control_video" else f"参考视频: {vp.name}"
+            chips.append(
+                self._make_attachment_chip(
+                    v_lbl,
+                    lambda path=rv: self._remove_attachment("ref_vid", path),
+                    icon=ft.Icons.MOVIE_OUTLINED,
+                    on_preview=lambda path=rv: self._open_video_preview(path),
+                )
+            )
+        for ra in list(self._pending_ref_audios):
+            a_pref = "驱动音频" if v_mode == "speech_to_video" else "参考音频"
+            chips.append(
+                self._make_attachment_chip(
+                    self._format_audio_chip_label(a_pref, ra, max_aud_d or 30.0),
+                    lambda path=ra: self._remove_attachment("ref_aud", path),
+                    icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
+                )
+            )
+        _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+        for media_p in list(self._pending_images):
+            p = Path(media_p)
+            is_v = p.suffix.lower() in _v_exts
             chips.append(
                 self._make_attachment_chip(
                     p.name,
-                    lambda path=img: self._remove_attachment("img", path),
-                    icon=ft.Icons.IMAGE_OUTLINED,
-                    on_preview=lambda path=img: open_image_preview(self._saved_page, path, title=Path(path).name),
+                    lambda path=media_p: self._remove_attachment("img", path),
+                    icon=ft.Icons.MOVIE_OUTLINED if is_v else ft.Icons.IMAGE_OUTLINED,
+                    on_preview=(
+                        (lambda path=media_p: self._open_video_preview(path))
+                        if is_v
+                        else (lambda path=media_p: open_image_preview(self._saved_page, path, title=Path(path).name))
+                    ),
+                )
+            )
+        for oa in list(self._pending_audios):
+            chips.append(
+                self._make_attachment_chip(
+                    self._format_audio_chip_label("语音", oa, max_aud_d or 60.0),
+                    lambda path=oa: self._remove_attachment("omni_aud", path),
+                    icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
                 )
             )
         for doc in list(self._pending_docs):
@@ -3420,6 +3751,7 @@ class LocalAiView(ft.Container):
 
         self.attachments_row.controls = chips
         self.attachments_row.visible = bool(chips)
+        self._update_reference_button_badges(pol)
 
     def _make_attachment_chip(self, label: str, on_remove, *, icon=None, on_preview=None) -> ft.Container:
         row_items: list[ft.Control] = []
@@ -3448,18 +3780,30 @@ class LocalAiView(ft.Container):
             border_radius=6,
             padding=ft.Padding.only(left=8, right=3, top=2, bottom=2),
             ink=on_preview is not None,
-            tooltip="点击查看大图" if on_preview is not None else None,
+            tooltip="点击预览" if on_preview is not None else None,
             on_click=(lambda _: on_preview()) if on_preview is not None else None,
         )
 
     def _remove_attachment(self, kind: str, path: str) -> None:
-        if kind == "init":
-            self._pending_init_image = ""
+        if kind in ("init", "ref_img"):
+            if path and path in self._pending_ref_images:
+                self._pending_ref_images.remove(path)
+            elif not path:
+                self._pending_ref_images.clear()
+        elif kind == "end_img":
+            self._pending_end_image = ""
+        elif kind == "ref_vid" and path in self._pending_ref_videos:
+            self._pending_ref_videos.remove(path)
+        elif kind == "ref_aud" and path in self._pending_ref_audios:
+            self._pending_ref_audios.remove(path)
+        elif kind == "omni_aud" and path in self._pending_audios:
+            self._pending_audios.remove(path)
         elif kind == "speaker":
             self._pending_speaker_audio = ""
             self.tts_ref_text_tf.visible = False
             if self._active_capability() == "tts":
                 self.send_btn.content = "生成语音"
+                self.pick_speaker_btn.content = "上传参考人声 (3~15秒)"
         elif kind == "img" and path in self._pending_images:
             self._pending_images.remove(path)
         elif kind == "doc" and path in self._pending_docs:
@@ -3468,78 +3812,272 @@ class LocalAiView(ft.Container):
         self._safe_update()
 
     async def _on_pick_speaker_audio(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        if int(pol.get("max_audios") or 0) <= 0:
+            self._toast("当前语音模型为固定内嵌音色，不支持上传外部参考人声", error=True)
+            return
         files = await pick_files(
             self._saved_page,
-            dialog_title="选择参考人声样本 (3~15秒 WAV / MP3)",
-            allowed_extensions=["wav", "mp3", "flac", "m4a"],
+            dialog_title="选择参考人声样本 (建议 3~15秒，超 25 秒自动截取)",
+            allowed_extensions=["wav", "mp3", "flac", "m4a", "ogg"],
             allow_multiple=False,
         )
         if files and getattr(files[0], "path", None):
-            self._pending_speaker_audio = files[0].path
+            fp = files[0].path
+            if not self._validate_and_cache_audio_candidate(fp, pol):
+                return
+            self._pending_speaker_audio = fp
             self.tts_ref_text_tf.visible = True
             self.send_btn.content = "克隆并合成"
+            self.pick_speaker_btn.content = "更换参考人声 (1/1)"
             self._render_attachments_bar()
             self._safe_update()
 
     async def _on_pick_images(self, e=None) -> None:
-        rec = self._active_model_record()
-        io_spec = resolve_model_io_modalities(rec) if rec else {"inputs": ["文字"]}
-        is_img2svg = bool(rec and is_image_to_svg_model(rec))
-        allow_video = (not is_img2svg) and ("视频" in (io_spec.get("inputs") or []))
+        pol = self._active_reference_policy()
+        max_imgs = int(pol.get("max_images") or 0)
+        max_vids = int(pol.get("max_videos") or 0)
+        is_img2svg = pol.get("mode") == "img2svg"
+        if max_imgs <= 0 and max_vids <= 0:
+            self._toast("当前模型仅支持纯文字输入，如需识别图片或视频请切换支持视觉输入的模型", error=True)
+            return
+        allow_video = (not is_img2svg) and (max_vids > 0)
         exts = ["png", "jpg", "jpeg", "webp", "bmp"] + (["mp4", "mov", "mkv", "webm"] if allow_video else [])
         files = await pick_files(
             self._saved_page,
             dialog_title=(
-                "选择待矢量化的图片"
+                "选择待矢量化的图片（限 1 张）"
                 if is_img2svg
-                else ("选择图片或视频" if allow_video else "选择图片")
+                else (f"选择图片(≤{max_imgs}张)或视频(≤{max_vids}段)" if allow_video else f"选择图片（单轮最多 {max_imgs} 张）")
             ),
             allowed_extensions=exts,
-            allow_multiple=not is_img2svg,
+            allow_multiple=(max_imgs > 1 or max_vids > 1),
         )
         if not files:
             return
-        if is_img2svg:
+        if is_img2svg or (max_imgs == 1 and max_vids == 0):
             fp = getattr(files[0], "path", None)
             if fp:
                 self._pending_images = [fp]
+                if len(files) > 1:
+                    self._toast("当前模型单次仅支持 1 张图片，已保留第 1 张")
         else:
+            _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            cur_vids = [p for p in self._pending_images if Path(p).suffix.lower() in _v_exts]
+            cur_imgs = [p for p in self._pending_images if Path(p).suffix.lower() not in _v_exts]
+            skipped_img = False
+            skipped_vid = False
             for f in files:
                 fp = getattr(f, "path", None)
-                if fp and fp not in self._pending_images:
-                    self._pending_images.append(fp)
-        if "图片" not in (io_spec.get("inputs") or []):
-            self._toast("当前模型仅支持纯文字输入，如需识别图片或视频请切换支持「图片 / 视频输入」的模型")
+                if not fp:
+                    continue
+                if Path(fp).suffix.lower() in _v_exts:
+                    if fp not in cur_vids:
+                        if len(cur_vids) < max_vids:
+                            cur_vids.append(fp)
+                        else:
+                            skipped_vid = True
+                else:
+                    if fp not in cur_imgs:
+                        if len(cur_imgs) < max_imgs:
+                            cur_imgs.append(fp)
+                        else:
+                            skipped_img = True
+            self._pending_images = cur_imgs + cur_vids
+            if skipped_img:
+                self._toast(f"当前模型上下文单轮最多支持 {max_imgs} 张图片，超出部分已自动忽略")
+            elif skipped_vid:
+                self._toast(f"当前模型单轮最多支持 {max_vids} 段视频，超出部分已自动忽略")
         self._render_attachments_bar()
         self._safe_update()
 
-    async def _on_pick_docs(self, e=None) -> None:
+    async def _on_pick_omni_audios(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        max_auds = int(pol.get("max_audios") or 0)
+        if max_auds <= 0:
+            self._toast("当前模型不支持语音输入，请切换 Omni 全模态模型", error=True)
+            return
         files = await pick_files(
             self._saved_page,
-            dialog_title="选择需要阅读分析的文档",
-            allowed_extensions=["pdf", "docx", "txt", "md", "json", "csv", "py", "js", "ts", "sql", "yaml", "log"],
-            allow_multiple=True,
+            dialog_title=f"选择语音文件（最多 {max_auds} 段，单段 ≤60 秒）",
+            allowed_extensions=["wav", "mp3", "flac", "m4a", "ogg"],
+            allow_multiple=max_auds > 1,
         )
         if not files:
             return
         for f in files:
             fp = getattr(f, "path", None)
+            if not fp or fp in self._pending_audios:
+                continue
+            if not self._validate_and_cache_audio_candidate(fp, pol):
+                continue
+            if max_auds == 1:
+                self._pending_audios = [fp]
+                break
+            if len(self._pending_audios) < max_auds:
+                self._pending_audios.append(fp)
+            else:
+                self._toast(f"当前模型单轮最多支持 {max_auds} 段语音")
+                break
+        self._render_attachments_bar()
+        self._safe_update()
+
+    async def _on_pick_docs(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        max_docs = int(pol.get("max_docs") or 0)
+        if max_docs <= 0:
+            self._toast("当前模型模式不支持附加文档", error=True)
+            return
+        files = await pick_files(
+            self._saved_page,
+            dialog_title=f"选择需要阅读分析的文档（最多 {max_docs} 份）",
+            allowed_extensions=["pdf", "docx", "txt", "md", "json", "csv", "py", "js", "ts", "sql", "yaml", "log"],
+            allow_multiple=max_docs > 1,
+        )
+        if not files:
+            return
+        skipped = False
+        for f in files:
+            fp = getattr(f, "path", None)
             if fp and fp not in self._pending_docs:
-                self._pending_docs.append(fp)
+                if len(self._pending_docs) < max_docs:
+                    self._pending_docs.append(fp)
+                else:
+                    skipped = True
+        if skipped:
+            self._toast(f"单轮最多附加 {max_docs} 份参考文档，超出部分已忽略")
         self._render_attachments_bar()
         self._safe_update()
 
     async def _on_pick_init_image(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        slot_cap = 1 if pol.get("supports_end_image") else int(pol.get("max_images") or 0)
+        if slot_cap <= 0:
+            self._toast("当前模型为纯文本生成架构，不支持传入参考图", error=True)
+            return
+        is_multi = slot_cap > 1
+        title = (
+            f"选择参考图片（支持 1~{slot_cap} 张多图联合参考）"
+            if is_multi
+            else ("选择首帧图片（限 1 张，自动对齐视频宽高比）" if pol.get("capability") == "video_gen" else "选择参考底图（限 1 张）")
+        )
         files = await pick_files(
             self._saved_page,
-            dialog_title="选择参考图片",
-            allowed_extensions=["png", "jpg", "jpeg", "webp"],
+            dialog_title=title,
+            allowed_extensions=["png", "jpg", "jpeg", "webp", "bmp"],
+            allow_multiple=is_multi,
+        )
+        if not files:
+            return
+        if not is_multi:
+            fp = getattr(files[0], "path", None)
+            if fp:
+                self._pending_ref_images = [fp]
+                if len(files) > 1:
+                    self._toast("当前模型最多支持 1 张参考底图，已使用第 1 张")
+        else:
+            skipped = False
+            for f in files:
+                fp = getattr(f, "path", None)
+                if fp and fp not in self._pending_ref_images:
+                    if len(self._pending_ref_images) < slot_cap:
+                        self._pending_ref_images.append(fp)
+                    else:
+                        skipped = True
+            if skipped:
+                self._toast(f"当前模型最多支持 {slot_cap} 张参考图片，超出部分已自动忽略")
+        self._render_attachments_bar()
+        self._safe_update()
+
+    async def _on_pick_end_image(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        if not pol.get("supports_end_image"):
+            self._toast("当前视频模型不支持尾帧图（仅 FLF2V / FL2VA 首尾帧模型支持）", error=True)
+            return
+        files = await pick_files(
+            self._saved_page,
+            dialog_title="选择视频结尾画面（尾帧图 · 限 1 张）",
+            allowed_extensions=["png", "jpg", "jpeg", "webp", "bmp"],
             allow_multiple=False,
         )
         if files and getattr(files[0], "path", None):
-            self._pending_init_image = files[0].path
+            self._pending_end_image = files[0].path
             self._render_attachments_bar()
             self._safe_update()
+
+    async def _on_pick_ref_videos(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        max_vids = int(pol.get("max_videos") or 0)
+        if max_vids <= 0:
+            self._toast("当前视频模型不支持参考视频输入（例如 FL2VA 仅支持首尾帧图片，Ref2VA 才支持参考视频）", error=True)
+            return
+        max_dur = int(float(pol.get("max_video_duration_s") or 10.0))
+        title = (
+            f"选择动作控制视频（限 1 段 · 建议 ≤{max_dur}秒）"
+            if pol.get("mode") == "control_video"
+            else f"选择参考视频（最多 {max_vids} 段 · 超 {max_dur} 秒自动截取并对齐 24fps）"
+        )
+        files = await pick_files(
+            self._saved_page,
+            dialog_title=title,
+            allowed_extensions=["mp4", "mov", "mkv", "webm", "avi", "webp"],
+            allow_multiple=max_vids > 1,
+        )
+        if not files:
+            return
+        if max_vids == 1:
+            fp = getattr(files[0], "path", None)
+            if fp:
+                self._pending_ref_videos = [fp]
+        else:
+            skipped = False
+            for f in files:
+                fp = getattr(f, "path", None)
+                if fp and fp not in self._pending_ref_videos:
+                    if len(self._pending_ref_videos) < max_vids:
+                        self._pending_ref_videos.append(fp)
+                    else:
+                        skipped = True
+            if skipped:
+                self._toast(f"当前模型最多支持 {max_vids} 段参考视频，超出部分已忽略")
+        self._render_attachments_bar()
+        self._safe_update()
+
+    async def _on_pick_ref_audios(self, e=None) -> None:
+        pol = self._active_reference_policy()
+        max_auds = int(pol.get("max_audios") or 0)
+        if max_auds <= 0:
+            self._toast("当前模型不支持音频参考输入", error=True)
+            return
+        title = (
+            "选择人物驱动音频（限 1 段 · ≤30秒）"
+            if pol.get("mode") == "speech_to_video"
+            else f"选择参考音频（最多 {max_auds} 段 · ≤30秒）"
+        )
+        files = await pick_files(
+            self._saved_page,
+            dialog_title=title,
+            allowed_extensions=["wav", "mp3", "flac", "m4a", "ogg"],
+            allow_multiple=max_auds > 1,
+        )
+        if not files:
+            return
+        for f in files:
+            fp = getattr(f, "path", None)
+            if not fp or fp in self._pending_ref_audios:
+                continue
+            if not self._validate_and_cache_audio_candidate(fp, pol):
+                continue
+            if max_auds == 1:
+                self._pending_ref_audios = [fp]
+                break
+            if len(self._pending_ref_audios) < max_auds:
+                self._pending_ref_audios.append(fp)
+            else:
+                self._toast(f"当前模型最多支持 {max_auds} 段参考音频")
+                break
+        self._render_attachments_bar()
+        self._safe_update()
 
     def apply_handoff_text(self, text: str) -> None:
         self._switch_to_mode("studio")
@@ -3548,30 +4086,118 @@ class LocalAiView(ft.Container):
 
     def add_files(self, files: list) -> None:
         imported = 0
+        pol = self._active_reference_policy()
+        cap = str(pol.get("capability") or "chat")
+        mode = str(pol.get("mode") or "")
+        _img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        _vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+        _aud_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+        warn_msgs: list[str] = []
+
         for raw in files:
             p = Path(raw)
             if not p.is_file():
                 continue
             ext = p.suffix.lower()
+            p_str = str(p)
             if ext == ".gguf":
                 try:
                     rec = self.gguf_service.import_local_gguf(p)
                     self._selected_model_id = rec["id"]
                     self.config_service.set_config_value("local_ai_selected_model_id", rec["id"])
+                    pol = self._active_reference_policy(rec)
+                    cap = str(pol.get("capability") or "chat")
+                    mode = str(pol.get("mode") or "")
                     imported += 1
                 except Exception as exc:
                     self._toast(f"导入失败: {exc}", error=True)
-            elif ext in (".png", ".jpg", ".jpeg", ".webp", ".bmp"):
-                cur_rec = self._active_model_record()
-                if self._active_capability() == "image_gen":
-                    self._pending_init_image = str(p)
-                elif cur_rec and is_image_to_svg_model(cur_rec):
-                    self._pending_images = [str(p)]
-                elif str(p) not in self._pending_images:
-                    self._pending_images.append(str(p))
+            elif ext in _img_exts:
+                max_imgs = int(pol.get("max_images") or 0)
+                if cap in ("image_gen", "video_gen"):
+                    if max_imgs <= 0:
+                        warn_msgs.append("当前模型为纯文字生成架构，不支持参考图片")
+                    elif pol.get("supports_end_image"):
+                        if not self._pending_ref_images:
+                            self._pending_ref_images = [p_str]
+                        elif not self._pending_end_image and p_str != self._pending_ref_images[0]:
+                            self._pending_end_image = p_str
+                        else:
+                            self._pending_end_image = p_str
+                            warn_msgs.append("首尾帧模型最多支持首帧+尾帧 2 张图片，已更新尾帧图")
+                    elif max_imgs == 1:
+                        if self._pending_ref_images and self._pending_ref_images[0] != p_str:
+                            warn_msgs.append("当前模型限 1 张参考底图，已替换为最新拖入的图片")
+                        self._pending_ref_images = [p_str]
+                    else:
+                        if p_str not in self._pending_ref_images:
+                            if len(self._pending_ref_images) < max_imgs:
+                                self._pending_ref_images.append(p_str)
+                            else:
+                                warn_msgs.append(f"当前模型最多支持 {max_imgs} 张参考图")
+                elif mode == "img2svg":
+                    self._pending_images = [p_str]
+                elif max_imgs > 0:
+                    cur_i = [x for x in self._pending_images if Path(x).suffix.lower() not in _vid_exts]
+                    if p_str not in self._pending_images:
+                        if len(cur_i) < max_imgs:
+                            self._pending_images.append(p_str)
+                        else:
+                            warn_msgs.append(f"当前模型单轮最多支持 {max_imgs} 张图片")
+                else:
+                    warn_msgs.append("当前模型仅支持文字输入，无法接收图片")
+            elif ext in _vid_exts:
+                max_vids = int(pol.get("max_videos") or 0)
+                if cap == "video_gen":
+                    if max_vids <= 0:
+                        warn_msgs.append("当前视频模型变体不支持参考视频输入（如 FL2VA 仅支持首尾帧图片）")
+                    elif max_vids == 1:
+                        self._pending_ref_videos = [p_str]
+                    elif p_str not in self._pending_ref_videos and len(self._pending_ref_videos) < max_vids:
+                        self._pending_ref_videos.append(p_str)
+                    else:
+                        warn_msgs.append(f"当前模型最多支持 {max_vids} 段参考视频")
+                elif max_vids > 0:
+                    cur_v = [x for x in self._pending_images if Path(x).suffix.lower() in _vid_exts]
+                    if p_str not in self._pending_images:
+                        if len(cur_v) < max_vids:
+                            self._pending_images.append(p_str)
+                        else:
+                            warn_msgs.append(f"当前视觉模型单轮最多支持 {max_vids} 段视频")
+                else:
+                    warn_msgs.append("当前模型不支持视频输入")
+            elif ext in _aud_exts:
+                max_auds = int(pol.get("max_audios") or 0)
+                if max_auds <= 0:
+                    warn_msgs.append("当前模型不支持外部参考音频输入")
+                elif self._validate_and_cache_audio_candidate(p_str, pol):
+                    if cap == "tts":
+                        self._pending_speaker_audio = p_str
+                        self.tts_ref_text_tf.visible = True
+                        self.send_btn.content = "克隆并合成"
+                        self.pick_speaker_btn.content = "更换参考人声 (1/1)"
+                    elif cap == "video_gen":
+                        if max_auds == 1:
+                            self._pending_ref_audios = [p_str]
+                        elif p_str not in self._pending_ref_audios and len(self._pending_ref_audios) < max_auds:
+                            self._pending_ref_audios.append(p_str)
+                        else:
+                            warn_msgs.append(f"当前模型最多支持 {max_auds} 段参考音频")
+                    else:
+                        if max_auds == 1:
+                            self._pending_audios = [p_str]
+                        elif p_str not in self._pending_audios and len(self._pending_audios) < max_auds:
+                            self._pending_audios.append(p_str)
+                        else:
+                            warn_msgs.append(f"当前模型最多支持 {max_auds} 段语音")
             else:
-                if str(p) not in self._pending_docs:
-                    self._pending_docs.append(str(p))
+                max_docs = int(pol.get("max_docs") or 0)
+                if max_docs <= 0:
+                    warn_msgs.append("当前生成模式不支持附加文档")
+                elif p_str not in self._pending_docs:
+                    if len(self._pending_docs) < max_docs:
+                        self._pending_docs.append(p_str)
+                    else:
+                        warn_msgs.append(f"单轮最多附加 {max_docs} 份文档")
 
         if imported > 0:
             self._refresh_installed_dropdown()
@@ -3582,6 +4208,8 @@ class LocalAiView(ft.Container):
         else:
             self._switch_to_mode("studio")
             self._render_attachments_bar()
+            if warn_msgs:
+                self._toast(warn_msgs[0])
         self._safe_update()
 
     # ── 会话管理与对话气泡渲染 ──
@@ -3992,8 +4620,9 @@ class LocalAiView(ft.Container):
         session = self._current_session()
         for m in session.get("messages") or []:
             if m.get("role") == "user":
+                _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
                 for ip in m.get("images") or []:
-                    if ip and Path(str(ip)).is_file():
+                    if ip and Path(str(ip)).is_file() and Path(str(ip)).suffix.lower() not in _v_exts:
                         gallery.append({
                             "src": str(ip),
                             "path": str(ip),
@@ -4002,15 +4631,29 @@ class LocalAiView(ft.Container):
                             "svg_code": "",
                             "kind": "upload",
                         })
+                ref_list = list(m.get("ref_images") or [])
                 init_p = str(m.get("init_image") or "")
-                if init_p and Path(init_p).is_file():
+                if init_p and init_p not in ref_list:
+                    ref_list.insert(0, init_p)
+                for r_ip in ref_list:
+                    if r_ip and Path(str(r_ip)).is_file():
+                        gallery.append({
+                            "src": str(r_ip),
+                            "path": str(r_ip),
+                            "title": f"参考图 · {Path(str(r_ip)).name}",
+                            "is_svg": str(r_ip).lower().endswith(".svg"),
+                            "svg_code": "",
+                            "kind": "init",
+                        })
+                end_p = str(m.get("end_image") or "")
+                if end_p and Path(end_p).is_file():
                     gallery.append({
-                        "src": init_p,
-                        "path": init_p,
-                        "title": f"参考图 · {Path(init_p).name}",
-                        "is_svg": init_p.lower().endswith(".svg"),
+                        "src": end_p,
+                        "path": end_p,
+                        "title": f"尾帧图 · {Path(end_p).name}",
+                        "is_svg": end_p.lower().endswith(".svg"),
                         "svg_code": "",
-                        "kind": "init",
+                        "kind": "end",
                     })
             else:
                 gen_img = str(m.get("image_path") or "")
@@ -4173,7 +4816,10 @@ class LocalAiView(ft.Container):
         role = msg.get("role", "user")
         if role == "user":
             items: list[ft.Control] = []
-            imgs = [p for p in (msg.get("images") or []) if Path(p).is_file()]
+            _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
+            all_u_media = [p for p in (msg.get("images") or []) if Path(p).is_file()]
+            u_vids = [p for p in all_u_media if Path(p).suffix.lower() in _v_exts]
+            imgs = [p for p in all_u_media if Path(p).suffix.lower() not in _v_exts]
             if imgs:
                 items.append(
                     ft.Row(
@@ -4191,6 +4837,32 @@ class LocalAiView(ft.Container):
                         wrap=True,
                     )
                 )
+            if u_vids:
+                items.append(
+                    ft.Row(
+                        [
+                            ft.Container(
+                                content=status_pill(f"视频: {Path(vp).name}", tone="info"),
+                                ink=True,
+                                border_radius=12,
+                                tooltip="点击在软件内预览视频",
+                                on_click=lambda _, p=vp: self._open_video_preview(p),
+                            )
+                            for vp in u_vids
+                        ],
+                        spacing=4,
+                        wrap=True,
+                    )
+                )
+            u_auds = msg.get("audios") or []
+            if u_auds:
+                items.append(
+                    ft.Row(
+                        [status_pill(f"语音: {Path(ap).name}", tone="info") for ap in u_auds],
+                        spacing=4,
+                        wrap=True,
+                    )
+                )
             docs = msg.get("docs") or []
             if docs:
                 items.append(
@@ -4200,22 +4872,64 @@ class LocalAiView(ft.Container):
                         wrap=True,
                     )
                 )
-            if msg.get("init_image") and Path(msg["init_image"]).is_file():
-                init_p = str(msg["init_image"])
+            ref_list = [p for p in (msg.get("ref_images") or []) if p and Path(p).is_file()]
+            if not ref_list and msg.get("init_image") and Path(msg["init_image"]).is_file():
+                ref_list = [str(msg["init_image"])]
+            end_img_p = str(msg.get("end_image") or "")
+            has_end_f = bool(end_img_p and Path(end_img_p).is_file())
+            if ref_list or has_end_f:
+                ref_ctrls: list[ft.Control] = []
+                for r_i, rp in enumerate(ref_list):
+                    ref_ctrls.append(
+                        ft.Container(
+                            content=ft.Image(src=rp, width=68, height=68, fit=ft.BoxFit.COVER, border_radius=6),
+                            border_radius=6,
+                            ink=True,
+                            tooltip="点击查看参考图大图",
+                            on_click=lambda _, p=rp: self._open_session_image_preview(path=p),
+                        )
+                    )
+                if has_end_f:
+                    ref_ctrls.append(status_pill("首帧 → 尾帧" if ref_list else "尾帧图", tone="warn"))
+                    ref_ctrls.append(
+                        ft.Container(
+                            content=ft.Image(src=end_img_p, width=68, height=68, fit=ft.BoxFit.COVER, border_radius=6),
+                            border_radius=6,
+                            ink=True,
+                            tooltip="点击查看尾帧图大图",
+                            on_click=lambda _, p=end_img_p: self._open_session_image_preview(path=p),
+                        )
+                    )
+                else:
+                    ref_ctrls.append(status_pill(f"参考图 ×{len(ref_list)}" if len(ref_list) > 1 else "参考图", tone="warn"))
+                items.append(ft.Row(ref_ctrls, spacing=6, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER))
+            ref_vids = [p for p in (msg.get("ref_videos") or []) if p]
+            if ref_vids:
                 items.append(
                     ft.Row(
                         [
                             ft.Container(
-                                content=ft.Image(src=init_p, width=68, height=68, fit=ft.BoxFit.COVER, border_radius=6),
-                                border_radius=6,
-                                ink=True,
-                                tooltip="点击查看参考图大图",
-                                on_click=lambda _, p=init_p: self._open_session_image_preview(path=p),
-                            ),
-                            status_pill("参考图", tone="warn"),
+                                content=status_pill(f"参考视频: {Path(vp).name}", tone="warn"),
+                                ink=Path(vp).is_file(),
+                                border_radius=12,
+                                tooltip="点击在软件内预览参考视频" if Path(vp).is_file() else None,
+                                on_click=(lambda _, p=vp: self._open_video_preview(p)) if Path(vp).is_file() else None,
+                            )
+                            for vp in ref_vids
                         ],
-                        spacing=6,
-                        tight=True,
+                        spacing=4,
+                        wrap=True,
+                    )
+                )
+            ref_auds = list(msg.get("ref_audios") or [])
+            if msg.get("speaker_audio"):
+                ref_auds.append(str(msg["speaker_audio"]))
+            if ref_auds:
+                items.append(
+                    ft.Row(
+                        [status_pill(f"参考音频: {Path(ap).name}", tone="ok") for ap in ref_auds],
+                        spacing=4,
+                        wrap=True,
                     )
                 )
             if msg.get("content"):
@@ -4978,32 +5692,49 @@ class LocalAiView(ft.Container):
 
         text = (self.prompt_input.value or "").strip()
         cap = str(rec.get("capability") or "chat")
+        ref_pol = self._active_reference_policy(rec)
         is_img2svg = is_image_to_svg_model(rec)
         if is_img2svg and not self._pending_images:
             self._toast("该模型为「图转矢量 SVG」专用视觉模型，请先上传或拖入一张图片", error=True)
             if self._saved_page:
                 self._saved_page.run_task(self._on_pick_images)
             return
-        if not text and not self._pending_images and not self._pending_docs:
+        if cap == "video_gen" and ref_pol.get("supports_end_image") and self._pending_end_image and not self._pending_ref_images:
+            self._toast("已选择尾帧图，请同时补充「首帧图」以完成首尾双帧过渡视频生成", error=True)
             return
+        if not text and not self._pending_images and not self._pending_audios and not self._pending_docs:
+            return
+
+        ref_imgs_for_run = list(self._pending_ref_images) if cap in ("image_gen", "video_gen") else []
+        end_img_for_run = self._pending_end_image if (cap == "video_gen" and ref_pol.get("supports_end_image")) else ""
+        ref_vids_for_run = list(self._pending_ref_videos) if cap == "video_gen" else []
+        ref_auds_for_run = list(self._pending_ref_audios) if cap == "video_gen" else []
 
         user_msg: dict[str, Any] = {
             "role": "user",
             "content": (text or "转为 SVG 矢量图") if is_img2svg else text,
             "images": list(self._pending_images),
+            "audios": [] if is_img2svg else list(self._pending_audios),
             "docs": [] if is_img2svg else list(self._pending_docs),
-            "init_image": self._pending_init_image if cap in ("image_gen", "video_gen") else "",
+            "init_image": ref_imgs_for_run[0] if ref_imgs_for_run else "",
+            "ref_images": ref_imgs_for_run,
+            "end_image": end_img_for_run,
+            "ref_videos": ref_vids_for_run,
+            "ref_audios": ref_auds_for_run,
         }
         if cap == "tts" and self._pending_speaker_audio:
             user_msg["speaker_audio"] = Path(self._pending_speaker_audio).name
 
         self.prompt_input.value = ""
         self._pending_images.clear()
+        self._pending_audios.clear()
         self._pending_docs.clear()
-        init_img_for_run = self._pending_init_image
         speaker_for_run = self._pending_speaker_audio
         speaker_txt_for_run = (self.tts_ref_text_tf.value or "").strip()
-        self._pending_init_image = ""
+        self._pending_ref_images.clear()
+        self._pending_end_image = ""
+        self._pending_ref_videos.clear()
+        self._pending_ref_audios.clear()
         self._render_attachments_bar()
 
         session = self._current_session()
@@ -5130,9 +5861,13 @@ class LocalAiView(ft.Container):
                     steps_val = 25
             else:
                 steps_val = int(st_sel)
+            try:
+                strength_val = max(0.05, min(1.0, float(self.img_strength_dropdown.value or "0.72")))
+            except ValueError:
+                strength_val = 0.72
             threading.Thread(
                 target=self._run_image_gen_worker,
-                args=(rec, session, text, img_w, img_h, steps_val, init_img_for_run, cancel_ev, live_status_txt, live_prog),
+                args=(rec, session, text, img_w, img_h, steps_val, ref_imgs_for_run, strength_val, cancel_ev, live_status_txt, live_prog),
                 daemon=True,
                 name="local-ai-imggen",
             ).start()
@@ -5166,7 +5901,11 @@ class LocalAiView(ft.Container):
             v_steps = int(self.video_steps_dropdown.value or "15")
             threading.Thread(
                 target=self._run_video_gen_worker,
-                args=(rec, session, text, vid_w, vid_h, v_sec, v_frames, v_steps, init_img_for_run, cancel_ev, live_status_txt, live_prog),
+                args=(
+                    rec, session, text, vid_w, vid_h, v_sec, v_frames, v_steps,
+                    ref_imgs_for_run, end_img_for_run, ref_vids_for_run, ref_auds_for_run,
+                    cancel_ev, live_status_txt, live_prog,
+                ),
                 daemon=True,
                 name="local-ai-vidgen",
             ).start()
@@ -5575,7 +6314,8 @@ class LocalAiView(ft.Container):
         width: int,
         height: int,
         steps: int,
-        init_img: str,
+        ref_imgs: list[str],
+        strength: float,
         cancel_ev: threading.Event,
         live_status_txt: ft.Text,
         live_prog: ft.ProgressBar,
@@ -5588,7 +6328,7 @@ class LocalAiView(ft.Container):
 
             self._ensure_engine_installed_blocking("sd_cpp", on_status=_on_prog, cancel_event=cancel_ev)
             live_prog.value = 0.08
-            live_status_txt.value = "正在绘制画面…"
+            live_status_txt.value = "正在规整参考素材并绘制画面…" if ref_imgs else "正在绘制画面…"
             self._safe_update(self.messages_col)
 
             def _on_draw_prog(ratio: float, raw_msg: str) -> None:
@@ -5604,7 +6344,9 @@ class LocalAiView(ft.Container):
                 height=height,
                 steps=steps,
                 seed=-1,
-                init_image=Path(init_img) if init_img else None,
+                init_image=Path(ref_imgs[0]) if len(ref_imgs) == 1 else None,
+                ref_images=[Path(p) for p in ref_imgs] if ref_imgs else None,
+                strength=strength,
                 cancel_event=cancel_ev,
                 on_progress=_on_draw_prog,
             )
@@ -5637,7 +6379,10 @@ class LocalAiView(ft.Container):
         duration_sec: float,
         frames: int,
         steps: int,
-        init_img: str,
+        ref_imgs: list[str],
+        end_img: str,
+        ref_vids: list[str],
+        ref_auds: list[str],
         cancel_ev: threading.Event,
         live_status_txt: ft.Text,
         live_prog: ft.ProgressBar,
@@ -5650,9 +6395,11 @@ class LocalAiView(ft.Container):
 
             self._ensure_engine_installed_blocking("sd_cpp", on_status=_on_prog, cancel_event=cancel_ev)
             live_prog.value = 0.08
-            live_status_txt.value = "正在合成动态视频画面（运算量较大，请稍候）…"
+            live_status_txt.value = "正在规整参考素材并合成动态视频画面（运算量较大，请稍候）…"
             self._safe_update(self.messages_col)
 
+            pol = self._active_reference_policy(rec)
+            v_mode = str(pol.get("mode") or "")
             res = self.engine_service.generate_video(
                 rec,
                 prompt,
@@ -5661,7 +6408,13 @@ class LocalAiView(ft.Container):
                 duration_seconds=duration_sec,
                 video_frames=frames,
                 steps=steps,
-                init_image=Path(init_img) if init_img else None,
+                init_image=(Path(ref_imgs[0]) if (ref_imgs and v_mode != "ref2va") else None),
+                end_image=(Path(end_img) if end_img else None),
+                ref_images=([Path(p) for p in ref_imgs] if (ref_imgs and v_mode == "ref2va") else None),
+                ref_videos=([Path(p) for p in ref_vids] if (ref_vids and v_mode == "ref2va") else None),
+                ref_audios=([Path(p) for p in ref_auds] if (ref_auds and v_mode == "ref2va") else None),
+                driving_audio=(Path(ref_auds[0]) if (ref_auds and v_mode == "speech_to_video") else None),
+                control_video=(Path(ref_vids[0]) if (ref_vids and v_mode == "control_video") else None),
                 cancel_event=cancel_ev,
                 on_progress=_on_prog,
             )

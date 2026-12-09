@@ -82,8 +82,12 @@ def register(mcp) -> None:
         source: Annotated[str, Field(default="modelscope", description="模型源：modelscope 或 huggingface")] = "modelscope",
         prompt: Annotated[str, Field(default="", description="提问内容、生图/生视频提示词、配音台词或歌词")] = "",
         negative_prompt: Annotated[str, Field(default="", description="生图/生视频反向提示词（可选）")] = "",
-        image_path: Annotated[str, Field(default="", description="多模态看图问答图片路径，或生图/生视频参考图路径")] = "",
-        doc_path: Annotated[str, Field(default="", description="chat 附加阅读的本地 PDF / DOCX / 代码文本路径")] = "",
+        image_path: Annotated[str, Field(default="", description="多模态看图问答图片路径，或生图/生视频首帧/参考图路径（多张可用英文逗号或 JSON 数组分隔，也可传给 ref_images）")] = "",
+        ref_images: Annotated[str, Field(default="", description="多图参考路径列表（JSON 数组或逗号分隔路径，适用于 Flux Kontext / Flux.3 / Qwen-Image / MiniMax-H3 Ref2VA / 多图视觉问答）")] = "",
+        end_image_path: Annotated[str, Field(default="", description="generate_video 首尾帧模式 (FLF2V / FL2VA) 的尾帧图片路径")] = "",
+        video_path: Annotated[str, Field(default="", description="chat 视频理解路径，或 generate_video 参考视频 / 动作控制视频路径（多段可用逗号或 JSON 数组分隔）")] = "",
+        audio_path: Annotated[str, Field(default="", description="chat 全模态语音输入路径，或 generate_video 参考音频 / S2V 驱动音频路径（多段可用逗号或 JSON 数组分隔）")] = "",
+        doc_path: Annotated[str, Field(default="", description="chat 附加阅读的本地 PDF / DOCX / 代码文本路径（多份可用逗号或 JSON 数组分隔）")] = "",
         model_path: Annotated[str, Field(default="", description="import_gguf 时本机已有的 .gguf 文件绝对路径")] = "",
         speaker_file: Annotated[str, Field(default="", description="零样本声音克隆的参考人声 WAV/MP3 路径")] = "",
         speaker_text: Annotated[str, Field(default="", description="参考人声对应的台词文本（可选）")] = "",
@@ -141,6 +145,30 @@ def register(mcp) -> None:
             eng_svc = LocalAiEngineService.instance(cfg)
             api_srv = LocalAiApiServer.instance(cfg)
             ext_store = get_extension_store(cfg)
+
+            def _parse_path_list(*raw_inputs: str) -> list[str]:
+                import json as _json
+
+                out: list[str] = []
+                for raw_s in raw_inputs:
+                    s = (raw_s or "").strip()
+                    if not s:
+                        continue
+                    items: list[str]
+                    if s.startswith("["):
+                        try:
+                            parsed = _json.loads(s)
+                            items = [str(x).strip() for x in parsed if str(x).strip()] if isinstance(parsed, list) else [s]
+                        except Exception:
+                            items = [s]
+                    elif "," in s and not Path(s).exists():
+                        items = [seg.strip() for seg in s.split(",") if seg.strip()]
+                    else:
+                        items = [s]
+                    for it in items:
+                        if it and it not in out:
+                            out.append(it)
+                return out
 
             def _parse_opt_bool(raw: str) -> bool | None:
                 s = (raw or "").strip().lower()
@@ -424,7 +452,7 @@ def register(mcp) -> None:
                 else:
                     wanted_caps = ("tts", "music_gen")
             elif action == "chat":
-                if image_path.strip():
+                if image_path.strip() or ref_images.strip() or video_path.strip() or audio_path.strip():
                     wanted_caps = ("vision",)
                 elif category == "svg":
                     wanted_caps = ("svg", "chat", "vision")
@@ -465,21 +493,29 @@ def register(mcp) -> None:
                 from services.gguf_model_service import is_image_to_svg_model
                 from services.local_ai_engine_service import format_web_search_prompt, search_web_context
 
+                chat_imgs = _parse_path_list(image_path, ref_images)
+                chat_vids = _parse_path_list(video_path)
+                chat_auds = _parse_path_list(audio_path)
+                chat_docs = _parse_path_list(doc_path)
                 is_img2svg = is_image_to_svg_model(target_rec)
                 if is_img2svg:
-                    if not image_path.strip():
+                    if not chat_imgs:
                         return fail("该模型为「图转矢量 SVG」专用视觉模型，请通过 image_path 传入待矢量化的图片路径")
-                elif not prompt.strip() and not image_path.strip() and not doc_path.strip():
-                    return fail("chat 需要提供 prompt、image_path 或 doc_path")
+                elif not prompt.strip() and not chat_imgs and not chat_vids and not chat_auds and not chat_docs:
+                    return fail("chat 需要提供 prompt、image_path、video_path、audio_path 或 doc_path")
 
                 eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
                 sources = search_web_context(prompt.strip()) if (not is_img2svg and web_search and prompt.strip()) else []
                 final_prompt = format_web_search_prompt(prompt.strip(), sources) if sources else prompt
                 user_msg: dict[str, Any] = {"role": "user", "content": final_prompt}
-                if image_path.strip():
-                    user_msg["images"] = [image_path.strip()]
-                if doc_path.strip():
-                    user_msg["docs"] = [doc_path.strip()]
+                if chat_imgs:
+                    user_msg["images"] = chat_imgs
+                if chat_vids:
+                    user_msg["videos"] = chat_vids
+                if chat_auds:
+                    user_msg["audios"] = chat_auds
+                if chat_docs:
+                    user_msg["docs"] = chat_docs
                 lp = eng_svc.get_launch_params(str(target_rec.get("id") or ""))
                 if is_img2svg:
                     eff_temp = float(temperature) if temperature >= 0.0 else 0.0
@@ -518,6 +554,7 @@ def register(mcp) -> None:
                 eff_w = width if width > 0 else 512
                 eff_h = height if height > 0 else 512
                 eff_steps = steps if steps > 0 else 6
+                img_refs = [Path(p) for p in _parse_path_list(image_path, ref_images)]
                 kw_img: dict[str, Any] = {
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,
@@ -525,7 +562,8 @@ def register(mcp) -> None:
                     "steps": eff_steps,
                     "seed": seed,
                     "sampling_method": sampling_method.strip(),
-                    "init_image": Path(image_path.strip()) if image_path.strip() else None,
+                    "init_image": img_refs[0] if len(img_refs) == 1 else None,
+                    "ref_images": img_refs if img_refs else None,
                     "strength": float(strength),
                 }
                 if cfg_scale > 0:
@@ -534,11 +572,18 @@ def register(mcp) -> None:
                 return ok({"model": target_rec["title"], "model_id": target_rec["id"], **res})
 
             if action == "generate_video":
+                from services.gguf_model_service import resolve_model_reference_policy
+
                 if not prompt.strip():
                     return fail("generate_video 需要提供 prompt")
                 eff_w = width if width > 0 else 480
                 eff_h = height if height > 0 else 272
                 eff_steps = steps if steps > 0 else 10
+                vid_pol = resolve_model_reference_policy(target_rec)
+                v_mode = str(vid_pol.get("mode") or "")
+                v_imgs = [Path(p) for p in _parse_path_list(image_path, ref_images)]
+                v_vids = [Path(p) for p in _parse_path_list(video_path)]
+                v_auds = [Path(p) for p in _parse_path_list(audio_path, speaker_file)]
                 kw_vid: dict[str, Any] = {
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,
@@ -549,7 +594,13 @@ def register(mcp) -> None:
                     "steps": eff_steps,
                     "seed": seed,
                     "sampling_method": sampling_method.strip(),
-                    "init_image": Path(image_path.strip()) if image_path.strip() else None,
+                    "init_image": (v_imgs[0] if (v_imgs and v_mode != "ref2va") else None),
+                    "end_image": Path(end_image_path.strip()) if end_image_path.strip() else None,
+                    "ref_images": (v_imgs if (v_imgs and v_mode == "ref2va") else None),
+                    "ref_videos": (v_vids if (v_vids and v_mode == "ref2va") else None),
+                    "ref_audios": (v_auds if (v_auds and v_mode == "ref2va") else None),
+                    "driving_audio": (v_auds[0] if (v_auds and v_mode == "speech_to_video") else None),
+                    "control_video": (v_vids[0] if (v_vids and v_mode == "control_video") else None),
                 }
                 if cfg_scale > 0:
                     kw_vid["cfg_scale"] = float(cfg_scale)

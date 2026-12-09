@@ -38,7 +38,12 @@ from urllib.parse import quote, unquote
 
 import httpx
 
-from services.gguf_model_service import GgufModelService, is_image_to_svg_model, resolve_model_io_modalities
+from services.gguf_model_service import (
+    GgufModelService,
+    is_image_to_svg_model,
+    resolve_model_io_modalities,
+    resolve_model_reference_policy,
+)
 from services.local_ai_engine_service import (
     LocalAiEngineService,
     _enrich_record_gguf_meta,
@@ -112,7 +117,7 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
     if val.startswith("data:") and "," in val:
         header, b64_payload = val.split(",", 1)
         h_low = header.lower()
-        for ext in ("png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "m4a"):
+        for ext in ("png", "jpg", "jpeg", "webp", "wav", "mp3", "flac", "m4a", "mp4", "mov", "webm"):
             if f"/{ext}" in h_low:
                 suffix = f".{ext}"
                 break
@@ -126,6 +131,30 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
         tmp_path.unlink(missing_ok=True)
         raise
     return tmp_path, tmp_path
+
+
+def _decode_media_list_to_paths(raw_val: Any, *, default_suffix: str) -> tuple[list[Path], list[Path]]:
+    """将单个字符串或字符串数组解析为本地 Path 列表，并返回需清理的临时文件列表。"""
+    if not raw_val:
+        return [], []
+    seq = raw_val if isinstance(raw_val, list) else [raw_val]
+    resolved: list[Path] = []
+    cleanups: list[Path] = []
+    try:
+        for item in seq:
+            s = str(item or "").strip()
+            if not s:
+                continue
+            p, tmp_p = _decode_media_input_to_path(s, default_suffix=default_suffix)
+            if p is not None:
+                resolved.append(p)
+            if tmp_p is not None:
+                cleanups.append(tmp_p)
+    except Exception:
+        for c in cleanups:
+            c.unlink(missing_ok=True)
+        raise
+    return resolved, cleanups
 
 
 def build_model_api_spec(
@@ -158,6 +187,7 @@ def build_model_api_spec(
     lp = dict(launch_params or {})
     eff_ctx = int(lp.get("ctx_size") or 8192)
     eff_max_tokens = int(lp.get("max_tokens", 4096))
+    ref_policy = resolve_model_reference_policy(rec, ctx_size=eff_ctx)
     is_img2svg = is_image_to_svg_model(rec)
     rec_temp = meta.get("sampling_temp")
     if is_img2svg:
@@ -169,6 +199,7 @@ def build_model_api_spec(
         {"label": "调用接口", "value": f"POST {endpoint}"},
         {"label": "输入模态", "value": " / ".join(in_mods)},
         {"label": "输出模态", "value": " / ".join(out_mods)},
+        {"label": "多模态参考限制", "value": str(ref_policy.get("summary") or "")},
     ]
     if arch:
         traits.append({"label": "模型架构", "value": arch})
@@ -258,10 +289,13 @@ def build_model_api_spec(
     elif cap == "image_gen":
         low_n = f"{mid} {rec.get('model_path', '')}".lower()
         arch_low = arch.lower()
-        is_distilled = any(k in low_n for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "schnell", "lcm", "lightning", "hyper"))
+        is_distilled = any(
+            k in low_n
+            for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "z-image-turbo", "z_image_turbo", "-turbo", "_turbo", "schnell", "lcm", "lightning", "hyper")
+        )
         if meta.get("has_guidance_embed") or arch_low in ("flux", "flux2", "chroma") or is_distilled:
             rec_cfg = 1.0
-        elif arch_low in ("sd3", "qwen_image", "lumina2", "auraflow"):
+        elif arch_low in ("sd3", "qwen_image", "z_image", "lumina2", "auraflow") or any(k in low_n for k in ("z-image", "z_image")):
             rec_cfg = 4.0
         else:
             rec_cfg = 7.0
@@ -269,6 +303,7 @@ def build_model_api_spec(
         traits.append({"label": "推荐引导系数 CFG", "value": str(rec_cfg)})
         traits.append({"label": "推荐采样步数", "value": f"{rec_steps} 步"})
 
+        max_ref_i = int(ref_policy.get("max_images") or 0)
         params = [
             {"name": "model", "type": "string", "required": True, "default": mid, "range": "已安装生图模型 ID", "description": "指定使用的本地绘画模型"},
             {"name": "prompt", "type": "string", "required": True, "default": "", "range": "非空文本", "description": "正向画面描述提示词"},
@@ -276,13 +311,16 @@ def build_model_api_spec(
             {"name": "size", "type": "string", "required": False, "default": '"1024x1024"', "range": '"WxH"，如 "1024x1024" / "1344x768"', "description": "目标分辨率字符串（也可直接传数值 width 与 height）"},
             {"name": "width / height", "type": "integer", "required": False, "default": "1024 / 1024", "range": "128 ~ 2560 (自动按 16px 对齐)", "description": "显式指定像素宽度与高度（优先级高于 size）"},
             {"name": "steps", "type": "integer", "required": False, "default": rec_steps, "range": "1 ~ 150", "description": "扩散采样步数（兼容 num_inference_steps）"},
-            {"name": "cfg_scale", "type": "number", "required": False, "default": f"{rec_cfg} (按当前模型架构自动匹配)", "range": "1.0 ~ 20.0", "description": "提示词引导系数（兼容 guidance_scale；蒸馏/Flux 模型建议 1.0）"},
+            {"name": "cfg_scale", "type": "number", "required": False, "default": f"{rec_cfg} (按当前模型架构自动匹配)", "range": "1.0 ~ 20.0", "description": "提示词引导系数（兼容 guidance_scale；蒸馏/Flux/Z-Image-Turbo 建议 1.0）"},
             {"name": "sampling_method", "type": "string", "required": False, "default": '"euler" (自动按模型匹配)', "range": "euler | euler_a | dpm++2m | heun | lcm", "description": "扩散采样器算法（兼容 sampler 字段）"},
             {"name": "seed", "type": "integer", "required": False, "default": -1, "range": "-1 (随机) 或正整数", "description": "随机种子，固定种子可复现构图"},
-            {"name": "init_image", "type": "string", "required": False, "default": "null", "range": "本地文件路径 或 Base64 Data URI", "description": "可选参考底图（传入后自动切换为图生图重绘模式，兼容 image 字段）"},
-            {"name": "strength", "type": "number", "required": False, "default": 0.72, "range": "0.05 ~ 1.0", "description": "图生图重绘强度（值越大改动越明显）"},
-            {"name": "response_format", "type": "string", "required": False, "default": '"b64_json"', "range": "b64_json | path", "description": "返回 Base64 编码图片数据或仅返回本机生成路径 local_path"},
         ]
+        if max_ref_i > 1:
+            params.append({"name": "ref_images", "type": "array<string>", "required": False, "default": "[]", "range": f"1 ~ {max_ref_i} 张（本地路径或 Base64 Data URI）", "description": "多参考图一致性编辑（同时兼容单张 init_image 字段，后台自动等比规整）"})
+        elif max_ref_i == 1:
+            params.append({"name": "init_image", "type": "string", "required": False, "default": "null", "range": "限 1 张（本地路径或 Base64 Data URI）", "description": "参考底图（潜空间加噪重绘，后台自动对齐目标宽高，兼容 image 字段）"})
+            params.append({"name": "strength", "type": "number", "required": False, "default": 0.72, "range": "0.05 ~ 1.0", "description": "图生图重绘强度（值越大改动越明显）"})
+        params.append({"name": "response_format", "type": "string", "required": False, "default": '"b64_json"', "range": "b64_json | path", "description": "返回 Base64 编码图片数据或仅返回本机生成路径 local_path"})
         req_payload = {
             "model": mid,
             "prompt": "Warm sunset over a coastal lighthouse, cinematic lighting, detailed illustration",
@@ -324,8 +362,20 @@ def build_model_api_spec(
             {"name": "sampling_method", "type": "string", "required": False, "default": '"euler"', "range": "euler | euler_a | dpm++2m", "description": "采样器名称"},
             {"name": "seed", "type": "integer", "required": False, "default": -1, "range": "-1 (随机) 或正整数", "description": "随机种子"},
         ]
-        if supports_i2v:
-            params.append({"name": "init_image", "type": "string", "required": False, "default": "null", "range": "本地路径 或 Base64 Data URI", "description": "上传首帧图片驱动图生视频（兼容 image 字段）"})
+        v_mode_spec = str(ref_policy.get("mode") or "")
+        if v_mode_spec == "ref2va":
+            params.append({"name": "ref_images", "type": "array<string>", "required": False, "default": "[]", "range": f"最多 {ref_policy['max_images']} 张", "description": "多参考图片列表（路径或 Base64）"})
+            params.append({"name": "ref_videos", "type": "array<string>", "required": False, "default": "[]", "range": f"最多 {ref_policy['max_videos']} 段（≤10s，自动对齐 24fps）", "description": "参考视频路径列表"})
+            params.append({"name": "ref_audios", "type": "array<string>", "required": False, "default": "[]", "range": f"最多 {ref_policy['max_audios']} 段（≤30s）", "description": "参考音频路径列表"})
+        else:
+            if supports_i2v:
+                params.append({"name": "init_image", "type": "string", "required": False, "default": "null", "range": "本地路径 或 Base64 Data URI", "description": "首帧参考图片（兼容 image 字段，自动对齐视频宽高比）"})
+            if ref_policy.get("supports_end_image"):
+                params.append({"name": "end_image", "type": "string", "required": False, "default": "null", "range": "本地路径 或 Base64 Data URI", "description": "结尾画面尾帧图片（FLF2V / FL2VA 首尾双帧过渡）"})
+            if v_mode_spec == "control_video":
+                params.append({"name": "control_video", "type": "string", "required": False, "default": "null", "range": "本地视频路径（≤12s）", "description": "动作控制视频（自动抽帧转换为兼容帧序列）"})
+            if v_mode_spec == "speech_to_video":
+                params.append({"name": "driving_audio", "type": "string", "required": False, "default": "null", "range": "本地音频路径或 Base64（≤30s）", "description": "人物说话驱动音轨"})
         params.append({"name": "response_format", "type": "string", "required": False, "default": '"path"', "range": "path | b64_json", "description": "返回本机 MP4/WebP 路径或 Base64 编码字节流"})
 
         req_payload = {
@@ -466,6 +516,7 @@ def build_model_api_spec(
         "full_url": full_url,
         "inspect_url": inspect_url,
         "modalities": {"inputs": in_mods, "outputs": out_mods},
+        "reference_policy": ref_policy,
         "traits": traits,
         "supported_parameters": params,
         "notes": notes,
@@ -937,6 +988,7 @@ class LocalAiApiServer:
                                     "capability": cap,
                                     "endpoint": CAPABILITY_ENDPOINTS.get(cap, "/v1/chat/completions"),
                                     "modalities": io_mod,
+                                    "reference_policy": resolve_model_reference_policy(m),
                                     "context_length": int(meta.get("context_length") or 0),
                                     "spec_endpoint": f"/v1/models/{enc_id}",
                                 }
@@ -1037,6 +1089,8 @@ class LocalAiApiServer:
                             outer._handle_ollama_chat_or_gen(self, path, body)
                         else:
                             self._send_json(404, {"error": {"message": f"Unknown endpoint: {path} (see /docs)"}})
+                    except ValueError as ve:
+                        self._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
                     except Exception as exc:
                         self._send_json(500, {"error": {"message": str(exc), "type": "local_engine_error"}})
 
@@ -1188,9 +1242,11 @@ class LocalAiApiServer:
         neg_prompt = str(body.get("negative_prompt") or "")
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
         strength = float(body.get("strength") if body.get("strength") is not None else 0.72)
-        raw_init = str(body.get("init_image") or body.get("image") or "").strip()
+        raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
+        raw_refs = body.get("ref_images") or (body.get("image") if isinstance(body.get("image"), list) else None)
 
         init_path, tmp_cleanup = _decode_media_input_to_path(raw_init, default_suffix=".png")
+        ref_paths, ref_cleanups = _decode_media_list_to_paths(raw_refs, default_suffix=".png")
         try:
             res = eng.generate_image(
                 rec,
@@ -1203,11 +1259,14 @@ class LocalAiApiServer:
                 seed=seed,
                 sampling_method=sampler,
                 init_image=init_path,
+                ref_images=ref_paths or None,
                 strength=strength,
             )
         finally:
             if tmp_cleanup is not None:
                 tmp_cleanup.unlink(missing_ok=True)
+            for c in ref_cleanups:
+                c.unlink(missing_ok=True)
 
         resp_fmt = str(body.get("response_format") or "b64_json").lower()
         item: dict[str, Any] = {
@@ -1251,9 +1310,19 @@ class LocalAiApiServer:
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
         neg_prompt = str(body.get("negative_prompt") or "")
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
-        raw_init = str(body.get("init_image") or body.get("image") or "").strip()
+        raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
+        raw_end = str(body.get("end_image") or "").strip()
+        raw_drv_aud = str(body.get("driving_audio") or body.get("audio") or "").strip()
+        raw_ctrl_vid = str(body.get("control_video") or "").strip()
 
-        init_path, tmp_cleanup = _decode_media_input_to_path(raw_init, default_suffix=".png")
+        init_path, tmp_init = _decode_media_input_to_path(raw_init, default_suffix=".png")
+        end_path, tmp_end = _decode_media_input_to_path(raw_end, default_suffix=".png")
+        drv_path, tmp_drv = _decode_media_input_to_path(raw_drv_aud, default_suffix=".wav")
+        ctrl_path, tmp_ctrl = _decode_media_input_to_path(raw_ctrl_vid, default_suffix=".mp4")
+        ref_imgs, c_imgs = _decode_media_list_to_paths(body.get("ref_images"), default_suffix=".png")
+        ref_vids, c_vids = _decode_media_list_to_paths(body.get("ref_videos"), default_suffix=".mp4")
+        ref_auds, c_auds = _decode_media_list_to_paths(body.get("ref_audios"), default_suffix=".wav")
+        all_cleanups = [x for x in (tmp_init, tmp_end, tmp_drv, tmp_ctrl, *c_imgs, *c_vids, *c_auds) if x is not None]
         try:
             res = eng.generate_video(
                 rec,
@@ -1269,10 +1338,16 @@ class LocalAiApiServer:
                 seed=seed,
                 sampling_method=sampler,
                 init_image=init_path,
+                end_image=end_path,
+                ref_images=ref_imgs or None,
+                ref_videos=ref_vids or None,
+                ref_audios=ref_auds or None,
+                driving_audio=drv_path,
+                control_video=ctrl_path,
             )
         finally:
-            if tmp_cleanup is not None:
-                tmp_cleanup.unlink(missing_ok=True)
+            for c in all_cleanups:
+                c.unlink(missing_ok=True)
 
         resp_fmt = str(body.get("response_format") or "path").lower()
         item: dict[str, Any] = {
