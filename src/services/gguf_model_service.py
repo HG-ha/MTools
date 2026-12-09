@@ -400,11 +400,67 @@ _INPUT_AUDIO_PROJECTORS = frozenset({
 })
 
 
-def resolve_external_diffusion_companions(repo_id: str, sample_names: str = "") -> dict[str, Any]:
-    """当独立扩散模型仓库（如 unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
+def resolve_external_diffusion_companions(
+    repo_id: str,
+    sample_names: str = "",
+    *,
+    architecture: str = "",
+    tensor_family: str = "",
+) -> dict[str, Any]:
+    """当独立扩散模型仓库（如 MiniMax-H3、unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
     仅存放量化 DiT 权重而未随仓打包文本编码器与 VAE 时，自动匹配公开免鉴权的官方配套组件（跨模型共享缓存至 _shared_aux/）。
     """
     low = f"{repo_id} {sample_names}".lower()
+    arch_low = str(architecture or "").lower()
+    tf_low = str(tensor_family or "").lower()
+    # 0. MiniMax-H3 / HyperFlow-H3 音视频联合生成 DiT（Sol-H3 视频 VAE + Audio VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
+    is_h3_vid = (
+        tf_low == "minimax_h3_av"
+        or arch_low == "ltx2"
+        or (
+            any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+            and not any(k in low for k in ("h3-image", "h3_image", "qwen3-vl", "qwen3_vl", "qwen3vl", "clipproj"))
+        )
+    )
+    if is_h3_vid:
+        return {
+            "vae": {
+                "repo_id": "Comfy-Org/MiniMax-H3",
+                "path": "vae/minimax_h3_sol_vae_fp16.safetensors",
+                "size": 3596335728,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "audio_vae": {
+                "repo_id": "Comfy-Org/MiniMax-H3",
+                "path": "vae/minimax_h3_audio_vae_fp32.safetensors",
+                "size": 605254808,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                "size": 2497281664,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "llm",
+            "llm_vision": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+                "size": 453974304,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "embeddings_connectors": {
+                "repo_id": "NicoLab28/ClipProj-MiniMax-H3",
+                "path": "mmh3-4b-ClipProj-v3.1.safetensors",
+                "size": 26256128,
+                "source": "huggingface",
+                "shared": True,
+            },
+        }
     # 1. FLUX.3 Image Klein (5.6B DiT + Qwen3-VL-4B-Instruct Text/Vision Encoder + Flux2 VAE)
     if any(k in low for k in ("flux-3", "flux3", "flux_3", "flux.3")):
         return {
@@ -1160,7 +1216,13 @@ def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
         )
         is_av_dit = (t_family == "minimax_h3_av" or arch == "ltx2")
         explicit_flf_name = any(k in low for k in ("flf2v", "fl2va", "first-last", "first_last"))
-        is_ref2va = ("ref2va" in low) or (is_av_dit and has_audio_vae and not explicit_flf_name)
+        is_h3_multi_repo = (
+            not is_local
+            and not explicit_flf_name
+            and any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+            and not any(k in low for k in ("h3-image", "h3_image"))
+        )
+        is_ref2va = ("ref2va" in low) or is_h3_multi_repo or (is_av_dit and has_audio_vae and not explicit_flf_name)
         is_ctrl_vid = bool(main_meta.get("has_vace_tensors")) or any(
             k in low for k in ("vace", "fun-control", "fun_control", "control-video", "control_video")
         )
@@ -1422,7 +1484,13 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
         )
         is_av_dit = (t_family == "minimax_h3_av" or arch == "ltx2")
         explicit_flf_name = any(k in low for k in ("flf2v", "fl2va", "first-last", "first_last"))
-        is_ref2va = ("ref2va" in low) or (is_av_dit and has_audio_vae and not explicit_flf_name)
+        is_h3_multi_repo = (
+            not is_local
+            and not explicit_flf_name
+            and any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+            and not any(k in low for k in ("h3-image", "h3_image"))
+        )
+        is_ref2va = ("ref2va" in low) or is_h3_multi_repo or (is_av_dit and has_audio_vae and not explicit_flf_name)
         is_ctrl_vid = bool(main_meta.get("has_vace_tensors")) or any(
             k in low for k in ("vace", "fun-control", "fun_control", "control-video", "control_video")
         )
@@ -1642,6 +1710,33 @@ def extract_quant_label(filename: str) -> tuple[str, int, str]:
     if m:
         return m.group(1), 60, ""
     return "GGUF", 50, ""
+
+
+def _extract_video_subvariant(filename: str, capability: str = "") -> tuple[str, str, str]:
+    """识别同一仓库内并存的视频功能子变体（如 MiniMax-H3 的 Ref2VA 与 FL2VA，或 Wan 的 T2V / I2V / VACE / S2V）。
+
+    返回 (sub_code, sub_title_zh, sub_pill_hint)。
+    """
+    if capability and capability != "video_gen":
+        return "", "", ""
+    low = filename.lower()
+    if "ref2va" in low:
+        return "Ref2VA", "音视频参考版 (Ref2VA)", "支持视频/多图/音频参考"
+    if "fl2va" in low:
+        return "FL2VA", "首尾帧版 (FL2VA)", "文生视频 / 首尾双帧"
+    if "flf2v" in low:
+        return "FLF2V", "首尾帧版 (FLF2V)", "支持首尾双帧"
+    if "vace" in low:
+        return "VACE", "动作控制版 (VACE)", "支持控制视频"
+    if re.search(r"(?:^|[-_.])s2v(?:$|[-_.])", low):
+        return "S2V", "语音驱动版 (S2V)", "支持人声驱动"
+    if "ti2v" in low:
+        return "TI2V", "图文生视频版 (TI2V)", "文生 / 首帧图"
+    if "i2v" in low:
+        return "I2V", "图生视频版 (I2V)", "支持首帧图"
+    if "t2v" in low:
+        return "T2V", "纯文生视频版 (T2V)", "仅文字输入"
+    return "", "", ""
 
 
 def _is_ple_or_ngram_gguf(rel_path: str) -> bool:
@@ -1979,7 +2074,7 @@ class GgufModelService:
         got = 0
         parts: list[str] = []
         files_meta = list(variant.get("files") or [])
-        for sk in ("mmproj", "ple", "vae", "te", "clip_l", "clip_g", "clip_vision"):
+        for sk in ("mmproj", "ple", "vae", "audio_vae", "te", "llm_vision", "embeddings_connectors", "clip_l", "clip_g", "clip_vision"):
             if isinstance(variant.get(sk), dict):
                 files_meta.append(variant[sk])
         for fm in files_meta:
@@ -2145,6 +2240,10 @@ class GgufModelService:
                         if (v.get("io_modalities") or {}).get("inputs") != re_io.get("inputs"):
                             v = dict(v)
                             v["io_modalities"] = re_io
+                    elif str(v.get("capability") or "") == "video_gen" and int(v.get("schema_v") or 0) < 4:
+                        if any(k in kl for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3")):
+                            # 让旧版仅采样了前 4 个 fl2va 文件的 H3 缓存自动失效重探，立即恢复 Ref2VA 视频输入标记
+                            continue
                     out[kl] = v
                 return out
         except Exception:
@@ -2168,7 +2267,7 @@ class GgufModelService:
                 "io_modalities": io_spec,
                 "resident_bytes": int(resident_bytes or 0),
                 "no_variants": bool(no_variants),
-                "schema_v": 3,
+                "schema_v": 4,
             }
             try:
                 self.meta_cache_file.write_text(
@@ -2322,8 +2421,10 @@ class GgufModelService:
                     for aux_key, rel_key in (
                         ("ple_path", "rel_ple_path"),
                         ("vae_path", "rel_vae_path"),
+                        ("audio_vae_path", "rel_audio_vae_path"),
                         ("te_path", "rel_te_path"),
                         ("llm_vision_path", "rel_llm_vision_path"),
+                        ("embeddings_connectors_path", "rel_embeddings_connectors_path"),
                         ("clip_l_path", "rel_clip_l_path"),
                         ("clip_g_path", "rel_clip_g_path"),
                         ("clip_vision_path", "rel_clip_vision_path"),
@@ -2417,8 +2518,10 @@ class GgufModelService:
                         rec_obj.get("mmproj_path") or "",
                         rec_obj.get("ple_path") or "",
                         rec_obj.get("vae_path") or "",
+                        rec_obj.get("audio_vae_path") or "",
                         rec_obj.get("te_path") or "",
                         rec_obj.get("llm_vision_path") or "",
+                        rec_obj.get("embeddings_connectors_path") or "",
                         rec_obj.get("clip_l_path") or "",
                         rec_obj.get("clip_g_path") or "",
                         rec_obj.get("clip_vision_path") or "",
@@ -3002,8 +3105,10 @@ class GgufModelService:
                 best_mmproj["size"] = self._probe_head_size(repo_id, best_mmproj["path"], resolved_source)
 
         best_vae: Optional[dict[str, Any]] = None
+        best_audio_vae: Optional[dict[str, Any]] = None
         best_te: Optional[dict[str, Any]] = None
         best_llm_vis: Optional[dict[str, Any]] = None
+        best_connectors: Optional[dict[str, Any]] = None
         best_clip_l: Optional[dict[str, Any]] = None
         best_clip_g: Optional[dict[str, Any]] = None
         best_clip_vis: Optional[dict[str, Any]] = None
@@ -3072,16 +3177,21 @@ class GgufModelService:
                 best_clip_vis = clip_viss[0]
                 _ensure_size(best_clip_vis)
 
-            # 若仓库仅包含独立 DiT 扩散权重（如 unsloth/flux-3-image-klein-GGUF 等）而未随仓打包 VAE/编码器，自动配对跨仓共享组件
-            if best_vae is None and best_te is None:
-                sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:6])
-                ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
-                if ext_comp:
-                    best_vae = dict(ext_comp["vae"]) if ext_comp.get("vae") else None
-                    best_te = dict(ext_comp["te"]) if ext_comp.get("te") else None
+            # 若仓库仅包含独立 DiT 扩散权重或未随仓打包 .gguf 格式 VAE/编码器（如 MiniMax-H3 的 .safetensors VAE、Flux.3 Klein 等），自动配对跨仓共享组件
+            sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:10])
+            ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
+            if ext_comp:
+                if best_vae is None and ext_comp.get("vae"):
+                    best_vae = dict(ext_comp["vae"])
+                if best_audio_vae is None and ext_comp.get("audio_vae"):
+                    best_audio_vae = dict(ext_comp["audio_vae"])
+                if best_te is None and ext_comp.get("te"):
+                    best_te = dict(ext_comp["te"])
                     best_llm_vis = dict(ext_comp["llm_vision"]) if ext_comp.get("llm_vision") else None
-                    best_clip_l = dict(ext_comp["clip_l"]) if ext_comp.get("clip_l") else best_clip_l
+                    best_connectors = dict(ext_comp["embeddings_connectors"]) if ext_comp.get("embeddings_connectors") else None
                     te_kind = str(ext_comp.get("te_kind") or te_kind)
+                if best_clip_l is None and ext_comp.get("clip_l"):
+                    best_clip_l = dict(ext_comp["clip_l"])
 
         # 识别独立拆分的 PLE / Engram / N-gram 词表分片（优先选用 11.5GB IQ4/Q4 或 21.7GB Q8 版本，避免误选 41GB BF16）
         ple_candidates = [f for f in gguf_files if _is_ple_or_ngram_gguf(f["path"])]
@@ -3115,10 +3225,6 @@ class GgufModelService:
 
         # 合并分卷文件 (-00001-of-0000N.gguf)，并剔除 mmproj / ple / ngram / VAE / 编码器 / MTP 等附属文件
         candidate_files = [f for f in gguf_files if not _is_auxiliary_gguf(f["path"], repo_capability=inferred_cap)]
-        if inferred_cap == "video_gen":
-            t2v_only = [f for f in candidate_files if "t2v" in Path(f["path"]).name.lower()]
-            if t2v_only:
-                candidate_files = t2v_only
 
         groups: dict[str, list[dict[str, Any]]] = {}
         for f in candidate_files:
@@ -3126,9 +3232,19 @@ class GgufModelService:
             key = m.group(1) if m else f["path"]
             groups.setdefault(key, []).append(f)
 
+        distinct_subvariants = {
+            _extract_video_subvariant(Path(sl[0]["path"]).name, inferred_cap)[0]
+            for sl in groups.values()
+            if sl and _extract_video_subvariant(Path(sl[0]["path"]).name, inferred_cap)[0]
+        }
+        has_multi_subvariants = len(distinct_subvariants) >= 2
+
         extra_aux_bytes = sum(
             int(aux_obj.get("size") or 0)
-            for aux_obj in (best_mmproj, best_vae, best_te, best_llm_vis, best_clip_l, best_clip_g, best_clip_vis)
+            for aux_obj in (
+                best_mmproj, best_vae, best_audio_vae, best_te,
+                best_llm_vis, best_connectors, best_clip_l, best_clip_g, best_clip_vis,
+            )
             if aux_obj is not None
         )
 
@@ -3180,7 +3296,9 @@ class GgufModelService:
                 variant_ple = best_ple
 
             fname = Path(first_file["path"]).name
-            quant, score, badge = extract_quant_label(fname)
+            base_quant, score, badge = extract_quant_label(fname)
+            sub_code, sub_title_zh, sub_pill = _extract_video_subvariant(fname, inferred_cap)
+            quant = f"{sub_code}-{base_quant}" if (has_multi_subvariants and sub_code) else base_quant
             if quant in seen_quants:
                 continue
             seen_quants.add(quant)
@@ -3191,8 +3309,24 @@ class GgufModelService:
             total_bytes = model_bytes + extra_aux_bytes + ple_bytes
             fit = evaluate_model_fit_detail(resident_bytes, hw)
             fit_reason = str(fit["reason"])
+            var_probe = {
+                "repo_id": repo_id,
+                "title": fname,
+                "capability": inferred_cap,
+                "has_mmproj": best_mmproj is not None,
+                "clip_vision": best_clip_vis,
+                "audio_vae": best_audio_vae,
+                "llm_vision_path": best_llm_vis["path"] if best_llm_vis else "",
+                "_size_probed": True,
+            }
             variants.append({
                 "quant": quant,
+                "base_quant": base_quant,
+                "subvariant": sub_code if has_multi_subvariants else "",
+                "subvariant_label": sub_title_zh if has_multi_subvariants else "",
+                "subvariant_pill": sub_pill if has_multi_subvariants else "",
+                "io_modalities": resolve_model_io_modalities(var_probe),
+                "reference_policy": resolve_model_reference_policy(var_probe),
                 "score": score,
                 "badge": badge,
                 "display_file": fname if len(shard_list) == 1 else f"{fname} (共 {len(shard_list)} 分卷)",
@@ -3200,9 +3334,11 @@ class GgufModelService:
                 "mmproj": best_mmproj,
                 "ple": variant_ple,
                 "vae": best_vae,
+                "audio_vae": best_audio_vae,
                 "te": best_te,
                 "te_kind": te_kind,
                 "llm_vision": best_llm_vis,
+                "embeddings_connectors": best_connectors,
                 "clip_l": best_clip_l,
                 "clip_g": best_clip_g,
                 "clip_vision": best_clip_vis,
@@ -3254,13 +3390,14 @@ class GgufModelService:
         else:
             cap = inferred_cap
 
-        sample_file_names = " ".join(Path(f["path"]).name for f in candidate_files[:4])
+        sample_file_names = " ".join(Path(f["path"]).name for f in candidate_files)
         probe_rec = {
             "repo_id": repo_id,
             "title": sample_file_names,
             "capability": cap,
             "has_mmproj": best_mmproj is not None,
             "clip_vision": best_clip_vis,
+            "audio_vae": best_audio_vae,
             "llm_vision_path": best_llm_vis["path"] if best_llm_vis else "",
             "_size_probed": True,
         }
@@ -3283,9 +3420,11 @@ class GgufModelService:
             "reference_policy": ref_policy,
             "mmproj": best_mmproj,
             "vae": best_vae,
+            "audio_vae": best_audio_vae,
             "te": best_te,
             "te_kind": te_kind,
             "llm_vision": best_llm_vis,
+            "embeddings_connectors": best_connectors,
             "clip_l": best_clip_l,
             "clip_g": best_clip_g,
             "clip_vision": best_clip_vis,
@@ -3472,7 +3611,7 @@ class GgufModelService:
             all_files = list(variant["files"])
             te_kind = str(variant.get("te_kind") or "")
             aux_slots: list[tuple[str, dict[str, Any]]] = []
-            for slot_key in ("mmproj", "ple", "vae", "te", "llm_vision", "clip_l", "clip_g", "clip_vision"):
+            for slot_key in ("mmproj", "ple", "vae", "audio_vae", "te", "llm_vision", "embeddings_connectors", "clip_l", "clip_g", "clip_vision"):
                 slot_obj = variant.get(slot_key)
                 if slot_obj:
                     aux_slots.append((slot_key, slot_obj))
@@ -3651,8 +3790,10 @@ class GgufModelService:
                 mmproj_saved = str(aux_saved["mmproj"]) if "mmproj" in aux_saved else ""
                 ple_saved = str(aux_saved["ple"]) if "ple" in aux_saved else ""
                 vae_saved = str(aux_saved["vae"]) if "vae" in aux_saved else ""
+                audio_vae_saved = str(aux_saved["audio_vae"]) if "audio_vae" in aux_saved else ""
                 te_saved = str(aux_saved["te"]) if "te" in aux_saved else ""
                 llm_vis_saved = str(aux_saved["llm_vision"]) if "llm_vision" in aux_saved else ""
+                connectors_saved = str(aux_saved["embeddings_connectors"]) if "embeddings_connectors" in aux_saved else ""
                 clip_l_saved = str(aux_saved["clip_l"]) if "clip_l" in aux_saved else ""
                 clip_g_saved = str(aux_saved["clip_g"]) if "clip_g" in aux_saved else ""
                 clip_vis_saved = str(aux_saved["clip_vision"]) if "clip_vision" in aux_saved else ""
@@ -3690,11 +3831,15 @@ class GgufModelService:
                     "rel_ple_path": _rel_or_empty(ple_saved),
                     "vae_path": vae_saved,
                     "rel_vae_path": _rel_or_empty(vae_saved),
+                    "audio_vae_path": audio_vae_saved,
+                    "rel_audio_vae_path": _rel_or_empty(audio_vae_saved),
                     "te_path": te_saved,
                     "rel_te_path": _rel_or_empty(te_saved),
                     "te_kind": te_kind,
                     "llm_vision_path": llm_vis_saved,
                     "rel_llm_vision_path": _rel_or_empty(llm_vis_saved),
+                    "embeddings_connectors_path": connectors_saved,
+                    "rel_embeddings_connectors_path": _rel_or_empty(connectors_saved),
                     "clip_l_path": clip_l_saved,
                     "rel_clip_l_path": _rel_or_empty(clip_l_saved),
                     "clip_g_path": clip_g_saved,
@@ -3836,7 +3981,11 @@ class GgufModelService:
             installed = self._load_installed_raw()
             used_files: set[Path] = set()
             for it in installed:
-                for k in ("model_path", "mmproj_path", "ple_path", "vae_path", "te_path", "clip_l_path", "clip_g_path", "clip_vision_path"):
+                for k in (
+                    "model_path", "mmproj_path", "ple_path", "vae_path", "audio_vae_path",
+                    "te_path", "llm_vision_path", "embeddings_connectors_path",
+                    "clip_l_path", "clip_g_path", "clip_vision_path",
+                ):
                     if it.get(k):
                         used_files.add(Path(str(it[k])).resolve())
                 for sp in (it.get("shard_paths") or []):
@@ -3934,18 +4083,30 @@ class GgufModelService:
             return rec
 
         repo_id = str(rec.get("repo_id") or "")
-        ext_comp = resolve_external_diffusion_companions(repo_id, Path(model_path_str).name)
+        ext_comp = resolve_external_diffusion_companions(
+            repo_id,
+            Path(model_path_str).name,
+            architecture=str(meta.get("architecture") or ""),
+            tensor_family=str(meta.get("tensor_family") or ""),
+        )
         if not ext_comp:
             return rec
+
+        existing_te_name = Path(str(rec.get("te_path") or "")).name.lower()
+        is_32b_te = "32b" in existing_te_name and Path(str(rec.get("te_path") or "")).is_file()
 
         slot_defs: list[tuple[str, str, str, dict[str, Any]]] = []
         for slot_key, path_field, rel_field in (
             ("vae", "vae_path", "rel_vae_path"),
+            ("audio_vae", "audio_vae_path", "rel_audio_vae_path"),
             ("te", "te_path", "rel_te_path"),
+            ("embeddings_connectors", "embeddings_connectors_path", "rel_embeddings_connectors_path"),
             ("clip_l", "clip_l_path", "rel_clip_l_path"),
             ("llm_vision", "llm_vision_path", "rel_llm_vision_path"),
         ):
-            if slot_key == "llm_vision" and not need_vision:
+            if slot_key == "embeddings_connectors" and is_32b_te:
+                continue
+            if slot_key == "llm_vision" and (not need_vision or is_32b_te):
                 # 仅在上传了参考图进行图像编辑时才按需拉取视觉投影头，文生图免额外下载
                 cur_vis = str(rec.get(path_field) or "")
                 if cur_vis and Path(cur_vis).is_file():
@@ -4086,8 +4247,10 @@ class GgufModelService:
                     if it.get("id") == rec["id"]:
                         for k in (
                             "vae_path", "rel_vae_path",
+                            "audio_vae_path", "rel_audio_vae_path",
                             "te_path", "rel_te_path", "te_kind",
                             "llm_vision_path", "rel_llm_vision_path",
+                            "embeddings_connectors_path", "rel_embeddings_connectors_path",
                             "clip_l_path", "rel_clip_l_path",
                             "gguf_meta",
                         ):

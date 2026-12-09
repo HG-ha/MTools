@@ -3770,7 +3770,7 @@ def test_zero_name_dynamic_gguf_binary_multimodal_adaptation(tmp_path: Path) -> 
     assert rec_vh3["capability"] == "video_gen"
     assert rec_vh3["reference_policy"]["mode"] == "first_last_frame"
     assert rec_vh3["reference_policy"]["supports_end_image"] is True
-    assert resolve_video_timing(rec_vh3, duration_seconds=2.0) == (49, 24, 2.04)
+    assert resolve_video_timing(rec_vh3, duration_seconds=2.0) == (56, 24, 2.33)
     # 挂载音频 VAE 权重后自动升级为全模态 Ref2VA
     fake_avae = d_vh3 / "avae.safetensors"
     fake_avae.write_bytes(b"AVAE")
@@ -3814,3 +3814,148 @@ def test_zero_name_dynamic_gguf_binary_multimodal_adaptation(tmp_path: Path) -> 
     assert rec_tts_cln["reference_policy"]["mode"] == "voice_clone"
     assert rec_tts_cln["reference_policy"]["max_audios"] == 1
     assert rec_tts_cln["reference_policy"]["audio_role"] == "speaker_clone"
+
+
+def test_minimax_h3_multi_subvariant_repo_companions_and_ref_video_audio_split(tmp_path: Path) -> None:
+    """验证 MiniMax-H3 同仓 FL2VA/Ref2VA 双版本并列保留、四件套自动配对、32px/17k+5 网格及参考视频帧目录+音轨拆分。"""
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from services.gguf_model_service import resolve_external_diffusion_companions, resolve_model_io_modalities
+    from services.local_ai_engine_service import resolve_video_timing
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService.instance(cfg)
+
+    # 1. 未探测广场卡片与同仓混放 fl2va + ref2va 的探测结果：均正确暴露视频+音频参考，且保留两套同量化子变体
+    card_io = resolve_model_io_modalities({"repo_id": "ChrisColeTech/minimax-h3-turbo-GGUF", "capability": "video_gen"})
+    assert card_io["inputs"] == ["文字", "图片", "视频", "语音"]
+
+    mixed_h3_files = [
+        {"path": "split/diffusion_models/minimax_h3_fl2va_turbo_Q3_K_M.gguf", "size": 8 * (1024 ** 3), "sha256": "s1"},
+        {"path": "split/diffusion_models/minimax_h3_fl2va_turbo_Q4_K_M.gguf", "size": 10 * (1024 ** 3), "sha256": "s2"},
+        {"path": "split/diffusion_models/minimax_h3_fl2va_turbo_Q6_K.gguf", "size": 15 * (1024 ** 3), "sha256": "s3"},
+        {"path": "split/diffusion_models/minimax_h3_fl2va_turbo_Q8_0.gguf", "size": 20 * (1024 ** 3), "sha256": "s4"},
+        {"path": "split/diffusion_models/minimax_h3_ref2va_turbo_Q4_K_M.gguf", "size": 10 * (1024 ** 3), "sha256": "s5"},
+        {"path": "split/diffusion_models/minimax_h3_ref2va_turbo_Q6_K.gguf", "size": 15 * (1024 ** 3), "sha256": "s6"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("huggingface", mixed_h3_files)):
+        inspected = svc.inspect_repo_variants("ChrisColeTech/minimax-h3-turbo-GGUF", source="huggingface")
+
+    assert inspected["io_modalities"]["inputs"] == ["文字", "图片", "视频", "语音"]
+    assert inspected["reference_policy"]["mode"] == "ref2va"
+    assert inspected["vae"] and "minimax_h3_sol_vae" in inspected["vae"]["path"]
+    assert inspected["audio_vae"] and "minimax_h3_audio_vae" in inspected["audio_vae"]["path"]
+    assert inspected["te"] and "Qwen3VL-4B" in inspected["te"]["path"]
+    assert inspected["embeddings_connectors"] and "ClipProj" in inspected["embeddings_connectors"]["path"]
+
+    quants = {v["quant"]: v for v in inspected["variants"]}
+    assert "Ref2VA-Q4_K_M" in quants and "FL2VA-Q4_K_M" in quants
+    assert quants["Ref2VA-Q4_K_M"]["reference_policy"]["mode"] == "ref2va"
+    assert quants["Ref2VA-Q4_K_M"]["reference_policy"]["max_videos"] == 2
+    assert quants["FL2VA-Q4_K_M"]["reference_policy"]["mode"] == "first_last_frame"
+    assert quants["FL2VA-Q4_K_M"]["reference_policy"]["max_videos"] == 0
+
+    # 2. MiniMax-H3 Ref2VA 命令行生成：自动对齐 32px 分辨率、17k+5 (24fps) 帧数、CFG=1.0、挂载四件套并把参考视频拆为 24fps 帧目录
+    comp = resolve_external_diffusion_companions("ChrisColeTech/minimax-h3-turbo-GGUF", "minimax_h3_ref2va_turbo_Q4_K_M.gguf")
+    assert set(comp.keys()) >= {"vae", "audio_vae", "te", "llm_vision", "embeddings_connectors"}
+
+    h3_model = tmp_path / "minimax_h3_ref2va_turbo_Q4_K_M.gguf"
+    h3_model.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "ltx2")],
+            [("video_patch_proj.weight", (96, 5376)), ("audio_patch_proj.weight", (32, 5376))],
+        )
+    )
+    f_vae = tmp_path / "sol_vae.safetensors"
+    f_avae = tmp_path / "audio_vae.safetensors"
+    f_te = tmp_path / "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+    f_vis = tmp_path / "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf"
+    f_conn = tmp_path / "mmh3-4b-ClipProj-v3.1.safetensors"
+    for fp in (f_vae, f_avae, f_te, f_vis, f_conn):
+        fp.write_bytes(b"WEIGHTS" * 300)
+
+    h3_rec = {
+        "id": "ChrisColeTech/minimax-h3-turbo-GGUF:Ref2VA-Q4_K_M",
+        "repo_id": "ChrisColeTech/minimax-h3-turbo-GGUF",
+        "title": "minimax_h3_ref2va_turbo_Q4_K_M",
+        "capability": "video_gen",
+        "model_path": str(h3_model),
+        "vae_path": str(f_vae),
+        "audio_vae_path": str(f_avae),
+        "te_path": str(f_te),
+        "te_kind": "llm",
+        "llm_vision_path": str(f_vis),
+        "embeddings_connectors_path": str(f_conn),
+    }
+    assert resolve_video_timing(h3_rec, video_frames=50) == (56, 24, 2.33)
+
+    ref_img = tmp_path / "char.png"
+    Image.new("RGB", (300, 200), (120, 80, 40)).save(ref_img)
+    ref_vid = tmp_path / "short_2frames.mp4"
+    vw = cv2.VideoWriter(str(ref_vid), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (100, 80))
+    for i in range(2):
+        vw.write(np.full((80, 100, 3), 50 + i * 60, dtype=np.uint8))
+    vw.release()
+    paired_wav = tmp_path / "paired.wav"
+    paired_wav.write_bytes(b"RIFF" + b"\x00" * 2048)
+
+    fake_sd = tmp_path / "sd-cli"
+    fake_sd.write_bytes(b"BIN")
+    captured_cmds: list[list[str]] = []
+    ref_vid_frame_counts: list[int] = []
+
+    class _FakeH3Proc:
+        def __init__(self, cmd: list[str], **_kw):
+            captured_cmds.append(list(cmd))
+            if "--ref-video" in cmd:
+                rv_dir = Path(cmd[cmd.index("--ref-video") + 1])
+                ref_vid_frame_counts.append(len(list(rv_dir.glob("frame_*.png"))))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).parent.mkdir(parents=True, exist_ok=True)
+            Path(cmd[out_idx]).write_bytes(b"MP4_OUT")
+            self.stdin = None
+            self.stderr = None
+            self.stdout = io.BytesIO(b"1/4\n4/4\n")
+            self.pid = 43210
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=fake_sd),
+        patch.object(eng, "_resolve_ffmpeg_tools", return_value=(None, None)),
+        patch("services.local_ai_engine_service.extract_reference_video_audio_wav", return_value=paired_wav),
+        patch("subprocess.Popen", side_effect=_FakeH3Proc),
+    ):
+        out_res = eng.generate_video(
+            h3_rec,
+            "the character from <Picture 1> moves like <Video 1>",
+            width=832,
+            height=480,
+            video_frames=56,
+            ref_images=[ref_img],
+            ref_videos=[ref_vid],
+        )
+
+    assert out_res["width"] == 832 and out_res["height"] == 480
+    assert out_res["frames"] == 56 and out_res["fps"] == 24
+    cmd_run = captured_cmds[-1]
+    assert "--diffusion-fa" in cmd_run
+    assert cmd_run[cmd_run.index("--cfg-scale") + 1] == "1.00"
+    assert cmd_run[cmd_run.index("--steps") + 1] == "4"
+    assert "--vae" in cmd_run and "--audio-vae" in cmd_run
+    assert "--llm" in cmd_run and "--llm_vision" in cmd_run and "--embeddings-connectors" in cmd_run
+    assert "-r" in cmd_run and "--ref-video" in cmd_run and "--ref-video-audio" in cmd_run
+    # 仅 2 帧的极短参考视频已自动补齐至最低 5 帧序列目录
+    assert ref_vid_frame_counts == [5]

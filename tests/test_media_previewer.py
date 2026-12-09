@@ -23,6 +23,7 @@ from components.media_previewer import (
     open_media_preview,
     open_svg_preview,
     open_video_preview,
+    render_annotations_to_image,
     wrap_preview_trigger,
 )
 from components.workspace_ui import WorkspacePreviewPanel, image_canvas
@@ -294,6 +295,323 @@ class TestMediaPreviewer(unittest.TestCase):
             vid_btns[0].on_click(None)
             self.assertEqual(len(page.overlay), 1)
             close_media_preview(page)
+
+    def test_preview_overlays_satisfy_flutter_parent_data_and_stage_size_invariants(self) -> None:
+        """确保图片、无显式宽高 viewBox SVG 与视频三大预览灯箱均不存在 Wrap+Expand 或非 Flex 容器内 Expand 崩溃，且预览画布具备显式宽高。"""
+        from test_ui_layout_audit import _walk_layout_violations
+
+        def _check_non_flex_expand(ctrl: ft.Control, parent: ft.Control | None = None, path: str = "") -> list[str]:
+            errs: list[str] = []
+            cur = f"{path}/{type(ctrl).__name__}" if path else type(ctrl).__name__
+            if parent is not None and isinstance(parent, (ft.Container, ft.InteractiveViewer)) and getattr(ctrl, "expand", None):
+                errs.append(f"NON_FLEX_EXPAND: {cur} has expand={ctrl.expand!r} inside {type(parent).__name__}")
+            content = getattr(ctrl, "content", None)
+            if isinstance(content, ft.Control):
+                errs.extend(_check_non_flex_expand(content, ctrl, cur))
+            for idx, ch in enumerate(getattr(ctrl, "controls", None) or []):
+                if isinstance(ch, ft.Control):
+                    errs.extend(_check_non_flex_expand(ch, ctrl, f"{cur}[{idx}]"))
+            return errs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img_p = Path(tmp) / "pic.png"
+            Image.new("RGB", (512, 512), (20, 90, 180)).save(img_p)
+            vid_p = Path(tmp) / "clip.mp4"
+            writer = cv2.VideoWriter(str(vid_p), cv2.VideoWriter_fourcc(*"mp4v"), 12.0, (128, 96))
+            for _ in range(6):
+                writer.write(np.full((96, 128, 3), 80, dtype=np.uint8))
+            writer.release()
+
+            page = _FakePage()
+
+            # 1. 图片预览灯箱
+            open_image_preview(page, img_p, actions=[ft.OutlinedButton("保存")])
+            root_img = page.overlay[0]
+            self.assertEqual(_walk_layout_violations(root_img), [])
+            self.assertEqual(_check_non_flex_expand(root_img), [])
+            img_ctrl = next(c for c in _walk_controls(root_img) if isinstance(c, ft.Image))
+            self.assertGreater(int(img_ctrl.width or 0), 400)
+            self.assertGreater(int(img_ctrl.height or 0), 250)
+            close_media_preview(page)
+
+            # 2. 仅含 viewBox 无 width/height 属性的 SVG 矢量灯箱
+            open_svg_preview(page, '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256"><path d="M10 10 H 240 V 240 H 10 Z"/></svg>')
+            root_svg = page.overlay[0]
+            self.assertEqual(_walk_layout_violations(root_svg), [])
+            self.assertEqual(_check_non_flex_expand(root_svg), [])
+            svg_ctrl = next(c for c in _walk_controls(root_svg) if isinstance(c, ft.Image))
+            self.assertGreater(int(svg_ctrl.width or 0), 400)
+            self.assertGreater(int(svg_ctrl.height or 0), 250)
+            close_media_preview(page)
+
+            # 3. 视频预览灯箱
+            open_video_preview(page, vid_p, actions=[ft.OutlinedButton("插帧")])
+            root_vid = page.overlay[0]
+            self.assertEqual(_walk_layout_violations(root_vid), [])
+            self.assertEqual(_check_non_flex_expand(root_vid), [])
+            vid_img_ctrl = next(c for c in _walk_controls(root_vid) if isinstance(c, ft.Image))
+            self.assertGreater(int(vid_img_ctrl.width or 0), 400)
+            self.assertGreater(int(vid_img_ctrl.height or 0), 250)
+            close_media_preview(page)
+
+            # 4. 图片标注涂鸦与贴图模式（含顶部工具栏 + 多层贴图画板）同样满足零布局违规
+            open_image_preview(page, img_p, start_in_edit_mode=True)
+            root_edit = page.overlay[0]
+            toolbar_ctrl = next(
+                c for c in _walk_controls(root_edit)
+                if isinstance(c, ft.Container) and isinstance(getattr(c, "data", None), dict) and "add_sticker_pil" in c.data
+            )
+            toolbar_ctrl.data["add_sticker_pil"](Image.new("RGBA", (96, 96), (0, 220, 120, 220)))
+            self.assertEqual(_walk_layout_violations(root_edit), [])
+            self.assertEqual(_check_non_flex_expand(root_edit), [])
+            close_media_preview(page)
+
+    def test_render_annotations_to_image_all_five_tools_and_alpha(self) -> None:
+        # 1. 画圈、方框、箭头、画笔在原分辨率 RGBA 图像上的精准渲染与透明通道保持
+        base_rgba = Image.new("RGBA", (400, 300), (20, 30, 40, 200))
+        ops = [
+            {"tool": "circle", "x0": 0.1, "y0": 0.1, "x1": 0.5, "y1": 0.5, "color": "#FF3B30", "width": 5.0},
+            {"tool": "rect", "x0": 0.55, "y0": 0.1, "x1": 0.9, "y1": 0.45, "color": "#34C759", "width": 4.5},
+            {"tool": "arrow", "x0": 0.15, "y0": 0.85, "x1": 0.48, "y1": 0.55, "color": "#0A84FF", "width": 5.0},
+            {"tool": "brush", "points": [(0.6, 0.7), (0.75, 0.8), (0.9, 0.75)], "color": "#FFCC00", "width": 6.0},
+        ]
+        out_rgba = render_annotations_to_image(base_rgba, ops, display_size=(400, 300))
+        self.assertEqual(out_rgba.size, (400, 300))
+        self.assertEqual(out_rgba.mode, "RGBA")
+        # 圆周顶部点 (x=0.3*400=120, y=0.1*300=30) 应被染成醒目红，而圆心 (120, 90) 保持原底色
+        top_edge_r, top_edge_g, _, _ = out_rgba.getpixel((120, 30))
+        self.assertGreater(top_edge_r, 180)
+        self.assertLess(top_edge_g, 90)
+        self.assertEqual(out_rgba.getpixel((120, 90)), (20, 30, 40, 200))
+
+        # 2. 马赛克像素化模糊验证：高频黑白棋盘格在框选区域内被均值化块状打码
+        checker = np.zeros((120, 120, 3), dtype=np.uint8)
+        checker[::2, ::2] = 255
+        checker[1::2, 1::2] = 255
+        base_rgb = Image.fromarray(checker, mode="RGB")
+        out_mosaic = render_annotations_to_image(
+            base_rgb,
+            [{"tool": "mosaic", "x0": 0.2, "y0": 0.2, "x1": 0.8, "y1": 0.8, "width": 4.5}],
+            display_size=(120, 120),
+        )
+        self.assertEqual(out_mosaic.mode, "RGB")
+        arr_out = np.asarray(out_mosaic)
+        # 中心马赛克块内相邻像素应一致且接近灰阶均值，而外部区域保持 0/255 棋盘格
+        self.assertEqual(tuple(arr_out[60, 60]), tuple(arr_out[60, 61]))
+        self.assertTrue(60 <= int(arr_out[60, 60, 0]) <= 195)
+        self.assertIn(int(arr_out[4, 4, 0]), (0, 255))
+
+    def test_interactive_annotation_editor_gestures_undo_redo_and_nondestructive_apply(self) -> None:
+        import flet.canvas as cv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            src_p = Path(tmp) / "origin.png"
+            out_dir = Path(tmp) / "annotated_out"
+            orig_im = Image.new("RGB", (600, 400), (25, 35, 50))
+            orig_im.save(src_p)
+            orig_bytes = src_p.read_bytes()
+
+            saved_paths: list[Path] = []
+            page = _FakePage()
+            open_image_preview(
+                page,
+                src_p,
+                start_in_edit_mode=True,
+                on_save_edited=lambda p: saved_paths.append(p),
+                apply_button_label="应用到参考图",
+                edited_output_dir=out_dir,
+            )
+            root = page.overlay[0]
+            gesture = next(c for c in _walk_controls(root) if isinstance(c, ft.GestureDetector))
+            canvas = [c for c in _walk_controls(root) if isinstance(c, cv.Canvas)][-1]
+            dw, dh = float(canvas.width), float(canvas.height)
+            self.assertGreater(dw, 100)
+            self.assertGreater(dh, 100)
+
+            # 1. 默认「画圈」工具拖拽画一个红圈
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.2, y=dh * 0.2)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.6, y=dh * 0.6)))
+            gesture.on_pan_end(SimpleNamespace())
+            self.assertEqual(len(canvas.shapes), 1)
+            self.assertIsInstance(canvas.shapes[0], cv.Oval)
+
+            # 2. 按数字键 3 切换「箭头」工具再画一个箭头（包含箭杆 + 三角箭头共 2 个图元）
+            page.on_keyboard_event(SimpleNamespace(key="3", ctrl=False, meta=False, shift=False))
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.1, y=dh * 0.8)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.45, y=dh * 0.55)))
+            gesture.on_pan_end(SimpleNamespace())
+            self.assertEqual(len(canvas.shapes), 3)
+
+            # 3. Ctrl+Z 撤销箭头，Ctrl+Y 重做恢复箭头
+            page.on_keyboard_event(SimpleNamespace(key="Z", ctrl=True, meta=False, shift=False))
+            self.assertEqual(len(canvas.shapes), 1)
+            page.on_keyboard_event(SimpleNamespace(key="Y", ctrl=True, meta=False, shift=False))
+            self.assertEqual(len(canvas.shapes), 3)
+
+            # 4. 点击「应用到参考图」无损导出高清标注 PNG 并触发回调
+            apply_btn = next(
+                c for c in _walk_controls(root)
+                if isinstance(c, ft.Container) and getattr(c, "bgcolor", None) == "#2563EB"
+            )
+            apply_btn.on_click(None)
+            self.assertEqual(len(saved_paths), 1)
+            out_p = saved_paths[0]
+            self.assertTrue(out_p.is_file())
+            self.assertEqual(src_p.read_bytes(), orig_bytes)  # 原图零破坏
+            with Image.open(out_p) as saved_im:
+                self.assertEqual(saved_im.size, (600, 400))
+                self.assertNotEqual(list(saved_im.getdata()), list(orig_im.getdata()))
+
+            # 退出标注后按一次 Esc 关闭预览灯箱
+            page.on_keyboard_event(SimpleNamespace(key="Escape"))
+            self.assertEqual(len(page.overlay), 0)
+
+    def test_local_ai_view_circle_annotate_generated_image_into_reference_slot(self) -> None:
+        import flet.canvas as cv
+        from views.ai.local_ai_view import LocalAiView
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gen_p = Path(tmp) / "ai_out.png"
+            Image.new("RGB", (320, 320), (30, 60, 90)).save(gen_p)
+
+            page = _FakePage()
+            view = LocalAiView.__new__(LocalAiView)
+            view._saved_page = page
+            view._is_dark_mode = lambda: True
+            view._pending_ref_images = []
+            view._pending_end_image = ""
+            view._pending_images = []
+            view._active_reference_policy = lambda rec=None: {
+                "capability": "image_gen",
+                "mode": "multi_ref_image",
+                "max_images": 4,
+                "image_role": "ref_images",
+            }
+            toasts: list[str] = []
+            view._toast = lambda msg, error=False: toasts.append(msg)
+            view._safe_update = lambda *a: None
+            view._render_attachments_bar = lambda: None
+            view.add_files = lambda files: view._pending_ref_images.extend(str(f) for f in files)
+
+            msg = {"role": "assistant", "model": "flux-edit", "image_path": str(gen_p)}
+            view._current_session = lambda: {"id": "s_edit", "messages": [msg]}
+
+            bubble = view._build_message_bubble(msg)
+            circle_btn = next(
+                c for c in _walk_controls(bubble)
+                if isinstance(c, ft.FilledTonalButton) and c.content == "圈选标注"
+            )
+            circle_btn.on_click(None)
+            self.assertEqual(len(page.overlay), 1)
+
+            # 直接处于标注编辑态，画一个圈后点击「作为参考图」
+            root = page.overlay[0]
+            gesture = next(c for c in _walk_controls(root) if isinstance(c, ft.GestureDetector))
+            canvas = [c for c in _walk_controls(root) if isinstance(c, cv.Canvas)][-1]
+            dw, dh = float(canvas.width), float(canvas.height)
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.25, y=dh * 0.25)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.75, y=dh * 0.75)))
+            gesture.on_pan_end(SimpleNamespace())
+
+            apply_btn = next(
+                c for c in _walk_controls(root)
+                if isinstance(c, ft.Container) and getattr(c, "bgcolor", None) == "#2563EB"
+            )
+            apply_btn.on_click(None)
+
+            # 预览灯箱自动收起，且新生成的红圈标注图已自动写入模型的参考图槽位
+            self.assertEqual(len(page.overlay), 0)
+            self.assertEqual(len(view._pending_ref_images), 1)
+            self.assertTrue(Path(view._pending_ref_images[0]).is_file())
+            self.assertNotEqual(Path(view._pending_ref_images[0]).resolve(), gen_p.resolve())
+
+    def test_interactive_sticker_overlay_move_resize_undo_and_circle_on_top(self) -> None:
+        """验证贴图功能：贴入透明 PNG、拖拽移动、右下角等比缩放、撤销/重做、在贴图之上画圈并无损合成导出。"""
+        import flet.canvas as cv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            bg_p = Path(tmp) / "bg.png"
+            out_dir = Path(tmp) / "sticker_out"
+            Image.new("RGB", (500, 400), (15, 25, 40)).save(bg_p)
+
+            # 构造带透明外圈、中心纯绿核的 RGBA 贴图
+            sticker_im = Image.new("RGBA", (120, 120), (0, 0, 0, 0))
+            for y in range(20, 100):
+                for x in range(20, 100):
+                    sticker_im.putpixel((x, y), (10, 230, 90, 255))
+
+            saved_paths: list[Path] = []
+            page = _FakePage()
+            open_image_preview(
+                page,
+                bg_p,
+                start_in_edit_mode=True,
+                on_save_edited=lambda p: saved_paths.append(p),
+                edited_output_dir=out_dir,
+            )
+            root = page.overlay[0]
+            toolbar_ctrl = next(
+                c for c in _walk_controls(root)
+                if isinstance(c, ft.Container) and isinstance(getattr(c, "data", None), dict) and "add_sticker_pil" in c.data
+            )
+            gesture = next(c for c in _walk_controls(root) if isinstance(c, ft.GestureDetector))
+            canvas = [c for c in _walk_controls(root) if isinstance(c, cv.Canvas)][-1]
+            dw, dh = float(canvas.width), float(canvas.height)
+
+            # 1. 添加贴图：自动进入「调整贴图」模式并选中贴图
+            stk_op = toolbar_ctrl.data["add_sticker_pil"](sticker_im)
+            self.assertIsNotNone(stk_op)
+            init_x0, init_y0, init_x1, init_y1 = stk_op["x0"], stk_op["y0"], stk_op["x1"], stk_op["y1"]
+
+            # 2. 按住贴图中心向右下方拖拽平移
+            cx_px, cy_px = (init_x0 + init_x1) * 0.5 * dw, (init_y0 + init_y1) * 0.5 * dh
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=cx_px, y=cy_px)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=cx_px + dw * 0.15, y=cy_px + dh * 0.12)))
+            gesture.on_pan_end(SimpleNamespace())
+            moved_x0, moved_y0 = stk_op["x0"], stk_op["y0"]
+            self.assertGreater(moved_x0, init_x0 + 0.10)
+            self.assertGreater(moved_y0, init_y0 + 0.08)
+
+            # 3. 拖拽贴图右下角手柄放大贴图
+            br_x, br_y = stk_op["x1"] * dw, stk_op["y1"] * dh
+            old_w = stk_op["x1"] - stk_op["x0"]
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=br_x, y=br_y)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=br_x + 48.0, y=br_y + 48.0)))
+            gesture.on_pan_end(SimpleNamespace())
+            resized_w = stk_op["x1"] - stk_op["x0"]
+            self.assertGreater(resized_w, old_w)
+
+            # 4. Ctrl+Z 撤销缩放，Ctrl+Y 重做恢复缩放
+            page.on_keyboard_event(SimpleNamespace(key="Z", ctrl=True, meta=False, shift=False))
+            page.on_keyboard_event(SimpleNamespace(key="Y", ctrl=True, meta=False, shift=False))
+
+            # 5. 按数字键 1 切回「画圈」工具，在贴图上方叠加画一个红圈并导出
+            page.on_keyboard_event(SimpleNamespace(key="1", ctrl=False, meta=False, shift=False))
+            gesture.on_pan_start(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.45, y=dh * 0.45)))
+            gesture.on_pan_update(SimpleNamespace(local_position=SimpleNamespace(x=dw * 0.85, y=dh * 0.85)))
+            gesture.on_pan_end(SimpleNamespace())
+
+            apply_btn = next(
+                c for c in _walk_controls(root)
+                if isinstance(c, ft.Container) and getattr(c, "bgcolor", None) == "#2563EB"
+            )
+            apply_btn.on_click(None)
+            self.assertEqual(len(saved_paths), 1)
+            with Image.open(saved_paths[0]) as comp_im:
+                self.assertEqual(comp_im.size, (500, 400))
+                arr = np.asarray(comp_im)
+                # 画面中既包含贴图的翠绿色像素 (G > 200, R < 40)，又包含上层红圈像素 (R > 200, G < 90)
+                has_green_sticker = bool(np.any((arr[:, :, 1] > 200) & (arr[:, :, 0] < 50)))
+                has_red_circle = bool(np.any((arr[:, :, 0] > 200) & (arr[:, :, 1] < 90)))
+                self.assertTrue(has_green_sticker)
+                self.assertTrue(has_red_circle)
+
+            # 6. 边界裁剪安全性：贴图部分超出画布边缘时同样无报错无损合成
+            clipped = render_annotations_to_image(
+                Image.new("RGB", (200, 200), (10, 10, 10)),
+                [{"tool": "sticker", "x0": -0.25, "y0": -0.25, "x1": 0.35, "y1": 0.35, "image": sticker_im}],
+            )
+            self.assertEqual(clipped.size, (200, 200))
 
 
 if __name__ == "__main__":

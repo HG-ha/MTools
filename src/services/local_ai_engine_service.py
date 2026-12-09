@@ -19,6 +19,7 @@ from collections import deque
 import html
 import io
 import json
+import math
 import os
 from pathlib import Path
 import platform
@@ -322,26 +323,42 @@ def prepare_reference_video_for_sd(
     ffmpeg_bin: Optional[Path] = None,
     idx: int = 0,
 ) -> Path:
-    """将生视频参考视频/控制视频规整为 sd-cli 兼容格式（限制安全时长、采样帧率与尺寸，或转换为帧序列目录）。"""
+    """将生视频参考视频/控制视频规整为 sd-cli 原生兼容的有序 PNG 帧序列目录（sd-cli 原生不直接解 H.264 MP4）。
+
+    - Ref2VA：按官方规范输出 24fps、32px 网格对齐的有序 PNG 帧目录（且至少补齐 5 帧）；
+    - Control-Video：按输出帧率与目标宽高解出有序 PNG 帧目录。
+    """
     p = Path(src_path)
     if p.is_dir():
         return p
     if not p.is_file():
         raise FileNotFoundError(f"参考视频不存在: {p}")
 
-    # Ref2VA 优先使用 FFmpeg 转码为 <= max_duration_s、24fps 标准 H.264 MP4（保留内嵌音轨）
-    if role == "ref_videos" and ffmpeg_bin is not None and ffmpeg_bin.is_file():
-        out_mp4 = dst_dir / f"norm_refvid_{idx}.mp4"
+    frames_dir = dst_dir / f"norm_{role}_frames_{idx}"
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    snap_grid = 32 if role == "ref_videos" else 16
+
+    # 优先使用 FFmpeg 高速抽帧为有序 PNG 目录
+    if ffmpeg_bin is not None and ffmpeg_bin.is_file():
         fps_val = max(8, int(target_fps or 24))
-        vf_chain = f"fps={fps_val},scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease,pad=ceil(iw/16)*16:ceil(ih/16)*16"
+        if target_w > 0 and target_h > 0:
+            vf_chain = (
+                f"fps={fps_val},"
+                f"scale={int(target_w)}:{int(target_h)}:force_original_aspect_ratio=increase,"
+                f"crop={int(target_w)}:{int(target_h)}"
+            )
+        else:
+            vf_chain = (
+                f"fps={fps_val},"
+                f"scale='min(1024,iw)':'min(1024,ih)':force_original_aspect_ratio=decrease,"
+                f"pad=ceil(iw/{snap_grid})*{snap_grid}:ceil(ih/{snap_grid})*{snap_grid}"
+            )
         ff_cmd = [
             str(ffmpeg_bin), "-y",
             "-i", str(p),
             "-t", f"{max(1.0, float(max_duration_s)):.2f}",
             "-vf", vf_chain,
-            "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
-            "-c:a", "aac", "-ar", "24000", "-ac", "1",
-            str(out_mp4),
+            str(frames_dir / "frame_%04d.png"),
         ]
         res = subprocess.run(
             ff_cmd,
@@ -349,10 +366,15 @@ def prepare_reference_video_for_sd(
             timeout=90.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if res.returncode == 0 and out_mp4.is_file() and out_mp4.stat().st_size > 0:
-            return out_mp4
+        extracted = sorted(frames_dir.glob("frame_*.png"))
+        if res.returncode == 0 and extracted:
+            if role == "ref_videos" and len(extracted) < 5:
+                last_f = extracted[-1]
+                for pad_i in range(len(extracted) + 1, 6):
+                    shutil.copy2(last_f, frames_dir / f"frame_{pad_i:04d}.png")
+            return frames_dir
 
-    # Control-Video（以及无 FFmpeg 时的 Ref2VA 兜底）：用 OpenCV 解码输出为有序帧目录（sd-cli 原生支持帧目录）
+    # OpenCV 纯 Python 解码输出为有序帧目录兜底
     import cv2
 
     cap = cv2.VideoCapture(str(p))
@@ -367,8 +389,6 @@ def prepare_reference_video_for_sd(
         max_out_frames = max(1, int(round(max(1.0, float(max_duration_s)) * out_fps)))
         step = max(1.0, src_fps / max(1.0, out_fps))
 
-        frames_dir = dst_dir / f"norm_{role}_frames_{idx}"
-        frames_dir.mkdir(parents=True, exist_ok=True)
         written = 0
         src_idx = 0
         next_pick = 0.0
@@ -381,11 +401,12 @@ def prepare_reference_video_for_sd(
                 im = Image.fromarray(rgb_arr)
                 if target_w > 0 and target_h > 0:
                     im = ImageOps.fit(im, (int(target_w), int(target_h)), method=Image.Resampling.LANCZOS)
-                elif max(im.size) > 1024:
-                    sc = 1024.0 / float(max(im.size))
-                    nw = max(64, int(round((im.size[0] * sc) / 16.0)) * 16)
-                    nh = max(64, int(round((im.size[1] * sc) / 16.0)) * 16)
-                    im = im.resize((nw, nh), Image.Resampling.LANCZOS)
+                else:
+                    sc = min(1.0, 1024.0 / float(max(1, max(im.size))))
+                    nw = max(snap_grid * 2, int(round((im.size[0] * sc) / float(snap_grid))) * snap_grid)
+                    nh = max(snap_grid * 2, int(round((im.size[1] * sc) / float(snap_grid))) * snap_grid)
+                    if (nw, nh) != im.size:
+                        im = im.resize((nw, nh), Image.Resampling.LANCZOS)
                 im.save(frames_dir / f"frame_{written:04d}.png", format="PNG")
                 written += 1
                 next_pick += step
@@ -395,12 +416,48 @@ def prepare_reference_video_for_sd(
 
     if written == 0:
         raise ValueError(f"参考视频未提取到有效画面帧: {p.name}")
-    # MiniMax-H3 / LTX-2 引擎要求参考视频在 24fps 下至少包含 5 帧，对极短片段自动复制末帧补齐
+    # MiniMax-H3 引擎要求参考视频在 24fps 下至少包含 5 帧，对极短片段自动复制末帧补齐
     if role == "ref_videos" and written < 5:
         last_frame = frames_dir / f"frame_{written - 1:04d}.png"
         for pad_i in range(written, 5):
             shutil.copy2(last_frame, frames_dir / f"frame_{pad_i:04d}.png")
     return frames_dir
+
+
+def extract_reference_video_audio_wav(
+    src_path: Path,
+    dst_dir: Path,
+    *,
+    max_duration_s: float = 10.0,
+    ffmpeg_bin: Optional[Path] = None,
+    idx: int = 0,
+) -> Optional[Path]:
+    """为 MiniMax-H3 Ref2VA 从参考视频中分离出配套立体声 32kHz WAV 音轨（供 --ref-video-audio 按序配对）。"""
+    p = Path(src_path)
+    if not p.is_file() or ffmpeg_bin is None or not ffmpeg_bin.is_file():
+        return None
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    out_wav = dst_dir / f"norm_refvid_aud_{idx}.wav"
+    ff_cmd = [
+        str(ffmpeg_bin), "-y",
+        "-i", str(p),
+        "-t", f"{max(1.0, float(max_duration_s)):.2f}",
+        "-vn", "-ac", "2", "-ar", "32000", "-c:a", "pcm_s16le",
+        str(out_wav),
+    ]
+    try:
+        res = subprocess.run(
+            ff_cmd,
+            capture_output=True,
+            timeout=30.0,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 1024:
+            return out_wav
+    except Exception:
+        pass
+    out_wav.unlink(missing_ok=True)
+    return None
 
 
 def probe_audio_duration_seconds(
@@ -845,30 +902,42 @@ def resolve_video_timing(
     arch = str(meta.get("architecture") or "").lower()
     low_name = f"{model_record.get('id', '')} {Path(str(model_record.get('model_path') or '')).name}".lower()
 
-    if (
-        arch in ("ltxv", "ltx", "ltx2")
+    is_h3_grid = (
+        arch == "ltx2"
         or meta.get("tensor_family") == "minimax_h3_av"
-        or any(k in low_name for k in ("ltx", "minimax-h3", "minimax_h3"))
-    ):
-        native_fps, stride = 24, 8
+        or any(k in low_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+    )
+    if is_h3_grid:
+        # MiniMax-H3 官方规范：固定 24fps，帧数对齐 17k + 5 网格（最低 5 帧，如 22 / 39 / 56 / 73 / 90 / 124）
+        native_fps, stride, offset = 24, 17, 5
+    elif arch in ("ltxv", "ltx") or "ltx" in low_name:
+        native_fps, stride, offset = 24, 8, 1
     elif arch == "mochi" or "mochi" in low_name:
-        native_fps, stride = 24, 6
+        native_fps, stride, offset = 24, 6, 1
     elif arch in ("cogvideo", "cogvideox") or "cogvideo" in low_name:
-        native_fps, stride = (8 if "2b" in low_name else 16), 4
+        native_fps, stride, offset = (8 if "2b" in low_name else 16), 4, 1
     else:
         # Wan2.1 / Wan2.2 / HunyuanVideo 等主流 3D 因果 VAE 视频架构原生 16fps、步长 4 (4k+1)
-        native_fps, stride = 16, 4
+        native_fps, stride, offset = 16, 4, 1
 
-    eff_fps = int(fps) if int(fps or 0) > 0 else native_fps
+    eff_fps = 24 if is_h3_grid else (int(fps) if int(fps or 0) > 0 else native_fps)
     if float(duration_seconds or 0.0) > 0:
-        raw_frames = max(stride + 1, int(round(float(duration_seconds) * eff_fps)))
-        k = max(1, int(round((raw_frames - 1) / float(stride))))
-        eff_frames = k * stride + 1
+        raw_frames = max(offset, int(round(float(duration_seconds) * eff_fps)))
+        if is_h3_grid:
+            k = max(0, int(math.ceil(max(0, raw_frames - offset) / float(stride)))) if raw_frames > offset else 0
+            eff_frames = max(offset, k * stride + offset)
+        else:
+            raw_frames = max(stride + offset, raw_frames)
+            k = max(1, int(round((raw_frames - offset) / float(stride))))
+            eff_frames = k * stride + offset
     else:
-        req = max(1, int(video_frames or 17))
-        if req > 1 and (req - 1) % stride != 0:
-            k = max(1, int(round((req - 1) / float(stride))))
-            eff_frames = k * stride + 1
+        req = max(offset, int(video_frames or (56 if is_h3_grid else 17)))
+        if req > offset and (req - offset) % stride != 0:
+            if is_h3_grid:
+                k = max(0, int(math.ceil((req - offset) / float(stride))))
+            else:
+                k = max(1, int(round((req - offset) / float(stride))))
+            eff_frames = k * stride + offset
         else:
             eff_frames = req
 
@@ -2226,7 +2295,7 @@ class LocalAiEngineService:
         video_frames: int = 17,
         fps: int = 0,
         steps: int = 15,
-        cfg_scale: float = 5.0,
+        cfg_scale: float = 0.0,
         seed: int = -1,
         sampling_method: str = "",
         init_image: Optional[Path] = None,
@@ -2239,18 +2308,24 @@ class LocalAiEngineService:
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
-        from services.gguf_model_service import resolve_model_reference_policy
+        from services.gguf_model_service import GgufModelService, resolve_model_reference_policy
 
         sd_bin = self._resolve_engine_binary("sd_cpp")
         model_path = Path(str(model_record["model_path"]))
         if not model_path.is_file():
             raise FileNotFoundError(f"视频模型文件不存在: {model_path}")
 
-        width = max(128, min(1920, int(round(int(width) / 16.0)) * 16))
-        height = max(128, min(1920, int(round(int(height) / 16.0)) * 16))
-        steps = max(1, min(100, int(steps)))
-
         meta = _enrich_record_gguf_meta(model_record)
+        low_vid_name = f"{model_record.get('id', '')} {model_record.get('repo_id', '')} {model_path.name}".lower()
+        is_h3_av = (
+            str(meta.get("architecture") or "").lower() == "ltx2"
+            or meta.get("tensor_family") == "minimax_h3_av"
+            or any(k in low_vid_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+        )
+        spatial_grid = 32 if is_h3_av else 16
+        width = max(128, min(1920, int(round(int(width) / float(spatial_grid))) * spatial_grid))
+        height = max(128, min(1920, int(round(int(height) / float(spatial_grid))) * spatial_grid))
+        steps = max(1, min(100, int(steps)))
         ref_policy = resolve_model_reference_policy(model_record)
         v_mode = str(ref_policy.get("mode") or "first_frame")
         max_v_imgs = int(ref_policy.get("max_images") or 0)
@@ -2302,8 +2377,27 @@ class LocalAiEngineService:
         if len(in_ref_auds) > max_v_auds:
             raise ValueError(f"当前模型最多支持 {max_v_auds} 段参考音频（当前传入 {len(in_ref_auds)} 段）。")
 
+        has_any_visual_ref = bool(has_init or has_end or in_ref_imgs or in_ref_vids)
+        try:
+            model_record = GgufModelService.instance(self.config_service).ensure_diffusion_companions(
+                model_record,
+                need_vision=has_any_visual_ref,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as comp_exc:
+            raise RuntimeError(str(comp_exc)) from comp_exc
+
         arch = str(meta.get("architecture") or "").lower()
         layout = str(meta.get("diffusion_layout") or "")
+        eff_cfg = float(cfg_scale) if float(cfg_scale or 0.0) > 0 else (1.0 if is_h3_av else 5.0)
+        eff_steps = (
+            (4 if ("ref2va" in low_vid_name and "turbo" in low_vid_name and int(steps) == 15) else (8 if ("turbo" in low_vid_name and int(steps) == 15) else int(steps)))
+            if is_h3_av
+            else int(steps)
+        )
         eff_frames, eff_fps, actual_duration_s = resolve_video_timing(
             model_record,
             duration_seconds=duration_seconds,
@@ -2324,14 +2418,17 @@ class LocalAiEngineService:
         out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}{out_ext}"
 
         vae_path = str(model_record.get("vae_path") or "").strip()
+        audio_vae_path = str(model_record.get("audio_vae_path") or "").strip()
         te_path = str(model_record.get("te_path") or "").strip()
-        te_kind = str(model_record.get("te_kind") or "t5xxl").strip()
+        te_kind = str(model_record.get("te_kind") or ("llm" if is_h3_av else "t5xxl")).strip()
+        llm_vis_path = str(model_record.get("llm_vision_path") or "").strip()
+        connectors_path = str(model_record.get("embeddings_connectors_path") or "").strip()
         clip_l_path = str(model_record.get("clip_l_path") or "").strip()
         clip_g_path = str(model_record.get("clip_g_path") or "").strip()
         clip_vis_path = str(model_record.get("clip_vision_path") or "").strip()
         has_split = any(
             p and Path(p).is_file()
-            for p in (vae_path, te_path, clip_l_path, clip_g_path)
+            for p in (vae_path, audio_vae_path, te_path, llm_vis_path, connectors_path, clip_l_path, clip_g_path)
         )
         use_diff_flag = (layout != "bundled") and (has_split or layout == "standalone_dit")
 
@@ -2347,8 +2444,8 @@ class LocalAiEngineService:
                 "-H", str(int(height)),
                 "--video-frames", str(int(eff_frames)),
                 "--fps", str(int(eff_fps)),
-                "--steps", str(int(steps)),
-                "--cfg-scale", f"{cfg_scale:.2f}",
+                "--steps", str(int(eff_steps)),
+                "--cfg-scale", f"{eff_cfg:.2f}",
                 "--sampling-method", (sampling_method.strip() or "euler"),
                 "-s", str(actual_seed),
                 "-o", str(out_path),
@@ -2363,12 +2460,24 @@ class LocalAiEngineService:
                 cmd.extend(["-t", str(int(comp["effective_threads"]))])
             if int(width) * int(height) > 512 * 512:
                 cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
-            if arch == "wan" or "wan" in model_path.name.lower():
+            if is_h3_av:
+                cmd.append("--diffusion-fa")
+            elif arch == "wan" or "wan" in model_path.name.lower():
                 cmd.extend(["--flow-shift", "3.0"])
             if vae_path and Path(vae_path).is_file():
                 cmd.extend(["--vae", vae_path])
+            if audio_vae_path and Path(audio_vae_path).is_file():
+                cmd.extend(["--audio-vae", audio_vae_path])
             if te_path and Path(te_path).is_file():
                 cmd.extend([f"--{te_kind or 't5xxl'}", te_path])
+            if llm_vis_path and Path(llm_vis_path).is_file():
+                cmd.extend(["--llm_vision", llm_vis_path])
+            if (
+                connectors_path
+                and Path(connectors_path).is_file()
+                and "32b" not in Path(te_path).name.lower()
+            ):
+                cmd.extend(["--embeddings-connectors", connectors_path])
             if clip_l_path and Path(clip_l_path).is_file():
                 cmd.extend(["--clip_l", clip_l_path])
             if clip_g_path and Path(clip_g_path).is_file():
@@ -2385,14 +2494,20 @@ class LocalAiEngineService:
                         max_side=int(ref_policy.get("max_image_side") or 1280), idx=idx_i,
                     )
                     cmd.extend(["-r", str(norm_i)])
+                max_v_dur = float(ref_policy.get("max_video_duration_s") or 10.0)
                 for idx_v, vp in enumerate(in_ref_vids):
                     norm_v = prepare_reference_video_for_sd(
                         vp, ref_tmp_dir, role="ref_videos",
                         target_fps=int(ref_policy.get("target_video_fps") or 24),
-                        max_duration_s=float(ref_policy.get("max_video_duration_s") or 10.0),
+                        max_duration_s=max_v_dur,
                         ffmpeg_bin=ff_bin, idx=idx_v,
                     )
                     cmd.extend(["--ref-video", str(norm_v)])
+                    vid_aud = extract_reference_video_audio_wav(
+                        vp, ref_tmp_dir, max_duration_s=max_v_dur, ffmpeg_bin=ff_bin, idx=idx_v,
+                    )
+                    if vid_aud is not None:
+                        cmd.extend(["--ref-video-audio", str(vid_aud)])
                 for idx_a, ap in enumerate(in_ref_auds):
                     norm_a, _, _ = prepare_reference_audio(
                         ap, ref_tmp_dir, role="ref_audios",

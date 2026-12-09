@@ -3343,7 +3343,7 @@ class LocalAiView(ft.Container):
                 self.video_init_btn.content = f"参考图 ({n_ref_i}/{max_imgs})"
                 self.video_ref_vid_btn.content = f"参考视频 ({n_ref_v}/{max_vids})"
                 self.video_ref_aud_btn.content = f"参考音频 ({n_ref_a}/{max_auds})"
-                self.vid_ref_hint_txt.value = "Ref2VA 全模态参考（视频≤10s自动对齐24fps）"
+                self.vid_ref_hint_txt.value = "Ref2VA 全模态参考（提示词可用 <Picture 1> <Video 1> 指代）"
             elif mode == "first_last_frame":
                 self.video_init_btn.content = "首帧图 (已选)" if n_ref_i > 0 else "首帧图"
                 self.video_end_btn.content = "尾帧图 (已选)" if has_end else "尾帧图"
@@ -3667,6 +3667,7 @@ class LocalAiView(ft.Container):
                     icon=ft.Icons.MIC_NONE_ROUNDED,
                 )
             )
+        annot_dir = self._annotated_refs_dir()
         for idx_r, r_img in enumerate(list(self._pending_ref_images)):
             p = Path(r_img)
             if cap == "video_gen" and v_mode != "ref2va":
@@ -3682,7 +3683,23 @@ class LocalAiView(ft.Container):
                     lbl,
                     lambda path=r_img: self._remove_attachment("ref_img", path),
                     icon=ft.Icons.BRUSH_OUTLINED,
-                    on_preview=lambda path=r_img, t=lbl: open_image_preview(self._saved_page, path, title=t),
+                    on_preview=lambda path=r_img, t=lbl, slot_i=idx_r: open_image_preview(
+                        self._saved_page,
+                        path,
+                        title=t,
+                        on_save_edited=lambda new_p, si=slot_i: self._replace_pending_ref_image(si, new_p),
+                        apply_button_label="应用到参考图",
+                        edited_output_dir=annot_dir,
+                    ),
+                    on_edit=lambda path=r_img, t=lbl, slot_i=idx_r: open_image_preview(
+                        self._saved_page,
+                        path,
+                        title=t,
+                        start_in_edit_mode=True,
+                        on_save_edited=lambda new_p, si=slot_i: self._replace_pending_ref_image(si, new_p),
+                        apply_button_label="应用到参考图",
+                        edited_output_dir=annot_dir,
+                    ),
                 )
             )
         if self._pending_end_image:
@@ -3692,7 +3709,23 @@ class LocalAiView(ft.Container):
                     f"尾帧图: {ep.name}",
                     lambda: self._remove_attachment("end_img", ""),
                     icon=ft.Icons.FILTER_FRAMES_OUTLINED,
-                    on_preview=lambda path=self._pending_end_image: open_image_preview(self._saved_page, path, title=f"尾帧图 · {Path(path).name}"),
+                    on_preview=lambda path=self._pending_end_image: open_image_preview(
+                        self._saved_page,
+                        path,
+                        title=f"尾帧图 · {Path(path).name}",
+                        on_save_edited=self._replace_pending_end_image,
+                        apply_button_label="应用到尾帧图",
+                        edited_output_dir=annot_dir,
+                    ),
+                    on_edit=lambda path=self._pending_end_image: open_image_preview(
+                        self._saved_page,
+                        path,
+                        title=f"尾帧图 · {Path(path).name}",
+                        start_in_edit_mode=True,
+                        on_save_edited=self._replace_pending_end_image,
+                        apply_button_label="应用到尾帧图",
+                        edited_output_dir=annot_dir,
+                    ),
                 )
             )
         for rv in list(self._pending_ref_videos):
@@ -3719,6 +3752,7 @@ class LocalAiView(ft.Container):
         for media_p in list(self._pending_images):
             p = Path(media_p)
             is_v = p.suffix.lower() in _v_exts
+            is_svg_f = p.suffix.lower() == ".svg"
             chips.append(
                 self._make_attachment_chip(
                     p.name,
@@ -3727,7 +3761,31 @@ class LocalAiView(ft.Container):
                     on_preview=(
                         (lambda path=media_p: self._open_video_preview(path))
                         if is_v
-                        else (lambda path=media_p: open_image_preview(self._saved_page, path, title=Path(path).name))
+                        else (
+                            lambda path=media_p: open_image_preview(
+                                self._saved_page,
+                                path,
+                                title=Path(path).name,
+                                on_save_edited=lambda new_p, old_p=path: self._replace_pending_chat_image(old_p, new_p),
+                                apply_button_label="应用标注",
+                                edited_output_dir=annot_dir,
+                            )
+                        )
+                    ),
+                    on_edit=(
+                        None
+                        if (is_v or is_svg_f)
+                        else (
+                            lambda path=media_p: open_image_preview(
+                                self._saved_page,
+                                path,
+                                title=Path(path).name,
+                                start_in_edit_mode=True,
+                                on_save_edited=lambda new_p, old_p=path: self._replace_pending_chat_image(old_p, new_p),
+                                apply_button_label="应用标注",
+                                edited_output_dir=annot_dir,
+                            )
+                        )
                     ),
                 )
             )
@@ -3753,12 +3811,24 @@ class LocalAiView(ft.Container):
         self.attachments_row.visible = bool(chips)
         self._update_reference_button_badges(pol)
 
-    def _make_attachment_chip(self, label: str, on_remove, *, icon=None, on_preview=None) -> ft.Container:
+    def _make_attachment_chip(self, label: str, on_remove, *, icon=None, on_preview=None, on_edit=None) -> ft.Container:
         row_items: list[ft.Control] = []
         if icon is not None:
             row_items.append(ft.Icon(icon, size=13, color=ft.Colors.ON_SURFACE_VARIANT))
-        row_items.extend([
-            ft.Text(label, size=11, no_wrap=True),
+        row_items.append(ft.Text(label, size=11, no_wrap=True))
+        if on_edit is not None:
+            row_items.append(
+                ft.IconButton(
+                    icon=ft.Icons.DRAW_OUTLINED,
+                    icon_size=13,
+                    width=20,
+                    height=20,
+                    padding=0,
+                    tooltip="在图片上画圈 / 涂鸦标注",
+                    on_click=lambda _: on_edit(),
+                )
+            )
+        row_items.append(
             ft.IconButton(
                 icon=ft.Icons.CLOSE_ROUNDED,
                 icon_size=13,
@@ -3766,8 +3836,8 @@ class LocalAiView(ft.Container):
                 height=20,
                 padding=0,
                 on_click=lambda _: on_remove(),
-            ),
-        ])
+            )
+        )
         return ft.Container(
             content=ft.Row(
                 row_items,
@@ -3780,9 +3850,64 @@ class LocalAiView(ft.Container):
             border_radius=6,
             padding=ft.Padding.only(left=8, right=3, top=2, bottom=2),
             ink=on_preview is not None,
-            tooltip="点击预览" if on_preview is not None else None,
+            tooltip=("点击预览与圈选标注" if on_edit is not None else "点击预览") if on_preview is not None else None,
             on_click=(lambda _: on_preview()) if on_preview is not None else None,
         )
+
+    def _annotated_refs_dir(self) -> Path:
+        cfg = getattr(self, "config_service", None)
+        if cfg is not None and hasattr(cfg, "get_data_dir"):
+            try:
+                return Path(cfg.get_data_dir()) / "cache" / "annotated_refs"
+            except Exception:
+                pass
+        import tempfile
+
+        return Path(tempfile.gettempdir()) / "mtools_annotated_refs"
+
+    def _replace_pending_ref_image(self, index: int, new_path: Path) -> None:
+        p_str = str(new_path)
+        if 0 <= index < len(self._pending_ref_images):
+            self._pending_ref_images[index] = p_str
+        elif p_str not in self._pending_ref_images:
+            self._pending_ref_images.append(p_str)
+        close_media_preview(self._saved_page)
+        self._render_attachments_bar()
+        self._toast("已应用标注后的参考图片")
+        self._safe_update()
+
+    def _replace_pending_end_image(self, new_path: Path) -> None:
+        self._pending_end_image = str(new_path)
+        close_media_preview(self._saved_page)
+        self._render_attachments_bar()
+        self._toast("已应用标注后的尾帧图片")
+        self._safe_update()
+
+    def _replace_pending_chat_image(self, old_path: str, new_path: Path) -> None:
+        p_str = str(new_path)
+        if old_path in self._pending_images:
+            idx = self._pending_images.index(old_path)
+            self._pending_images[idx] = p_str
+        elif p_str not in self._pending_images:
+            self._pending_images.append(p_str)
+        close_media_preview(self._saved_page)
+        self._render_attachments_bar()
+        self._toast("已应用标注后的图片")
+        self._safe_update()
+
+    def _apply_annotated_image_as_reference(self, new_path: Path) -> None:
+        close_media_preview(self._saved_page)
+        try:
+            pol = self._active_reference_policy()
+        except Exception:
+            pol = {"max_images": 1}
+        if int(pol.get("max_images") or 0) <= 0:
+            self._toast(
+                f"当前模型不支持图片输入；标注图已保存为 {new_path.name}，切换视觉或图生图模型即可引用"
+            )
+            return
+        self.add_files([new_path])
+        self._toast("已将图片加入参考槽位，可直接输入指令进行局部修改或视觉提问")
 
     def _remove_attachment(self, kind: str, path: str) -> None:
         if kind in ("init", "ref_img"):
@@ -4721,6 +4846,11 @@ class LocalAiView(ft.Container):
             return []
         btns = [
             ft.FilledTonalButton(
+                "作为参考图",
+                icon=ft.Icons.BRUSH_OUTLINED,
+                on_click=lambda _, p=p_str: self._apply_annotated_image_as_reference(Path(p)),
+            ),
+            ft.FilledTonalButton(
                 "保存图片",
                 icon=ft.Icons.SAVE_ALT_ROUNDED,
                 on_click=lambda _, p=p_str: self._saved_page.run_task(self._save_generated_image_as, p),
@@ -4743,7 +4873,14 @@ class LocalAiView(ft.Container):
         ]
         return btns
 
-    def _open_session_image_preview(self, *, path: str = "", svg_code: str = "", title: str = "") -> None:
+    def _open_session_image_preview(
+        self,
+        *,
+        path: str = "",
+        svg_code: str = "",
+        title: str = "",
+        start_in_edit_mode: bool = False,
+    ) -> None:
         gallery = self._collect_session_media_gallery()
         idx = 0
         matched = False
@@ -4756,6 +4893,7 @@ class LocalAiView(ft.Container):
                 idx = i
                 matched = True
                 break
+        annot_dir = self._annotated_refs_dir()
         if matched and gallery:
             cur = gallery[idx]
             open_image_preview(
@@ -4769,6 +4907,10 @@ class LocalAiView(ft.Container):
                 gallery=gallery,
                 initial_index=idx,
                 actions_builder=self._build_lightbox_actions_for_item,
+                start_in_edit_mode=start_in_edit_mode,
+                on_save_edited=self._apply_annotated_image_as_reference,
+                apply_button_label="作为参考图",
+                edited_output_dir=annot_dir,
             )
             return
         if svg_code:
@@ -4785,6 +4927,10 @@ class LocalAiView(ft.Container):
                 path,
                 title=title or Path(path).name,
                 actions_builder=self._build_lightbox_actions_for_item,
+                start_in_edit_mode=start_in_edit_mode,
+                on_save_edited=self._apply_annotated_image_as_reference,
+                apply_button_label="作为参考图",
+                edited_output_dir=annot_dir,
             )
 
     def _open_video_preview(self, video_path: str) -> None:
@@ -5144,6 +5290,11 @@ class LocalAiView(ft.Container):
                                     "大图预览",
                                     icon=ft.Icons.ZOOM_IN_ROUNDED,
                                     on_click=lambda _, p=gen_img: self._open_session_image_preview(path=p),
+                                ),
+                                ft.FilledTonalButton(
+                                    "圈选标注",
+                                    icon=ft.Icons.DRAW_OUTLINED,
+                                    on_click=lambda _, p=gen_img: self._open_session_image_preview(path=p, start_in_edit_mode=True),
                                 ),
                                 ft.FilledTonalButton(
                                     "保存图片",
@@ -6870,7 +7021,23 @@ class LocalAiView(ft.Container):
         }
         hw = self.gguf_service.hardware_info()
 
-        all_variants = list(data.get("variants") or [])[:4]
+        raw_variants = list(data.get("variants") or [])
+        has_sub_editions = any(v.get("subvariant") for v in raw_variants)
+        if has_sub_editions:
+            # 同一仓库包含多套功能子变体（如 MiniMax-H3 的 Ref2VA 与 FL2VA）时，优先保证每套子变体的优选档位并列展示
+            by_sub: dict[str, list[dict[str, Any]]] = {}
+            for rv in raw_variants:
+                by_sub.setdefault(str(rv.get("subvariant") or ""), []).append(rv)
+            interleaved: list[dict[str, Any]] = []
+            ordered_sub_keys = sorted(by_sub.keys(), key=lambda sk: (0 if sk == "Ref2VA" else 1, sk))
+            max_per_sub = max(3, 8 // max(1, len(ordered_sub_keys)))
+            for round_i in range(max_per_sub):
+                for sk in ordered_sub_keys:
+                    if round_i < len(by_sub[sk]):
+                        interleaved.append(by_sub[sk][round_i])
+            all_variants = interleaved[:8]
+        else:
+            all_variants = raw_variants[:4]
         if self._selected_repo is not None:
             if all_variants and all_variants[0]["total_bytes"] > 0:
                 v0_tot = int(all_variants[0]["total_bytes"])
@@ -6975,7 +7142,21 @@ class LocalAiView(ft.Container):
 
         for idx, v in enumerate(all_variants):
             quant = v["quant"]
+            base_quant_for_ui = str(v.get("base_quant") or quant)
             model_id = f"{rid}:{quant}"
+            v_first_fname = Path(str(((v.get("files") or [{}])[0]).get("path") or "")).name
+            legacy_match_id = next(
+                (
+                    mid for mid, inst_rec in installed_map.items()
+                    if mid in installed_ids
+                    and str(inst_rec.get("repo_id") or "").lower() == rid.lower()
+                    and v_first_fname
+                    and Path(str(inst_rec.get("model_path") or "")).name == v_first_fname
+                ),
+                "",
+            )
+            if legacy_match_id and model_id not in installed_ids:
+                model_id = legacy_match_id
             task = self.gguf_service.tasks.get(model_id)
             is_installed = model_id in installed_ids
 
@@ -6987,17 +7168,27 @@ class LocalAiView(ft.Container):
             v_reason = str(v.get("fit_reason") or fit_detail["reason"])
 
             ed_title, ed_desc = _friendly_edition_info(
-                quant,
+                base_quant_for_ui,
                 recommended=bool(v.get("recommended")),
                 index=idx,
                 variant_bytes=v_res_b,
                 ref_bytes=ref_v_bytes if idx > 0 else 0,
             )
+            if v.get("subvariant_label"):
+                ed_title = f"{v['subvariant_label']} · {ed_title}"
             if ed_title in seen_titles:
                 ed_title = f"{ed_title} ({quant})"
             seen_titles.add(ed_title)
 
             badges: list[ft.Control] = [status_pill(v_label, tone=v_tone)]
+            if v.get("subvariant_pill"):
+                badges.insert(
+                    0,
+                    status_pill(
+                        str(v["subvariant_pill"]),
+                        tone="ok" if v.get("subvariant") == "Ref2VA" else "neutral",
+                    ),
+                )
             if v.get("recommended"):
                 badges.insert(0, status_pill("推荐下载", tone="ok"))
 
