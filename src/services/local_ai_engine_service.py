@@ -270,6 +270,299 @@ def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_s
     return uris
 
 
+def probe_media_dimensions(media_path: Path | str) -> Optional[tuple[int, int]]:
+    """毫秒级探测图片（含 EXIF 旋转校正）或视频（含方向元数据或目录帧序列）的真实像素宽高。"""
+    p = Path(media_path)
+    if p.is_dir():
+        frames = sorted(p.glob("*.png")) or sorted(p.glob("*.jpg"))
+        if not frames:
+            return None
+        p = frames[0]
+    if not p.is_file():
+        return None
+    ext = p.suffix.lower()
+    if ext in (".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv"):
+        try:
+            import cv2
+
+            cap = cv2.VideoCapture(str(p))
+            if not cap.isOpened():
+                cap.release()
+                return None
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            ori_prop = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
+            auto_prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+            if ori_prop is not None:
+                ori = abs(int(cap.get(ori_prop) or 0)) % 360
+                auto_on = int(cap.get(auto_prop) or 0) if auto_prop is not None else 1
+                if ori in (90, 270) and not auto_on:
+                    w, h = h, w
+            cap.release()
+            return (w, h) if (w >= 16 and h >= 16) else None
+        except Exception:
+            return None
+
+    try:
+        with Image.open(p) as im:
+            w, h = im.size
+            try:
+                ori = int(im.getexif().get(274, 1) or 1)
+            except Exception:
+                ori = 1
+            if ori in (5, 6, 7, 8):
+                w, h = h, w
+            return (w, h) if (w >= 16 and h >= 16) else None
+    except Exception:
+        return None
+
+
+def probe_video_duration_seconds(video_path: Path | str) -> float:
+    """探测本地视频文件的真实秒数（失败返回 0.0）。"""
+    p = Path(video_path)
+    if not p.is_file():
+        return 0.0
+    try:
+        import cv2
+
+        cap = cv2.VideoCapture(str(p))
+        if not cap.isOpened():
+            cap.release()
+            return 0.0
+        fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        cnt_v = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        cap.release()
+        if fps_v > 0.5 and cnt_v > 0:
+            dur = cnt_v / fps_v
+            if 0.1 <= dur <= 3600.0:
+                return round(dur, 2)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _resolve_diffusion_spatial_grid(
+    model_record: Optional[dict[str, Any]],
+    capability: str = "image_gen",
+) -> tuple[int, int, int]:
+    """返回该扩散/视频架构要求的 (潜空间对齐步长 grid_px, 最小安全边长 min_px, 内部最佳上限边长 max_internal_px)。
+
+    - UNet 架构 (SD1.5 / SD2 / SDXL / SD-Turbo)：8x VAE × 8x 三层跳跃连接下采样 = 64px 整数倍；
+    - 32px 时空块视频架构 (MiniMax-H3 / LTX-2 / Mochi / HunyuanVideo)：32px 整数倍；
+    - 现代图像与视频 DiT (FLUX / Z-Image / SD3 / Qwen-Image / Wan / LTXV)：16px 整数倍。
+    """
+    rec = model_record or {}
+    meta = _enrich_record_gguf_meta(rec) if rec.get("model_path") else (rec.get("gguf_meta") or {})
+    arch = str(meta.get("architecture") or "").lower()
+    tf = str(meta.get("tensor_family") or "").lower()
+    low_name = f"{rec.get('id', '')} {rec.get('repo_id', '')} {rec.get('title', '')} {rec.get('model_path', '')}".lower()
+
+    if capability == "video_gen":
+        if (
+            arch in ("ltx2", "mochi", "hunyuan_video")
+            or tf == "minimax_h3_av"
+            or any(k in low_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3", "mochi", "hunyuanvideo", "hunyuan-video"))
+        ):
+            return 32, 256, 1280
+        return 16, 256, 1280
+
+    is_sd1_unet = arch in ("sd1", "sd2") or any(
+        k in low_name for k in ("sd-turbo", "sd_turbo", "sd15", "sd1.5", "sd-1.5", "dreamshaper")
+    )
+    if is_sd1_unet and "sdxl" not in low_name:
+        return 64, 256, 768
+    is_sdxl_unet = arch == "sdxl" or any(k in low_name for k in ("sdxl", "playground-v2"))
+    if is_sdxl_unet:
+        return 64, 512, 1280
+    return 16, 256, 1536
+
+
+def _fit_with_edge_letterbox(
+    rgb: Image.Image,
+    target_w: int,
+    target_h: int,
+) -> tuple[Image.Image, tuple[int, int, int, int]]:
+    """在不裁切、不拉伸变形的前提下将任意极端长宽比图像置入 (target_w, target_h)，并以边缘像素延展填充两侧，返回 (画布, 有效内容框)。"""
+    rw, rh = rgb.size
+    tw, th = max(16, int(target_w)), max(16, int(target_h))
+    scale = min(tw / float(max(1, rw)), th / float(max(1, rh)))
+    fit_w = max(1, min(tw, int(round(rw * scale))))
+    fit_h = max(1, min(th, int(round(rh * scale))))
+    scaled = rgb.resize((fit_w, fit_h), Image.Resampling.LANCZOS) if (fit_w, fit_h) != (rw, rh) else rgb
+    if (fit_w, fit_h) == (tw, th):
+        return scaled, (0, 0, tw, th)
+
+    canvas = Image.new("RGB", (tw, th))
+    ox = (tw - fit_w) // 2
+    oy = (th - fit_h) // 2
+    canvas.paste(scaled, (ox, oy))
+    # 延展上下或左右 1px 边缘条消除硬黑边对 VAE 潜空间卷积的伪影干扰
+    if oy > 0:
+        top_strip = scaled.crop((0, 0, fit_w, 1)).resize((fit_w, oy), Image.Resampling.NEAREST)
+        canvas.paste(top_strip, (ox, 0))
+    if oy + fit_h < th:
+        bot_h = th - (oy + fit_h)
+        bot_strip = scaled.crop((0, fit_h - 1, fit_w, fit_h)).resize((fit_w, bot_h), Image.Resampling.NEAREST)
+        canvas.paste(bot_strip, (ox, oy + fit_h))
+    if ox > 0:
+        left_col = canvas.crop((ox, 0, ox + 1, th)).resize((ox, th), Image.Resampling.NEAREST)
+        canvas.paste(left_col, (0, 0))
+    if ox + fit_w < tw:
+        right_w = tw - (ox + fit_w)
+        right_col = canvas.crop((ox + fit_w - 1, 0, ox + fit_w, th)).resize((right_w, th), Image.Resampling.NEAREST)
+        canvas.paste(right_col, (ox + fit_w, 0))
+    return canvas, (ox, oy, ox + fit_w, oy + fit_h)
+
+
+def resolve_adaptive_media_dimensions(
+    *,
+    capability: str,
+    model_record: Optional[dict[str, Any]] = None,
+    prompt: str = "",
+    init_image: Optional[Path | str] = None,
+    ref_images: Optional[Sequence[Path | str]] = None,
+    end_image: Optional[Path | str] = None,
+    ref_videos: Optional[Sequence[Path | str]] = None,
+    control_video: Optional[Path | str] = None,
+    strict_source_size: bool = False,
+) -> tuple[int, int, Optional[tuple[int, int]]]:
+    """解析生图/生视频的自适应分辨率：
+
+    - 有参考图进行改图/图生图时：引擎内部按该架构要求的 16px/32px/64px 潜空间网格与安全包络推理，
+      并返回 exact_restore_wh=(orig_w, orig_h) 以便输出无损还原至原图 1:1 像素尺寸，绝不篡改用户图片分辨率；
+    - 有参考视频/控制视频/首帧图进行生视频时：默认严格跟随目标素材宽高比自动匹配显卡安全画质（或 strict_source_size=True 保持原分辨率）；
+    - 纯文本无参考素材时：根据提示词中的横屏/竖屏/方形语义与模型特性智能匹配最佳画幅。
+    """
+    rec = model_record or {}
+    low_name = f"{rec.get('id', '')} {rec.get('repo_id', '')} {rec.get('title', '')} {rec.get('model_path', '')}".lower()
+    is_vid = capability == "video_gen"
+    grid, min_side_px, max_internal = _resolve_diffusion_spatial_grid(rec, capability)
+
+    def _snap(val: float, lo: int, hi: int) -> int:
+        aligned_lo = max(grid, int(math.ceil(lo / float(grid))) * grid)
+        aligned_hi = max(aligned_lo, int(hi // grid) * grid)
+        return max(aligned_lo, min(aligned_hi, int(round(val / float(grid))) * grid))
+
+    candidates: list[Any] = []
+    if is_vid:
+        if control_video:
+            candidates.append(control_video)
+        for rv in (ref_videos or []):
+            if rv:
+                candidates.append(rv)
+        if init_image:
+            candidates.append(init_image)
+        for ri in (ref_images or []):
+            if ri:
+                candidates.append(ri)
+        if end_image:
+            candidates.append(end_image)
+    else:
+        if init_image:
+            candidates.append(init_image)
+        for ri in (ref_images or []):
+            if ri:
+                candidates.append(ri)
+
+    src_dims: Optional[tuple[int, int]] = None
+    for cand in candidates:
+        probed = probe_media_dimensions(cand)
+        if probed is not None:
+            src_dims = probed
+            break
+
+    if src_dims is not None:
+        sw, sh = src_dims
+        if not is_vid:
+            # 改图 / 参考生图：最终输出必须 100% 保持原图真实像素宽高 (sw, sh)
+            if max(sw, sh) > max_internal:
+                sc = max_internal / float(max(sw, sh))
+            elif min(sw, sh) < min_side_px:
+                sc = min_side_px / float(max(1, min(sw, sh)))
+            else:
+                sc = 1.0
+            # 对极端超长/超扁图 (>4:1)，内部画布限制在 4:1 安全注意力包络内（配合边缘延展 letterbox 与输出反裁切，零拉伸变形）
+            gen_w = _snap(sw * sc, min_side_px, max(max_internal, 1536))
+            gen_h = _snap(sh * sc, min_side_px, max(max_internal, 1536))
+            if gen_w > gen_h * 4:
+                gen_h = _snap(gen_w / 4.0, min_side_px, 1536)
+            elif gen_h > gen_w * 4:
+                gen_w = _snap(gen_h / 4.0, min_side_px, 1536)
+            return gen_w, gen_h, (sw, sh)
+
+        # 视频生成：跟随参考视频或首帧图画幅比例
+        if strict_source_size:
+            sc_v = min(1.0, 1920.0 / float(max(sw, sh)))
+            if min(sw * sc_v, sh * sc_v) < min_side_px:
+                sc_v = min_side_px / float(max(1, min(sw, sh)))
+            return _snap(sw * sc_v, min_side_px, 1920), _snap(sh * sc_v, min_side_px, 1920), None
+
+        from services.gguf_model_service import detect_hardware_budget
+
+        try:
+            fast_gb = float(detect_hardware_budget().get("fast_budget_gb") or 8.0)
+        except Exception:
+            fast_gb = 8.0
+        max_vid_side = 832 if fast_gb >= 10.0 else 640
+        if max(sw, sh) > max_vid_side:
+            sc_v = max_vid_side / float(max(sw, sh))
+        elif min(sw, sh) < min_side_px:
+            sc_v = min_side_px / float(max(1, min(sw, sh)))
+        else:
+            sc_v = 1.0
+        return _snap(sw * sc_v, min_side_px, 1920), _snap(sh * sc_v, min_side_px, 1920), None
+
+    # 无参考素材（纯文生图 / 纯文生视频）：根据提示词语义与硬件预算智能匹配
+    p_low = (prompt or "").lower()
+    is_portrait = any(
+        k in p_low
+        for k in ("竖屏", "竖版", "手机壁纸", "立绘", "全身照", "9:16", "9：16", "vertical", "portrait wallpaper")
+    )
+    is_3_4 = any(k in p_low for k in ("3:4", "3：4", "证件照", "半身肖像"))
+    is_4_3 = any(k in p_low for k in ("4:3", "4：3"))
+    is_landscape = any(
+        k in p_low
+        for k in ("横屏", "横版", "电脑壁纸", "桌面壁纸", "宽幅", "宽银幕", "电影感宽屏", "16:9", "16：9", "21:9", "widescreen")
+    )
+    is_square = any(k in p_low for k in ("1:1", "1：1", "正方形", "方形", "头像", "图标", "icon", "logo"))
+
+    if not is_vid:
+        if "sd-turbo" in low_name or "sd_turbo" in low_name:
+            if is_portrait:
+                return 512, 768, None
+            if is_landscape:
+                return 768, 512, None
+            return 512, 512, None
+        if is_square:
+            return 768, 768, None
+        if is_portrait:
+            return 576, 1024, None
+        if is_3_4:
+            return 672, 896, None
+        if is_landscape:
+            return 1024, 576, None
+        if is_4_3:
+            return 896, 672, None
+        return 768, 768, None
+
+    from services.gguf_model_service import detect_hardware_budget
+
+    try:
+        fast_gb = float(detect_hardware_budget().get("fast_budget_gb") or 8.0)
+    except Exception:
+        fast_gb = 8.0
+    hi_vid = fast_gb >= 13.0
+    if is_square:
+        return (640, 640, None) if hi_vid else (512, 512, None)
+    if is_portrait or is_3_4:
+        if hi_vid:
+            return (480, 832, None)
+        return (_snap(368, 128, 1920), 640, None)
+    if hi_vid:
+        return (832, 480, None)
+    return (640, _snap(368, 128, 1920), None)
+
+
 def prepare_reference_image_for_sd(
     src_path: Path,
     dst_dir: Path,
@@ -279,6 +572,8 @@ def prepare_reference_image_for_sd(
     target_h: int = 0,
     max_side: int = 1536,
     idx: int = 0,
+    preserve_full_frame: bool = False,
+    crop_box_out: Optional[dict[str, tuple[int, int, int, int]]] = None,
 ) -> Path:
     """将生图/生视频参考图片预处理为引擎合规的 RGB PNG（EXIF 回正、去透明、对齐潜空间宽高）。"""
     p = Path(src_path)
@@ -289,9 +584,24 @@ def prepare_reference_image_for_sd(
     except Exception:
         # 若为 Pillow 未内置解码器的扩展格式或测试桩文件，直接透传原路径交由底层引擎解码
         return p
-    if role in ("init_img", "first_frame", "end_frame") and target_w > 0 and target_h > 0:
-        if rgb.size != (int(target_w), int(target_h)):
-            rgb = ImageOps.fit(rgb, (int(target_w), int(target_h)), method=Image.Resampling.LANCZOS)
+    if (role in ("init_img", "first_frame", "end_frame") or preserve_full_frame) and target_w > 0 and target_h > 0:
+        tw, th = int(target_w), int(target_h)
+        if rgb.size != (tw, th):
+            rw, rh = rgb.size
+            src_ar = rw / float(max(1, rh))
+            dst_ar = tw / float(max(1, th))
+            if abs(src_ar - dst_ar) / max(src_ar, dst_ar, 1e-6) <= 0.06:
+                rgb = rgb.resize((tw, th), Image.Resampling.LANCZOS)
+                if crop_box_out is not None and idx == 0:
+                    crop_box_out["box"] = (0, 0, tw, th)
+            elif preserve_full_frame:
+                rgb, active_box = _fit_with_edge_letterbox(rgb, tw, th)
+                if crop_box_out is not None and idx == 0:
+                    crop_box_out["box"] = active_box
+            else:
+                rgb = ImageOps.fit(rgb, (tw, th), method=Image.Resampling.LANCZOS)
+        elif crop_box_out is not None and idx == 0:
+            crop_box_out["box"] = (0, 0, tw, th)
     else:
         w, h = rgb.size
         cap_side = max(256, int(max_side or 1536))
@@ -1111,6 +1421,12 @@ class LocalAiEngineService:
         ext_store.register_pre_modify_hook("llama_cpp", self._release_idle_llama_for_upgrade)
         ext_store.register_pre_modify_hook("sd_cpp", self._release_idle_sd_for_upgrade)
         AppLifecycleRegistry.register("local_ai_engine_singleton", self.shutdown_all)
+        try:
+            from services.gguf_model_service import detect_hardware_budget
+
+            detect_hardware_budget()
+        except Exception:
+            pass
         threading.Thread(target=self._idle_keepalive_watchdog, daemon=True, name="local-ai-keepalive").start()
 
     # ── 启动参数与空闲内存释放策略 (Keep-Alive) ──
@@ -1172,6 +1488,7 @@ class LocalAiEngineService:
 
         llama_use_gpu = use_gpu and llama_bk != "cpu"
         sd_use_gpu = use_gpu and sd_bk != "cpu"
+        ngl_cli = ("auto" if mode == "auto" else str(eff_ngl)) if llama_use_gpu else "0"
 
         return {
             "device_mode": mode,
@@ -1182,6 +1499,7 @@ class LocalAiEngineService:
             "llama_use_gpu": llama_use_gpu,
             "sd_use_gpu": sd_use_gpu,
             "effective_ngl": eff_ngl if llama_use_gpu else 0,
+            "ngl_cli": ngl_cli,
             "effective_threads": eff_threads,
             "llama_backend": llama_bk,
             "sd_backend": sd_bk,
@@ -1533,16 +1851,19 @@ class LocalAiEngineService:
         llama_bin = self._resolve_engine_binary("llama_cpp")
         self.unload_model()
 
+        ngl_cli = str(comp.get("ngl_cli") or eff_ngl)
         port = _pick_free_port()
         cmd = [
             str(llama_bin),
             "-m", str(model_path),
             "--host", "127.0.0.1",
             "--port", str(port),
-            "-ngl", str(eff_ngl),
+            "-ngl", ngl_cli,
             "-c", ctx_arg,
             "-fa", "on" if flash_attn else "off",
         ]
+        if ngl_cli == "auto" and not any(f in extra_args_str for f in ("--fit", "-fit ")):
+            cmd.extend(["--fit", "on"])
         if not llama_use_gpu:
             cmd.extend(["--device", "none"])
         elif gpu_dev_id > 0 and sys.platform != "darwin":
@@ -1612,6 +1933,27 @@ class LocalAiEngineService:
                     root_err = _extract_llama_root_error(tail_lines)
                     _terminate_proc_tree(proc)
                     low_err = full_err.lower()
+                    # 兼容极旧版未支持 -ngl auto / --fit 的 llama-server 二进制：自动降级为数值 -ngl 999 重拉一次
+                    if ngl_cli == "auto" and any(
+                        tok in low_err
+                        for tok in ("invalid argument: auto", "invalid value 'auto'", "unknown option: --fit", "invalid argument: --fit")
+                    ):
+                        ngl_cli = "999"
+                        fb_cmd = [x for x in cmd if x not in ("--fit",)]
+                        for i_c in range(len(fb_cmd) - 1):
+                            if fb_cmd[i_c] == "-ngl" and fb_cmd[i_c + 1] == "auto":
+                                fb_cmd[i_c + 1] = "999"
+                        if "on" in fb_cmd and "--fit" in cmd:
+                            fit_idx = cmd.index("--fit")
+                            if fit_idx + 1 < len(cmd) and cmd[fit_idx + 1] == "on":
+                                fb_cmd = cmd[:fit_idx] + cmd[fit_idx + 2:]
+                                for i_c in range(len(fb_cmd) - 1):
+                                    if fb_cmd[i_c] == "-ngl" and fb_cmd[i_c + 1] == "auto":
+                                        fb_cmd[i_c + 1] = "999"
+                        self._stderr_tail.clear()
+                        proc = subprocess.Popen(fb_cmd, **popen_kwargs)
+                        threading.Thread(target=_drain_stderr, args=(proc,), daemon=True, name="llama-stderr-drain-fb").start()
+                        continue
                     if "failed to load gguf split" in low_err or ("no such file or directory" in low_err and "-of-" in low_err):
                         raise RuntimeError(
                             f"加载分卷模型失败（缺少关联分卷文件），请前往「我的模型」点击「补全分卷」补齐缺失分片。\n详情：{root_err}"
@@ -2034,17 +2376,28 @@ class LocalAiEngineService:
         if not model_path.is_file():
             raise FileNotFoundError(f"生图模型文件不存在: {model_path}")
 
-        width = max(128, min(2560, int(round(int(width) / 16.0)) * 16))
-        height = max(128, min(2560, int(round(int(height) / 16.0)) * 16))
-        steps = max(1, min(150, int(steps)))
-        strength = max(0.05, min(1.0, float(strength)))
-
         raw_imgs: list[Path] = []
         if init_image and Path(init_image).is_file():
             raw_imgs.append(Path(init_image))
         for rp in (ref_images or []):
             if rp and Path(rp).is_file() and Path(rp) not in raw_imgs:
                 raw_imgs.append(Path(rp))
+
+        img_grid, img_min_px, _ = _resolve_diffusion_spatial_grid(model_record, "image_gen")
+        exact_restore_wh: Optional[tuple[int, int]] = None
+        if int(width or 0) <= 0 or int(height or 0) <= 0:
+            width, height, exact_restore_wh = resolve_adaptive_media_dimensions(
+                capability="image_gen",
+                model_record=model_record,
+                prompt=prompt,
+                init_image=init_image,
+                ref_images=raw_imgs,
+            )
+        else:
+            width = max(img_min_px, min(2560, int(round(int(width) / float(img_grid))) * img_grid))
+            height = max(img_min_px, min(2560, int(round(int(height) / float(img_grid))) * img_grid))
+        steps = max(1, min(150, int(steps)))
+        strength = max(0.05, min(1.0, float(strength)))
 
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -2127,14 +2480,32 @@ class LocalAiEngineService:
         eff_steps = min(int(steps), 4) if ("sd_turbo" in low_name or "sd-turbo" in low_name) and int(steps) == 8 else int(steps)
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
+        auto_offload_flags, can_discrete_offload = self._resolve_sd_vram_offload_plan(
+            model_record, comp, width=int(width), height=int(height), video_frames=1
+        )
         ref_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_sdimg_ref_"))
         try:
+            letterbox_tracker: dict[str, tuple[int, int, int, int]] = {}
             norm_imgs: list[Path] = []
-            if raw_imgs:
+
+            def _prepare_all_ref_imgs(cur_w: int, cur_h: int) -> None:
+                norm_imgs.clear()
+                letterbox_tracker.clear()
+                if not raw_imgs:
+                    return
                 per_img_max_side = (
                     min(1024, int(ref_policy.get("max_image_side") or 1536))
                     if len(raw_imgs) >= 3
                     else int(ref_policy.get("max_image_side") or 1536)
+                )
+                need_letterbox = bool(
+                    exact_restore_wh is not None
+                    and abs(
+                        (exact_restore_wh[0] / float(max(1, exact_restore_wh[1])))
+                        - (cur_w / float(max(1, cur_h)))
+                    )
+                    / max(exact_restore_wh[0] / float(max(1, exact_restore_wh[1])), cur_w / float(max(1, cur_h)), 1e-6)
+                    > 0.06
                 )
                 for r_idx, rp in enumerate(raw_imgs):
                     norm_imgs.append(
@@ -2142,14 +2513,18 @@ class LocalAiEngineService:
                             rp,
                             ref_tmp_dir,
                             role=img_role,
-                            target_w=width,
-                            target_h=height,
+                            target_w=cur_w,
+                            target_h=cur_h,
                             max_side=per_img_max_side,
                             idx=r_idx,
+                            preserve_full_frame=(exact_restore_wh is not None and (img_role == "init_img" or need_letterbox and r_idx == 0)),
+                            crop_box_out=letterbox_tracker if r_idx == 0 else None,
                         )
                     )
 
-            def _build_cmd(flag: str) -> list[str]:
+            _prepare_all_ref_imgs(int(width), int(height))
+
+            def _build_cmd(flag: str, *, force_offload: bool = False) -> list[str]:
                 c = [
                     str(sd_bin),
                     "-M", "img_gen",
@@ -2170,6 +2545,13 @@ class LocalAiEngineService:
                     c.extend(["--backend", dev_tag])
                 if int(comp["effective_threads"]) > 0:
                     c.extend(["-t", str(int(comp["effective_threads"]))])
+                off_flags = (
+                    ["--offload-to-cpu", "--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"]
+                    if force_offload
+                    else auto_offload_flags
+                )
+                if off_flags:
+                    c.extend(off_flags)
                 if sampling_method.strip():
                     c.extend(["--sampling-method", sampling_method.strip()])
                 elif "lcm" in low_name:
@@ -2208,8 +2590,14 @@ class LocalAiEngineService:
             else:
                 flag_candidates = list(dict.fromkeys([model_flag, "-m", "--diffusion-model"]))
 
-            for attempt_idx, m_flag in enumerate(flag_candidates):
-                cmd = _build_cmd(m_flag)
+            attempts: list[tuple[str, bool]] = [(f, False) for f in flag_candidates]
+            idx_a = 0
+            oom_retried = bool(auto_offload_flags) or (not can_discrete_offload)
+            res_fallback_retried = False
+            while idx_a < len(attempts):
+                m_flag, force_off = attempts[idx_a]
+                idx_a += 1
+                cmd = _build_cmd(m_flag, force_offload=force_off)
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL,
                     "stdout": subprocess.PIPE,
@@ -2263,16 +2651,56 @@ class LocalAiEngineService:
                     _terminate_proc_tree(proc)
 
                 if out_path.is_file() and out_path.stat().st_size > 0:
+                    final_w, final_h = int(width), int(height)
+                    if exact_restore_wh is not None:
+                        orig_w, orig_h = exact_restore_wh
+                        act_box = letterbox_tracker.get("box")
+                        need_unpad = act_box is not None and act_box != (0, 0, final_w, final_h)
+                        if need_unpad or (orig_w, orig_h) != (final_w, final_h):
+                            try:
+                                with Image.open(out_path) as gen_im:
+                                    work_im = gen_im.crop(act_box) if (need_unpad and gen_im.size == (final_w, final_h)) else gen_im
+                                    restored = work_im.resize((orig_w, orig_h), Image.Resampling.LANCZOS)
+                                    restored.save(out_path, format="PNG")
+                                final_w, final_h = orig_w, orig_h
+                            except Exception:
+                                pass
+                        else:
+                            final_w, final_h = orig_w, orig_h
                     elapsed_s = round(time.perf_counter() - t0, 2)
                     return {
                         "image_path": str(out_path),
-                        "width": width,
-                        "height": height,
+                        "width": final_w,
+                        "height": final_h,
                         "steps": steps,
                         "seed": actual_seed,
                         "elapsed_s": elapsed_s,
                     }
-                if attempt_idx + 1 < len(flag_candidates):
+                if comp["sd_use_gpu"] and (not oom_retried) and self._is_vram_oom_log(list(tail_logs)):
+                    oom_retried = True
+                    if on_progress:
+                        on_progress(0.05, "检测到显存紧张，已自动切换显存+内存分层卸载重试…")
+                    attempts.insert(idx_a, (m_flag, True))
+                    continue
+                if (not res_fallback_retried) and self._is_resolution_error_log(list(tail_logs)):
+                    res_fallback_retried = True
+                    fb_base = 512 if img_grid == 64 and "turbo" in low_name else (1024 if max(width, height) > 768 else 768)
+                    if width > height * 1.2:
+                        fb_w, fb_h = (768, 512) if fb_base == 512 else (1024, 576)
+                    elif height > width * 1.2:
+                        fb_w, fb_h = (512, 768) if fb_base == 512 else (576, 1024)
+                    else:
+                        fb_w, fb_h = fb_base, fb_base
+                    if (fb_w, fb_h) == (width, height):
+                        fb_w, fb_h = (fb_base, fb_base) if (width, height) != (fb_base, fb_base) else (512, 512)
+                    if (fb_w, fb_h) != (width, height):
+                        width, height = fb_w, fb_h
+                        _prepare_all_ref_imgs(width, height)
+                        if on_progress:
+                            on_progress(0.06, f"当前模型不支持该非常规尺寸，已自动回退至兼容网格 {width}×{height} 重绘…")
+                        attempts.insert(idx_a, (m_flag, force_off))
+                        continue
+                if idx_a < len(attempts):
                     continue
                 err_summary = _extract_sd_root_error(list(tail_logs))
                 raise RuntimeError(f"生图执行失败:\n{err_summary or '未生成输出图片'}")
@@ -2281,7 +2709,110 @@ class LocalAiEngineService:
         finally:
             shutil.rmtree(ref_tmp_dir, ignore_errors=True)
 
-    # ── 本地 GGUF 文生视频 / 图生视频 (stable-diffusion.cpp -M vid_gen) ──
+    @staticmethod
+    def _is_resolution_error_log(lines: Sequence[str]) -> bool:
+        joined = "\n".join(lines).lower()
+        return any(
+            k in joined
+            for k in (
+                "ggml_concat",
+                "can't be concatenated",
+                "cannot be concatenated",
+                "shape mismatch",
+                "dimension mismatch",
+                "size mismatch",
+                "invalid resolution",
+                "unsupported resolution",
+                "divisible by",
+            )
+        )
+
+    @staticmethod
+    def _is_vram_oom_log(lines: Sequence[str]) -> bool:
+        joined = "\n".join(lines).lower()
+        return any(
+            k in joined
+            for k in (
+                "out of memory",
+                "outofdevicememory",
+                "vkerroroutofdevicememory",
+                "failed to allocate",
+                "cuda error",
+                "not enough memory",
+                "ggml_gallocr_reserve_n: failed",
+            )
+        )
+
+    def _resolve_sd_vram_offload_plan(
+        self,
+        model_record: dict[str, Any],
+        comp: dict[str, Any],
+        *,
+        width: int,
+        height: int,
+        video_frames: int = 1,
+    ) -> tuple[list[str], bool]:
+        """返回 (预置显存卸载参数, 是否为可通过 --offload-to-cpu 节省显存的独立显卡架构)。"""
+        if not comp.get("sd_use_gpu"):
+            return [], False
+        from services.gguf_model_service import detect_hardware_budget
+
+        hw = detect_hardware_budget(gpu_device_id=int(comp.get("gpu_device_id", 0) or 0))
+        if hw.get("is_unified_memory"):
+            # Apple Silicon 统一内存下 RAM 与 VRAM 共享同一物理池，--offload-to-cpu 不能扩充总容量
+            return [], False
+        avail_vram = float(hw.get("free_vram_gb") or 0.0) or (float(hw.get("vram_gb") or 0.0) * 0.88)
+        if avail_vram < 1.0:
+            return [], True
+
+        weight_bytes = 0
+        seen_files: set[Path] = set()
+        for key in (
+            "model_path",
+            "vae_path",
+            "audio_vae_path",
+            "te_path",
+            "llm_vision_path",
+            "embeddings_connectors_path",
+            "clip_l_path",
+            "clip_g_path",
+            "clip_vision_path",
+        ):
+            p_str = str(model_record.get(key) or "").strip()
+            if not p_str:
+                continue
+            p = Path(p_str)
+            if p.is_file():
+                rp = p.resolve()
+                if rp not in seen_files:
+                    seen_files.add(rp)
+                    weight_bytes += p.stat().st_size
+        if weight_bytes <= 0:
+            weight_bytes = int(model_record.get("size_bytes") or 0)
+
+        weight_gb = weight_bytes / (1024 ** 3)
+        if int(video_frames) > 1:
+            act_gb = 1.0 + (int(width) * int(height) * int(video_frames)) / float(max(1, 832 * 480 * 33)) * 1.35
+        else:
+            act_gb = 0.65 + (int(width) * int(height)) / float(1024 * 1024) * 0.55
+        est_need_gb = weight_gb * 1.08 + act_gb
+        if est_need_gb <= avail_vram * 0.90:
+            return [], True
+        return ["--offload-to-cpu", "--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"], True
+
+    def _resolve_sd_vram_offload_flags(
+        self,
+        model_record: dict[str, Any],
+        comp: dict[str, Any],
+        *,
+        width: int,
+        height: int,
+        video_frames: int = 1,
+    ) -> list[str]:
+        flags, _ = self._resolve_sd_vram_offload_plan(
+            model_record, comp, width=width, height=height, video_frames=video_frames
+        )
+        return flags
 
     def generate_video(
         self,
@@ -2305,6 +2836,7 @@ class LocalAiEngineService:
         ref_audios: Optional[Sequence[Path | str]] = None,
         driving_audio: Optional[Path] = None,
         control_video: Optional[Path] = None,
+        strict_source_size: bool = False,
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
@@ -2323,8 +2855,10 @@ class LocalAiEngineService:
             or any(k in low_vid_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
         )
         spatial_grid = 32 if is_h3_av else 16
-        width = max(128, min(1920, int(round(int(width) / float(spatial_grid))) * spatial_grid))
-        height = max(128, min(1920, int(round(int(height) / float(spatial_grid))) * spatial_grid))
+        auto_vid_dims = int(width or 0) <= 0 or int(height or 0) <= 0
+        if not auto_vid_dims:
+            width = max(128, min(1920, int(round(int(width) / float(spatial_grid))) * spatial_grid))
+            height = max(128, min(1920, int(round(int(height) / float(spatial_grid))) * spatial_grid))
         steps = max(1, min(100, int(steps)))
         ref_policy = resolve_model_reference_policy(model_record)
         v_mode = str(ref_policy.get("mode") or "first_frame")
@@ -2390,6 +2924,35 @@ class LocalAiEngineService:
         except Exception as comp_exc:
             raise RuntimeError(str(comp_exc)) from comp_exc
 
+        if auto_vid_dims:
+            width, height, _ = resolve_adaptive_media_dimensions(
+                capability="video_gen",
+                model_record=model_record,
+                prompt=prompt,
+                init_image=Path(init_image) if has_init else None,
+                ref_images=in_ref_imgs,
+                end_image=Path(end_image) if has_end else None,
+                ref_videos=in_ref_vids,
+                control_video=Path(control_video) if has_ctrl_vid else None,
+                strict_source_size=bool(strict_source_size),
+            )
+
+        ff_bin, fp_bin = self._resolve_ffmpeg_tools()
+        eff_dur_sec = float(duration_seconds or 0.0)
+        eff_vid_frames_in = int(video_frames or 0)
+        if eff_dur_sec <= 0.0 and eff_vid_frames_in <= 0:
+            # 自适应跟随参考视频 / 控制视频 / 驱动音频时长（限制在安全区间 0.5~6.0 秒，无参考默认 1.0 秒）
+            probed_dur = 0.0
+            if has_ctrl_vid and control_video is not None:
+                probed_dur = probe_video_duration_seconds(control_video)
+            elif in_ref_vids:
+                probed_dur = probe_video_duration_seconds(in_ref_vids[0])
+            elif has_drv_aud and driving_audio is not None:
+                probed_dur = probe_audio_duration_seconds(Path(driving_audio), ffprobe_bin=fp_bin)
+            elif in_ref_auds:
+                probed_dur = probe_audio_duration_seconds(in_ref_auds[0], ffprobe_bin=fp_bin)
+            eff_dur_sec = max(0.5, min(6.0, probed_dur)) if probed_dur > 0.2 else 1.0
+
         arch = str(meta.get("architecture") or "").lower()
         layout = str(meta.get("diffusion_layout") or "")
         eff_cfg = float(cfg_scale) if float(cfg_scale or 0.0) > 0 else (1.0 if is_h3_av else 5.0)
@@ -2400,8 +2963,8 @@ class LocalAiEngineService:
         )
         eff_frames, eff_fps, actual_duration_s = resolve_video_timing(
             model_record,
-            duration_seconds=duration_seconds,
-            video_frames=video_frames,
+            duration_seconds=eff_dur_sec,
+            video_frames=eff_vid_frames_in,
             fps=fps,
         )
 
@@ -2411,7 +2974,6 @@ class LocalAiEngineService:
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
 
-        ff_bin, fp_bin = self._resolve_ffmpeg_tools()
         ffmpeg_bin_dir = str(ff_bin.parent) if ff_bin is not None else ""
         has_ffmpeg = ff_bin is not None
         out_ext = ".mp4" if has_ffmpeg else ".webp"
@@ -2433,6 +2995,9 @@ class LocalAiEngineService:
         use_diff_flag = (layout != "bundled") and (has_split or layout == "standalone_dit")
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
+        vid_offload_flags, can_vid_discrete_offload = self._resolve_sd_vram_offload_plan(
+            model_record, comp, width=int(width), height=int(height), video_frames=int(eff_frames)
+        )
         ref_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_sdvid_ref_"))
         try:
             cmd = [
@@ -2458,7 +3023,9 @@ class LocalAiEngineService:
                 cmd.extend(["--backend", dev_tag])
             if int(comp["effective_threads"]) > 0:
                 cmd.extend(["-t", str(int(comp["effective_threads"]))])
-            if int(width) * int(height) > 512 * 512:
+            if "--offload-to-cpu" in vid_offload_flags:
+                cmd.append("--offload-to-cpu")
+            if int(width) * int(height) > 512 * 512 or "--vae-tiling" in vid_offload_flags:
                 cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
             if is_h3_av:
                 cmd.append("--diffusion-fa")
@@ -2564,65 +3131,79 @@ class LocalAiEngineService:
 
             t0 = time.perf_counter()
             step_re = re.compile(r"\b(\d+)\s*/\s*(\d+)\b")
-            proc = subprocess.Popen(cmd, **popen_kwargs)
-            with self._lock:
-                self._sd_proc = proc
-
+            vid_cmds_to_run = [cmd]
+            vid_oom_retried = ("--offload-to-cpu" in cmd) or (not can_vid_discrete_offload)
             tail_logs: deque[str] = deque(maxlen=60)
-            sampling_done = False
-            try:
-                if proc.stdout is not None:
-                    buf = ""
-
-                    def _consume_vid_line(line_s: str) -> None:
-                        nonlocal sampling_done
-                        s = line_s.strip()
-                        if not s:
-                            return
-                        tail_logs.append(s)
-                        ms = step_re.search(s)
-                        if ms and on_progress:
-                            cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                            if not sampling_done and tot_s == int(steps):
-                                on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
-                                if cur_s >= tot_s:
-                                    sampling_done = True
-                            elif sampling_done and tot_s <= 64:
-                                on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
-
-                    while True:
-                        if cancel_event and cancel_event.is_set():
-                            _terminate_proc_tree(proc)
-                            raise InterruptedError("已取消视频生成")
-                        ch = proc.stdout.read(128)
-                        if not ch:
-                            if buf.strip():
-                                _consume_vid_line(buf)
-                            break
-                        buf += ch.decode("utf-8", errors="replace")
-                        if "\n" in buf or "\r" in buf:
-                            parts = re.split(r"[\r\n]+", buf)
-                            buf = parts[-1]
-                            for seg in parts[:-1]:
-                                _consume_vid_line(seg)
-                proc.wait(timeout=10.0)
-            finally:
+            while vid_cmds_to_run:
+                run_cmd_v = vid_cmds_to_run.pop(0)
+                tail_logs.clear()
+                sampling_done = False
+                proc = subprocess.Popen(run_cmd_v, **popen_kwargs)
                 with self._lock:
-                    if self._sd_proc is proc:
-                        self._sd_proc = None
-                _terminate_proc_tree(proc)
+                    self._sd_proc = proc
 
-            if out_path.is_file() and out_path.stat().st_size > 0:
-                return {
-                    "video_path": str(out_path),
-                    "width": width,
-                    "height": height,
-                    "frames": eff_frames,
-                    "fps": eff_fps,
-                    "seed": actual_seed,
-                    "duration_s": actual_duration_s,
-                    "elapsed_s": round(time.perf_counter() - t0, 1),
-                }
+                try:
+                    if proc.stdout is not None:
+                        buf = ""
+
+                        def _consume_vid_line(line_s: str) -> None:
+                            nonlocal sampling_done
+                            s = line_s.strip()
+                            if not s:
+                                return
+                            tail_logs.append(s)
+                            ms = step_re.search(s)
+                            if ms and on_progress:
+                                cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                                if not sampling_done and tot_s == int(steps):
+                                    on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
+                                    if cur_s >= tot_s:
+                                        sampling_done = True
+                                elif sampling_done and tot_s <= 64:
+                                    on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
+
+                        while True:
+                            if cancel_event and cancel_event.is_set():
+                                _terminate_proc_tree(proc)
+                                raise InterruptedError("已取消视频生成")
+                            ch = proc.stdout.read(128)
+                            if not ch:
+                                if buf.strip():
+                                    _consume_vid_line(buf)
+                                break
+                            buf += ch.decode("utf-8", errors="replace")
+                            if "\n" in buf or "\r" in buf:
+                                parts = re.split(r"[\r\n]+", buf)
+                                buf = parts[-1]
+                                for seg in parts[:-1]:
+                                    _consume_vid_line(seg)
+                    proc.wait(timeout=10.0)
+                finally:
+                    with self._lock:
+                        if self._sd_proc is proc:
+                            self._sd_proc = None
+                    _terminate_proc_tree(proc)
+
+                if out_path.is_file() and out_path.stat().st_size > 0:
+                    return {
+                        "video_path": str(out_path),
+                        "width": width,
+                        "height": height,
+                        "frames": eff_frames,
+                        "fps": eff_fps,
+                        "seed": actual_seed,
+                        "duration_s": actual_duration_s,
+                        "elapsed_s": round(time.perf_counter() - t0, 1),
+                    }
+                if comp["sd_use_gpu"] and (not vid_oom_retried) and self._is_vram_oom_log(list(tail_logs)):
+                    vid_oom_retried = True
+                    if on_progress:
+                        on_progress(0.04, "检测到显存紧张，已自动启用显存+内存分层卸载重试…")
+                    retry_v_cmd = list(run_cmd_v) + ["--offload-to-cpu"]
+                    if "--vae-tiling" not in retry_v_cmd:
+                        retry_v_cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
+                    vid_cmds_to_run.append(retry_v_cmd)
+                    continue
             err_summary = _extract_sd_root_error(list(tail_logs))
             raise RuntimeError(f"视频生成失败:\n{err_summary or '未生成输出视频文件'}")
         finally:
@@ -2873,7 +3454,8 @@ class LocalAiEngineService:
         if mmproj and Path(mmproj).is_file():
             base_cmd.extend(["-mm", mmproj])
 
-        base_cmd.extend(["-ngl", str(int(comp["effective_ngl"])), "-p", final_prompt, "--output", str(out_wav)])
+        ngl_tts_arg = str(comp.get("ngl_cli") or int(comp["effective_ngl"]))
+        base_cmd.extend(["-ngl", ngl_tts_arg, "-p", final_prompt, "--output", str(out_wav)])
         if not comp["llama_use_gpu"]:
             base_cmd.extend(["--device", "none"])
         elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":

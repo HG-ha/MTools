@@ -551,10 +551,13 @@ def register(mcp) -> None:
             if action == "generate_image":
                 if not prompt.strip():
                     return fail("generate_image 需要提供 prompt")
-                eff_w = width if width > 0 else 512
-                eff_h = height if height > 0 else 512
-                eff_steps = steps if steps > 0 else 6
                 img_refs = [Path(p) for p in _parse_path_list(image_path, ref_images)]
+                if width <= 0 and height <= 0 and img_refs:
+                    eff_w, eff_h = 0, 0
+                else:
+                    eff_w = width if width > 0 else 512
+                    eff_h = height if height > 0 else 512
+                eff_steps = steps if steps > 0 else 6
                 kw_img: dict[str, Any] = {
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,
@@ -576,14 +579,18 @@ def register(mcp) -> None:
 
                 if not prompt.strip():
                     return fail("generate_video 需要提供 prompt")
-                eff_w = width if width > 0 else 480
-                eff_h = height if height > 0 else 272
                 eff_steps = steps if steps > 0 else 10
                 vid_pol = resolve_model_reference_policy(target_rec)
                 v_mode = str(vid_pol.get("mode") or "")
                 v_imgs = [Path(p) for p in _parse_path_list(image_path, ref_images)]
                 v_vids = [Path(p) for p in _parse_path_list(video_path)]
                 v_auds = [Path(p) for p in _parse_path_list(audio_path, speaker_file)]
+                has_v_visual_ref = bool(v_imgs or v_vids or end_image_path.strip())
+                if width <= 0 and height <= 0 and has_v_visual_ref:
+                    eff_w, eff_h = 0, 0
+                else:
+                    eff_w = width if width > 0 else 480
+                    eff_h = height if height > 0 else 272
                 kw_vid: dict[str, Any] = {
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,

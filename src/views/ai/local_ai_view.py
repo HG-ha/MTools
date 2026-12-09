@@ -77,6 +77,8 @@ from services.local_ai_engine_service import (
     parse_max_tokens_input,
     format_web_search_prompt,
     probe_audio_duration_seconds,
+    probe_media_dimensions,
+    resolve_adaptive_media_dimensions,
     search_web_context,
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES
@@ -826,24 +828,52 @@ class LocalAiView(ft.Container):
         # 附件预览条
         self.attachments_row = ft.Row(spacing=6, run_spacing=4, wrap=True, visible=False)
 
-        # AI 绘画工具栏（明确展示真实像素分辨率、支持任意自定义宽高与采样步数，自动对齐 16px VAE 网格）
+        self._fixed_img_size_opts: tuple[tuple[str, str], ...] = (
+            ("512x512", "512 × 512 (1:1 快速)"),
+            ("768x768", "768 × 768 (1:1 标准)"),
+            ("1024x1024", "1024 × 1024 (1:1 高清)"),
+            ("1024x576", "1024 × 576 (16:9 横屏)"),
+            ("1280x720", "1280 × 720 (16:9 720P)"),
+            ("576x1024", "576 × 1024 (9:16 竖屏)"),
+            ("720x1280", "720 × 1280 (9:16 竖版高清)"),
+            ("896x672", "896 × 672 (4:3 横版)"),
+            ("672x896", "672 × 896 (3:4 竖版)"),
+            ("1344x768", "1344 × 768 (宽幅海报)"),
+            ("custom", "自定义宽高 (px)…"),
+        )
+        self._fixed_vid_size_opts: tuple[tuple[str, str], ...] = (
+            ("480x272", "480 × 272 (16:9 极速预览)"),
+            ("640x368", "640 × 368 (16:9 轻量横屏)"),
+            ("832x480", "832 × 480 (16:9 480P 标准)"),
+            ("1280x720", "1280 × 720 (16:9 720P 高清)"),
+            ("272x480", "272 × 480 (9:16 极速竖屏)"),
+            ("480x832", "480 × 832 (9:16 480P 竖屏)"),
+            ("720x1280", "720 × 1280 (9:16 720P 竖屏)"),
+            ("512x512", "512 × 512 (1:1 方形)"),
+            ("768x768", "768 × 768 (1:1 高清方形)"),
+            ("custom", "自定义宽高 (px)…"),
+        )
+        self._fixed_vid_dur_opts: tuple[tuple[str, str], ...] = (
+            ("0.5", "约 0.5 秒（极速试镜）"),
+            ("1.0", "1 秒（推荐短片）"),
+            ("2.0", "2 秒（标准动态）"),
+            ("3.0", "3 秒（较长镜头）"),
+            ("5.0", "5 秒（长镜头）"),
+            ("custom", "自定义秒数…"),
+        )
+        self._saved_t2i_res: str = "768x768"
+        self._saved_t2v_res: str = "480x272"
+        self._saved_t2v_dur: str = "1.0"
+        self._had_img_gen_ref: bool = False
+        self._had_vid_visual_ref: bool = False
+        self._had_vid_time_ref: bool = False
+
+        # AI 绘画工具栏（无参考图时展示明确固定像素档位；挂载参考图后自动插入并切换至「跟随原图尺寸」）
         self.aspect_dropdown = workspace_dropdown(
             label="图像分辨率",
-            width=192,
+            width=216,
             value="768x768",
-            options=[
-                ft.dropdown.Option("512x512", "512 × 512 (1:1 快速)"),
-                ft.dropdown.Option("768x768", "768 × 768 (1:1 标准)"),
-                ft.dropdown.Option("1024x1024", "1024 × 1024 (1:1 高清)"),
-                ft.dropdown.Option("1024x576", "1024 × 576 (16:9 横屏)"),
-                ft.dropdown.Option("1280x720", "1280 × 720 (16:9 720P)"),
-                ft.dropdown.Option("576x1024", "576 × 1024 (9:16 竖屏)"),
-                ft.dropdown.Option("720x1280", "720 × 1280 (9:16 竖版高清)"),
-                ft.dropdown.Option("896x672", "896 × 672 (4:3 横版)"),
-                ft.dropdown.Option("672x896", "672 × 896 (3:4 竖版)"),
-                ft.dropdown.Option("1344x768", "1344 × 768 (宽幅海报)"),
-                ft.dropdown.Option("custom", "自定义宽高 (px)…"),
-            ],
+            options=[ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts],
             on_select=self._on_img_resolution_change,
         )
         self.img_custom_w_tf = workspace_text_field(
@@ -918,23 +948,12 @@ class LocalAiView(ft.Container):
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
-        # AI 视频工具栏（明确展示像素分辨率、支持任意自定义宽高、秒数与采样步数）
+        # AI 视频工具栏（无参考素材时展示明确像素与秒数；挂载参考图/视频后自动插入并切换至「跟随参考比例 / 时长」）
         self.video_aspect_dropdown = workspace_dropdown(
             label="视频分辨率",
-            width=206,
+            width=222,
             value="480x272",
-            options=[
-                ft.dropdown.Option("480x272", "480 × 272 (16:9 极速预览)"),
-                ft.dropdown.Option("640x368", "640 × 368 (16:9 轻量横屏)"),
-                ft.dropdown.Option("832x480", "832 × 480 (16:9 480P 标准)"),
-                ft.dropdown.Option("1280x720", "1280 × 720 (16:9 720P 高清)"),
-                ft.dropdown.Option("272x480", "272 × 480 (9:16 极速竖屏)"),
-                ft.dropdown.Option("480x832", "480 × 832 (9:16 480P 竖屏)"),
-                ft.dropdown.Option("720x1280", "720 × 1280 (9:16 720P 竖屏)"),
-                ft.dropdown.Option("512x512", "512 × 512 (1:1 方形)"),
-                ft.dropdown.Option("768x768", "768 × 768 (1:1 高清方形)"),
-                ft.dropdown.Option("custom", "自定义宽高 (px)…"),
-            ],
+            options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
             on_select=self._on_vid_resolution_change,
         )
         self.vid_custom_w_tf = workspace_text_field(
@@ -953,16 +972,9 @@ class LocalAiView(ft.Container):
         )
         self.video_frames_dropdown = workspace_dropdown(
             label="视频时长",
-            width=164,
+            width=184,
             value="1.0",
-            options=[
-                ft.dropdown.Option("0.5", "约 0.5 秒（极速试镜）"),
-                ft.dropdown.Option("1.0", "1 秒（推荐短片）"),
-                ft.dropdown.Option("2.0", "2 秒（标准动态）"),
-                ft.dropdown.Option("3.0", "3 秒（较长镜头）"),
-                ft.dropdown.Option("5.0", "5 秒（长镜头）"),
-                ft.dropdown.Option("custom", "自定义秒数…"),
-            ],
+            options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts],
             on_select=self._on_video_duration_change,
         )
         self.video_custom_sec_tf = workspace_text_field(
@@ -2816,10 +2828,14 @@ class LocalAiView(ft.Container):
     def _format_compute_policy_summary(self) -> str:
         comp = self.engine_service.resolve_compute_policy()
         mode_map = {
-            "auto": f"跟随全局「设置 -> GPU加速」（当前全局：{'已开启 GPU' if comp['global_gpu_acceleration'] else '已关闭，走纯 CPU'}）",
-            "gpu": "强制开启显卡 GPU 加速（忽略全局开关）",
+            "auto": (
+                "智能显存+内存动态调度（按空闲显存自动分配 GPU 层数，溢出层自动回退系统内存）"
+                if comp["global_gpu_acceleration"]
+                else "跟随全局「设置 -> GPU加速」（当前全局已关闭，走纯 CPU）"
+            ),
+            "gpu": "强制显卡全量加载（忽略全局开关，尝试将全部层载入显存）",
             "cpu": "强制纯 CPU 推理（零显存占用）",
-            "custom": f"GPU + CPU 混合推理（显卡加载 {comp['effective_ngl']} 层）",
+            "custom": f"GPU + CPU 混合推理（显卡固定加载 {comp['effective_ngl']} 层）",
         }
         mode_desc = mode_map.get(str(comp["device_mode"]), "")
         dev_Note = f" · 显卡 #{comp['gpu_device_id']}" if comp["use_gpu"] and int(comp["gpu_device_id"]) > 0 else ""
@@ -3305,7 +3321,96 @@ class LocalAiView(ft.Container):
         if cap == "tts" and max_auds <= 0:
             self._pending_speaker_audio = ""
 
+    def _sync_dynamic_media_resolution_options(self) -> None:
+        """仅在挂载了参考图/参考视频/参考音频时动态开放并自动选中「跟随原图 / 跟随参考」选项；无参考时恢复为明确的固定分辨率与时长。"""
+        # 1. AI 绘画分辨率
+        has_img_ref = bool(self._pending_ref_images)
+        if has_img_ref:
+            src_wh = probe_media_dimensions(self._pending_ref_images[0])
+            auto_lbl = f"跟随原图 ({src_wh[0]} × {src_wh[1]})" if src_wh else "跟随原图尺寸"
+            self.aspect_dropdown.options = [
+                ft.dropdown.Option("auto", auto_lbl),
+                *[ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts],
+            ]
+            if not self._had_img_gen_ref:
+                cur_img_v = str(self.aspect_dropdown.value or "768x768")
+                if cur_img_v != "auto":
+                    self._saved_t2i_res = cur_img_v
+                self.aspect_dropdown.value = "auto"
+                self.img_custom_w_tf.visible = False
+                self.img_custom_h_tf.visible = False
+        else:
+            self.aspect_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts]
+            if str(self.aspect_dropdown.value or "") in ("", "auto"):
+                self.aspect_dropdown.value = self._saved_t2i_res
+                is_ci = self._saved_t2i_res == "custom"
+                self.img_custom_w_tf.visible = is_ci
+                self.img_custom_h_tf.visible = is_ci
+        self._had_img_gen_ref = has_img_ref
+
+        # 2. AI 视频分辨率
+        has_vid_vis = bool(self._pending_ref_videos or self._pending_ref_images or self._pending_end_image)
+        if has_vid_vis:
+            rec_cur = self._active_model_record()
+            aw, ah, _ = resolve_adaptive_media_dimensions(
+                capability="video_gen",
+                model_record=rec_cur,
+                ref_images=self._pending_ref_images,
+                end_image=self._pending_end_image or None,
+                ref_videos=self._pending_ref_videos,
+                strict_source_size=False,
+            )
+            sw, sh, _ = resolve_adaptive_media_dimensions(
+                capability="video_gen",
+                model_record=rec_cur,
+                ref_images=self._pending_ref_images,
+                end_image=self._pending_end_image or None,
+                ref_videos=self._pending_ref_videos,
+                strict_source_size=True,
+            )
+            self.video_aspect_dropdown.options = [
+                ft.dropdown.Option("auto", f"跟随参考比例 ({aw} × {ah})"),
+                ft.dropdown.Option("match_source", f"严格原尺寸 ({sw} × {sh})"),
+                *[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
+            ]
+            if not self._had_vid_visual_ref:
+                cur_vid_v = str(self.video_aspect_dropdown.value or "480x272")
+                if cur_vid_v not in ("auto", "match_source"):
+                    self._saved_t2v_res = cur_vid_v
+                self.video_aspect_dropdown.value = "auto"
+                self.vid_custom_w_tf.visible = False
+                self.vid_custom_h_tf.visible = False
+        else:
+            self.video_aspect_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts]
+            if str(self.video_aspect_dropdown.value or "") in ("", "auto", "match_source"):
+                self.video_aspect_dropdown.value = self._saved_t2v_res
+                is_cv = self._saved_t2v_res == "custom"
+                self.vid_custom_w_tf.visible = is_cv
+                self.vid_custom_h_tf.visible = is_cv
+        self._had_vid_visual_ref = has_vid_vis
+
+        # 3. AI 视频时长（仅在挂载了参考视频/控制视频/参考或驱动音频时开放「跟随参考时长」）
+        has_vid_time = bool(self._pending_ref_videos or self._pending_ref_audios)
+        if has_vid_time:
+            self.video_frames_dropdown.options = [
+                ft.dropdown.Option("auto", "跟随参考音视频时长"),
+                *[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts],
+            ]
+            if not self._had_vid_time_ref:
+                cur_dur_v = str(self.video_frames_dropdown.value or "1.0")
+                if cur_dur_v != "auto":
+                    self._saved_t2v_dur = cur_dur_v
+                self.video_frames_dropdown.value = "auto"
+                self.video_custom_sec_tf.visible = False
+        else:
+            self.video_frames_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts]
+            if str(self.video_frames_dropdown.value or "") in ("", "auto"):
+                self.video_frames_dropdown.value = self._saved_t2v_dur
+                self.video_custom_sec_tf.visible = self._saved_t2v_dur == "custom"
+        self._had_vid_time_ref = has_vid_time
+
     def _update_reference_button_badges(self, policy: Optional[dict[str, Any]] = None) -> None:
+        self._sync_dynamic_media_resolution_options()
         pol = policy if policy is not None else self._active_reference_policy()
         cap = str(pol.get("capability") or "chat")
         mode = str(pol.get("mode") or "")
@@ -3320,13 +3425,18 @@ class LocalAiView(ft.Container):
             if pol.get("image_role") == "ref_images":
                 self.init_img_btn.content = f"参考图 ({n_ref}/{max_imgs})" if n_ref > 0 else f"参考图 (最多{max_imgs}张)"
                 self.init_img_btn.tooltip = str(pol.get("summary") or "")
-                self.img_ref_hint_txt.value = "多图参考：可同时传角色/风格/构图"
+                base_hint = "多图参考：可同时传角色/风格/构图"
             elif max_imgs == 1:
                 self.init_img_btn.content = "参考底图 (已选1/1)" if n_ref > 0 else "参考底图 (限1张)"
                 self.init_img_btn.tooltip = str(pol.get("summary") or "")
-                self.img_ref_hint_txt.value = "单底图重绘" if mode != "z_image_init" else "Z-Image 限 1 张底图重绘"
+                base_hint = "单底图重绘" if mode != "z_image_init" else "Z-Image 限 1 张底图重绘"
             else:
-                self.img_ref_hint_txt.value = "纯文生图模型（不支持参考图）"
+                base_hint = "纯文生图模型（不支持参考图）"
+            if n_ref > 0 and str(self.aspect_dropdown.value or "auto") == "auto":
+                src_wh = probe_media_dimensions(self._pending_ref_images[0])
+                if src_wh is not None:
+                    base_hint = f"{base_hint} · 输出保持原图尺寸 {src_wh[0]}×{src_wh[1]}"
+            self.img_ref_hint_txt.value = base_hint
             self.img_strength_dropdown.visible = bool(pol.get("supports_strength") and n_ref > 0)
 
         elif cap == "video_gen":
@@ -3361,6 +3471,19 @@ class LocalAiView(ft.Container):
             else:
                 self.video_init_btn.content = "首帧图 (已选1/1)" if n_ref_i > 0 else "首帧图 (限1张)"
                 self.vid_ref_hint_txt.value = ""
+
+            vres_mode = str(self.video_aspect_dropdown.value or "auto")
+            if vres_mode in ("auto", "match_source") and (n_ref_v > 0 or n_ref_i > 0 or has_end):
+                vw, vh, _ = resolve_adaptive_media_dimensions(
+                    capability="video_gen",
+                    model_record=self._active_model_record(),
+                    ref_images=self._pending_ref_images,
+                    end_image=self._pending_end_image or None,
+                    ref_videos=self._pending_ref_videos,
+                    strict_source_size=(vres_mode == "match_source"),
+                )
+                sz_note = f"跟随目标输出 {vw}×{vh}"
+                self.vid_ref_hint_txt.value = f"{self.vid_ref_hint_txt.value} · {sz_note}" if self.vid_ref_hint_txt.value else sz_note
 
             for b in (self.video_init_btn, self.video_end_btn, self.video_ref_vid_btn, self.video_ref_aud_btn):
                 b.tooltip = str(pol.get("summary") or "")
@@ -3578,9 +3701,13 @@ class LocalAiView(ft.Container):
         self._saved_page.show_dialog(dlg)
 
     def _on_img_resolution_change(self, e=None) -> None:
-        is_custom = str(self.aspect_dropdown.value or "") == "custom"
+        val = str(self.aspect_dropdown.value or "768x768")
+        if val != "auto":
+            self._saved_t2i_res = val
+        is_custom = val == "custom"
         self.img_custom_w_tf.visible = is_custom
         self.img_custom_h_tf.visible = is_custom
+        self._update_reference_button_badges()
         self._safe_update(self.image_gen_bar)
 
     def _on_img_steps_change(self, e=None) -> None:
@@ -3589,13 +3716,20 @@ class LocalAiView(ft.Container):
         self._safe_update(self.image_gen_bar)
 
     def _on_vid_resolution_change(self, e=None) -> None:
-        is_custom = str(self.video_aspect_dropdown.value or "") == "custom"
+        val = str(self.video_aspect_dropdown.value or "480x272")
+        if val not in ("auto", "match_source"):
+            self._saved_t2v_res = val
+        is_custom = val == "custom"
         self.vid_custom_w_tf.visible = is_custom
         self.vid_custom_h_tf.visible = is_custom
+        self._update_reference_button_badges()
         self._safe_update(self.video_gen_bar)
 
     def _on_video_duration_change(self, e=None) -> None:
-        is_custom = str(self.video_frames_dropdown.value or "") == "custom"
+        val = str(self.video_frames_dropdown.value or "1.0")
+        if val != "auto":
+            self._saved_t2v_dur = val
+        is_custom = val == "custom"
         self.video_custom_sec_tf.visible = is_custom
         self._safe_update(self.video_gen_bar)
 
@@ -5860,6 +5994,9 @@ class LocalAiView(ft.Container):
         end_img_for_run = self._pending_end_image if (cap == "video_gen" and ref_pol.get("supports_end_image")) else ""
         ref_vids_for_run = list(self._pending_ref_videos) if cap == "video_gen" else []
         ref_auds_for_run = list(self._pending_ref_audios) if cap == "video_gen" else []
+        img_res_sel_for_run = str(self.aspect_dropdown.value or "768x768").strip()
+        vid_res_sel_for_run = str(self.video_aspect_dropdown.value or "480x272").strip()
+        vid_dur_sel_for_run = str(self.video_frames_dropdown.value or "1.0").strip()
 
         user_msg: dict[str, Any] = {
             "role": "user",
@@ -5997,8 +6134,10 @@ class LocalAiView(ft.Container):
             return max(128, min(max_dim, int(round(v / 16.0)) * 16))
 
         if cap == "image_gen":
-            res_sel = str(self.aspect_dropdown.value or "768x768").strip()
-            if res_sel == "custom":
+            res_sel = img_res_sel_for_run
+            if res_sel == "auto":
+                img_w, img_h = 0, 0
+            elif res_sel == "custom":
                 img_w = _parse_aligned_dim(self.img_custom_w_tf.value, 1024, 2560)
                 img_h = _parse_aligned_dim(self.img_custom_h_tf.value, 1024, 2560)
             else:
@@ -6023,15 +6162,24 @@ class LocalAiView(ft.Container):
                 name="local-ai-imggen",
             ).start()
         elif cap == "video_gen":
-            vres_sel = str(self.video_aspect_dropdown.value or "480x272").strip()
-            if vres_sel == "custom":
+            vres_sel = vid_res_sel_for_run
+            strict_vid_src = False
+            if vres_sel == "auto":
+                vid_w, vid_h = 0, 0
+            elif vres_sel == "match_source":
+                vid_w, vid_h = 0, 0
+                strict_vid_src = True
+            elif vres_sel == "custom":
                 vid_w = _parse_aligned_dim(self.vid_custom_w_tf.value, 832, 1920)
                 vid_h = _parse_aligned_dim(self.vid_custom_h_tf.value, 480, 1920)
             else:
                 vw_str, vh_str = vres_sel.split("x", 1)
                 vid_w, vid_h = int(vw_str), int(vh_str)
-            dur_sel = str(self.video_frames_dropdown.value or "1.0").strip()
-            if dur_sel == "custom":
+            dur_sel = vid_dur_sel_for_run
+            if dur_sel == "auto":
+                v_sec = 0.0
+                v_frames = 0
+            elif dur_sel == "custom":
                 try:
                     v_sec = min(max(float((self.video_custom_sec_tf.value or "2.0").strip()), 0.3), 12.0)
                 except ValueError:
@@ -6055,7 +6203,7 @@ class LocalAiView(ft.Container):
                 args=(
                     rec, session, text, vid_w, vid_h, v_sec, v_frames, v_steps,
                     ref_imgs_for_run, end_img_for_run, ref_vids_for_run, ref_auds_for_run,
-                    cancel_ev, live_status_txt, live_prog,
+                    cancel_ev, live_status_txt, live_prog, strict_vid_src,
                 ),
                 daemon=True,
                 name="local-ai-vidgen",
@@ -6537,6 +6685,7 @@ class LocalAiView(ft.Container):
         cancel_ev: threading.Event,
         live_status_txt: ft.Text,
         live_prog: ft.ProgressBar,
+        strict_source_size: bool = False,
     ) -> None:
         try:
             def _on_prog(ratio: float, msg_txt: str) -> None:
@@ -6566,6 +6715,7 @@ class LocalAiView(ft.Container):
                 ref_audios=([Path(p) for p in ref_auds] if (ref_auds and v_mode == "ref2va") else None),
                 driving_audio=(Path(ref_auds[0]) if (ref_auds and v_mode == "speech_to_video") else None),
                 control_video=(Path(ref_vids[0]) if (ref_vids and v_mode == "control_video") else None),
+                strict_source_size=strict_source_size,
                 cancel_event=cancel_ev,
                 on_progress=_on_prog,
             )
@@ -6838,7 +6988,11 @@ class LocalAiView(ft.Container):
                 sz_text = "缺少完整主模型文件"
                 pill_label, pill_tone = "不可独立运行", "neutral"
             elif rec_sz > 0:
-                fit_info = evaluate_model_fit_detail(res_sz, hw)
+                fit_info = evaluate_model_fit_detail(
+                    res_sz,
+                    hw,
+                    capability=str(repo.get("capability") or "chat"),
+                )
                 mmap_diff = max(0, rec_sz - res_sz)
                 if mmap_diff > 100_000_000:
                     prefix = "最小 " if fit_info["tone"] == "error" else ""
@@ -7162,7 +7316,7 @@ class LocalAiView(ft.Container):
 
             v_total_b = int(v.get("total_bytes") or 0)
             v_res_b = int(v.get("resident_bytes") or v_total_b)
-            fit_detail = evaluate_model_fit_detail(v_res_b, hw)
+            fit_detail = evaluate_model_fit_detail(v_res_b, hw, capability=cap)
             v_tone = str(v.get("fit_tone") or fit_detail["tone"])
             v_label = str(v.get("fit_label") or fit_detail["label"])
             v_reason = str(v.get("fit_reason") or fit_detail["reason"])
@@ -7617,7 +7771,7 @@ class LocalAiView(ft.Container):
             ed_title, _ = _friendly_edition_info(str(m.get("quant") or ""), recommended=False, index=idx)
             sz_bytes = int(m.get("size_bytes") or 0)
             res_sz_bytes, mmap_sz_bytes = _split_installed_resident_and_mmap_bytes(m)
-            fit_info = evaluate_model_fit_detail(res_sz_bytes, hw)
+            fit_info = evaluate_model_fit_detail(res_sz_bytes, hw, capability=cap)
 
             badges: list[ft.Control] = [
                 *_build_io_pills(m),

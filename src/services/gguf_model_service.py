@@ -502,7 +502,7 @@ def resolve_external_diffusion_companions(
                 {
                     "repo_id": "Qwen/Qwen3-8B-GGUF",
                     "path": "Qwen3-8B-Q4_K_M.gguf",
-                    "size": 5027782720,
+                    "size": 5027783488,
                     "source": "modelscope",
                     "shared": True,
                 }
@@ -523,7 +523,7 @@ def resolve_external_diffusion_companions(
             "vae": {
                 "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
                 "path": "ae-f16.gguf",
-                "size": 167715392,
+                "size": 167656704,
                 "source": "huggingface",
                 "shared": True,
             },
@@ -542,14 +542,14 @@ def resolve_external_diffusion_companions(
             "vae": {
                 "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
                 "path": "ae-f16.gguf",
-                "size": 167715392,
+                "size": 167656704,
                 "source": "huggingface",
                 "shared": True,
             },
             "te": {
                 "repo_id": "city96/t5-v1_1-xxl-encoder-gguf",
                 "path": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
-                "size": 2911036704,
+                "size": 2896123072,
                 "source": "huggingface",
                 "shared": True,
             },
@@ -561,14 +561,14 @@ def resolve_external_diffusion_companions(
             "vae": {
                 "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
                 "path": "ae-f16.gguf",
-                "size": 167715392,
+                "size": 167656704,
                 "source": "huggingface",
                 "shared": True,
             },
             "te": {
                 "repo_id": "city96/t5-v1_1-xxl-encoder-gguf",
                 "path": "t5-v1_1-xxl-encoder-Q4_K_M.gguf",
-                "size": 2911036704,
+                "size": 2896123072,
                 "source": "huggingface",
                 "shared": True,
             },
@@ -1837,48 +1837,192 @@ def _is_auxiliary_repo(repo_id: str) -> bool:
     return False
 
 
-def detect_hardware_budget() -> dict[str, Any]:
-    """探测本机物理内存与可用 GPU 显存预算，生成面向普通用户的硬件摘要与模型体积上限建议。"""
-    ram_gb = round(psutil.virtual_memory().total / (1024 ** 3), 1)
+_GPU_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "gpus": None}
+
+
+def _probe_discrete_gpus() -> list[dict[str, Any]]:
+    """跨平台探测独立显卡名称、总显存与空闲显存（支持 NVIDIA nvidia-smi、Linux AMD/Intel sysfs、Windows 64位注册表）。"""
+    now_mono = time.monotonic()
+    cached_gpus = _GPU_PROBE_CACHE.get("gpus")
+    if cached_gpus is not None and (now_mono - float(_GPU_PROBE_CACHE.get("ts") or 0.0)) < 15.0:
+        return list(cached_gpus)
+
+    gpus: list[dict[str, Any]] = []
+    sys_name = platform.system()
+
+    # 1. NVIDIA (Windows / Linux)：可同时精确拿到总显存与实时空闲显存
+    nvsmi = shutil.which("nvidia-smi")
+    if nvsmi:
+        try:
+            res = subprocess.run(
+                [nvsmi, "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
+                capture_output=True,
+                text=True,
+                timeout=3,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                for line in res.stdout.strip().splitlines():
+                    parts = [p.strip() for p in line.split(",")]
+                    if len(parts) >= 4:
+                        tot_gb = round(float(parts[2]) / 1024.0, 1)
+                        free_gb = round(float(parts[3]) / 1024.0, 1)
+                        if tot_gb >= 1.0:
+                            gpus.append({
+                                "index": int(parts[0]) if parts[0].isdigit() else len(gpus),
+                                "name": parts[1],
+                                "vram_gb": tot_gb,
+                                "free_vram_gb": free_gb,
+                                "vendor": "nvidia",
+                            })
+        except Exception:
+            pass
+    if gpus:
+        _GPU_PROBE_CACHE["ts"] = now_mono
+        _GPU_PROBE_CACHE["gpus"] = list(gpus)
+        return gpus
+
+    # 2. Linux AMD Radeon / Instinct / Intel Arc (内核 DRM sysfs，零子进程毫秒级读取)
+    if sys_name == "Linux":
+        drm_root = Path("/sys/class/drm")
+        if drm_root.is_dir():
+            for card_dir in sorted(drm_root.glob("card[0-9]*")):
+                if "-" in card_dir.name:
+                    continue
+                tot_f = card_dir / "device" / "mem_info_vram_total"
+                used_f = card_dir / "device" / "mem_info_vram_used"
+                if not tot_f.is_file():
+                    continue
+                try:
+                    tot_b = int(tot_f.read_text(encoding="utf-8").strip())
+                    if tot_b < 1024 * 1024 * 1024:
+                        continue
+                    used_b = int(used_f.read_text(encoding="utf-8").strip()) if used_f.is_file() else int(tot_b * 0.12)
+                    tot_gb = round(tot_b / (1024 ** 3), 1)
+                    free_gb = round(max(0.0, (tot_b - used_b) / (1024 ** 3)), 1)
+                    prod_f = card_dir / "device" / "product_name"
+                    g_name = prod_f.read_text(encoding="utf-8").strip() if prod_f.is_file() else f"独立显卡 ({card_dir.name})"
+                    gpus.append({
+                        "index": len(gpus),
+                        "name": g_name or "Linux 独立显卡",
+                        "vram_gb": tot_gb,
+                        "free_vram_gb": free_gb,
+                        "vendor": "drm",
+                    })
+                except Exception:
+                    pass
+        if gpus:
+            return gpus
+
+    # 3. Windows AMD Radeon / Intel Arc / 无 nvidia-smi 环境：读取注册表 64 位 qwMemorySize（规避 WMI 32 位 4GB 截断）
+    if sys_name == "Windows":
+        try:
+            import winreg  # type: ignore[import-not-found]
+
+            cls_path = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, cls_path) as root_key:
+                sub_cnt = winreg.QueryInfoKey(root_key)[0]
+                for i in range(sub_cnt):
+                    sub_name = winreg.EnumKey(root_key, i)
+                    if not (len(sub_name) == 4 and sub_name.isdigit()):
+                        continue
+                    try:
+                        with winreg.OpenKey(root_key, sub_name) as sk:
+                            desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
+                            desc_s = str(desc or "").strip()
+                            if not desc_s or "basic render" in desc_s.lower() or "virtual" in desc_s.lower():
+                                continue
+                            mem_val = 0
+                            for v_name in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
+                                try:
+                                    raw_v, _ = winreg.QueryValueEx(sk, v_name)
+                                    if isinstance(raw_v, int) and raw_v > 0:
+                                        mem_val = raw_v
+                                        break
+                                    if isinstance(raw_v, (bytes, bytearray)) and len(raw_v) in (4, 8):
+                                        mem_val = int.from_bytes(raw_v, "little", signed=False)
+                                        if mem_val > 0:
+                                            break
+                                except OSError:
+                                    continue
+                            tot_gb = round(mem_val / (1024 ** 3), 1)
+                            if tot_gb >= 1.5:
+                                gpus.append({
+                                    "index": len(gpus),
+                                    "name": desc_s,
+                                    "vram_gb": tot_gb,
+                                    "free_vram_gb": round(tot_gb * 0.86, 1),
+                                    "vendor": "winreg",
+                                })
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+    _GPU_PROBE_CACHE["ts"] = now_mono
+    _GPU_PROBE_CACHE["gpus"] = list(gpus)
+    return gpus
+
+
+def detect_hardware_budget(gpu_device_id: int = 0) -> dict[str, Any]:
+    """探测本机物理内存与可用 GPU 显存预算（区分 Apple 统一内存、Windows/Linux 独立显卡与纯 CPU）。"""
+    vm = psutil.virtual_memory()
+    ram_gb = round(vm.total / (1024 ** 3), 1)
+    avail_ram_gb = round(vm.available / (1024 ** 3), 1)
     vram_gb = 0.0
+    free_vram_gb = 0.0
     gpu_name = ""
+    is_unified_memory = False
     sys_name = platform.system()
 
     if sys_name == "Darwin" and "arm" in (platform.machine() or "").lower():
-        # Apple Silicon 统一内存架构可将 ~70% 物理内存直接用于 GPU 加速推理
-        vram_gb = round(ram_gb * 0.70, 1)
+        is_unified_memory = True
+        wired_mb = 0
+        try:
+            import ctypes
+
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
+            val_i = ctypes.c_int64(0)
+            sz_i = ctypes.c_size_t(ctypes.sizeof(val_i))
+            if libc.sysctlbyname(b"iogpu.wired_limit_mb", ctypes.byref(val_i), ctypes.byref(sz_i), None, 0) == 0:
+                wired_mb = int(val_i.value)
+        except Exception:
+            wired_mb = 0
+        vram_gb = round(wired_mb / 1024.0, 1) if wired_mb >= 2048 else round(ram_gb * 0.70, 1)
+        free_vram_gb = round(min(vram_gb, max(avail_ram_gb, ram_gb * 0.62)), 1)
         gpu_name = "Apple 芯片统一内存"
         device_summary = f"Apple 芯片 · {ram_gb:.0f} GB 统一内存"
+        effective_fast_gb = vram_gb
+        max_hybrid_gb = round(max(effective_fast_gb, ram_gb * 0.78), 1)
     else:
-        nvsmi = shutil.which("nvidia-smi")
-        if nvsmi:
-            try:
-                res = subprocess.run(
-                    [nvsmi, "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
-                    capture_output=True,
-                    text=True,
-                    timeout=3,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                )
-                if res.returncode == 0 and res.stdout.strip():
-                    first = res.stdout.strip().splitlines()[0]
-                    parts = [p.strip() for p in first.split(",")]
-                    if len(parts) >= 2:
-                        gpu_name = parts[0]
-                        vram_gb = round(float(parts[1]) / 1024.0, 1)
-            except Exception:
-                pass
-        if gpu_name and vram_gb > 0:
+        gpus = _probe_discrete_gpus()
+        chosen: Optional[dict[str, Any]] = None
+        if gpus:
+            for g in gpus:
+                if int(g.get("index", -1)) == int(gpu_device_id):
+                    chosen = g
+                    break
+            if chosen is None:
+                chosen = max(gpus, key=lambda g: float(g.get("vram_gb") or 0.0))
+        if chosen is not None and float(chosen.get("vram_gb") or 0.0) >= 1.5:
+            gpu_name = str(chosen["name"])
+            vram_gb = float(chosen["vram_gb"])
+            free_vram_gb = float(chosen.get("free_vram_gb") or round(vram_gb * 0.86, 1))
             device_summary = f"{gpu_name} ({vram_gb:.0f} GB 显存) + {ram_gb:.0f} GB 内存"
+            # 独立显卡机器：「本机流畅」严格以独立显存能否全载为准（不再因 64GB 大内存+8GB 小显存误标纯显存流畅）
+            effective_fast_gb = round(vram_gb * 0.90, 1)
+            max_hybrid_gb = round(ram_gb * 0.78 + vram_gb * 0.85, 1)
         else:
-            device_summary = f"本机内存 {ram_gb:.0f} GB"
+            device_summary = f"本机内存 {ram_gb:.0f} GB（未检测到独立显卡，使用 CPU / 核显）"
+            effective_fast_gb = round(min(6.5, ram_gb * 0.48), 1)
+            max_hybrid_gb = round(ram_gb * 0.78, 1)
 
-    effective_fast_gb = max(vram_gb, ram_gb * 0.55)
-    max_hybrid_gb = ram_gb * 0.78 + (vram_gb * 0.5 if sys_name != "Darwin" else 0.0)
-    recommend_max_file_gb = round(max(0.8, (effective_fast_gb - 0.4) / 1.18), 1)
+    recommend_max_file_gb = round(max(0.8, (effective_fast_gb - 0.35) / 1.18), 1)
     return {
         "ram_gb": ram_gb,
+        "avail_ram_gb": avail_ram_gb,
         "vram_gb": vram_gb,
+        "free_vram_gb": free_vram_gb,
+        "is_unified_memory": is_unified_memory,
         "gpu_name": gpu_name or ("通用显卡 / CPU" if sys_name != "Darwin" else "Mac"),
         "device_summary": device_summary,
         "fast_budget_gb": round(effective_fast_gb, 1),
@@ -1887,8 +2031,13 @@ def detect_hardware_budget() -> dict[str, Any]:
     }
 
 
-def evaluate_model_fit_detail(size_bytes: int, hw: dict[str, Any]) -> dict[str, Any]:
-    """根据常驻权重字节数返回流畅度等级、预估内存占用与前后一致的评估说明。"""
+def evaluate_model_fit_detail(
+    size_bytes: int,
+    hw: dict[str, Any],
+    *,
+    capability: str = "chat",
+) -> dict[str, Any]:
+    """根据常驻权重字节数、目标模态引擎（Llama 分层混合 vs SD 分阶段卸载）及显存/内存架构返回精准评估。"""
     if size_bytes <= 0:
         return {
             "tone": "neutral",
@@ -1899,9 +2048,73 @@ def evaluate_model_fit_detail(size_bytes: int, hw: dict[str, Any]) -> dict[str, 
     file_gb = size_bytes / (1024 ** 3)
     need_gb = round(file_gb * 1.18 + 0.35, 1)
     ram_gb = float(hw.get("ram_gb", 0) or 0)
+    vram_gb = float(hw.get("vram_gb", 0) or 0)
     ram_txt = f"{ram_gb:.0f} GB"
+    vram_txt = f"{vram_gb:.0f} GB"
+    fast_gb = float(hw.get("fast_budget_gb", 0) or 0)
     max_alloc_gb = round(float(hw.get("hybrid_budget_gb", 0) or ram_gb * 0.78), 1)
-    if need_gb <= hw["fast_budget_gb"]:
+
+    is_unified = bool(
+        hw.get("is_unified_memory")
+        or "统一内存" in str(hw.get("gpu_name") or "")
+        or "统一内存" in str(hw.get("device_summary") or "")
+    )
+    is_discrete_gpu = bool((not is_unified) and vram_gb >= 1.5)
+    is_diffusion = capability in ("image_gen", "video_gen")
+
+    # ── 分支 A：Windows / Linux 独立显卡（显存 + 内存双池异构评估） ──
+    if is_discrete_gpu:
+        if need_gb <= fast_gb:
+            return {
+                "tone": "ok",
+                "label": "本机流畅",
+                "runtime_gb": need_gb,
+                "reason": f"预计显存占用约 {need_gb} GB（本机独立显存 {vram_txt}），可全载入显卡高速运行",
+            }
+        if need_gb <= max_alloc_gb:
+            if is_diffusion:
+                # stable-diffusion.cpp 开启 --offload-to-cpu + --vae-tiling 后，峰值显存约为单阶段活跃权重的 ~48%
+                stage_peak_gb = round(need_gb * 0.48, 1)
+                if stage_peak_gb <= vram_gb and need_gb <= max(ram_gb * 0.82, vram_gb):
+                    return {
+                        "tone": "warn",
+                        "label": "显存+内存卸载",
+                        "runtime_gb": need_gb,
+                        "reason": (
+                            f"模型总重约 {need_gb} GB 超出独立显存（{vram_txt}），运行时将自动开启 CPU-GPU 分阶段显存卸载"
+                            f"（借用系统内存 {ram_txt}），可正常生成但耗时增加"
+                        ),
+                    }
+                return {
+                    "tone": "error",
+                    "label": "显存不足",
+                    "runtime_gb": need_gb,
+                    "reason": (
+                        f"模型总重约 {need_gb} GB，即使启用内存分层卸载，单阶段峰值（约 {stage_peak_gb} GB）仍超出"
+                        f"独立显存上限（{vram_txt}），建议选择更低比特量化版"
+                    ),
+                }
+            return {
+                "tone": "warn",
+                "label": "显存+内存混合",
+                "runtime_gb": need_gb,
+                "reason": (
+                    f"预计共需约 {need_gb} GB，超出独立显存（{vram_txt}），Llama 引擎将自动把溢出层拆分至系统内存"
+                    f"（总内存 {ram_txt}）混合推理，速度低于纯显存运行"
+                ),
+            }
+        return {
+            "tone": "error",
+            "label": "带不动（显存/内存不足）",
+            "runtime_gb": need_gb,
+            "reason": (
+                f"预计共需约 {need_gb} GB，超出独立显存（{vram_txt}）与安全可用系统内存之和"
+                f"（混合上限约 {max_alloc_gb} GB / 总内存 {ram_txt}），加载易失败"
+            ),
+        }
+
+    # ── 分支 B：Apple Silicon 统一内存 / 纯 CPU 设备 ──
+    if need_gb <= fast_gb:
         return {
             "tone": "ok",
             "label": "本机流畅",
@@ -1930,9 +2143,9 @@ def evaluate_model_fit_detail(size_bytes: int, hw: dict[str, Any]) -> dict[str, 
     }
 
 
-def evaluate_model_fit(size_bytes: int, hw: dict[str, Any]) -> tuple[str, str]:
+def evaluate_model_fit(size_bytes: int, hw: dict[str, Any], *, capability: str = "chat") -> tuple[str, str]:
     """兼容简版元组返回 ('ok'|'warn'|'error', 提示文案)。"""
-    d = evaluate_model_fit_detail(size_bytes, hw)
+    d = evaluate_model_fit_detail(size_bytes, hw, capability=capability)
     return str(d["tone"]), str(d["label"])
 
 
@@ -2831,9 +3044,6 @@ class GgufModelService:
                 it["rec_bytes"] = sz
                 it["resident_bytes"] = res_sz if res_sz > 0 else sz
                 it["no_variants"] = no_vars
-                fit = evaluate_model_fit_detail(it["resident_bytes"], hw)
-                it["fit_tone"] = "neutral" if no_vars else fit["tone"]
-                it["fit_label"] = "不可独立运行" if no_vars else fit["label"]
                 item_tags = _normalize_tags(it.get("tags"))
                 inferred_fresh = infer_repo_capability(it["repo_id"], item_tags)
                 if it.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and inferred_fresh in _SPECIFIC_MODAL_CAPABILITIES:
@@ -2846,6 +3056,15 @@ class GgufModelService:
                             it["capability"] = cached_cap
                     elif cached_cap:
                         it["capability"] = cached_cap
+                fit = evaluate_model_fit_detail(
+                    it["resident_bytes"],
+                    hw,
+                    capability=str(it.get("capability") or "chat"),
+                )
+                it["fit_tone"] = "neutral" if no_vars else fit["tone"]
+                it["fit_label"] = "不可独立运行" if no_vars else fit["label"]
+                if c_meta:
+                    cached_cap = str(c_meta.get("capability") or "")
                     it["has_mmproj"] = bool(c_meta.get("has_mmproj"))
                     if it["capability"] != cached_cap:
                         it["io_modalities"] = resolve_model_io_modalities({**it, "_size_probed": True})
@@ -3307,7 +3526,7 @@ class GgufModelService:
             mmap_shard_bytes = sum(int(s.get("size") or 0) for s in shard_list if s.get("mmap_only")) + ple_bytes
             resident_bytes = sum(int(s.get("size") or 0) for s in shard_list if not s.get("mmap_only")) + extra_aux_bytes
             total_bytes = model_bytes + extra_aux_bytes + ple_bytes
-            fit = evaluate_model_fit_detail(resident_bytes, hw)
+            fit = evaluate_model_fit_detail(resident_bytes, hw, capability=inferred_cap)
             fit_reason = str(fit["reason"])
             var_probe = {
                 "repo_id": repo_id,
@@ -3480,7 +3699,11 @@ class GgufModelService:
                 eval_sz = int(cached_meta.get("resident_bytes") or 0) if cached_meta else 0
                 item["resident_bytes"] = eval_sz if eval_sz > 0 else cached_sz
                 item["no_variants"] = False
-                fit = evaluate_model_fit_detail(item["resident_bytes"], hw)
+                fit = evaluate_model_fit_detail(
+                    item["resident_bytes"],
+                    hw,
+                    capability=str((cached_meta or {}).get("capability") or item.get("capability") or "chat"),
+                )
                 item["fit_tone"] = fit["tone"]
                 item["fit_label"] = fit["label"]
                 if cached_meta:
@@ -3525,7 +3748,11 @@ class GgufModelService:
                     item["rec_bytes"] = sz
                     item["resident_bytes"] = res_sz
                     item["no_variants"] = False
-                    fit = evaluate_model_fit_detail(res_sz, hw)
+                    fit = evaluate_model_fit_detail(
+                        res_sz,
+                        hw,
+                        capability=str(item.get("capability") or "chat"),
+                    )
                     item["fit_tone"] = fit["tone"]
                     item["fit_label"] = fit["label"]
                     return True
@@ -3558,6 +3785,53 @@ class GgufModelService:
                     pass
 
     # ── HTTP Range 断点续传下载与上游修订检测 ──
+
+    @staticmethod
+    def _extract_http_total_size(resp: Any, req_offset: int = 0) -> int:
+        """从 HTTP 200 / 206 / 416 响应头提取服务端真实文件总字节数（优先信任 Content-Range /TOTAL）。"""
+        headers = getattr(resp, "headers", None) or {}
+        cr = str(headers.get("content-range") or headers.get("Content-Range") or "").strip()
+        if "/" in cr:
+            tail = cr.rsplit("/", 1)[-1].strip()
+            if tail.isdigit():
+                tot = int(tail)
+                if tot > 0:
+                    return tot
+        status = int(getattr(resp, "status_code", 0) or 0)
+        enc = str(headers.get("content-encoding") or headers.get("Content-Encoding") or "").strip().lower()
+        if not enc or enc == "identity":
+            cl = str(headers.get("content-length") or headers.get("Content-Length") or "").strip()
+            if cl.isdigit():
+                cl_val = int(cl)
+                if status == 200 and cl_val > 0:
+                    return cl_val
+                if status == 206 and cl_val > 0:
+                    return req_offset + cl_val
+        return 0
+
+    @staticmethod
+    def _is_ready_weight_file(path: Path, expected_sz: int, *, is_shared_aux: bool = False) -> bool:
+        """校验本地权重文件是否已完整就绪；共享外部配套组件允许上游修订后的合法 GGUF/Safetensors 体积漂移。"""
+        if not path.is_file():
+            return False
+        st_sz = path.stat().st_size
+        if st_sz <= 0:
+            return False
+        if expected_sz <= 0 or st_sz == expected_sz:
+            return True
+        if is_shared_aux and st_sz >= 1024 * 1024:
+            try:
+                with path.open("rb") as fh:
+                    head = fh.read(8)
+                if head[:4] == b"GGUF":
+                    return True
+                if path.suffix.lower() == ".safetensors" and len(head) == 8:
+                    hdr_len = int.from_bytes(head, "little", signed=False)
+                    if 8 <= hdr_len <= min(st_sz - 8, 64 * 1024 * 1024):
+                        return True
+            except Exception:
+                pass
+        return False
 
     def _build_download_urls(self, repo_id: str, rel_path: str, source: str) -> list[str]:
         encoded_path = "/".join(quote(seg, safe="") for seg in rel_path.split("/"))
@@ -3649,9 +3923,10 @@ class GgufModelService:
                     ff = f_dir / rf_name
                     af = (f_dir / sa_name) if (sa_name and sa_name != rf_name) else None
                     pf = f_dir / f"{rf_name}.part"
-                    if ff.is_file() and (exp_b <= 0 or ff.stat().st_size == exp_b):
+                    is_shared_fm = bool(fm.get("shared"))
+                    if self._is_ready_weight_file(ff, exp_b, is_shared_aux=is_shared_fm):
                         existing_at.append(ff.stat().st_size)
-                    elif af is not None and af.is_file() and (exp_b <= 0 or af.stat().st_size == exp_b):
+                    elif af is not None and self._is_ready_weight_file(af, exp_b, is_shared_aux=is_shared_fm):
                         existing_at.append(af.stat().st_size)
                     elif pf.is_file():
                         existing_at.append(pf.stat().st_size)
@@ -3668,6 +3943,7 @@ class GgufModelService:
                     f_dir = _dir_for(f_meta)
                     rel_path = str(f_meta["path"])
                     expected_sz = int(f_meta.get("size") or 0)
+                    is_shared_aux = bool(f_meta.get("shared"))
                     raw_fname = Path(rel_path).name
                     save_as_name = str(f_meta.get("save_as") or "").strip()
                     fname = raw_fname
@@ -3678,7 +3954,7 @@ class GgufModelService:
                     def _ensure_alias_link(src_p: Path, dst_p: Optional[Path]) -> Path:
                         if dst_p is None or dst_p == src_p:
                             return src_p
-                        if dst_p.is_file() and (expected_sz <= 0 or dst_p.stat().st_size == expected_sz):
+                        if self._is_ready_weight_file(dst_p, expected_sz, is_shared_aux=is_shared_aux):
                             return dst_p
                         dst_p.unlink(missing_ok=True)
                         try:
@@ -3692,7 +3968,7 @@ class GgufModelService:
                                 src_p.replace(dst_p)
                                 return dst_p
 
-                    if final_file.is_file() and (expected_sz <= 0 or final_file.stat().st_size == expected_sz):
+                    if self._is_ready_weight_file(final_file, expected_sz, is_shared_aux=is_shared_aux):
                         linked_target = _ensure_alias_link(final_file, alias_file)
                         completed_prior += linked_target.stat().st_size
                         final_paths.append(linked_target)
@@ -3701,7 +3977,7 @@ class GgufModelService:
                             task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
                         _emit()
                         continue
-                    if alias_file is not None and alias_file.is_file() and (expected_sz <= 0 or alias_file.stat().st_size == expected_sz):
+                    if alias_file is not None and self._is_ready_weight_file(alias_file, expected_sz, is_shared_aux=is_shared_aux):
                         completed_prior += alias_file.stat().st_size
                         final_paths.append(alias_file)
                         task.downloaded_bytes = completed_prior + later_ready
@@ -3715,61 +3991,89 @@ class GgufModelService:
                     urls = self._build_download_urls(f_repo_id, rel_path, f_source)
                     file_ok = False
                     last_err: Exception | None = None
+                    size_adjusted = False
                     for cand_url in urls:
-                        if task.cancel_event.is_set():
-                            raise InterruptedError()
-                        offset = part_file.stat().st_size if part_file.is_file() else 0
-                        headers = {"User-Agent": "MTools-Desktop"}
-                        if offset > 0:
-                            headers["Range"] = f"bytes={offset}-"
-                        try:
-                            with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
-                                with client.stream("GET", cand_url) as resp:
-                                    if resp.status_code == 416 and expected_sz > 0 and offset >= expected_sz:
-                                        part_file.replace(final_file)
-                                        file_ok = True
-                                        break
-                                    if resp.status_code not in (200, 206):
-                                        continue
-                                    mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
-                                    if mode == "wb":
-                                        offset = 0
-                                    t_window = time.monotonic()
-                                    bytes_window = 0
-                                    cur_file_bytes = offset
-                                    with part_file.open(mode) as fh:
-                                        for chunk in resp.iter_bytes(131072):
-                                            if task.cancel_event.is_set():
-                                                raise InterruptedError()
-                                            fh.write(chunk)
-                                            n = len(chunk)
-                                            cur_file_bytes += n
-                                            bytes_window += n
-                                            task.downloaded_bytes = completed_prior + cur_file_bytes + later_ready
-                                            if task.total_bytes > 0:
-                                                task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
-                                            dt = time.monotonic() - t_window
-                                            if dt >= 0.4:
-                                                task.speed_mbps = round((bytes_window / 1048576.0) / dt, 1)
-                                                t_window = time.monotonic()
-                                                bytes_window = 0
-                                            task.message = (
-                                                f"[{idx + 1}/{len(all_files)}] {fname} · "
-                                                f"{task.downloaded_bytes / (1024 ** 3):.2f} / {max(task.total_bytes, 1) / (1024 ** 3):.2f} GB"
-                                                + (f" ({task.speed_mbps} MB/s)" if task.speed_mbps > 0 else "")
-                                            )
-                                            _emit()
-                            actual_sz = part_file.stat().st_size if part_file.is_file() else 0
-                            if actual_sz == 0 or (expected_sz > 0 and actual_sz != expected_sz):
-                                raise RuntimeError("连接中断，支持点击继续断点续传")
-                            part_file.replace(final_file)
-                            file_ok = True
+                        if file_ok:
                             break
-                        except InterruptedError:
-                            raise
-                        except Exception as exc:
-                            last_err = exc
-                            continue
+                        for _attempt_on_url in range(3):
+                            if task.cancel_event.is_set():
+                                raise InterruptedError()
+                            offset = part_file.stat().st_size if part_file.is_file() else 0
+                            headers = {"User-Agent": "MTools-Desktop"}
+                            if offset > 0:
+                                headers["Range"] = f"bytes={offset}-"
+                            made_progress = False
+                            hard_skip_url = False
+                            try:
+                                with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                                    with client.stream("GET", cand_url) as resp:
+                                        srv_total = self._extract_http_total_size(resp, offset)
+                                        if resp.status_code == 416:
+                                            auth_sz = srv_total if srv_total > 1024 else expected_sz
+                                            if auth_sz > 0 and offset == auth_sz:
+                                                part_file.replace(final_file)
+                                                file_ok = True
+                                                break
+                                            if offset > 0:
+                                                # 本地残留 .part 超出或与上游新版大小不一致，清理后从 0 重新拉取
+                                                part_file.unlink(missing_ok=True)
+                                                made_progress = True
+                                                continue
+                                            hard_skip_url = True
+                                            break
+                                        if resp.status_code not in (200, 206):
+                                            hard_skip_url = True
+                                            break
+                                        if srv_total > 1024 and expected_sz > 0 and srv_total != expected_sz and not size_adjusted:
+                                            task.total_bytes = max(1, task.total_bytes + (srv_total - expected_sz))
+                                            expected_sz = srv_total
+                                            size_adjusted = True
+                                        elif srv_total > 1024 and expected_sz <= 0:
+                                            expected_sz = srv_total
+                                        mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
+                                        if mode == "wb":
+                                            offset = 0
+                                        t_window = time.monotonic()
+                                        bytes_window = 0
+                                        cur_file_bytes = offset
+                                        with part_file.open(mode) as fh:
+                                            for chunk in resp.iter_bytes(131072):
+                                                if task.cancel_event.is_set():
+                                                    raise InterruptedError()
+                                                fh.write(chunk)
+                                                n = len(chunk)
+                                                if n > 0:
+                                                    made_progress = True
+                                                cur_file_bytes += n
+                                                bytes_window += n
+                                                task.downloaded_bytes = completed_prior + cur_file_bytes + later_ready
+                                                if task.total_bytes > 0:
+                                                    task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
+                                                dt = time.monotonic() - t_window
+                                                if dt >= 0.4:
+                                                    task.speed_mbps = round((bytes_window / 1048576.0) / dt, 1)
+                                                    t_window = time.monotonic()
+                                                    bytes_window = 0
+                                                task.message = (
+                                                    f"[{idx + 1}/{len(all_files)}] {fname} · "
+                                                    f"{task.downloaded_bytes / (1024 ** 3):.2f} / {max(task.total_bytes, 1) / (1024 ** 3):.2f} GB"
+                                                    + (f" ({task.speed_mbps} MB/s)" if task.speed_mbps > 0 else "")
+                                                )
+                                                _emit()
+                                actual_sz = part_file.stat().st_size if part_file.is_file() else 0
+                                auth_expected = srv_total if srv_total > 1024 else expected_sz
+                                if actual_sz == 0 or (auth_expected > 0 and actual_sz != auth_expected):
+                                    raise RuntimeError("连接中断，支持点击继续断点续传")
+                                part_file.replace(final_file)
+                                file_ok = True
+                                break
+                            except InterruptedError:
+                                raise
+                            except Exception as exc:
+                                last_err = exc
+                                if hard_skip_url or not made_progress:
+                                    break
+                                continue
 
                     if not file_ok:
                         raise RuntimeError(
@@ -4143,7 +4447,7 @@ class GgufModelService:
             found_p: Optional[Path] = None
             for cand_dir in (sib_dir, shared_dir):
                 cp = cand_dir / fname
-                if cp.is_file() and (exp_sz <= 0 or cp.stat().st_size == exp_sz):
+                if self._is_ready_weight_file(cp, exp_sz, is_shared_aux=True):
                     found_p = cp
                     break
             if found_p is not None:
@@ -4173,63 +4477,87 @@ class GgufModelService:
                 ok = False
                 last_err: Optional[Exception] = None
                 for cand_url in urls:
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("已取消配套编码器下载")
-                    offset = part_file.stat().st_size if part_file.is_file() else 0
-                    headers = {"User-Agent": "MTools-Desktop"}
-                    if offset > 0:
-                        headers["Range"] = f"bytes={offset}-"
-                    try:
-                        with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
-                            with client.stream("GET", cand_url) as resp:
-                                if resp.status_code == 416 and exp_sz > 0 and offset >= exp_sz:
-                                    part_file.replace(dst_file)
-                                    ok = True
-                                    break
-                                if resp.status_code not in (200, 206):
-                                    continue
-                                mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
-                                if mode == "wb":
-                                    offset = 0
-                                cur_b = offset
-                                t_win = time.monotonic()
-                                win_b = 0
-                                spd = 0.0
-                                last_ui = 0.0
-                                with part_file.open(mode) as fh:
-                                    for chunk in resp.iter_bytes(131072):
-                                        if cancel_event and cancel_event.is_set():
-                                            raise InterruptedError("已取消配套编码器下载")
-                                        fh.write(chunk)
-                                        n = len(chunk)
-                                        cur_b += n
-                                        win_b += n
-                                        now = time.monotonic()
-                                        if now - t_win >= 0.4:
-                                            spd = round((win_b / 1048576.0) / (now - t_win), 1)
-                                            t_win = now
-                                            win_b = 0
-                                        if on_progress and (now - last_ui >= 0.15):
-                                            last_ui = now
-                                            overall = done_prior + cur_b
-                                            ratio = min(0.95, max(0.02, overall / float(total_b)))
-                                            pct = int(ratio * 100)
-                                            spd_txt = f" · {spd} MB/s" if spd > 0 else ""
-                                            on_progress(
-                                                ratio * 0.45,
-                                                f"首次使用自动配齐配套编码器/VAE [{idx + 1}/{len(to_download)}] {fname} ({pct}%{spd_txt})…",
-                                            )
-                        got_sz = part_file.stat().st_size if part_file.is_file() else 0
-                        if got_sz == 0 or (exp_sz > 0 and got_sz != exp_sz):
-                            raise RuntimeError("连接中断，再次点击生成即可接着上次进度续传")
-                        part_file.replace(dst_file)
-                        ok = True
+                    if ok:
                         break
-                    except InterruptedError:
-                        raise
-                    except Exception as exc:
-                        last_err = exc
-                        continue
+                    for _attempt_aux in range(3):
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("已取消配套编码器下载")
+                        offset = part_file.stat().st_size if part_file.is_file() else 0
+                        headers = {"User-Agent": "MTools-Desktop"}
+                        if offset > 0:
+                            headers["Range"] = f"bytes={offset}-"
+                        made_progress = False
+                        hard_skip = False
+                        try:
+                            with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                                with client.stream("GET", cand_url) as resp:
+                                    srv_total = self._extract_http_total_size(resp, offset)
+                                    if resp.status_code == 416:
+                                        auth_sz = srv_total if srv_total > 1024 else exp_sz
+                                        if auth_sz > 0 and offset == auth_sz:
+                                            part_file.replace(dst_file)
+                                            ok = True
+                                            break
+                                        if offset > 0:
+                                            part_file.unlink(missing_ok=True)
+                                            made_progress = True
+                                            continue
+                                        hard_skip = True
+                                        break
+                                    if resp.status_code not in (200, 206):
+                                        hard_skip = True
+                                        break
+                                    if srv_total > 1024:
+                                        if exp_sz > 0 and srv_total != exp_sz:
+                                            total_b = max(1, total_b + (srv_total - exp_sz))
+                                        exp_sz = srv_total
+                                    mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
+                                    if mode == "wb":
+                                        offset = 0
+                                    cur_b = offset
+                                    t_win = time.monotonic()
+                                    win_b = 0
+                                    spd = 0.0
+                                    last_ui = 0.0
+                                    with part_file.open(mode) as fh:
+                                        for chunk in resp.iter_bytes(131072):
+                                            if cancel_event and cancel_event.is_set():
+                                                raise InterruptedError("已取消配套编码器下载")
+                                            fh.write(chunk)
+                                            n = len(chunk)
+                                            if n > 0:
+                                                made_progress = True
+                                            cur_b += n
+                                            win_b += n
+                                            now = time.monotonic()
+                                            if now - t_win >= 0.4:
+                                                spd = round((win_b / 1048576.0) / (now - t_win), 1)
+                                                t_win = now
+                                                win_b = 0
+                                            if on_progress and (now - last_ui >= 0.15):
+                                                last_ui = now
+                                                overall = done_prior + cur_b
+                                                ratio = min(0.95, max(0.02, overall / float(total_b)))
+                                                pct = int(ratio * 100)
+                                                spd_txt = f" · {spd} MB/s" if spd > 0 else ""
+                                                on_progress(
+                                                    ratio * 0.45,
+                                                    f"首次使用自动配齐配套编码器/VAE [{idx + 1}/{len(to_download)}] {fname} ({pct}%{spd_txt})…",
+                                                )
+                            got_sz = part_file.stat().st_size if part_file.is_file() else 0
+                            auth_expected = srv_total if srv_total > 1024 else exp_sz
+                            if got_sz == 0 or (auth_expected > 0 and got_sz != auth_expected):
+                                raise RuntimeError("连接中断，再次点击生成即可接着上次进度续传")
+                            part_file.replace(dst_file)
+                            ok = True
+                            break
+                        except InterruptedError:
+                            raise
+                        except Exception as exc:
+                            last_err = exc
+                            if hard_skip or not made_progress:
+                                break
+                            continue
                 if not ok:
                     raise RuntimeError(
                         f"自动下载该扩散模型所需的配套组件 {fname} 失败（断点进度已保留，再次点击生成即可续传）。"

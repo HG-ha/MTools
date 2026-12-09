@@ -3959,3 +3959,330 @@ def test_minimax_h3_multi_subvariant_repo_companions_and_ref_video_audio_split(t
     assert "-r" in cmd_run and "--ref-video" in cmd_run and "--ref-video-audio" in cmd_run
     # 仅 2 帧的极短参考视频已自动补齐至最低 5 帧序列目录
     assert ref_vid_frame_counts == [5]
+
+
+def test_z_image_companion_size_drift_resilience_and_discrete_vram_ram_scheduling(tmp_path: Path) -> None:
+    """验证 Z-Image 配套 VAE 精确字节数与服务端 Content-Range 动态大小核验（根治 ~60% 失败），及独显 VRAM+RAM 分层调度。"""
+    import time
+    from services.gguf_model_service import (
+        GgufModelService,
+        evaluate_model_fit_detail,
+        resolve_external_diffusion_companions,
+    )
+    from services.local_ai_engine_service import LocalAiEngineService
+
+    # 1. 验证 Z-Image / FLUX.2-9B / FLUX.1 外部配套组件的精确字节数已全部校准
+    z_comp = resolve_external_diffusion_companions("unsloth/Z-Image-Turbo-GGUF")
+    assert z_comp["vae"]["size"] == 167656704
+    assert z_comp["te"]["size"] == 2497280256
+    f2_9b_comp = resolve_external_diffusion_companions("unsloth/flux-2-klein-9b-GGUF")
+    assert f2_9b_comp["te"]["size"] == 5027783488
+    f1_comp = resolve_external_diffusion_companions("city96/FLUX.1-dev-gguf")
+    assert f1_comp["vae"]["size"] == 167656704
+    assert f1_comp["te"]["size"] == 2896123072
+
+    # 2. 验证下载器动态信任 HTTP Content-Range / Content-Length 真实总长，且支持 416 已满 .part 自动晋升
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService(cfg.get_data_dir())
+
+    real_main_bytes = b"GGUF" + b"\x01" * 4092  # 4096 B
+    real_vae_bytes = b"GGUF" + b"\x02" * 2044   # 2048 B（故意与下方静态预期 2500 B 不一致）
+    real_te_bytes = b"GGUF" + b"\x03" * 3068    # 3072 B
+
+    # 预先在 _shared_aux 放入已下载完的 te.gguf.part，模拟上次重试触发 416 Range Not Satisfiable 场景
+    shared_dir = svc.models_root / "_shared_aux"
+    shared_dir.mkdir(parents=True, exist_ok=True)
+    (shared_dir / "te.gguf.part").write_bytes(real_te_bytes)
+
+    class _FakeStreamResp:
+        def __init__(self, status_code: int, headers: dict[str, str], body: bytes):
+            self.status_code = status_code
+            self.headers = headers
+            self._body = body
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def iter_bytes(self, chunk_size: int = 131072):
+            for i in range(0, len(self._body), chunk_size):
+                yield self._body[i : i + chunk_size]
+
+    class _FakeHttpClient:
+        def __init__(self, headers=None, **_kw):
+            self.req_headers = headers or {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, _method: str, url: str):
+            if url.endswith("/z-image-Q4_K_M.gguf"):
+                return _FakeStreamResp(200, {"Content-Length": str(len(real_main_bytes))}, real_main_bytes)
+            if url.endswith("/ae-f16.gguf"):
+                # 静态 expected_sz=2500，但服务端真实只有 2048 B（精准复现 Z-Image 60% 失败场景）
+                return _FakeStreamResp(
+                    206,
+                    {
+                        "Content-Range": f"bytes 0-{len(real_vae_bytes) - 1}/{len(real_vae_bytes)}",
+                        "Content-Length": str(len(real_vae_bytes)),
+                    },
+                    real_vae_bytes,
+                )
+            if url.endswith("/te.gguf"):
+                # 模拟本地 .part 已达真实总长 3072，请求 bytes=3072- 时服务端返回 416 bytes */3072
+                return _FakeStreamResp(
+                    416,
+                    {"Content-Range": f"bytes */{len(real_te_bytes)}"},
+                    b"",
+                )
+            return _FakeStreamResp(404, {}, b"")
+
+    variant_stub = {
+        "quant": "Q4_K_M",
+        "total_bytes": 4096 + 2500 + 3600,
+        "files": [{"path": "z-image-Q4_K_M.gguf", "size": 4096}],
+        "vae": {"repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF", "path": "ae-f16.gguf", "size": 2500, "source": "huggingface", "shared": True},
+        "te": {"repo_id": "Qwen/Qwen3-4B-GGUF", "path": "te.gguf", "size": 3600, "source": "modelscope", "shared": True},
+        "te_kind": "llm",
+    }
+
+    with patch("services.gguf_model_service.httpx.Client", _FakeHttpClient):
+        task = svc.start_variant_download("unsloth/Z-Image-Turbo-GGUF", variant_stub, capability="image_gen")
+        deadline = time.monotonic() + 5.0
+        while task.state in ("queued", "downloading") and time.monotonic() < deadline:
+            time.sleep(0.02)
+
+    assert task.state == "complete", f"download failed: {task.message}"
+    assert (shared_dir / "ae-f16.gguf").read_bytes() == real_vae_bytes
+    assert (shared_dir / "te.gguf").read_bytes() == real_te_bytes
+
+    # 3. 验证「64 GB 内存 + 8 GB 独立显存」Windows 机器的双池评估（不再把 16GB 模型误标为纯显存流畅）
+    hw_64ram_8vram = {
+        "ram_gb": 64.0,
+        "avail_ram_gb": 52.0,
+        "vram_gb": 8.0,
+        "free_vram_gb": 7.1,
+        "is_unified_memory": False,
+        "gpu_name": "NVIDIA GeForce RTX 4060",
+        "device_summary": "NVIDIA GeForce RTX 4060 (8 GB 显存) + 64 GB 内存",
+        "fast_budget_gb": 7.2,
+        "hybrid_budget_gb": 56.7,
+        "recommend_max_file_gb": 5.8,
+    }
+    fit_small = evaluate_model_fit_detail(int(4.5 * (1024 ** 3)), hw_64ram_8vram, capability="chat")
+    assert fit_small["tone"] == "ok" and fit_small["label"] == "本机流畅"
+
+    fit_hybrid_llm = evaluate_model_fit_detail(int(14.0 * (1024 ** 3)), hw_64ram_8vram, capability="chat")
+    assert fit_hybrid_llm["tone"] == "warn" and fit_hybrid_llm["label"] == "显存+内存混合"
+
+    fit_offload_sd = evaluate_model_fit_detail(int(10.0 * (1024 ** 3)), hw_64ram_8vram, capability="image_gen")
+    assert fit_offload_sd["tone"] == "warn" and fit_offload_sd["label"] == "显存+内存卸载"
+
+    fit_oom_sd = evaluate_model_fit_detail(int(22.0 * (1024 ** 3)), hw_64ram_8vram, capability="video_gen")
+    assert fit_oom_sd["tone"] == "error" and fit_oom_sd["label"] == "显存不足"
+
+    # 4. 验证 Llama -ngl auto 与 SD 显存不足自动启用 --offload-to-cpu
+    eng = LocalAiEngineService(cfg)
+    cfg.set_config_value("gpu_acceleration", True)
+    pol_auto = eng.resolve_compute_policy()
+    assert pol_auto["ngl_cli"] == "auto" and pol_auto["effective_ngl"] == 999
+
+    eng.save_global_launch_params({"device_mode": "gpu", "n_gpu_layers": -1})
+    pol_force_gpu = eng.resolve_compute_policy()
+    assert pol_force_gpu["ngl_cli"] == "999"
+
+    big_sd_rec = {"size_bytes": int(9.5 * (1024 ** 3))}
+    with patch("services.gguf_model_service.detect_hardware_budget", return_value=hw_64ram_8vram):
+        off_8g = eng._resolve_sd_vram_offload_flags(big_sd_rec, pol_auto, width=1024, height=1024)
+    assert "--offload-to-cpu" in off_8g and "--vae-tiling" in off_8g
+
+    hw_24vram = dict(hw_64ram_8vram, vram_gb=24.0, free_vram_gb=22.0, fast_budget_gb=21.6)
+    with patch("services.gguf_model_service.detect_hardware_budget", return_value=hw_24vram):
+        off_24g = eng._resolve_sd_vram_offload_flags(big_sd_rec, pol_auto, width=1024, height=1024)
+    assert off_24g == []
+
+
+def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoration(tmp_path: Path) -> None:
+    """验证改图 1:1 保持原图非常规像素尺寸、64px/32px/16px 潜空间网格自动对齐、极端长宽比无损反裁切、运行时分辨率报错自愈与视频跟随目标比例。"""
+    import io
+    import cv2
+    import numpy as np
+    from PIL import Image
+    from services.local_ai_engine_service import (
+        LocalAiEngineService,
+        resolve_adaptive_media_dimensions,
+    )
+
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    fake_sd = tmp_path / "sd-cli"
+    fake_sd.write_bytes(b"SD_BIN")
+
+    dit_model = tmp_path / "flux-3-image-klein-Q4_K_M.gguf"
+    dit_model.write_bytes(b"FAKE_DIT")
+    unet_model = tmp_path / "sd-turbo-f16.gguf"
+    unet_model.write_bytes(b"FAKE_UNET")
+
+    dit_rec = {
+        "id": "local:flux3-edit",
+        "title": "flux-3-image-klein",
+        "capability": "image_gen",
+        "model_path": str(dit_model),
+        "gguf_meta": {"architecture": "flux", "diffusion_layout": "bundled", "tensor_family": "flux_edit", "has_ref_image_tensors": True},
+        "size_bytes": 1024,
+    }
+    unet_rec = {
+        "id": "local:sd-turbo",
+        "title": "SD-Turbo",
+        "capability": "image_gen",
+        "model_path": str(unet_model),
+        "gguf_meta": {"architecture": "sd1", "diffusion_layout": "bundled"},
+        "size_bytes": 1024,
+    }
+
+    # 1. 奇数非常规尺寸图片 (950 × 633) 改图：内部对齐 16px (944 × 640)，最终输出无损还原为 950 × 633
+    odd_img = tmp_path / "odd_photo.png"
+    Image.new("RGB", (950, 633), (40, 120, 200)).save(odd_img)
+
+    # 2. 极端超宽横幅 (1800 × 180, 10:1 > 4:1)：内部边缘延展 letterbox 至 4:1 安全包络，输出精确反裁切还原回 1800 × 180
+    banner_img = tmp_path / "banner.png"
+    Image.new("RGB", (1800, 180), (200, 80, 40)).save(banner_img)
+
+    seen_sd_wh: list[tuple[int, int]] = []
+
+    class _FakeImgGenProc:
+        def __init__(self, cmd: list[str], **_kw):
+            w_arg = int(cmd[cmd.index("-W") + 1])
+            h_arg = int(cmd[cmd.index("-H") + 1])
+            seen_sd_wh.append((w_arg, h_arg))
+            out_p = Path(cmd[cmd.index("-o") + 1])
+            # 模拟某个仅支持固定 512x512 方图的 UNet checkpoint 拒绝 768x512，触发运行时自动回退至 512x512 letterbox 重试
+            if "sd-turbo" in cmd[cmd.index("-m") + 1] and (w_arg, h_arg) != (512, 512):
+                self.stdout = io.BytesIO(b"[E] ggml_concat: tensors can't be concatenated (shape mismatch)\n")
+                self._rc = 1
+            else:
+                Image.new("RGB", (w_arg, h_arg), (90, 180, 120)).save(out_p, format="PNG")
+                self.stdout = io.BytesIO(b"1/4\n4/4\n")
+                self._rc = 0
+            self.stdin = None
+            self.stderr = None
+            self.pid = 77889
+
+        def poll(self):
+            return self._rc
+
+        def wait(self, timeout=None):
+            return self._rc
+
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=fake_sd),
+        patch("services.local_ai_engine_service.subprocess.Popen", side_effect=_FakeImgGenProc),
+    ):
+        res_odd = eng.generate_image(dit_rec, "remove red circle object", width=0, height=0, ref_images=[odd_img])
+        assert (res_odd["width"], res_odd["height"]) == (950, 633)
+        with Image.open(res_odd["image_path"]) as im_odd_out:
+            assert im_odd_out.size == (950, 633)
+        assert seen_sd_wh[-1][0] % 16 == 0 and seen_sd_wh[-1][1] % 16 == 0
+
+        res_banner = eng.generate_image(dit_rec, "polish logo", width=0, height=0, ref_images=[banner_img])
+        assert (res_banner["width"], res_banner["height"]) == (1800, 180)
+        with Image.open(res_banner["image_path"]) as im_ban_out:
+            assert im_ban_out.size == (1800, 180)
+        # 内部宽高比已被安全钳制在 <= 4:1
+        bw_in, bh_in = seen_sd_wh[-1]
+        assert bw_in <= bh_in * 4
+
+        # 3. 验证 UNet 64px 网格对齐 (768x512) + 遇到仅支持 512x512 的模型时自动 letterbox 回退 512x512 并反裁切精准还原 950x633
+        seen_sd_wh.clear()
+        res_unet_fb = eng.generate_image(unet_rec, "watercolor style", width=0, height=0, init_image=odd_img)
+        assert seen_sd_wh == [(768, 512), (512, 512)]
+        assert (res_unet_fb["width"], res_unet_fb["height"]) == (950, 633)
+        with Image.open(res_unet_fb["image_path"]) as im_fb_out:
+            assert im_fb_out.size == (950, 633)
+
+    # 4. 验证视频生成自适应跟随 9:16 竖屏参考图/参考视频比例（MiniMax-H3 自动对齐 32px 网格）
+    portrait_ref = tmp_path / "portrait_char.png"
+    Image.new("RGB", (720, 1280), (60, 80, 110)).save(portrait_ref)
+    h3_vid_rec = {
+        "id": "ChrisColeTech/minimax-h3-turbo-GGUF:FL2VA-Q4_K_M",
+        "title": "minimax_h3_fl2va",
+        "capability": "video_gen",
+        "gguf_meta": {"architecture": "ltx2", "tensor_family": "minimax_h3_av"},
+    }
+    vw_h3, vh_h3, _ = resolve_adaptive_media_dimensions(
+        capability="video_gen",
+        model_record=h3_vid_rec,
+        init_image=portrait_ref,
+    )
+    assert vh_h3 > vw_h3  # 严格保持 9:16 竖屏构图而非横屏
+    assert vw_h3 % 32 == 0 and vh_h3 % 32 == 0
+
+    # 严格原尺寸模式
+    vw_strict, vh_strict, _ = resolve_adaptive_media_dimensions(
+        capability="video_gen",
+        model_record=h3_vid_rec,
+        init_image=portrait_ref,
+        strict_source_size=True,
+    )
+    assert (vw_strict, vh_strict) == (704, 1280)
+
+    # 5. 验证 UI 分辨率/时长下拉框：无参考素材时仅显示明确固定预设（绝不出现「自适应/跟随」），挂载参考素材后才动态插入并自动切换「跟随原图/参考」，移除后自动恢复原固定预设
+    from views.ai.local_ai_view import LocalAiView
+
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    assert view.aspect_dropdown.value == "768x768"
+    assert "auto" not in [o.key for o in view.aspect_dropdown.options]
+    assert view.video_aspect_dropdown.value == "480x272"
+    assert not ({"auto", "match_source"} & {o.key for o in view.video_aspect_dropdown.options})
+    assert view.video_frames_dropdown.value == "1.0"
+    assert "auto" not in [o.key for o in view.video_frames_dropdown.options]
+
+    # 用户在纯文生图模式下手动选择 1024x1024
+    view.aspect_dropdown.value = "1024x1024"
+    view._on_img_resolution_change(None)
+    assert view._saved_t2i_res == "1024x1024"
+
+    # 挂载 950x633 参考图：自动插入并选中「跟随原图 (950 × 633)」
+    view._pending_ref_images = [str(odd_img)]
+    view._render_attachments_bar()
+    assert view.aspect_dropdown.options[0].key == "auto"
+    assert "950 × 633" in str(view.aspect_dropdown.options[0].text)
+    assert view.aspect_dropdown.value == "auto"
+
+    # 移除参考图：自动移除「跟随原图」选项，并恢复用户先前的 1024x1024 固定预设
+    view._remove_attachment("ref_img", str(odd_img))
+    assert "auto" not in [o.key for o in view.aspect_dropdown.options]
+    assert view.aspect_dropdown.value == "1024x1024"
+
+    # 视频模式：用户先选 640x360 与 3.0 秒，再挂载参考视频，验证分辨率与时长均动态切换为跟随，移除后均恢复固定预设
+    view.video_aspect_dropdown.value = "640x360"
+    view._on_vid_resolution_change(None)
+    view.video_frames_dropdown.value = "3.0"
+    view._on_video_duration_change(None)
+
+    sample_vid = tmp_path / "ref_clip.mp4"
+    vw_writer = cv2.VideoWriter(str(sample_vid), cv2.VideoWriter_fourcc(*"mp4v"), 24.0, (720, 1280))
+    for _ in range(12):
+        vw_writer.write(np.zeros((1280, 720, 3), dtype=np.uint8))
+    vw_writer.release()
+
+    view._pending_ref_videos = [str(sample_vid)]
+    view._render_attachments_bar()
+    vid_opt_keys = [o.key for o in view.video_aspect_dropdown.options]
+    assert vid_opt_keys[:2] == ["auto", "match_source"]
+    assert view.video_aspect_dropdown.value == "auto"
+    assert view.video_frames_dropdown.options[0].key == "auto"
+    assert view.video_frames_dropdown.value == "auto"
+
+    view._remove_attachment("ref_vid", str(sample_vid))
+    assert not ({"auto", "match_source"} & {o.key for o in view.video_aspect_dropdown.options})
+    assert view.video_aspect_dropdown.value == "640x360"
+    assert "auto" not in [o.key for o in view.video_frames_dropdown.options]
+    assert view.video_frames_dropdown.value == "3.0"
+    assert _walk_layout_violations(view) == []

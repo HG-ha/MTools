@@ -1223,17 +1223,26 @@ class LocalAiApiServer:
             handler._send_json(400, {"error": {"message": "prompt is required"}})
             return
 
-        w, h = 768, 768
+        raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
+        raw_refs = body.get("ref_images") or (body.get("image") if isinstance(body.get("image"), list) else None)
+        has_img_ref = bool(raw_init or raw_refs)
+
         size_str = str(body.get("size") or "").strip().lower()
-        if "x" in size_str:
-            try:
-                w, h = [int(x) for x in size_str.split("x", 1)]
-            except Exception:
-                w, h = 768, 768
-        if body.get("width") is not None:
-            w = int(body["width"])
-        if body.get("height") is not None:
-            h = int(body["height"])
+        if size_str in ("auto", "adaptive", "match", "match_source", "source") or (
+            not size_str and body.get("width") is None and body.get("height") is None and has_img_ref
+        ):
+            w, h = 0, 0
+        else:
+            w, h = 768, 768
+            if "x" in size_str:
+                try:
+                    w, h = [int(x) for x in size_str.split("x", 1)]
+                except Exception:
+                    w, h = 768, 768
+            if body.get("width") is not None:
+                w = int(body["width"])
+            if body.get("height") is not None:
+                h = int(body["height"])
 
         steps = int(body.get("steps") or body.get("num_inference_steps") or 8)
         raw_cfg = body.get("cfg_scale") if body.get("cfg_scale") is not None else body.get("guidance_scale")
@@ -1242,8 +1251,6 @@ class LocalAiApiServer:
         neg_prompt = str(body.get("negative_prompt") or "")
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
         strength = float(body.get("strength") if body.get("strength") is not None else 0.72)
-        raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
-        raw_refs = body.get("ref_images") or (body.get("image") if isinstance(body.get("image"), list) else None)
 
         init_path, tmp_cleanup = _decode_media_input_to_path(raw_init, default_suffix=".png")
         ref_paths, ref_cleanups = _decode_media_list_to_paths(raw_refs, default_suffix=".png")
@@ -1289,31 +1296,51 @@ class LocalAiApiServer:
             handler._send_json(400, {"error": {"message": "prompt is required"}})
             return
 
-        w, h = 480, 272
-        size_str = str(body.get("size") or "").strip().lower()
-        if "x" in size_str:
-            try:
-                w, h = [int(x) for x in size_str.split("x", 1)]
-            except Exception:
-                w, h = 480, 272
-        if body.get("width") is not None:
-            w = int(body["width"])
-        if body.get("height") is not None:
-            h = int(body["height"])
-
-        duration_sec = float(body.get("duration") or body.get("duration_seconds") or 0.0)
-        frames = int(body.get("frames") or body.get("video_frames") or (0 if duration_sec > 0 else 17))
-        fps = int(body.get("fps") or 0)
-        steps = int(body.get("steps") or body.get("num_inference_steps") or 10)
-        raw_cfg = body.get("cfg_scale") if body.get("cfg_scale") is not None else body.get("guidance_scale")
-        cfg_val = float(raw_cfg) if raw_cfg is not None else 5.0
-        seed = int(body.get("seed") if body.get("seed") is not None else -1)
-        neg_prompt = str(body.get("negative_prompt") or "")
-        sampler = str(body.get("sampling_method") or body.get("sampler") or "")
         raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
         raw_end = str(body.get("end_image") or "").strip()
         raw_drv_aud = str(body.get("driving_audio") or body.get("audio") or "").strip()
         raw_ctrl_vid = str(body.get("control_video") or "").strip()
+        has_vid_visual_ref = bool(raw_init or raw_end or raw_ctrl_vid or body.get("ref_images") or body.get("ref_videos"))
+
+        size_str = str(body.get("size") or "").strip().lower()
+        strict_vid_src = size_str in ("match", "match_source", "source")
+        if size_str in ("auto", "adaptive", "match", "match_source", "source") or (
+            not size_str and body.get("width") is None and body.get("height") is None and has_vid_visual_ref
+        ):
+            w, h = 0, 0
+        else:
+            w, h = 480, 272
+            if "x" in size_str:
+                try:
+                    w, h = [int(x) for x in size_str.split("x", 1)]
+                except Exception:
+                    w, h = 480, 272
+            if body.get("width") is not None:
+                w = int(body["width"])
+            if body.get("height") is not None:
+                h = int(body["height"])
+
+        raw_dur = body.get("duration") if body.get("duration") is not None else body.get("duration_seconds")
+        if isinstance(raw_dur, str) and raw_dur.strip().lower() in ("auto", "adaptive"):
+            duration_sec = 0.0
+            frames = 0
+        else:
+            duration_sec = float(raw_dur or 0.0)
+            has_time_ref = bool(raw_ctrl_vid or raw_drv_aud or body.get("ref_videos") or body.get("ref_audios"))
+            raw_frames = body.get("frames") if body.get("frames") is not None else body.get("video_frames")
+            if raw_frames is not None:
+                frames = int(raw_frames)
+            elif duration_sec > 0 or has_time_ref:
+                frames = 0
+            else:
+                frames = 17
+        fps = int(body.get("fps") or 0)
+        steps = int(body.get("steps") or body.get("num_inference_steps") or 10)
+        raw_cfg = body.get("cfg_scale") if body.get("cfg_scale") is not None else body.get("guidance_scale")
+        cfg_val = float(raw_cfg) if raw_cfg is not None else 0.0
+        seed = int(body.get("seed") if body.get("seed") is not None else -1)
+        neg_prompt = str(body.get("negative_prompt") or "")
+        sampler = str(body.get("sampling_method") or body.get("sampler") or "")
 
         init_path, tmp_init = _decode_media_input_to_path(raw_init, default_suffix=".png")
         end_path, tmp_end = _decode_media_input_to_path(raw_end, default_suffix=".png")
@@ -1344,6 +1371,7 @@ class LocalAiApiServer:
                 ref_audios=ref_auds or None,
                 driving_audio=drv_path,
                 control_video=ctrl_path,
+                strict_source_size=strict_vid_src,
             )
         finally:
             for c in all_cleanups:
