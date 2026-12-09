@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Dict, Optional
 
 from services.notepad_service import NotepadService
@@ -64,8 +65,13 @@ def dismiss_active_notepad_popup() -> bool:
     if sys.platform == "win32" and hwnd:
         try:
             import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
             WM_CLOSE = 0x0010
-            ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             return True
         except Exception:
             return False
@@ -759,6 +765,7 @@ def _show_win32_notepad(
     EM_SETSEL = 0x00B1
     EM_SETMARGINS = 0x00D3
     EN_CHANGE = 0x0300
+    SW_SHOW = 5
     WA_INACTIVE = 0
     HTCAPTION = 2
     VK_RETURN = 0x0D
@@ -812,6 +819,8 @@ def _show_win32_notepad(
         "status_msg": "自动保存",
         "suppress_change": False,
         "edit_hwnd": None,
+        "ready": False,
+        "shown_at": 0.0,
         "result": {"action": "saved", "note_id": note["id"]},
         "closed": False,
     }
@@ -925,8 +934,17 @@ def _show_win32_notepad(
             close_with(hwnd, {"action": "saved", "note_id": state["note_id"]})
             return 0
         if msg == WM_ACTIVATE:
-            if (wparam & 0xFFFF) == WA_INACTIVE and not state["pinned_top"]:
-                close_with(hwnd, {"action": "saved", "note_id": state["note_id"]})
+            if (wparam & 0xFFFF) == WA_INACTIVE and state["ready"] and not state["pinned_top"]:
+                if (time.monotonic() - state["shown_at"]) >= 0.30:
+                    other_is_child = bool(
+                        lparam
+                        and (
+                            (state["edit_hwnd"] and int(lparam) == int(state["edit_hwnd"]))
+                            or user32.IsChild(hwnd, lparam)
+                        )
+                    )
+                    if not other_is_child:
+                        close_with(hwnd, {"action": "saved", "note_id": state["note_id"]})
             return 0
         if msg == WM_CTLCOLOREDIT:
             gdi32.SetTextColor(wparam, rgb(240, 244, 250))
@@ -1063,43 +1081,56 @@ def _show_win32_notepad(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         cls_name,
         title,
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         wx, wy, win_w, win_h,
         None, None, hinst, None,
     )
     if not hwnd:
-        user32.UnregisterClassW(cls_name, hinst)
+        for obj in (bg_brush, border_brush, edit_brush, btn_brush, pin_act_brush, font_ui, font_edit, font_meta):
+            try:
+                gdi32.DeleteObject(obj)
+            except Exception:
+                pass
+        try:
+            user32.UnregisterClassW(cls_name, hinst)
+        except Exception:
+            pass
         return {"action": "open_full"}
-
-    with _ACTIVE_LOCK:
-        _ACTIVE_WIN32_HWND = int(hwnd)
-
-    apply_win11_dark_rounded_window(hwnd)
-
-    edit_hwnd = user32.CreateWindowExW(
-        0,
-        "EDIT",
-        "",
-        WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-        pad + S(6),
-        top_h + S(6),
-        win_w - (pad + S(6)) * 2,
-        win_h - top_h - foot_h - S(12),
-        hwnd,
-        None,
-        hinst,
-        None,
-    )
-    state["edit_hwnd"] = edit_hwnd
-    user32.SendMessageW(edit_hwnd, WM_SETFONT, font_edit, 1)
-    margin_px = S(4)
-    user32.SendMessageW(edit_hwnd, EM_SETMARGINS, 3, (margin_px & 0xFFFF) | ((margin_px & 0xFFFF) << 16))
-    set_edit_text(note.get("content") or "")
-
-    force_foreground_and_focus(user32, kernel32, hwnd, focus_hwnd=edit_hwnd)
 
     msg = wintypes.MSG()
     try:
+        with _ACTIVE_LOCK:
+            _ACTIVE_WIN32_HWND = int(hwnd)
+
+        apply_win11_dark_rounded_window(hwnd)
+
+        edit_hwnd = user32.CreateWindowExW(
+            0,
+            "EDIT",
+            "",
+            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            pad + S(6),
+            top_h + S(6),
+            win_w - (pad + S(6)) * 2,
+            win_h - top_h - foot_h - S(12),
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        state["edit_hwnd"] = edit_hwnd
+        if edit_hwnd:
+            user32.SendMessageW(edit_hwnd, WM_SETFONT, font_edit, 1)
+            margin_px = S(4)
+            user32.SendMessageW(edit_hwnd, EM_SETMARGINS, 3, (margin_px & 0xFFFF) | ((margin_px & 0xFFFF) << 16))
+            set_edit_text(note.get("content") or "")
+
+        user32.ShowWindow(hwnd, SW_SHOW)
+        user32.UpdateWindow(hwnd)
+        force_foreground_and_focus(user32, kernel32, hwnd, focus_hwnd=edit_hwnd)
+        state["shown_at"] = time.monotonic()
+        state["ready"] = True
+
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 vk = int(msg.wParam)
@@ -1128,6 +1159,11 @@ def _show_win32_notepad(
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
+        if not state["closed"] and user32.IsWindow(hwnd):
+            try:
+                user32.DestroyWindow(hwnd)
+            except Exception:
+                pass
         with _ACTIVE_LOCK:
             if _ACTIVE_WIN32_HWND == int(hwnd):
                 _ACTIVE_WIN32_HWND = None

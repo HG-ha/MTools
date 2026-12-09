@@ -81,6 +81,8 @@ def bind_win32_popup_apis(user32: Any, gdi32: Any, kernel32: Any) -> None:
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     kernel32.GetCurrentThreadId.argtypes = []
     kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+    kernel32.GetCurrentProcessId.argtypes = []
+    kernel32.GetCurrentProcessId.restype = wintypes.DWORD
 
     # user32 窗口生命周期与消息队列
     user32.DefWindowProcW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
@@ -102,8 +104,14 @@ def bind_win32_popup_apis(user32: Any, gdi32: Any, kernel32: Any) -> None:
     user32.CreateWindowExW.restype = wintypes.HWND
     user32.DestroyWindow.argtypes = [wintypes.HWND]
     user32.DestroyWindow.restype = wintypes.BOOL
+    user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+    user32.ShowWindow.restype = wintypes.BOOL
+    user32.UpdateWindow.argtypes = [wintypes.HWND]
+    user32.UpdateWindow.restype = wintypes.BOOL
     user32.IsWindow.argtypes = [wintypes.HWND]
     user32.IsWindow.restype = wintypes.BOOL
+    user32.IsChild.argtypes = [wintypes.HWND, wintypes.HWND]
+    user32.IsChild.restype = wintypes.BOOL
     user32.UnregisterClassW.argtypes = [wintypes.LPCWSTR, wintypes.HINSTANCE]
     user32.UnregisterClassW.restype = wintypes.BOOL
     user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
@@ -125,6 +133,8 @@ def bind_win32_popup_apis(user32: Any, gdi32: Any, kernel32: Any) -> None:
     # user32 焦点、前台与输入线程绑定
     user32.GetForegroundWindow.argtypes = []
     user32.GetForegroundWindow.restype = wintypes.HWND
+    user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+    user32.AllowSetForegroundWindow.restype = wintypes.BOOL
     user32.SetForegroundWindow.argtypes = [wintypes.HWND]
     user32.SetForegroundWindow.restype = wintypes.BOOL
     user32.BringWindowToTop.argtypes = [wintypes.HWND]
@@ -309,9 +319,18 @@ def force_foreground_and_focus(
     fg_tid = user32.GetWindowThreadProcessId(fg_hwnd, None) if fg_hwnd else 0
     cur_tid = kernel32.GetCurrentThreadId()
     attached = False
+    HWND_TOPMOST = wintypes.HWND(-1)
+    SWP_NOSIZE = 0x0001
+    SWP_NOMOVE = 0x0002
+    SWP_SHOWWINDOW = 0x0040
     try:
+        try:
+            user32.AllowSetForegroundWindow(kernel32.GetCurrentProcessId())
+        except Exception:
+            pass
         if fg_tid and fg_tid != cur_tid:
             attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+        user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW)
         user32.BringWindowToTop(hwnd)
         user32.SetForegroundWindow(hwnd)
         user32.SetFocus(focus_hwnd if focus_hwnd else hwnd)

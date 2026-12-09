@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 from typing import Any, Optional
 
 from utils.logger import logger
@@ -74,8 +75,13 @@ def dismiss_active_clipboard_popup() -> bool:
     if sys.platform == "win32" and hwnd:
         try:
             import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
+            user32.PostMessageW.restype = wintypes.BOOL
             WM_CLOSE = 0x0010
-            ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
             return True
         except Exception:
             return False
@@ -1250,6 +1256,7 @@ def _show_win32_popup(
     WS_EX_TOPMOST = 0x00000008
     WS_EX_TOOLWINDOW = 0x00000080
     ES_AUTOHSCROLL = 0x0080
+    SW_SHOW = 5
     WM_DESTROY = 0x0002
     WM_ACTIVATE = 0x0006
     WM_PAINT = 0x000F
@@ -1351,6 +1358,8 @@ def _show_win32_popup(
         "result_action": "cancel",
         "selected_item": None,
         "edit_hwnd": None,
+        "ready": False,
+        "shown_at": 0.0,
         "closed": False,
         "thumb_cache": {},
     }
@@ -1431,8 +1440,17 @@ def _show_win32_popup(
             close_with(hwnd, "cancel")
             return 0
         if msg == WM_ACTIVATE:
-            if (wparam & 0xFFFF) == WA_INACTIVE and not state["pin_window"]:
-                close_with(hwnd, "cancel")
+            if (wparam & 0xFFFF) == WA_INACTIVE and state["ready"] and not state["pin_window"]:
+                if (time.monotonic() - state["shown_at"]) >= 0.30:
+                    other_is_child = bool(
+                        lparam
+                        and (
+                            (state["edit_hwnd"] and int(lparam) == int(state["edit_hwnd"]))
+                            or user32.IsChild(hwnd, lparam)
+                        )
+                    )
+                    if not other_is_child:
+                        close_with(hwnd, "cancel")
             return 0
         if msg == WM_CTLCOLOREDIT:
             gdi32.SetTextColor(wparam, rgb(242, 245, 250))
@@ -1689,43 +1707,60 @@ def _show_win32_popup(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         cls_name,
         title,
-        WS_POPUP | WS_VISIBLE,
+        WS_POPUP,
         wx, wy, win_w, win_h,
         None, None, hinst, None,
     )
     if not hwnd:
-        user32.UnregisterClassW(cls_name, hinst)
+        for obj in (
+            bg_brush, grip_brush, border_brush, edit_bg_brush, card_brush, hov_brush,
+            sel_brush, sel_border_brush, tab_act_brush, tab_idle_brush, act_btn_brush,
+            font_main, font_meta, font_tab,
+        ):
+            try:
+                gdi32.DeleteObject(obj)
+            except Exception:
+                pass
+        try:
+            user32.UnregisterClassW(cls_name, hinst)
+        except Exception:
+            pass
         return None
-
-    with _ACTIVE_LOCK:
-        _ACTIVE_WIN32_HWND = int(hwnd)
-
-    apply_win11_dark_rounded_window(hwnd)
-
-    edit_hwnd = user32.CreateWindowExW(
-        0,
-        "EDIT",
-        "",
-        WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-        pad_x + S(6),
-        search_y + S(5),
-        win_w - (pad_x + S(6)) * 2,
-        search_h - S(8),
-        hwnd,
-        None,
-        hinst,
-        None,
-    )
-    state["edit_hwnd"] = edit_hwnd
-    user32.SendMessageW(edit_hwnd, WM_SETFONT, font_main, 1)
-    cue = f"搜索剪贴板 ({hotkey_hint})..." if hotkey_hint else "搜索剪贴板..."
-    cue_buf = ctypes.create_unicode_buffer(cue)
-    user32.SendMessageW(edit_hwnd, EM_SETCUEBANNER, 1, ctypes.cast(cue_buf, wintypes.LPARAM).value or 0)
-
-    force_foreground_and_focus(user32, kernel32, hwnd, focus_hwnd=edit_hwnd)
 
     msg = wintypes.MSG()
     try:
+        with _ACTIVE_LOCK:
+            _ACTIVE_WIN32_HWND = int(hwnd)
+
+        apply_win11_dark_rounded_window(hwnd)
+
+        edit_hwnd = user32.CreateWindowExW(
+            0,
+            "EDIT",
+            "",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
+            pad_x + S(6),
+            search_y + S(5),
+            win_w - (pad_x + S(6)) * 2,
+            search_h - S(8),
+            hwnd,
+            None,
+            hinst,
+            None,
+        )
+        state["edit_hwnd"] = edit_hwnd
+        if edit_hwnd:
+            user32.SendMessageW(edit_hwnd, WM_SETFONT, font_main, 1)
+            cue = f"搜索剪贴板 ({hotkey_hint})..." if hotkey_hint else "搜索剪贴板..."
+            cue_buf = ctypes.create_unicode_buffer(cue)
+            user32.SendMessageW(edit_hwnd, EM_SETCUEBANNER, 1, ctypes.addressof(cue_buf))
+
+        user32.ShowWindow(hwnd, SW_SHOW)
+        user32.UpdateWindow(hwnd)
+        force_foreground_and_focus(user32, kernel32, hwnd, focus_hwnd=edit_hwnd)
+        state["shown_at"] = time.monotonic()
+        state["ready"] = True
+
         while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
             if msg.message in (WM_KEYDOWN, WM_SYSKEYDOWN):
                 vk = int(msg.wParam)
@@ -1772,6 +1807,11 @@ def _show_win32_popup(
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
     finally:
+        if not state["closed"] and user32.IsWindow(hwnd):
+            try:
+                user32.DestroyWindow(hwnd)
+            except Exception:
+                pass
         with _ACTIVE_LOCK:
             if _ACTIVE_WIN32_HWND == int(hwnd):
                 _ACTIVE_WIN32_HWND = None

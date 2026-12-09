@@ -252,6 +252,8 @@ class GlobalHotkeyService:
             user32.TranslateMessage.restype = wintypes.BOOL
             user32.DispatchMessageW.argtypes = [ctypes.POINTER(wintypes.MSG)]
             user32.DispatchMessageW.restype = LRESULT
+            user32.AllowSetForegroundWindow.argtypes = [wintypes.DWORD]
+            user32.AllowSetForegroundWindow.restype = wintypes.BOOL
             kernel32.GetCurrentThreadId.argtypes = []
             kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 
@@ -318,6 +320,11 @@ class GlobalHotkeyService:
                     if msg.message == WM_HOTKEY:
                         hotkey_id = int(msg.wParam)
                         logger.debug(f"收到 Win32 热键消息: hotkey_id={hotkey_id}")
+                        try:
+                            # 传递 WM_HOTKEY 获得的前台激活许可，确保随后浮窗线程 SetForegroundWindow 稳定生效
+                            user32.AllowSetForegroundWindow(0xFFFFFFFF)
+                        except Exception:
+                            pass
                         threading.Thread(
                             target=self._safe_dispatch_hotkey, args=(hotkey_id,), daemon=True
                         ).start()
@@ -544,6 +551,10 @@ class GlobalHotkeyService:
             
             try:
                 user32 = ctypes.windll.user32
+                user32.PostThreadMessageW.argtypes = [
+                    wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM,
+                ]
+                user32.PostThreadMessageW.restype = wintypes.BOOL
                 WM_QUIT = 0x0012
                 if self._hotkey_thread_id:
                     user32.PostThreadMessageW(int(self._hotkey_thread_id), WM_QUIT, 0, 0)

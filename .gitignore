@@ -53,6 +53,7 @@ tests/*
 !tests/test_wave4_20_tools.py
 !tests/test_zero_dep_dev_expansion.py
 !tests/test_local_ai_studio.py
+!tests/test_win32_popup_hotkeys.py
 .pytest_cache/
 .DS_Store
 
