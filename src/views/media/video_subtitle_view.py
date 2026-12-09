@@ -2020,9 +2020,9 @@ class VideoSubtitleView(ModelToolView):
                         font_name = font_file.stem
                         custom_font_key = f"CustomFont_{font_name}"
                         
-                        if not hasattr(self._page, 'fonts') or self._page.fonts is None:
-                            self._page.fonts = {}
-                        self._page.fonts[custom_font_key] = str(font_file)
+                        fonts_map = dict(getattr(self._page, "fonts", None) or {})
+                        fonts_map[custom_font_key] = str(font_file)
+                        self._page.fonts = fonts_map
                         
                         current_font_key[0] = custom_font_key
                         current_font_display[0] = f"{font_name} (外部)"
@@ -2908,11 +2908,10 @@ class VideoSubtitleView(ModelToolView):
             font_name = font_file.stem
             custom_font_key = f"CustomFont_{font_name}"
             
-            # 将字体添加到页面（临时使用）
-            if not hasattr(self._page, 'fonts') or self._page.fonts is None:
-                self._page.fonts = {}
-            
-            self._page.fonts[custom_font_key] = str(font_file)
+            # 将字体添加到页面（临时使用；重新赋值 dict 以触发 Flet 1.0 脏属性同步）
+            fonts_map = dict(getattr(self._page, "fonts", None) or {})
+            fonts_map[custom_font_key] = str(font_file)
+            self._page.fonts = fonts_map
             self._page.update()
             
             # 更新当前选择

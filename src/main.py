@@ -82,6 +82,30 @@ def main(page: ft.Page) -> None:
     else:
         page.window.title_bar_buttons_hidden = True
     
+    # 先校验并注册用户自定义字体（Flet 1.0 中 page.fonts 默认为 None，直接下标赋值会在启动时抛出 TypeError）
+    custom_font = config_service.get_config_value("custom_font_file")
+    if custom_font:
+        try:
+            from pathlib import Path
+            font_path = Path(str(custom_font))
+            custom_font_key = f"CustomFont_{font_path.stem}"
+            if font_path.is_file():
+                fonts_map = dict(getattr(page, "fonts", None) or {})
+                fonts_map[custom_font_key] = str(font_path)
+                page.fonts = fonts_map
+            else:
+                logger.warning("自定义字体文件不存在，已回退系统默认字体: %s", custom_font)
+                config_service.set_config_value("custom_font_file", None)
+                if saved_font == custom_font_key or (isinstance(saved_font, str) and saved_font.startswith("CustomFont_")):
+                    saved_font = "System"
+                    config_service.set_config_value("font_family", "System")
+        except Exception as exc:
+            logger.warning("启动恢复自定义字体失败，已忽略并回退默认字体: %s", exc)
+            if isinstance(saved_font, str) and saved_font.startswith("CustomFont_"):
+                saved_font = "System"
+    elif isinstance(saved_font, str) and saved_font.startswith("CustomFont_"):
+        saved_font = "System"
+
     # 强调色保留用户选择，深浅主题的表面层次保持中性。
     page.theme_animation_style = ft.AnimationStyle.no_animation()
     page.theme = build_app_theme(saved_theme_color, saved_font)
@@ -100,12 +124,6 @@ def main(page: ft.Page) -> None:
     page.spacing = 0
     
     # 先发送保存的主题，随后再导入并构建工具界面。
-    custom_font = config_service.get_config_value("custom_font_file")
-    if custom_font:
-        from pathlib import Path
-        font_path = Path(custom_font)
-        if font_path.is_file():
-            page.fonts[f"CustomFont_{font_path.stem}"] = str(font_path)
     page.window.opacity = config_service.get_config_value("window_opacity", 1.0)
     page.update()
 

@@ -400,4 +400,108 @@ def test_issue_40_windows_dpi_manifest_and_no_late_process_dpi_mutation(tmp_path
     assert "SetThreadDpiAwarenessContext" in (root / "src" / "utils" / "screen_selector.py").read_text(encoding="utf-8")
 
 
+def test_windows_startup_with_custom_font_when_page_fonts_is_none(tmp_path):
+    """回归验证：Flet 1.0 中 page.fonts 默认为 None，Windows/桌面端配置了 custom_font_file 时启动不得抛 TypeError。"""
+    import ast
+    from types import SimpleNamespace
+    import flet as ft
+    import main as app_main
+
+    # 1. 静态守护：全仓库禁止对 *.fonts[...] 直接做下标写入（必须经 dict 拷贝后整体赋值 page.fonts = ...）
+    root = Path(__file__).resolve().parents[1]
+    for py_file in (root / "src").rglob("*.py"):
+        tree = ast.parse(py_file.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if (
+                        isinstance(target, ast.Subscript)
+                        and isinstance(target.value, ast.Attribute)
+                        and target.value.attr == "fonts"
+                    ):
+                        raise AssertionError(f"禁止直接下标写入 *.fonts[...]: {py_file}:{node.lineno}")
+
+    # 2. 真实执行 main(page)：模拟 Windows 平台 + Flet 1.0 默认 page.fonts = None + 已配置存在的自定义字体
+    from services import ConfigService, NotepadService, ReminderService
+
+    dummy_font = tmp_path / "HarmonyOS_Sans_SC.ttf"
+    dummy_font.write_bytes(b"\x00\x01\x00\x00dummy-ttf")
+    with patch.object(ConfigService, "_get_config_dir", return_value=tmp_path):
+        real_cfg = ConfigService()
+    real_cfg.set_config_value("data_dir", str(tmp_path / "data"))
+    real_cfg.set_config_value("custom_font_file", str(dummy_font))
+    real_cfg.set_config_value("font_family", "CustomFont_HarmonyOS_Sans_SC")
+    real_cfg.set_config_value("auto_check_update", False)
+    real_cfg.set_config_value("show_weather", False)
+    real_cfg.set_config_value("minimize_to_tray", False)
+
+    def _make_flet1_page():
+        added = []
+        tasks = []
+        return SimpleNamespace(
+            fonts=None,  # Flet 1.0 Page.fonts 默认就是 None！
+            title="",
+            window=SimpleNamespace(
+                title_bar_hidden=False,
+                title_bar_buttons_hidden=False,
+                opacity=1.0,
+                maximized=False,
+                on_event=None,
+            ),
+            theme_animation_style=None,
+            theme=None,
+            dark_theme=None,
+            theme_mode=ft.ThemeMode.SYSTEM,
+            platform_brightness=ft.Brightness.DARK,
+            padding=None,
+            spacing=None,
+            overlay=[],
+            services=[],
+            route="/",
+            web=False,
+            on_route_change=None,
+            on_keyboard_event=None,
+            add=lambda *ctrls: added.extend(ctrls),
+            update=lambda *ctrls: None,
+            run_task=lambda fn, *a, **kw: tasks.append((fn, a, kw)),
+            show_dialog=lambda dlg: None,
+            pop_dialog=lambda: None,
+            _added=added,
+            _tasks=tasks,
+        )
+
+    prev_notepad_inst = getattr(NotepadService, "_instance", None)
+    prev_reminder_inst = getattr(ReminderService, "_instance", None)
+    try:
+        page = _make_flet1_page()
+        with (
+            patch("sys.platform", "win32"),
+            patch("main.ConfigService", return_value=real_cfg),
+            patch("faulthandler.enable"),
+            patch("services.local_ai_api_server.run_local_ai_startup_hooks"),
+        ):
+            app_main.main(page)
+
+        assert page.fonts == {"CustomFont_HarmonyOS_Sans_SC": str(dummy_font)}
+        assert page.window.title_bar_buttons_hidden is True
+        assert page.theme.font_family == "CustomFont_HarmonyOS_Sans_SC"
+        assert len(page._added) == 1
+
+        # 3. 当配置的自定义字体文件已被用户删除时，启动应自动清理失效路径并回退系统默认字体
+        dummy_font.unlink()
+        page2 = _make_flet1_page()
+        with (
+            patch("sys.platform", "win32"),
+            patch("main.ConfigService", return_value=real_cfg),
+            patch("faulthandler.enable"),
+            patch("services.local_ai_api_server.run_local_ai_startup_hooks"),
+        ):
+            app_main.main(page2)
+
+        assert page2.fonts is None
+        assert real_cfg.get_config_value("custom_font_file") is None
+        assert real_cfg.get_config_value("font_family") == "System"
+    finally:
+        NotepadService._instance = prev_notepad_inst
+        ReminderService._instance = prev_reminder_inst
 

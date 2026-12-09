@@ -138,11 +138,10 @@ class SettingsView(ft.Container):
                 is_using_custom_font = current_font == custom_font_key
                 
                 if font_path.exists():
-                    # 将字体添加到页面（即使当前不使用，也加载以便切换时可用）
-                    if not hasattr(self._page, 'fonts') or self._page.fonts is None:
-                        self._page.fonts = {}
-                    
-                    self._page.fonts[custom_font_key] = str(font_path)
+                    # 将字体添加到页面（即使当前不使用，也加载以便切换时可用；重新赋值 dict 以触发 Flet 1.0 脏属性同步）
+                    fonts_map = dict(getattr(self._page, "fonts", None) or {})
+                    fonts_map[custom_font_key] = str(font_path)
+                    self._page.fonts = fonts_map
                     # 不在 init 阶段调用 page.update()，让外部统一刷新
                     
                     # 只有当前正在使用这个自定义字体时，才记录恢复日志
@@ -5176,11 +5175,10 @@ class SettingsView(ft.Container):
                 # 为字体创建一个唯一名称
                 custom_font_key = f"CustomFont_{font_name}"
                 
-                # 将字体添加到页面
-                if not hasattr(self._page, 'fonts') or self._page.fonts is None:
-                    self._page.fonts = {}
-                
-                self._page.fonts[custom_font_key] = str(dest_font_file)
+                # 将字体添加到页面（重新赋值 dict 以触发 Flet 1.0 脏属性同步）
+                fonts_map = dict(getattr(self._page, "fonts", None) or {})
+                fonts_map[custom_font_key] = str(dest_font_file)
+                self._page.fonts = fonts_map
                 
                 # 应用字体
                 self._apply_font_selection(custom_font_key, f"{font_name} (自定义)")
