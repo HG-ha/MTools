@@ -11,13 +11,14 @@ import threading
 import time
 import uuid
 from typing import Any, Callable, Optional
-from ._compat import detect_hardware_budget
+from ._compat import detect_hardware_budget, resolve_external_diffusion_companions
 from .catalog import (
     OFFICIAL_SEED_REPOS,
     _SHARD_RE,
     _SPECIFIC_MODAL_CAPABILITIES,
     infer_repo_capability,
     extract_quant_label,
+    _is_audio_vae_name,
     _is_ple_or_ngram_gguf,
     _is_auxiliary_gguf,
 )
@@ -506,6 +507,64 @@ class GgufInstalledMixin:
                         if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
                             item["capability"] = re_cap
                             changed = True
+                    # 自动纠偏历史版本将 audio_vae 误绑到视觉 vae_path 或主模型 diffusion_layout 误标为 vae 的记录，并零流量绑定本地已就绪的共享组件
+                    if str(item.get("capability") or "") in ("image_gen", "video_gen"):
+                        cur_vae_p = str(item.get("vae_path") or "").strip()
+                        if cur_vae_p and (_is_audio_vae_name(cur_vae_p) or "minimax_h3_sol_vae" in cur_vae_p.lower()):
+                            if _is_audio_vae_name(cur_vae_p) and not str(item.get("audio_vae_path") or "").strip():
+                                item["audio_vae_path"] = cur_vae_p
+                                try:
+                                    item["rel_audio_vae_path"] = Path(cur_vae_p).relative_to(self.models_root).as_posix()
+                                except ValueError:
+                                    item["rel_audio_vae_path"] = str(item.get("rel_vae_path") or "")
+                            item["vae_path"] = ""
+                            item["rel_vae_path"] = ""
+                            changed = True
+
+                        cur_gmeta = item.get("gguf_meta") if isinstance(item.get("gguf_meta"), dict) else {}
+                        if cur_gmeta.get("diffusion_layout") == "vae" or "tensor_family" not in cur_gmeta:
+                            refreshed_m = inspect_gguf_file(mp) if mp.is_file() else {}
+                            if refreshed_m.get("valid_gguf"):
+                                item["gguf_meta"] = {**cur_gmeta, **refreshed_m}
+                                cur_gmeta = item["gguf_meta"]
+                                changed = True
+
+                        ext_c = resolve_external_diffusion_companions(
+                            str(item.get("repo_id") or ""),
+                            mp.name,
+                            architecture=str(cur_gmeta.get("architecture") or ""),
+                            tensor_family=str(cur_gmeta.get("tensor_family") or ""),
+                        )
+                        if ext_c:
+                            shared_dir = self.models_root / "_shared_aux"
+                            for s_key, p_field, r_field in (
+                                ("vae", "vae_path", "rel_vae_path"),
+                                ("audio_vae", "audio_vae_path", "rel_audio_vae_path"),
+                                ("te", "te_path", "rel_te_path"),
+                                ("llm_vision", "llm_vision_path", "rel_llm_vision_path"),
+                                ("embeddings_connectors", "embeddings_connectors_path", "rel_embeddings_connectors_path"),
+                                ("clip_l", "clip_l_path", "rel_clip_l_path"),
+                            ):
+                                if str(item.get(p_field) or "").strip():
+                                    continue
+                                c_obj = ext_c.get(s_key)
+                                if not isinstance(c_obj, dict) or not c_obj.get("path"):
+                                    continue
+                                fn = Path(str(c_obj["path"])).name
+                                exp_b = int(c_obj.get("size") or 0)
+                                for cand_d in (mp.parent, shared_dir):
+                                    cand_f = cand_d / fn
+                                    if self._is_ready_weight_file(cand_f, exp_b, is_shared_aux=True):
+                                        item[p_field] = str(cand_f)
+                                        try:
+                                            item[r_field] = cand_f.relative_to(self.models_root).as_posix()
+                                        except ValueError:
+                                            item[r_field] = ""
+                                        if s_key == "te" and ext_c.get("te_kind") and not item.get("te_kind"):
+                                            item["te_kind"] = str(ext_c["te_kind"])
+                                        changed = True
+                                        break
+
                     item["missing_shards"] = check_missing_gguf_shards(str(item.get("model_path") or ""), item)
                     item["io_modalities"] = resolve_model_io_modalities(item)
                     item["reference_policy"] = resolve_model_reference_policy(item)

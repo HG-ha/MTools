@@ -205,6 +205,8 @@ _QUANT_PATTERNS: list[tuple[str, int, str]] = [
     ("Q6_K", 82, "准无损高精"),
     ("Q8_0", 80, "8-bit 高精度"),
     ("Q4_0", 76, "经典 4-bit"),
+    ("FP8", 79, "8-bit 浮点"),
+    ("NVFP4", 78, "4-bit 浮点"),
     ("Q3_K_M", 70, "极限小体积"),
     ("IQ3_M", 68, "极限省内存"),
     ("PQ2_0", 75, "三值超紧凑"),
@@ -394,6 +396,21 @@ _INPUT_AUDIO_PROJECTORS = frozenset({
 })
 
 
+def _is_audio_vae_name(path_or_name: str) -> bool:
+    """判断路径或文件名是否为音频专用 VAE（仅检查文件名，避免父目录路径干扰）。"""
+    fname = str(path_or_name or "").replace("\\", "/").lower().rsplit("/", 1)[-1]
+    return any(k in fname for k in ("audio_vae", "audio-vae", "audiovae"))
+
+
+def _is_visual_vae_name(path_or_name: str) -> bool:
+    """判断路径或文件名是否为视觉图像/视频 VAE（严格排除 audio_vae）。"""
+    low = str(path_or_name or "").replace("\\", "/").lower()
+    if not low or _is_audio_vae_name(low):
+        return False
+    fname = low.rsplit("/", 1)[-1]
+    return "vae" in fname or "/vae/" in f"/{low}" or fname.startswith(("ae-", "ae_", "ae."))
+
+
 def resolve_external_diffusion_companions(
     repo_id: str,
     sample_names: str = "",
@@ -401,13 +418,53 @@ def resolve_external_diffusion_companions(
     architecture: str = "",
     tensor_family: str = "",
 ) -> dict[str, Any]:
-    """当独立扩散模型仓库（如 MiniMax-H3、unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
+    """当独立扩散模型仓库（如 MiniMax-H3、MiniMax-H3-Image、unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
     仅存放量化 DiT 权重而未随仓打包文本编码器与 VAE 时，自动匹配公开免鉴权的官方配套组件（跨模型共享缓存至 _shared_aux/）。
     """
     low = f"{repo_id} {sample_names}".lower()
     arch_low = str(architecture or "").lower()
     tf_low = str(tensor_family or "").lower()
-    # 0. MiniMax-H3 / HyperFlow-H3 音视频联合生成 DiT（Sol-H3 视频 VAE + Audio VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
+    # 0a. MiniMax-H3-Image 6-step PDD 图像生成 DiT（专属 2D Image VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
+    is_h3_img = (
+        tf_low == "minimax_h3_image"
+        or (
+            any(k in low for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image"))
+            and not any(k in low for k in ("p-h3-image", "p_h3_image", "qwen3-vl", "qwen3_vl", "qwen3vl", "clipproj"))
+        )
+    )
+    if is_h3_img:
+        return {
+            "vae": {
+                "repo_id": "Comfy-Org/MiniMax-H3-Image",
+                "path": "vae/minimax_h3_image_vae_fp16.safetensors",
+                "size": 1168505312,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "Qwen3VL-4B-Instruct-Q4_K_M.gguf",
+                "size": 2497281664,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "llm",
+            "llm_vision": {
+                "repo_id": "Qwen/Qwen3-VL-4B-Instruct-GGUF",
+                "path": "mmproj-Qwen3VL-4B-Instruct-Q8_0.gguf",
+                "size": 453974304,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "embeddings_connectors": {
+                "repo_id": "NicoLab28/ClipProj-MiniMax-H3",
+                "path": "mmh3-4b-ClipProj-v3.1.safetensors",
+                "size": 26256128,
+                "source": "huggingface",
+                "shared": True,
+            },
+        }
+    # 0b. MiniMax-H3 / HyperFlow-H3 音视频联合生成 DiT（原生 Video VAE + Audio VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
     is_h3_vid = (
         tf_low == "minimax_h3_av"
         or arch_low == "ltx2"
@@ -420,8 +477,8 @@ def resolve_external_diffusion_companions(
         return {
             "vae": {
                 "repo_id": "Comfy-Org/MiniMax-H3",
-                "path": "vae/minimax_h3_sol_vae_fp16.safetensors",
-                "size": 3596335728,
+                "path": "vae/minimax_h3_video_vae_fp16.safetensors",
+                "size": 5207808496,
                 "source": "modelscope",
                 "shared": True,
             },

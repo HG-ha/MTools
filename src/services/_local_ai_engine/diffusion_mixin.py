@@ -119,19 +119,25 @@ class DiffusionRuntimeMixin:
 
         arch = str(meta.get("architecture") or "").lower()
         layout = str(meta.get("diffusion_layout") or "")
+        t_family = str(meta.get("tensor_family") or "").lower()
         low_name = f"{model_record.get('id', '')} {model_path.name}".lower()
+        is_h3_image = (
+            t_family == "minimax_h3_image"
+            or any(k in low_name for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image", "p-h3-image", "p_h3_image"))
+        )
         vae_path = str(model_record.get("vae_path") or "").strip()
         te_path = str(model_record.get("te_path") or "").strip()
         te_kind = str(model_record.get("te_kind") or "llm").strip()
         llm_vis_path = str(model_record.get("llm_vision_path") or "").strip()
+        connectors_path = str(model_record.get("embeddings_connectors_path") or "").strip()
         clip_l_path = str(model_record.get("clip_l_path") or "").strip()
         clip_g_path = str(model_record.get("clip_g_path") or "").strip()
         clip_vis_path = str(model_record.get("clip_vision_path") or "").strip()
         has_split_aux = any(
             p and Path(p).is_file()
-            for p in (vae_path, te_path, llm_vis_path, clip_l_path, clip_g_path)
+            for p in (vae_path, te_path, llm_vis_path, connectors_path, clip_l_path, clip_g_path)
         )
-        if has_split_aux or layout == "standalone_dit":
+        if has_split_aux or layout == "standalone_dit" or is_h3_image:
             self.unload_model()
 
         if layout == "bundled" and not has_split_aux:
@@ -139,6 +145,7 @@ class DiffusionRuntimeMixin:
         elif (
             has_split_aux
             or layout == "standalone_dit"
+            or is_h3_image
             or any(k in low_name for k in ("flux", "z-image", "z_image", "sd3", "chroma", "qwen", "lumina", "pixart", "auraflow"))
         ):
             model_flag = "--diffusion-model"
@@ -150,11 +157,11 @@ class DiffusionRuntimeMixin:
             for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "z-image-turbo", "z_image_turbo", "-turbo", "_turbo", "schnell", "lcm", "lightning", "hyper")
         )
         if cfg_scale is None or float(cfg_scale) <= 0:
-            if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name:
+            if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name or is_h3_image:
                 eff_cfg = 1.0
             elif (
                 arch in ("sd3", "qwen_image", "z_image", "lumina2", "auraflow")
-                or meta.get("tensor_family") in ("z_image", "qwen_image")
+                or t_family in ("z_image", "qwen_image")
                 or any(k in low_name for k in ("z-image", "z_image"))
             ):
                 eff_cfg = 4.0
@@ -162,7 +169,13 @@ class DiffusionRuntimeMixin:
                 eff_cfg = 7.0
         else:
             eff_cfg = float(cfg_scale)
-        eff_steps = min(int(steps), 4) if ("sd_turbo" in low_name or "sd-turbo" in low_name) and int(steps) == 8 else int(steps)
+        if ("sd_turbo" in low_name or "sd-turbo" in low_name) and int(steps) == 8:
+            eff_steps = 4
+        elif is_h3_image and int(steps) == 8:
+            # MiniMax-H3-Image 内置 6-step PDD 蒸馏采样头，默认 8 步快速档自动对齐至原生 6 步
+            eff_steps = 6
+        else:
+            eff_steps = int(steps)
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
         auto_offload_flags, can_discrete_offload = self._resolve_sd_vram_offload_plan(
@@ -243,6 +256,8 @@ class DiffusionRuntimeMixin:
                     c.extend(["--sampling-method", "lcm"])
                 elif "sd_turbo" in low_name or "sd-turbo" in low_name:
                     c.extend(["--sampling-method", "euler_a"])
+                if is_h3_image and eff_steps == 6 and not any(k in low_name for k in ("p-h3-image", "p_h3_image")):
+                    c.extend(["--sigmas", "minimax-h3-image"])
                 if flag == "--diffusion-model":
                     if vae_path and Path(vae_path).is_file():
                         c.extend(["--vae", vae_path])
@@ -250,6 +265,12 @@ class DiffusionRuntimeMixin:
                         c.extend([f"--{te_kind or 'llm'}", te_path])
                     if llm_vis_path and Path(llm_vis_path).is_file():
                         c.extend(["--llm_vision", llm_vis_path])
+                    if (
+                        connectors_path
+                        and Path(connectors_path).is_file()
+                        and "32b" not in Path(te_path).name.lower()
+                    ):
+                        c.extend(["--embeddings-connectors", connectors_path])
                     if clip_l_path and Path(clip_l_path).is_file():
                         c.extend(["--clip_l", clip_l_path])
                     if clip_g_path and Path(clip_g_path).is_file():

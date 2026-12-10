@@ -3846,7 +3846,7 @@ def test_minimax_h3_multi_subvariant_repo_companions_and_ref_video_audio_split(t
 
     assert inspected["io_modalities"]["inputs"] == ["文字", "图片", "视频", "语音"]
     assert inspected["reference_policy"]["mode"] == "ref2va"
-    assert inspected["vae"] and "minimax_h3_sol_vae" in inspected["vae"]["path"]
+    assert inspected["vae"] and "minimax_h3_video_vae" in inspected["vae"]["path"]
     assert inspected["audio_vae"] and "minimax_h3_audio_vae" in inspected["audio_vae"]["path"]
     assert inspected["te"] and "Qwen3VL-4B" in inspected["te"]["path"]
     assert inspected["embeddings_connectors"] and "ClipProj" in inspected["embeddings_connectors"]["path"]
@@ -4484,3 +4484,171 @@ def test_studio_paste_image_tool_validation_tps_footer_intrinsic_bubble_and_auto
     assert view._follow_chat_bottom is True
     assert page.run_task.called
     assert page.run_task.call_args[0][0] == view._async_scroll_messages_to_bottom
+
+
+def test_minimax_h3_audio_vae_vs_video_vae_disambiguation_and_h3_image_companions(tmp_path: Path) -> None:
+    """回归覆盖 MiniMax-H3 视频与生图配套组件配对及自愈：
+    1. 仓库内 audio_vae 按字母序排在 video_vae 前面时，严格将 audio_vae 归入 best_audio_vae、video_vae 归入 best_vae；
+    2. GGUF 头 general.architecture='pig' 的主扩散模型识别为 standalone_dit (非 aux_role='vae')，audio_vae 识别为 aux_role='audio_vae'；
+    3. GGUF 头 general.architecture='hyvid' 但含 adaln_t_table 的 MiniMax-H3-Image 识别为 image_gen (minimax_h3_image)，配对 minimax_h3_image_vae_fp16.safetensors 与 ClipProj，生图命令行自动挂载 --embeddings-connectors 与 6-step PDD 参数；
+    4. 历史已安装记录中误将 audio_vae 绑入 vae_path 时自动纠偏清空 vae_path 并保留 audio_vae_path，供按需补齐真实视觉 VAE。
+    """
+    from unittest.mock import patch
+    from PIL import Image
+
+    from services.gguf_model_service import (
+        GgufModelService,
+        inspect_gguf_file,
+        resolve_dynamic_capability,
+        resolve_external_diffusion_companions,
+    )
+    from services.local_ai_engine_service import LocalAiEngineService
+
+    GgufModelService._instance = None
+    LocalAiEngineService._instance = None
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService.instance(cfg)
+
+    # 1. gguf-org/minimax-h3-gguf 字母序测试：audio_vae 在前，video_vae 在后
+    gguf_org_files = [
+        {"path": "minimax_h3_audio_vae_fp32-f16.gguf", "size": 302_904_896, "sha256": "s_avae"},
+        {"path": "minimax_h3_ref2va_pruned-nvfp4.gguf", "size": 11_378_731_232, "sha256": "s_dit"},
+        {"path": "minimax_h3_video_vae_fp16-f16.gguf", "size": 5_207_785_056, "sha256": "s_vvae"},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", gguf_org_files)):
+        inspected = svc.inspect_repo_variants("gguf-org/minimax-h3-gguf", source="modelscope")
+
+    assert inspected["capability"] == "video_gen"
+    assert len(inspected["variants"]) == 1
+    assert inspected["variants"][0]["quant"] == "NVFP4"
+    assert inspected["vae"]["path"] == "minimax_h3_video_vae_fp16-f16.gguf"
+    assert inspected["audio_vae"]["path"] == "minimax_h3_audio_vae_fp32-f16.gguf"
+
+    # 2. GGUF 二进制头：pig DiT vs pig Audio VAE vs hyvid MiniMax-H3-Image
+    pig_dit = tmp_path / "minimax_h3_ref2va_pruned-nvfp4.gguf"
+    pig_dit.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "pig")],
+            [("video_patch_proj.weight", (96, 5376)), ("audio_patch_proj.weight", (32, 5376))],
+        )
+    )
+    m_dit = inspect_gguf_file(pig_dit)
+    assert m_dit["diffusion_layout"] == "standalone_dit"
+    assert m_dit["aux_role"] == ""
+    assert m_dit["tensor_family"] == "minimax_h3_av"
+
+    pig_avae = tmp_path / "minimax_h3_audio_vae_fp32-f16.gguf"
+    pig_avae.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "pig")],
+            [("decoder.conv_in.weight", (128, 64))],
+        )
+    )
+    m_avae = inspect_gguf_file(pig_avae)
+    assert m_avae["aux_role"] == "audio_vae"
+
+    h3_img_gguf = tmp_path / "custom_renamed_h3_img.gguf"
+    h3_img_gguf.write_bytes(
+        _build_synthetic_gguf_bytes(
+            [("general.architecture", "hyvid")],
+            [("adaln_t_table", (8, 1025)), ("blocks.0.adaln_proj.linear.weight", (8, 96768))],
+        )
+    )
+    m_h3_img = inspect_gguf_file(h3_img_gguf)
+    assert m_h3_img["tensor_family"] == "minimax_h3_image"
+    assert m_h3_img["diffusion_layout"] == "standalone_dit"
+    assert resolve_dynamic_capability("local/custom_renamed_h3_img", main_meta=m_h3_img) == "image_gen"
+
+    # 3. 历史已安装记录自愈：vae_path 误指 audio_vae 时自动移至 audio_vae_path 并置空 vae_path
+    svc._save_installed_raw([
+        {
+            "id": "gguf-org/minimax-h3-gguf:GGUF",
+            "title": "minimax-h3-gguf (GGUF)",
+            "repo_id": "gguf-org/minimax-h3-gguf",
+            "source": "modelscope",
+            "capability": "video_gen",
+            "quant": "GGUF",
+            "model_path": str(pig_dit),
+            "shard_paths": [str(pig_dit)],
+            "vae_path": str(pig_avae),
+            "audio_vae_path": "",
+            "gguf_meta": {"architecture": "pig", "diffusion_layout": "vae"},
+            "size_bytes": 1024,
+            "managed": True,
+        }
+    ])
+    healed_list = svc.list_installed_models()
+    assert len(healed_list) == 1
+    assert healed_list[0]["vae_path"] == ""
+    assert healed_list[0]["audio_vae_path"] == str(pig_avae)
+    assert healed_list[0]["gguf_meta"]["diffusion_layout"] == "standalone_dit"
+
+    # 4. MiniMax-H3-Image 配套组件与生图 CLI 参数（--embeddings-connectors + --sigmas minimax-h3-image + 6步 + CFG 1.0）
+    h3_img_comp = resolve_external_diffusion_companions("unsloth/MiniMax-H3-Image-GGUF", "minimax_h3_image_pruned-Q3_K_M.gguf")
+    assert h3_img_comp["vae"]["path"] == "vae/minimax_h3_image_vae_fp16.safetensors"
+    assert h3_img_comp["embeddings_connectors"]["path"] == "mmh3-4b-ClipProj-v3.1.safetensors"
+
+    f_img_vae = tmp_path / "minimax_h3_image_vae_fp16.safetensors"
+    f_te = tmp_path / "Qwen3VL-4B-Instruct-Q4_K_M.gguf"
+    f_conn = tmp_path / "mmh3-4b-ClipProj-v3.1.safetensors"
+    for fp in (f_img_vae, f_te, f_conn):
+        fp.write_bytes(b"W" * 2048)
+
+    fake_sd = tmp_path / "sd-cli"
+    fake_sd.write_bytes(b"#!/bin/sh\n")
+    captured_cmds: list[list[str]] = []
+
+    import io
+
+    class _FakeH3ImgProc:
+        def __init__(self, cmd: list[str], **_kw):
+            captured_cmds.append(list(cmd))
+            out_idx = cmd.index("-o") + 1
+            Path(cmd[out_idx]).parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (512, 512), (90, 140, 220)).save(cmd[out_idx])
+            self.stdin = None
+            self.stderr = None
+            self.stdout = io.BytesIO(b"1/6\n6/6\n")
+            self.returncode = 0
+            self.pid = 54321
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    h3_img_rec = {
+        "id": "unsloth/MiniMax-H3-Image-GGUF:Q3_K_M",
+        "repo_id": "unsloth/MiniMax-H3-Image-GGUF",
+        "title": "MiniMax-H3-Image-GGUF (Q3_K_M)",
+        "capability": "image_gen",
+        "model_path": str(h3_img_gguf),
+        "vae_path": str(f_img_vae),
+        "te_path": str(f_te),
+        "te_kind": "llm",
+        "embeddings_connectors_path": str(f_conn),
+        "size_bytes": 2048,
+    }
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=fake_sd),
+        patch("subprocess.Popen", side_effect=_FakeH3ImgProc),
+    ):
+        res_img = eng.generate_image(h3_img_rec, "golden sunset ocean", width=512, height=512, steps=8)
+
+    assert Path(res_img["image_path"]).is_file()
+    cmd_ran = captured_cmds[-1]
+    assert "--diffusion-model" in cmd_ran
+    assert "--embeddings-connectors" in cmd_ran
+    assert cmd_ran[cmd_ran.index("--embeddings-connectors") + 1] == str(f_conn)
+    assert cmd_ran[cmd_ran.index("--vae") + 1] == str(f_img_vae)
+    assert cmd_ran[cmd_ran.index("--steps") + 1] == "6"
+    assert cmd_ran[cmd_ran.index("--cfg-scale") + 1] == "1.00"
+    assert "--sigmas" in cmd_ran and cmd_ran[cmd_ran.index("--sigmas") + 1] == "minimax-h3-image"

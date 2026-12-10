@@ -12,7 +12,7 @@ import uuid
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 from ._compat import httpx, resolve_external_diffusion_companions
-from .catalog import _is_ple_or_ngram_gguf
+from .catalog import _is_audio_vae_name, _is_ple_or_ngram_gguf, _is_visual_vae_name
 from .inspector import inspect_gguf_file, resolve_dynamic_capability
 from .installed_mixin import GgufDownloadTask
 
@@ -613,12 +613,51 @@ class GgufDownloadMixin:
             return rec
 
         meta = dict(rec.get("gguf_meta") or {})
-        if not meta.get("diffusion_layout"):
+        if (
+            not meta.get("diffusion_layout")
+            or meta.get("diffusion_layout") == "vae"
+            or "tensor_family" not in meta
+        ):
             inspected = inspect_gguf_file(Path(model_path_str))
             meta.update(inspected)
             rec["gguf_meta"] = meta
         if str(meta.get("diffusion_layout") or "") == "bundled":
             return rec
+
+        changed_local = False
+        cur_vae_p = str(rec.get("vae_path") or "").strip()
+        if cur_vae_p and (_is_audio_vae_name(cur_vae_p) or "minimax_h3_sol_vae" in cur_vae_p.lower()):
+            if _is_audio_vae_name(cur_vae_p) and not str(rec.get("audio_vae_path") or "").strip():
+                rec["audio_vae_path"] = cur_vae_p
+                try:
+                    rec["rel_audio_vae_path"] = Path(cur_vae_p).relative_to(self.models_root).as_posix()
+                except ValueError:
+                    rec["rel_audio_vae_path"] = str(rec.get("rel_vae_path") or "")
+            rec["vae_path"] = ""
+            rec["rel_vae_path"] = ""
+            changed_local = True
+
+        # 先检查同目录是否已存在合法的独立视觉 VAE（如 minimax_h3_video_vae_fp16-f16.gguf）
+        sib_dir = Path(model_path_str).parent
+        if not str(rec.get("vae_path") or "").strip() and sib_dir.is_dir():
+            for sib in sorted(sib_dir.iterdir()):
+                if (
+                    sib.is_file()
+                    and sib != Path(model_path_str)
+                    and sib.suffix.lower() in (".gguf", ".safetensors")
+                    and _is_visual_vae_name(sib.name)
+                    and "minimax_h3_sol_vae" not in sib.name.lower()
+                    and sib.stat().st_size > 1024 * 1024
+                ):
+                    sib_m = inspect_gguf_file(sib) if sib.suffix.lower() == ".gguf" else {}
+                    if not sib_m.get("tensor_family"):
+                        rec["vae_path"] = str(sib)
+                        try:
+                            rec["rel_vae_path"] = sib.relative_to(self.models_root).as_posix()
+                        except ValueError:
+                            rec["rel_vae_path"] = ""
+                        changed_local = True
+                        break
 
         repo_id = str(rec.get("repo_id") or "")
         ext_comp = resolve_external_diffusion_companions(
@@ -666,11 +705,28 @@ class GgufDownloadMixin:
             rec["te_kind"] = str(ext_comp["te_kind"])
 
         if not slot_defs:
+            if changed_local and rec.get("id"):
+                with self._lock:
+                    items = self._load_installed_raw()
+                    for it in items:
+                        if it.get("id") == rec["id"]:
+                            for k in (
+                                "vae_path", "rel_vae_path",
+                                "audio_vae_path", "rel_audio_vae_path",
+                                "te_path", "rel_te_path", "te_kind",
+                                "llm_vision_path", "rel_llm_vision_path",
+                                "embeddings_connectors_path", "rel_embeddings_connectors_path",
+                                "clip_l_path", "rel_clip_l_path",
+                                "gguf_meta",
+                            ):
+                                if k in rec:
+                                    it[k] = rec[k]
+                            break
+                    self._save_installed_raw(items)
             return rec
 
         shared_dir = self.models_root / "_shared_aux"
         shared_dir.mkdir(parents=True, exist_ok=True)
-        sib_dir = Path(model_path_str).parent
 
         # 先检查本地 _shared_aux/ 或同目录是否已有现成文件可零流量秒绑
         to_download: list[tuple[str, str, str, dict[str, Any], Path]] = []
@@ -816,7 +872,7 @@ class GgufDownloadMixin:
                             "clip_l_path", "rel_clip_l_path",
                             "gguf_meta",
                         ):
-                            if rec.get(k):
+                            if k in rec:
                                 it[k] = rec[k]
                         break
                 self._save_installed_raw(items)

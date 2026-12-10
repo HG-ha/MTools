@@ -20,9 +20,11 @@ from .catalog import (
     infer_repo_capability,
     extract_quant_label,
     _extract_video_subvariant,
+    _is_audio_vae_name,
     _is_ple_or_ngram_gguf,
     _is_auxiliary_gguf,
     _is_auxiliary_repo,
+    _is_visual_vae_name,
 )
 from .modality_policy import resolve_model_io_modalities, resolve_model_reference_policy
 from .hardware import evaluate_model_fit_detail
@@ -477,15 +479,25 @@ class GgufRemoteFeedMixin:
             ) else "image_gen"
 
         if inferred_cap in ("image_gen", "video_gen"):
+            sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:10])
+            ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
+
+            audio_vaes = [
+                f for f in gguf_files
+                if _is_audio_vae_name(f["path"])
+            ]
+            if audio_vaes:
+                best_audio_vae = audio_vaes[0]
+                _ensure_size(best_audio_vae)
+
             vaes = [
                 f for f in gguf_files
-                if "vae" in Path(f["path"]).name.lower()
-                or "/vae/" in f"/{f['path'].lower()}"
-                or Path(f["path"]).name.lower().startswith(("ae-", "ae_", "ae."))
+                if _is_visual_vae_name(f["path"])
             ]
             if vaes:
                 best_vae = vaes[0]
                 _ensure_size(best_vae)
+
             tes = [
                 f for f in gguf_files
                 if any(seg in f"/{f['path'].lower()}" for seg in ("/text_encoders/", "/text_encoder/"))
@@ -498,6 +510,11 @@ class GgufRemoteFeedMixin:
                     )
                 )
             ]
+            if ext_comp.get("te") and ext_comp.get("embeddings_connectors"):
+                tes = [
+                    f for f in tes
+                    if not ("32b" in Path(f["path"]).name.lower() and int(f.get("size") or 0) > 10 * (1024 ** 3))
+                ]
             if tes:
                 tes.sort(key=lambda f: (2 if "q4" in f["path"].lower() else (1 if "q8" in f["path"].lower() else 0)), reverse=True)
                 best_te = tes[0]
@@ -517,9 +534,7 @@ class GgufRemoteFeedMixin:
                 best_clip_vis = clip_viss[0]
                 _ensure_size(best_clip_vis)
 
-            # 若仓库仅包含独立 DiT 扩散权重或未随仓打包 .gguf 格式 VAE/编码器（如 MiniMax-H3 的 .safetensors VAE、Flux.3 Klein 等），自动配对跨仓共享组件
-            sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:10])
-            ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
+            # 若仓库仅包含独立 DiT 扩散权重或未随仓打包 .gguf 格式 VAE/编码器（如 MiniMax-H3、MiniMax-H3-Image、Flux.3 Klein 等），自动配对跨仓共享组件
             if ext_comp:
                 if best_vae is None and ext_comp.get("vae"):
                     best_vae = dict(ext_comp["vae"])

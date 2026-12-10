@@ -22,6 +22,7 @@ from .catalog import (
     _GGUF_TTS_ARCHS,
     _GEN_AUDIO_PROJECTORS,
     _INPUT_AUDIO_PROJECTORS,
+    _is_audio_vae_name,
     _is_ple_or_ngram_gguf,
 )
 
@@ -324,6 +325,8 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         t.startswith(("audio_patch_proj.", "model.diffusion_model.audio_patch_proj.")) for t in tnames
     ):
         t_family = "minimax_h3_av"
+    elif any(t == "adaln_t_table" or ".adaln_proj." in t for t in tnames):
+        t_family = "minimax_h3_image"
     elif (
         any(".image_cond" in t or t.startswith("ref_time_in.") for t in tnames)
         or model_hint.startswith(("f3-image", "f2-image", "flux-3", "flux-2"))
@@ -406,13 +409,25 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         and out["context_length"] == 0
     ):
         out["aux_role"] = "ple"
+    elif has_first_stage or has_cond_stage:
+        out["diffusion_layout"] = "bundled"
+    elif (
+        bool(t_family)
+        or (has_dit_blocks and not has_token_embd)
+        or (arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS)
+    ):
+        out["diffusion_layout"] = "standalone_dit"
     elif arch in ("pig", "vae", "taesd") or (
         not has_token_embd
         and not has_dit_blocks
         and any(t.startswith(("decoder.conv", "encoder.conv", "conv1.", "decoder.head")) for t in tnames)
     ):
-        out["aux_role"] = "vae"
-        out["diffusion_layout"] = "vae"
+        if _is_audio_vae_name(fname_low) or any(t.startswith(("vocoder.", "mel_")) for t in tnames):
+            out["aux_role"] = "audio_vae"
+            out["diffusion_layout"] = "audio_vae"
+        else:
+            out["aux_role"] = "vae"
+            out["diffusion_layout"] = "vae"
     elif arch in ("t5encoder", "t5", "umt5"):
         out["aux_role"] = "t5xxl"
     elif arch == "clip" and gtype != "mmproj":
@@ -422,10 +437,6 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             out["aux_role"] = "clip_g"
         else:
             out["aux_role"] = "clip_l"
-    elif has_first_stage or has_cond_stage:
-        out["diffusion_layout"] = "bundled"
-    elif arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS or (has_dit_blocks and not has_token_embd):
-        out["diffusion_layout"] = "standalone_dit"
 
     if cache_key is not None:
         with _GGUF_CACHE_LOCK:
@@ -469,8 +480,10 @@ def resolve_dynamic_capability(
         )
     ):
         return "tts"
+    if t_family == "minimax_h3_image":
+        return "image_gen"
     if (
-        arch in _GGUF_VIDEO_ARCHS
+        (arch in _GGUF_VIDEO_ARCHS and name_hint != "image_gen")
         or t_family == "minimax_h3_av"
         or m.get("has_vace_tensors")
         or m.get("has_flf_tensors")

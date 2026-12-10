@@ -193,12 +193,24 @@ def _terminate_proc_tree(proc: Optional[subprocess.Popen]) -> None:
 
 def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
     """按需解析并补全任意本地/非预设 GGUF 模型的二进制头元数据与同目录附属编码器路径。"""
+    from services._gguf.catalog import _is_audio_vae_name, _is_visual_vae_name
     from services.gguf_model_service import inspect_gguf_file
+
+    # 自动纠正历史记录中误将 audio_vae 绑定至视觉 vae_path 的情况
+    cur_vae = str(model_record.get("vae_path") or "").strip()
+    if cur_vae and (_is_audio_vae_name(cur_vae) or "minimax_h3_sol_vae" in cur_vae.lower()):
+        if _is_audio_vae_name(cur_vae) and not str(model_record.get("audio_vae_path") or "").strip():
+            model_record["audio_vae_path"] = cur_vae
+        model_record["vae_path"] = ""
 
     mp = Path(str(model_record.get("model_path") or ""))
     cached = model_record.get("gguf_meta")
     if isinstance(cached, dict):
-        if cached.get("_probed") and "tensor_family" in cached:
+        if (
+            cached.get("_probed")
+            and "tensor_family" in cached
+            and cached.get("diffusion_layout") != "vae"
+        ):
             return cached
         if model_record.get("managed") and ("context_length" in cached or cached.get("architecture")) and not mp.is_file():
             cached = {"_probed": True, "valid_gguf": True, **cached}
@@ -211,24 +223,39 @@ def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
 
     # 若旧记录或手动挂载模型缺少同目录附属权重路径，动态扫描同目录自动补齐
     if mp.is_file() and mp.parent.is_dir():
-        for sib in sorted(p for p in mp.parent.glob("*.gguf") if p.is_file() and p != mp):
+        sib_candidates = sorted(
+            p for p in mp.parent.iterdir()
+            if p.is_file() and p != mp and p.suffix.lower() in (".gguf", ".safetensors")
+        )
+        for sib in sib_candidates:
             s_low = sib.name.lower()
-            s_meta = inspect_gguf_file(sib)
+            s_meta = inspect_gguf_file(sib) if sib.suffix.lower() == ".gguf" else {}
             role = s_meta.get("aux_role") or ""
             if not model_record.get("mmproj_path") and (role.startswith("mmproj") or "mmproj" in s_low):
                 model_record["mmproj_path"] = str(sib)
-                mm_meta = s_meta
-            elif not model_record.get("vae_path") and (role == "vae" or "vae" in s_low or s_low.startswith(("ae-", "ae_", "ae."))):
+                if s_meta:
+                    mm_meta = s_meta
+            elif not model_record.get("audio_vae_path") and (role == "audio_vae" or _is_audio_vae_name(s_low)):
+                model_record["audio_vae_path"] = str(sib)
+            elif (
+                not model_record.get("vae_path")
+                and not _is_audio_vae_name(s_low)
+                and "minimax_h3_sol_vae" not in s_low
+                and not s_meta.get("tensor_family")
+                and (role == "vae" or _is_visual_vae_name(s_low))
+            ):
                 model_record["vae_path"] = str(sib)
+            elif not model_record.get("embeddings_connectors_path") and "clipproj" in s_low:
+                model_record["embeddings_connectors_path"] = str(sib)
             elif not model_record.get("clip_vision_path") and (role == "clip_vision" or "clip_vision" in s_low or "clip-vision" in s_low):
                 model_record["clip_vision_path"] = str(sib)
             elif not model_record.get("clip_l_path") and (role == "clip_l" or "clip_l" in s_low or "clip-l" in s_low):
                 model_record["clip_l_path"] = str(sib)
             elif not model_record.get("clip_g_path") and (role == "clip_g" or "clip_g" in s_low or "clip-g" in s_low):
                 model_record["clip_g_path"] = str(sib)
-            elif not model_record.get("te_path") and (
+            elif not model_record.get("te_path") and "32b" not in s_low and (
                 role == "t5xxl"
-                or any(k in s_low for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "mistral-small"))
+                or any(k in s_low for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1", "qwen_3_4b", "qwen2.5-vl", "qwen3-vl", "qwen3vl", "mistral-small"))
             ):
                 model_record["te_path"] = str(sib)
                 model_record["te_kind"] = "llm" if any(k in s_low for k in ("qwen", "mistral", "llama")) and role != "t5xxl" else "t5xxl"
