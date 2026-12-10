@@ -794,7 +794,10 @@ class LlamaRuntimeMixin:
 
         t0 = time.perf_counter()
         ttft_ms = 0.0
+        t_first_tok = 0.0
         token_chunks = 0
+        server_tps = 0.0
+        server_tokens = 0
         reasoning_buf: list[str] = []
         content_buf: list[str] = []
         tool_calls_acc: dict[int, dict[str, Any]] = {}
@@ -806,10 +809,15 @@ class LlamaRuntimeMixin:
             read_timeout = 300.0 if is_img2svg else 120.0
             with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
                 def _stream_once(req_payload: dict[str, Any]) -> tuple[int, str]:
-                    nonlocal ttft_ms, token_chunks
+                    nonlocal ttft_ms, t_first_tok, token_chunks, server_tps, server_tokens
                     reasoning_buf.clear()
                     content_buf.clear()
                     tool_calls_acc.clear()
+                    token_chunks = 0
+                    ttft_ms = 0.0
+                    t_first_tok = 0.0
+                    server_tps = 0.0
+                    server_tokens = 0
                     with client.stream("POST", f"{base}/chat/completions", json=req_payload) as resp:
                         if resp.status_code >= 400:
                             return resp.status_code, resp.read().decode("utf-8", errors="replace")[:400]
@@ -826,6 +834,15 @@ class LlamaRuntimeMixin:
                                 pkt = json.loads(data_str)
                             except Exception:
                                 continue
+                            timings_obj = pkt.get("timings")
+                            if isinstance(timings_obj, dict):
+                                if timings_obj.get("predicted_per_second"):
+                                    server_tps = round(float(timings_obj["predicted_per_second"]), 1)
+                                if timings_obj.get("predicted_n"):
+                                    server_tokens = int(timings_obj["predicted_n"])
+                            usage_obj = pkt.get("usage")
+                            if isinstance(usage_obj, dict) and usage_obj.get("completion_tokens") and not server_tokens:
+                                server_tokens = int(usage_obj["completion_tokens"])
                             choices = pkt.get("choices") or []
                             if not choices:
                                 continue
@@ -835,8 +852,10 @@ class LlamaRuntimeMixin:
                             tc_deltas = delta.get("tool_calls") or []
                             if not r_tok and not c_tok and not tc_deltas:
                                 continue
+                            now_perf = time.perf_counter()
                             if ttft_ms == 0.0:
-                                ttft_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                                t_first_tok = now_perf
+                                ttft_ms = round((now_perf - t0) * 1000.0, 1)
                             token_chunks += 1
                             if r_tok:
                                 reasoning_buf.append(r_tok)
@@ -869,14 +888,20 @@ class LlamaRuntimeMixin:
 
                             inline_think, clean_ans = split_think_and_answer(joined_content)
                             full_think = ("\n".join(filter(None, ["".join(reasoning_buf).strip(), inline_think]))).strip()
-                            elapsed = max(0.05, time.perf_counter() - t0)
-                            tps = round(token_chunks / elapsed, 1)
+                            if server_tps > 0:
+                                tps = server_tps
+                            elif token_chunks >= 2 and t_first_tok > 0:
+                                tps = round((token_chunks - 1) / max(0.02, time.perf_counter() - t_first_tok), 1)
+                            else:
+                                elapsed = max(0.05, time.perf_counter() - t0)
+                                tps = round(token_chunks / elapsed, 1)
                             if on_chunk and (r_tok or c_tok):
                                 on_chunk({
                                     "thinking": full_think,
                                     "answer": clean_ans if ("<think>" in joined_content) else joined_content,
                                     "ttft_ms": ttft_ms,
                                     "tps": tps,
+                                    "tokens": server_tokens or token_chunks,
                                 })
                         return 200, ""
 
@@ -941,15 +966,23 @@ class LlamaRuntimeMixin:
             for idx, slot in sorted(tool_calls_acc.items())
             if slot["function"]["name"]
         ]
-        elapsed = max(0.05, time.perf_counter() - t0)
+        now_end = time.perf_counter()
+        final_tokens = server_tokens or token_chunks
+        if server_tps > 0:
+            final_tps = server_tps
+        elif token_chunks >= 2 and t_first_tok > 0:
+            final_tps = round((token_chunks - 1) / max(0.02, now_end - t_first_tok), 1)
+        else:
+            elapsed = max(0.05, now_end - t0)
+            final_tps = round(final_tokens / elapsed, 1) if final_tokens > 0 else 0.0
         return {
             "thinking": final_think,
             "answer": final_ans,
             "tool_calls": final_tool_calls,
             "svg_code": extract_svg_block(final_ans),
             "ttft_ms": ttft_ms,
-            "tps": round(token_chunks / elapsed, 1),
-            "tokens": token_chunks,
+            "tps": final_tps,
+            "tokens": final_tokens,
         }
 
     def bind_as_default_mtools_ai(self, *, model_id: str = "") -> str:

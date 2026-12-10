@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import asyncio
 import shutil
 import time
 import webbrowser
@@ -151,6 +152,60 @@ class LocalAiConversationBubblesMixin:
         self._refresh_session_list()
         self._render_current_conversation()
         self._safe_update()
+        self._scroll_messages_to_bottom(animate=False, settle=True, force=True)
+
+    def _on_messages_scroll(self, e) -> None:
+        try:
+            pixels = float(getattr(e, "pixels", 0.0) or 0.0)
+            max_ext = float(getattr(e, "max_scroll_extent", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            return
+        dist = max_ext - pixels
+        prev_px = float(getattr(self, "_last_scroll_pixels", 0.0) or 0.0)
+        if dist <= 96.0:
+            self._follow_chat_bottom = True
+        elif pixels < prev_px - 8.0 and dist > 140.0:
+            self._follow_chat_bottom = False
+        self._last_scroll_pixels = pixels
+
+    async def _async_scroll_messages_to_bottom(self, duration: int = 120, settle: bool = False) -> None:
+        if not getattr(self.messages_col, "visible", False):
+            return
+        try:
+            await self.messages_col.scroll_to(offset=-1, duration=duration)
+            if settle:
+                await asyncio.sleep(0.05)
+                if getattr(self.messages_col, "visible", False):
+                    await self.messages_col.scroll_to(offset=-1, duration=0)
+        except Exception:
+            pass
+
+    def _scroll_messages_to_bottom(
+        self,
+        *,
+        animate: bool = True,
+        settle: bool = False,
+        force: bool = False,
+        throttle_s: float = 0.0,
+    ) -> None:
+        if force:
+            self._follow_chat_bottom = True
+        if not getattr(self, "_follow_chat_bottom", True):
+            return
+        if not getattr(self.messages_col, "visible", False):
+            return
+        now = time.monotonic()
+        if throttle_s > 0 and not force:
+            if (now - float(getattr(self, "_last_auto_scroll_ts", 0.0) or 0.0)) < throttle_s:
+                return
+        self._last_auto_scroll_ts = now
+        page = getattr(self, "_saved_page", None)
+        run_task = getattr(page, "run_task", None) if page is not None else None
+        if callable(run_task):
+            try:
+                run_task(self._async_scroll_messages_to_bottom, 120 if animate else 0, settle)
+            except Exception:
+                pass
 
     def _delete_session(self, sid: str, *, delete_artifacts: bool = True) -> None:
         if self._is_generating:
@@ -824,17 +879,16 @@ class LocalAiConversationBubblesMixin:
                 padding=ft.Padding.only(left=48),
             )
 
-        # AI 回复气泡（清爽无内部性能指标噪音）
+        # AI 回复气泡（按实际消息内容自适应宽度，底部单行持久展示吐字速度与耗时）
         body_items: list[ft.Control] = []
         clean_model = _friendly_model_name(str(msg.get("model") or "AI 助手"))
         header_row = ft.Row(
             controls=[
                 ft.Icon(ft.Icons.AUTO_AWESOME, size=14, color=ft.Colors.PRIMARY),
                 ft.Text(clean_model, size=11, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
-                ft.Container(expand=True),
-                ft.Text(str(msg.get("metrics") or ""), size=10, color=ft.Colors.ON_SURFACE_VARIANT),
             ],
             spacing=6,
+            tight=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
         body_items.append(header_row)
@@ -845,10 +899,19 @@ class LocalAiConversationBubblesMixin:
                 ft.Container(
                     content=ft.Row(
                         [
-                            ft.Text(f"[{i}] {s.get('title', '网页来源')}", size=11, color=ft.Colors.PRIMARY, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
+                            ft.Text(
+                                f"[{i}] {s.get('title', '网页来源')}",
+                                size=11,
+                                color=ft.Colors.PRIMARY,
+                                max_lines=1,
+                                overflow=ft.TextOverflow.ELLIPSIS,
+                                expand=True,
+                                expand_loose=True,
+                            ),
                             ft.Icon(ft.Icons.OPEN_IN_NEW_ROUNDED, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                         ],
                         spacing=6,
+                        tight=True,
                     ),
                     padding=ft.Padding.symmetric(horizontal=6, vertical=3),
                     border_radius=5,
@@ -997,9 +1060,11 @@ class LocalAiConversationBubblesMixin:
                                 size=11,
                                 color=ft.Colors.ON_SURFACE,
                                 expand=True,
+                                expand_loose=True,
                             ),
                         ],
                         spacing=6,
+                        tight=True,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                 )
@@ -1108,14 +1173,17 @@ class LocalAiConversationBubblesMixin:
                                     ft.Icon(ft.Icons.MOVIE_CREATION_OUTLINED, size=22, color=ft.Colors.PRIMARY),
                                     ft.Column(
                                         [
-                                            ft.Row([ft.Text(vid_p.name, size=13, weight=ft.FontWeight.W_600), status_pill("AI 视频", tone="warn")], spacing=6),
+                                            ft.Row([ft.Text(vid_p.name, size=13, weight=ft.FontWeight.W_600), status_pill("AI 视频", tone="warn")], spacing=6, tight=True),
                                             ft.Text("视频已生成完毕，可直接在软件内预览、使用系统播放器有声播放，或流转至插帧与超分增强", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ],
                                         spacing=2,
+                                        tight=True,
                                         expand=True,
+                                        expand_loose=True,
                                     ),
                                 ],
                                 spacing=8,
+                                tight=True,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             ),
                             ft.Row(
@@ -1200,14 +1268,18 @@ class LocalAiConversationBubblesMixin:
                                                     status_pill(aud_kind, tone="ok" if "克隆" in aud_kind else "info"),
                                                 ],
                                                 spacing=6,
+                                                tight=True,
                                             ),
                                             ft.Text(aud_meta, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ],
                                         spacing=2,
+                                        tight=True,
                                         expand=True,
+                                        expand_loose=True,
                                     ),
                                 ],
                                 spacing=8,
+                                tight=True,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             ),
                             ft.Row(
@@ -1287,10 +1359,12 @@ class LocalAiConversationBubblesMixin:
                                     spacing=1,
                                     tight=True,
                                     expand=True,
+                                    expand_loose=True,
                                 ),
                                 *file_row_btns,
                             ],
                             spacing=8,
+                            tight=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
                     )
@@ -1398,7 +1472,6 @@ class LocalAiConversationBubblesMixin:
                             controls=[
                                 status_pill("SVG 矢量图", tone="ok"),
                                 ft.Text(svg_meta_txt, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                                ft.Container(expand=True),
                                 ft.Container(
                                     content=ft.Row(
                                         [
@@ -1416,6 +1489,8 @@ class LocalAiConversationBubblesMixin:
                                 ),
                             ],
                             spacing=6,
+                            run_spacing=4,
+                            wrap=True,
                             vertical_alignment=ft.CrossAxisAlignment.CENTER,
                         ),
                         svg_src_body,
@@ -1431,41 +1506,102 @@ class LocalAiConversationBubblesMixin:
                 )
             )
 
-        if display_ans_txt:
-            body_items.append(
-                ft.Row(
-                    controls=[
-                        ft.IconButton(
-                            icon=ft.Icons.CONTENT_COPY_ROUNDED,
-                            icon_size=14,
-                            width=26,
-                            height=26,
-                            padding=0,
-                            tooltip="复制内容",
-                            on_click=lambda _, t=ans_txt: self._saved_page.run_task(self._copy_text, t),
-                        ),
-                        ft.IconButton(
-                            icon=ft.Icons.TRANSLATE_ROUNDED,
-                            icon_size=14,
-                            width=26,
-                            height=26,
-                            padding=0,
-                            tooltip="去翻译工具打开",
-                            on_click=lambda _, t=ans_txt: send_to_tool(self._saved_page, "others.translate", text=t),
-                        ),
-                    ],
-                    spacing=2,
-                )
-            )
-
-        return SurfaceContainer(
+        card = SurfaceContainer(
             surface_role="card",
-            content=ft.Column(body_items, spacing=6, tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            content=ft.Column(body_items, spacing=6, tight=True),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=ft.BorderRadius.only(top_left=4, top_right=12, bottom_left=12, bottom_right=12),
             padding=ft.Padding.symmetric(horizontal=12, vertical=9),
         )
+
+        footer_controls: list[ft.Control] = []
+        if display_ans_txt:
+            footer_controls.extend(
+                [
+                    ft.IconButton(
+                        icon=ft.Icons.CONTENT_COPY_ROUNDED,
+                        icon_size=13,
+                        width=24,
+                        height=24,
+                        padding=0,
+                        tooltip="复制内容",
+                        on_click=lambda _, t=ans_txt: self._saved_page.run_task(self._copy_text, t),
+                    ),
+                    ft.IconButton(
+                        icon=ft.Icons.TRANSLATE_ROUNDED,
+                        icon_size=13,
+                        width=24,
+                        height=24,
+                        padding=0,
+                        tooltip="去翻译工具打开",
+                        on_click=lambda _, t=ans_txt: send_to_tool(self._saved_page, "others.translate", text=t),
+                    ),
+                ]
+            )
+        footer_metrics_txt = self._format_ai_footer_metrics(msg)
+        if footer_metrics_txt:
+            footer_controls.append(
+                ft.Text(
+                    footer_metrics_txt,
+                    size=11,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                )
+            )
+
+        bubble_stack: list[ft.Control] = [card]
+        if footer_controls:
+            bubble_stack.append(
+                ft.Container(
+                    content=ft.Row(
+                        controls=footer_controls,
+                        spacing=4,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    padding=ft.Padding.only(left=2 if display_ans_txt else 4),
+                )
+            )
+
+        return ft.Container(
+            content=ft.Column(bubble_stack, spacing=3, tight=True),
+            alignment=ft.Alignment.CENTER_LEFT,
+            padding=ft.Padding.only(right=48),
+        )
+
+    @staticmethod
+    def _format_ai_footer_metrics(msg: dict[str, Any]) -> str:
+        try:
+            tps = float(msg.get("tps") or 0.0)
+        except (TypeError, ValueError):
+            tps = 0.0
+        try:
+            tokens = int(msg.get("tokens") or 0)
+        except (TypeError, ValueError):
+            tokens = 0
+        try:
+            ttft_ms = float(msg.get("ttft_ms") or 0.0)
+        except (TypeError, ValueError):
+            ttft_ms = 0.0
+        elapsed_raw = msg.get("elapsed_s")
+
+        if tps > 0:
+            parts: list[str] = [f"{tps:.1f} tokens/s"]
+            if tokens > 0:
+                parts.append(f"{tokens} tokens")
+            if ttft_ms > 0:
+                parts.append(f"首字 {ttft_ms / 1000.0:.2f}s")
+            if elapsed_raw is not None:
+                try:
+                    el = float(elapsed_raw)
+                    if el > 0:
+                        parts.append(f"用时 {el:.1f}s")
+                except (TypeError, ValueError):
+                    pass
+            elif msg.get("metrics"):
+                parts.append(str(msg["metrics"]))
+            return " · ".join(parts)
+        return str(msg.get("metrics") or "").strip()
 
     @staticmethod
     def _build_agent_step_row(st: dict[str, Any]) -> ft.Control:
@@ -1496,9 +1632,11 @@ class LocalAiConversationBubblesMixin:
                     max_lines=1,
                     overflow=ft.TextOverflow.ELLIPSIS,
                     expand=True,
+                    expand_loose=True,
                 ),
             ],
             spacing=5,
+            tight=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 

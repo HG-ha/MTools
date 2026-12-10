@@ -1469,11 +1469,12 @@ def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path
 
         # 热态追问：进度条初始即隐藏，绝不触发重新加载模型
         live_card = view._active_live_state["card"]
-        live_col = live_card.content
+        live_col = live_card.content.controls[0].content
         assert live_col.controls[1].visible is False
         assert chunk_pushed.wait(timeout=2.0)
         assert load_calls == 0
         assert live_col.controls[-1].value == "第一段实时流式内容"
+        assert live_card.content.controls[1].content.value == "45.0 tokens/s"
 
         # 流式过程中切换至「模型广场」再切回「对话创作」，实时回复卡片不丢失、不断流
         view._switch_to_mode("market")
@@ -4286,3 +4287,200 @@ def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoratio
     assert "auto" not in [o.key for o in view.video_frames_dropdown.options]
     assert view.video_frames_dropdown.value == "3.0"
     assert _walk_layout_violations(view) == []
+
+
+def test_studio_paste_image_tool_validation_tps_footer_intrinsic_bubble_and_autoscroll(tmp_path: Path) -> None:
+    """回归覆盖 5 项体验与稳定性修复：
+    1. 输入框原生粘贴图片/TIFF 转 PNG 与对话区 Cmd+V/Ctrl+V 粘贴截图（不拦截普通文本粘贴）；
+    2. image.enhance 等内置工具缺失 input_path 时秒级报错（杜绝 NoneType.read），且小模型/看图问答不误调工具、显式工具指令自动注入附件路径；
+    3. AI 对话下方持久显示单行 tokens/s 吐字速度与耗时；
+    4. AI 消息气泡左对齐自适应实际内容宽度（无 STRETCH / expand 撑满），且通过全量 Flutter 布局审计；
+    5. 发送消息与完成回复自动滚底，手动上滑阅读暂停跟随、再次发送强制滚底。
+    """
+    import io
+    import json as _json
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from PIL import Image
+    import flet as ft
+
+    from mcp_server.handlers import call_handler
+    from mcp_server.helpers import resolve_input
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_agent_harness import AGENT_CORE_TOOLS, LocalAgentHarness, ensure_builtin_mtools_handlers
+    from services.local_ai_engine_service import LocalAiEngineService
+    from services.platform_productivity_service import ClipboardHistoryService
+    from views.ai.local_ai_view import LocalAiView
+
+    GgufModelService._instance = None
+    LocalAiEngineService._instance = None
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService.instance(cfg)
+    ensure_builtin_mtools_handlers(cfg)
+
+    # ── 1. 内置工具空路径防护（杜绝 'NoneType' object has no attribute 'read'） ──
+    with pytest.raises(ValueError, match="缺少必填参数 input_path"):
+        resolve_input("")
+
+    raw_enhance_err = _json.loads(call_handler("mtools_image", action="enhance", input_path=""))
+    assert raw_enhance_err["ok"] is False
+    assert "缺少必填参数 input_path" in raw_enhance_err["error"]
+    assert "NoneType" not in raw_enhance_err["error"]
+
+    harness = LocalAgentHarness(eng, cfg)
+    sample_img = tmp_path / "genshin.png"
+    Image.new("RGB", (64, 64), (80, 130, 220)).save(sample_img, format="PNG")
+    invoke_err = harness._exec_mtools_invoke(
+        {"tool_id": "image.enhance", "params": {}},
+        {"images": [], "videos": [], "audios": [], "files": []},
+        attached_files=[str(sample_img)],
+    )
+    assert invoke_err["ok"] is False
+    assert "缺少必填参数 input_path" in invoke_err["error"]
+    assert invoke_err["available_attached_files"] == [str(sample_img)]
+
+    # ── 2. Qwen3.5-0.8B / 视觉问答工具门控 vs 显式工具请求附件路径注入 ──
+    qwen_08b_rec = {
+        "id": "Qwen/Qwen3.5-0.8B-GGUF:Q8_0",
+        "title": "Qwen3.5-0.8B",
+        "repo_id": "Qwen/Qwen3.5-0.8B-GGUF",
+        "capability": "vision",
+        "quant": "Q8_0",
+        "model_path": str(tmp_path / "qwen08b.gguf"),
+        "mmproj_path": str(tmp_path / "mmproj.gguf"),
+        "size_bytes": 900_000_000,
+        "managed": True,
+    }
+    Path(qwen_08b_rec["model_path"]).write_bytes(b"GGUF")
+    Path(qwen_08b_rec["mmproj_path"]).write_bytes(b"MMPROJ")
+    svc._save_installed_raw([qwen_08b_rec])
+
+    captured_calls: list[dict] = []
+
+    def _fake_stream(msgs, **kwargs):
+        captured_calls.append({"msgs": msgs, "tools": kwargs.get("tools")})
+        return {
+            "thinking": "",
+            "answer": "你好！这是来自游戏《原神》的插画作品。",
+            "tool_calls": [],
+            "svg_code": "",
+            "ttft_ms": 220.0,
+            "tps": 48.5,
+            "tokens": 64,
+        }
+
+    with (
+        patch.object(eng, "_loaded_model", qwen_08b_rec),
+        patch.object(eng, "stream_chat_completion", side_effect=_fake_stream),
+    ):
+        # 2a. 纯看图问答：不挂载工具 Schema，杜绝 0.8B 误搜「原神」或误调 image.enhance
+        vqa_res = harness.run_turn(
+            [{"role": "user", "content": "这是什么游戏的插画？", "images": [str(sample_img)]}],
+            session_id="s_vqa",
+        )
+        assert "原神" in vqa_res["answer"]
+        assert captured_calls[-1]["tools"] is None
+        assert vqa_res["agent_steps"] == []
+
+        # 2b. 用户显式要求抠图/高清放大：自动开放 AGENT_CORE_TOOLS 并在系统提示中注入附件真实路径
+        act_res = harness.run_turn(
+            [{"role": "user", "content": "帮我把这张图片高清放大 2 倍", "images": [str(sample_img)]}],
+            session_id="s_act",
+        )
+        assert act_res["tps"] == 48.5
+        assert captured_calls[-1]["tools"] == AGENT_CORE_TOOLS
+        sys_txt = str(captured_calls[-1]["msgs"][0]["content"])
+        assert str(sample_img) in sys_txt
+
+    # ── 3. 输入框粘贴图片（含 TIFF 自动转 PNG + Finder 文件名残留清理）与全局 Cmd+V 粘贴 ──
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    assert view.prompt_input.on_paste_files is not None
+    assert "粘贴" in (view.prompt_input.hint_text or "")
+
+    tiff_buf = io.BytesIO()
+    Image.new("RGBA", (48, 36), (255, 120, 60, 255)).save(tiff_buf, format="TIFF")
+    view.prompt_input.value = "screenshot.tiff"
+    fake_paste_ev = SimpleNamespace(
+        files=[SimpleNamespace(name="screenshot.tiff", mime_type="image/tiff", bytes=tiff_buf.getvalue())]
+    )
+    view._on_prompt_paste_files(fake_paste_ev)
+    assert len(view._pending_images) == 1
+    assert Path(view._pending_images[0]).suffix.lower() == ".png"
+    assert Path(view._pending_images[0]).is_file()
+    assert view.prompt_input.value == ""  # 自动清理 Finder 同步写入的纯文件名
+
+    # 0.45s 内同一次按键触发的键盘回调自动去重
+    with patch.object(
+        ClipboardHistoryService,
+        "read_system_clipboard_payload",
+        return_value={"kind": "image", "image": Image.new("RGB", (32, 32), (10, 20, 30))},
+    ):
+        dup_handled = view.handle_key_event(
+            SimpleNamespace(key="V", meta=True, ctrl=False, shift=False, alt=False)
+        )
+        assert dup_handled is False
+        assert len(view._pending_images) == 1
+
+        # 超过去重窗口后在对话面板按 Cmd+V 直接粘贴系统剪贴板截图
+        view._last_clipboard_paste_ts = 0.0
+        ok_handled = view.handle_key_event(
+            SimpleNamespace(key="V", meta=True, ctrl=False, shift=False, alt=False)
+        )
+        assert ok_handled is True
+        assert len(view._pending_images) == 2
+
+    # 普通文本剪贴板绝不拦截，保证原生文字粘贴正常
+    view._last_clipboard_paste_ts = 0.0
+    with (
+        patch.object(view, "_extract_system_clipboard_files_or_image", return_value=([], [], "")),
+    ):
+        assert view.handle_key_event(SimpleNamespace(key="V", meta=True, ctrl=False, shift=False, alt=False)) is False
+
+    # ── 4. AI 消息气泡自适应宽度 + 对话下方持久单行 tokens/s 吐字速度 ──
+    ai_msg = {
+        "role": "assistant",
+        "model": "Qwen3.5-0.8B",
+        "thinking": "先观察角色服饰与画风",
+        "content": "你好！这是来自《原神》的插画。",
+        "tps": 46.8,
+        "tokens": 182,
+        "ttft_ms": 240.0,
+        "elapsed_s": 4.1,
+        "agent_steps": [{"step": 1, "tool": "mtools_search", "label": "检索内置工具", "status": "ok", "detail": "匹配到 2 项", "elapsed_s": 0.02}],
+    }
+    footer_str = view._format_ai_footer_metrics(ai_msg)
+    assert footer_str == "46.8 tokens/s · 182 tokens · 首字 0.24s · 用时 4.1s"
+
+    bubble = view._build_message_bubble(ai_msg)
+    assert isinstance(bubble, ft.Container)
+    assert bubble.alignment == ft.Alignment.CENTER_LEFT
+    stack_col = bubble.content
+    assert isinstance(stack_col, ft.Column)
+    card_ctrl = stack_col.controls[0]
+    assert card_ctrl.content.horizontal_alignment != ft.CrossAxisAlignment.STRETCH
+    # 顶栏不再塞入 expand=True 空白撑满整行
+    header_row = card_ctrl.content.controls[0]
+    assert header_row.tight is True
+    assert not any(getattr(c, "expand", None) for c in header_row.controls)
+    # 气泡正下方单行小字持久显示 tokens/s
+    footer_container = stack_col.controls[1]
+    footer_texts = [c.value for c in footer_container.content.controls if isinstance(c, ft.Text)]
+    assert footer_texts == ["46.8 tokens/s · 182 tokens · 首字 0.24s · 用时 4.1s"]
+    assert _walk_layout_violations(bubble) == []
+
+    # ── 5. 发送消息与滚动跟随到底部 ──
+    view._on_messages_scroll(SimpleNamespace(pixels=500.0, max_scroll_extent=520.0))
+    assert view._follow_chat_bottom is True
+    # 模拟用户手动向上大幅滚动阅读历史消息：暂停自动拉回底部
+    view._on_messages_scroll(SimpleNamespace(pixels=180.0, max_scroll_extent=520.0))
+    assert view._follow_chat_bottom is False
+
+    # 发送新消息时强制恢复跟随并调用 run_task 执行滚底
+    page.run_task.reset_mock()
+    view.messages_col.visible = True
+    view._scroll_messages_to_bottom(animate=True, settle=True, force=True)
+    assert view._follow_chat_bottom is True
+    assert page.run_task.called
+    assert page.run_task.call_args[0][0] == view._async_scroll_messages_to_bottom

@@ -877,8 +877,14 @@ class LocalAgentHarness:
             "hint": "选定 tool_id 后直接调用 mtools_invoke(tool_id=..., params={...})",
         }
 
-    def _exec_mtools_invoke(self, args: dict[str, Any], artifacts: dict[str, list[str]]) -> dict[str, Any]:
+    def _exec_mtools_invoke(
+        self,
+        args: dict[str, Any],
+        artifacts: dict[str, list[str]],
+        attached_files: Optional[list[str]] = None,
+    ) -> dict[str, Any]:
         ensure_builtin_mtools_handlers(self.config_service)
+        from mcp_server.action_guides import TOOL_GUIDES
         from mcp_server.handlers import call_handler
         from mcp_server.tool_ids import TOOL_ID_MAP
 
@@ -909,6 +915,21 @@ class LocalAgentHarness:
             return {"ok": False, "error": f"当前正在对话中，不允许递归调用 mtools_local_ai.{params.get('action')}"}
 
         params = self._normalize_mtools_params(mcp_tool, params)
+        guide = TOOL_GUIDES.get(tid) or {}
+        req_params = list(guide.get("required_params") or [])
+        if "input_path" in req_params:
+            has_single = bool(str(params.get("input_path") or "").strip())
+            has_multi = bool(str(params.get("input_paths") or "").strip())
+            if not has_single and not has_multi:
+                err_payload: dict[str, Any] = {
+                    "ok": False,
+                    "error": f"调用 {tid} 缺少必填参数 input_path（请传入真实本地文件路径）",
+                    "required_params": req_params,
+                }
+                if attached_files:
+                    err_payload["available_attached_files"] = list(attached_files)
+                return err_payload
+
         raw_res = call_handler(mcp_tool, **params)
         try:
             parsed = json.loads(raw_res) if isinstance(raw_res, str) else raw_res
@@ -1229,6 +1250,99 @@ class LocalAgentHarness:
             except Exception:
                 messages[idx] = {**messages[idx], "content": json.dumps({"_elided": True, "preview": c[:140]}, ensure_ascii=False)}
 
+    # ── 多模态附件感知与小模型工具门控 ──
+
+    _EXPLICIT_ACTION_KEYWORDS_RE = re.compile(
+        r"(?:"
+        r"调用工具|内置工具|mtools|mcp|tool_id|"
+        r"抠图|去背景|移除背景|高清放大|超分|画质增强|图像增强|图片增强|视频增强|放大\s*\d|放大图片|"
+        r"压缩图片|压缩视频|压缩音频|图片压缩|视频压缩|转格式|格式转换|转为\s*[a-z0-9]{2,5}|转成\s*[a-z0-9]{2,5}|"
+        r"裁剪|调整尺寸|修改尺寸|改尺寸|缩放图片|旋转图片|翻转图片|加水印|去水印|盲水印|去字幕|抹除字幕|"
+        r"打码|人脸模糊|拼图|拼接长图|字幕长图|雪碧图|精灵图|生成图标|应用图标|二维码|条形码|"
+        r"滤镜|调色|提取色卡|配色方案|对比两张|图片对比|相似图片|图片去重|文档扫描|截图美化|深度图|深度估计|"
+        r"视频插帧|补帧|提取音频|人声分离|伴奏分离|去静音|视频混音|合并视频|剪切视频|音频剪辑|变声|配音|转字幕|"
+        r"合并\s*pdf|拆分\s*pdf|加密文件|解密文件|打包压缩|解压|批量重命名|文件哈希|md5|sha256|转\s*xlsx|转\s*excel|生成\s*ppt|"
+        r"读取文件|写入文件|修改文件|创建文件|保存文件|保存到|导出到|另存为|查看目录|列出目录|当前目录|工作目录|工作区|文件夹|"
+        r"执行脚本|运行脚本|执行代码|运行代码|执行命令|终端命令|命令行|shell|bash|python\s*脚本|"
+        r"(?:[A-Za-z]:\\|~/|/(?:Users|home|tmp|var|opt|etc|mnt|Volumes)/)"
+        r")",
+        re.IGNORECASE,
+    )
+
+    _ULTRA_SMALL_PARAM_RE = re.compile(r"(?<![A-Za-z0-9])(?:0\.\d+|1(?:\.\d+)?|2(?:\.[0-5])?)\s*b(?![A-Za-z0-9])", re.IGNORECASE)
+
+    @classmethod
+    def _is_ultra_small_chat_model(cls, model_rec: Optional[dict[str, Any]]) -> bool:
+        """判定当前模型是否为 <=2.5B 极小参数量模型（排除 Gemma-4-E2B 等有效参数命名模型）。"""
+        if not model_rec:
+            return False
+        hay = " ".join(
+            str(model_rec.get(k) or "")
+            for k in ("title", "id", "filename", "repo_id")
+        )
+        if re.search(r"\be\d+b\b", hay, re.IGNORECASE):
+            return False
+        if cls._ULTRA_SMALL_PARAM_RE.search(hay):
+            return True
+        return False
+
+    @classmethod
+    def _has_explicit_tool_or_action_intent(cls, text: str) -> bool:
+        s = (text or "").strip()
+        if not s:
+            return False
+        return bool(cls._EXPLICIT_ACTION_KEYWORDS_RE.search(s))
+
+    @staticmethod
+    def _collect_attached_files(wire_messages: list[dict[str, Any]]) -> dict[str, list[str]]:
+        """提取当前轮次（优先最新用户消息，其次历史消息）附带的真实本地文件路径。"""
+        latest_imgs: list[str] = []
+        latest_auds: list[str] = []
+        latest_docs: list[str] = []
+        hist_all: list[str] = []
+
+        user_msgs = [m for m in wire_messages if m.get("role") == "user"]
+        for idx, um in enumerate(reversed(user_msgs)):
+            for key, bucket in (("images", latest_imgs), ("audios", latest_auds), ("docs", latest_docs)):
+                for raw_p in (um.get(key) or []):
+                    sp = str(raw_p or "").strip()
+                    if not sp:
+                        continue
+                    if idx == 0 and sp not in bucket:
+                        bucket.append(sp)
+                    if sp not in hist_all:
+                        hist_all.append(sp)
+        return {
+            "images": latest_imgs,
+            "audios": latest_auds,
+            "docs": latest_docs,
+            "all": hist_all,
+        }
+
+    def _should_expose_tools_for_turn(self, wire_messages: list[dict[str, Any]]) -> bool:
+        """决定本轮是否向底层推理引擎注入 8 项 Agent 工具 Schema：
+        1. 用户附带了图片/视频且问题仅为看图问答、画面描述或图中文字提取（无任何工具处理/文件读写意图）时，直接走原生多模态视觉作答，避免本地视觉模型误触发工具调用；
+        2. <=2.5B 极小模型在无明确工具/文件/脚本执行意图的日常对话中默认不挂载工具 Schema，杜绝小模型幻觉调工具并显著加快首字响应。
+        """
+        user_msgs = [m for m in wire_messages if m.get("role") == "user"]
+        if not user_msgs:
+            return True
+        last_user = user_msgs[-1]
+        last_text = str(last_user.get("content") or "").strip()
+        has_attached_vision = bool(last_user.get("images"))
+        has_action_intent = self._has_explicit_tool_or_action_intent(last_text)
+
+        if has_attached_vision and not has_action_intent:
+            return False
+
+        loaded = getattr(self.engine_service, "loaded_model", None)
+        if self._is_ultra_small_chat_model(loaded) and not has_action_intent:
+            had_prior_tools = any(bool(m.get("agent_steps") or m.get("tool_calls")) for m in wire_messages)
+            if not had_prior_tools:
+                return False
+
+        return True
+
     # ── 多步 Agent 主循环 ──
 
     def run_turn(
@@ -1245,25 +1359,45 @@ class LocalAgentHarness:
         on_confirm_request: Optional[Callable[[ConfirmationTicket], None]] = None,
     ) -> dict[str, Any]:
         ws = self.session_workspace(session_id)
-        enabled_mcps = [s["id"] for s in self.external_mcp.list_servers() if s.get("enabled", True)]
-        mcp_note = f"当前已启用的外部 MCP 服务：{', '.join(enabled_mcps)}（可用 mcp_discover 查看工具）。" if enabled_mcps else "当前未启用外部 MCP 服务。"
-
-        agent_guidance = (
-            "\n\n【MTools Agent 工具调度规范】\n"
-            "1. 普通问答或闲聊直接回答，无需调用任何工具。\n"
-            "2. 当用户需要处理图片、音视频、PDF/Excel 文档、格式转换、OCR、翻译、本地计算或读写文件时，"
-            "先用 `mtools_search` 查找准确的内置 `tool_id` 与参数格式，再用 `mtools_invoke` 执行。\n"
-            f"3. 会话专属工作目录：`{ws}`（写入相对路径文件自动放行）。{mcp_note}\n"
-            "4. 工具执行拿到结果后，请直接基于真实结果向用户汇报清晰结论，切勿用相同参数重复调用同一工具。"
-        )
+        attached = self._collect_attached_files(wire_messages)
+        expose_tools = self._should_expose_tools_for_turn(wire_messages)
 
         msgs = [dict(m) for m in wire_messages]
-        if msgs and msgs[0].get("role") == "system":
-            msgs[0] = {"role": "system", "content": str(msgs[0].get("content") or "") + agent_guidance}
-        else:
-            msgs.insert(0, {"role": "system", "content": agent_guidance.strip()})
+        if expose_tools:
+            enabled_mcps = [s["id"] for s in self.external_mcp.list_servers() if s.get("enabled", True)]
+            mcp_note = (
+                f"当前已启用的外部 MCP 服务：{', '.join(enabled_mcps)}（可用 mcp_discover 查看工具）。"
+                if enabled_mcps
+                else "当前未启用外部 MCP 服务。"
+            )
+            attached_lines: list[str] = []
+            if attached["images"]:
+                attached_lines.append(f"当前消息附带图片路径：{json.dumps(attached['images'], ensure_ascii=False)}")
+            if attached["audios"]:
+                attached_lines.append(f"当前消息附带音频路径：{json.dumps(attached['audios'], ensure_ascii=False)}")
+            if attached["docs"]:
+                attached_lines.append(f"当前消息附带文档路径：{json.dumps(attached['docs'], ensure_ascii=False)}")
+            attached_note = (
+                "\n5. " + "；".join(attached_lines) + "（当用户要求对上述附件执行内置工具处理时，请直接将该真实路径作为 `input_path` 传入）。"
+                if attached_lines
+                else ""
+            )
+            agent_guidance = (
+                "\n\n【MTools Agent 工具调度规范】\n"
+                "1. 普通问答、闲聊、代码编写、文本翻译，以及对已附带图片/视频的内容识别、画面描述、看图问答与图中文字提取，请直接用自身能力回答，不要调用任何工具。\n"
+                "2. 仅当用户明确要求执行工具处理文件（如图片超分放大、抠图去背景、压缩转格式、加去水印、音视频处理、PDF/Excel 转换、读写磁盘文件或运行脚本）时，"
+                "先用 `mtools_search` 查找准确的内置 `tool_id` 与必填参数，再用 `mtools_invoke` 传入真实本地文件绝对路径执行。\n"
+                f"3. 会话专属工作目录：`{ws}`（写入相对路径文件自动放行）。{mcp_note}\n"
+                "4. 工具执行拿到结果后，请直接基于真实结果向用户汇报清晰结论，切勿用相同参数重复调用同一工具。"
+                f"{attached_note}"
+            )
+            if msgs and msgs[0].get("role") == "system":
+                msgs[0] = {"role": "system", "content": str(msgs[0].get("content") or "") + agent_guidance}
+            else:
+                msgs.insert(0, {"role": "system", "content": agent_guidance.strip()})
 
-        max_rounds = self.get_max_rounds()
+        max_rounds = self.get_max_rounds() if expose_tools else 1
+        active_tools = AGENT_CORE_TOOLS if expose_tools else None
         steps_trace: list[dict[str, Any]] = []
         artifacts: dict[str, list[str]] = {"images": [], "videos": [], "audios": [], "files": []}
         accumulated_thinking: list[str] = []
@@ -1291,7 +1425,7 @@ class LocalAgentHarness:
                 temperature=temperature,
                 max_tokens=max_tokens,
                 enable_thinking=enable_thinking,
-                tools=AGENT_CORE_TOOLS,
+                tools=active_tools,
                 cancel_event=cancel_event,
                 on_chunk=on_chunk,
             )
@@ -1304,9 +1438,11 @@ class LocalAgentHarness:
 
             ans_text = str(res.get("answer") or "")
             native_calls = list(res.get("tool_calls") or [])
-            cleaned_text, inline_calls = extract_inline_tool_calls(ans_text)
-            tool_calls = native_calls if native_calls else inline_calls
-            visible_text = cleaned_text if inline_calls else ans_text
+            cleaned_text, inline_calls = (
+                extract_inline_tool_calls(ans_text) if expose_tools else (ans_text, [])
+            )
+            tool_calls = (native_calls if native_calls else inline_calls) if expose_tools else []
+            visible_text = cleaned_text if (expose_tools and inline_calls) else ans_text
 
             if not tool_calls:
                 final_answer = visible_text
@@ -1409,7 +1545,9 @@ class LocalAgentHarness:
                         if on_step_event:
                             on_step_event({"type": "step_running", "step": step_rec, "steps": steps_trace})
                         try:
-                            obs = self._dispatch_single_tool(t_name, t_args, session_id, artifacts, cancel_event)
+                            obs = self._dispatch_single_tool(
+                                t_name, t_args, session_id, artifacts, cancel_event, attached_files=attached["all"],
+                            )
                         except InterruptedError:
                             raise
                         except Exception as exc:
@@ -1512,11 +1650,13 @@ class LocalAgentHarness:
         session_id: str,
         artifacts: dict[str, list[str]],
         cancel_event: Optional[threading.Event],
+        *,
+        attached_files: Optional[list[str]] = None,
     ) -> dict[str, Any]:
         if name == "mtools_search":
             return self._exec_mtools_search(args)
         if name == "mtools_invoke":
-            return self._exec_mtools_invoke(args, artifacts)
+            return self._exec_mtools_invoke(args, artifacts, attached_files=attached_files)
         if name == "fs_list_or_grep":
             return self._exec_fs_list_or_grep(args, session_id)
         if name == "fs_read_file":

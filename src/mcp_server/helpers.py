@@ -33,7 +33,10 @@ def fail(message: str, **extra: Any) -> str:
 
 
 def resolve_input(path: str) -> Path:
-    p = Path(path).expanduser().resolve()
+    raw = str(path or "").strip()
+    if not raw:
+        raise ValueError("缺少必填参数 input_path（请传入真实本地文件路径）")
+    p = Path(raw).expanduser().resolve()
     if not p.exists():
         raise FileNotFoundError(f"输入文件不存在: {p}")
     return p

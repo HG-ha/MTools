@@ -123,6 +123,11 @@ class LocalAiView(
         self._is_loading_model: bool = False
         self._gen_cancel_event: Optional[threading.Event] = None
         self._active_live_state: Optional[dict[str, Any]] = None
+        self._last_clipboard_paste_ts: float = 0.0
+        self._last_clipboard_paste_sig: str = ""
+        self._follow_chat_bottom: bool = True
+        self._last_scroll_pixels: float = 0.0
+        self._last_auto_scroll_ts: float = 0.0
 
         # 模型广场状态
         self._market_category: str = "all"

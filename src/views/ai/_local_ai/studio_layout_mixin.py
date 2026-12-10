@@ -210,6 +210,7 @@ class LocalAiStudioLayoutMixin:
             spacing=10,
             scroll=ft.ScrollMode.AUTO,
             auto_scroll=True,
+            on_scroll=self._on_messages_scroll,
             expand=True,
             visible=False,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -667,7 +668,7 @@ class LocalAiStudioLayoutMixin:
 
         # 主输入框
         self.prompt_input = workspace_text_field(
-            hint_text="输入问题，或直接拖入图片与文档…",
+            hint_text="输入问题，或直接粘贴、拖入图片与文档…",
             text_size=13,
             hint_style=ft.TextStyle(
                 size=12,
@@ -678,6 +679,7 @@ class LocalAiStudioLayoutMixin:
             max_lines=5,
             shift_enter=True,
             on_submit=self._on_send_click,
+            on_paste_files=self._on_prompt_paste_files,
             border=ft.NoInputBorder(),
             filled=False,
             content_padding=ft.Padding.symmetric(horizontal=6, vertical=4),

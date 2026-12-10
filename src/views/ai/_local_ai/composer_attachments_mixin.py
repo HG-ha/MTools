@@ -4,8 +4,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+import hashlib
+import io
+import re
+import sys
 import threading
 import time
+import uuid
 from typing import Any, Optional
 import flet as ft
 from components.media_previewer import (
@@ -499,11 +504,17 @@ class LocalAiComposerAttachmentsMixin:
         self._update_reference_button_badges(ref_policy)
 
         if is_img_gen:
-            self.prompt_input.hint_text = "描述你想生成的画面内容，例如：夕阳下的海边灯塔，温暖水彩画风…"
+            if int(ref_policy.get("max_images") or 0) > 0:
+                self.prompt_input.hint_text = "描述你想生成的画面内容（支持直接粘贴或拖入参考图）…"
+            else:
+                self.prompt_input.hint_text = "描述你想生成的画面内容，例如：夕阳下的海边灯塔，温暖水彩画风…"
             self.send_btn.content = "生成图片"
             self.send_btn.icon = ft.Icons.BRUSH_ROUNDED
         elif is_vid_gen:
-            self.prompt_input.hint_text = "描述你想生成的动态视频镜头，例如：金色夕阳下海浪轻拍礁石，镜头缓缓推进…"
+            if int(ref_policy.get("max_images") or 0) > 0 or int(ref_policy.get("max_videos") or 0) > 0:
+                self.prompt_input.hint_text = "描述你想生成的动态视频镜头（支持直接粘贴或拖入参考素材）…"
+            else:
+                self.prompt_input.hint_text = "描述你想生成的动态视频镜头，例如：金色夕阳下海浪轻拍礁石，镜头缓缓推进…"
             self.send_btn.content = "生成视频"
             self.send_btn.icon = ft.Icons.MOVIE_CREATION_OUTLINED
         elif is_tts:
@@ -526,22 +537,22 @@ class LocalAiComposerAttachmentsMixin:
             self.send_btn.icon = ft.Icons.MUSIC_NOTE_ROUNDED
         elif is_vision:
             self.prompt_input.hint_text = (
-                "上传或拖入图片、短视频、文档，直接提问或分析内容…"
+                "上传、粘贴或拖入图片、短视频、文档，直接提问或分析内容…"
                 if supports_vid_in
-                else "上传或拖入图片、截图、文档，直接提问或分析内容…"
+                else "上传、粘贴或拖入图片、截图、文档，直接提问或分析内容…"
             )
             self.send_btn.content = "发送"
             self.send_btn.icon = ft.Icons.ARROW_UPWARD_ROUNDED
         elif cap == "svg":
             if is_img2svg:
-                self.prompt_input.hint_text = "请点击上方按钮或直接拖入图片（该模型为图转矢量专用，无需输入文字，选好图片直接点「转为 SVG」即可）…"
+                self.prompt_input.hint_text = "请点击上方按钮、粘贴或拖入图片（该模型为图转矢量专用，选好图片直接点「转为 SVG」即可）…"
                 self.send_btn.content = "转为 SVG"
             else:
                 self.prompt_input.hint_text = "描述你想生成的图标内容与风格，例如：简约蓝色云朵同步图标…"
                 self.send_btn.content = "生成图标"
             self.send_btn.icon = ft.Icons.POLYLINE_ROUNDED
         else:
-            self.prompt_input.hint_text = "输入问题，或拖入文档进行总结分析…"
+            self.prompt_input.hint_text = "输入问题，或粘贴、拖入文档进行总结分析…"
             self.send_btn.content = "发送"
             self.send_btn.icon = ft.Icons.ARROW_UPWARD_ROUNDED
 
@@ -1289,12 +1300,311 @@ class LocalAiComposerAttachmentsMixin:
         self.prompt_input.value = text
         self._safe_update()
 
+    def _pasted_media_dir(self) -> Path:
+        cfg = getattr(self, "config_service", None)
+        base: Optional[Path] = None
+        if cfg is not None and hasattr(cfg, "get_data_dir"):
+            try:
+                base = Path(cfg.get_data_dir()) / "cache" / "pasted_media"
+            except Exception:
+                base = None
+        if base is None:
+            import tempfile
+
+            base = Path(tempfile.gettempdir()) / "mtools_pasted_media"
+        base.mkdir(parents=True, exist_ok=True)
+        try:
+            existing = sorted(
+                (p for p in base.iterdir() if p.is_file()),
+                key=lambda x: x.stat().st_mtime,
+            )
+            for stale in existing[:-80]:
+                stale.unlink(missing_ok=True)
+        except Exception:
+            pass
+        return base
+
+    def _save_pasted_file_bytes(self, name: str, mime_type: str, raw_bytes: bytes) -> Optional[Path]:
+        if not raw_bytes:
+            return None
+        out_dir = self._pasted_media_dir()
+        mime_low = (mime_type or "").split(";", 1)[0].strip().lower()
+        orig_suffix = Path(name or "").suffix.lower()
+
+        mime_ext_map = {
+            "image/png": ".png",
+            "image/jpeg": ".jpg",
+            "image/jpg": ".jpg",
+            "image/webp": ".webp",
+            "image/bmp": ".bmp",
+            "image/gif": ".gif",
+            "image/tiff": ".tiff",
+            "image/heic": ".heic",
+            "image/heif": ".heif",
+            "application/pdf": ".pdf",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document": ".docx",
+            "text/plain": ".txt",
+            "text/markdown": ".md",
+            "text/csv": ".csv",
+            "application/json": ".json",
+            "video/mp4": ".mp4",
+            "video/quicktime": ".mov",
+            "video/webm": ".webm",
+            "video/x-matroska": ".mkv",
+            "audio/wav": ".wav",
+            "audio/x-wav": ".wav",
+            "audio/mpeg": ".mp3",
+            "audio/flac": ".flac",
+            "audio/mp4": ".m4a",
+            "audio/ogg": ".ogg",
+        }
+        known_exts = set(mime_ext_map.values()) | {
+            ".tif", ".avi", ".m4v", ".aac", ".py", ".js", ".ts", ".sql", ".yaml", ".yml", ".log", ".gguf",
+        }
+
+        ext = orig_suffix if orig_suffix in known_exts else mime_ext_map.get(mime_low, "")
+        if not ext:
+            if raw_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+                ext = ".png"
+            elif raw_bytes.startswith(b"\xff\xd8\xff"):
+                ext = ".jpg"
+            elif raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WEBP":
+                ext = ".webp"
+            elif raw_bytes.startswith((b"GIF87a", b"GIF89a")):
+                ext = ".gif"
+            elif raw_bytes.startswith(b"BM"):
+                ext = ".bmp"
+            elif raw_bytes.startswith((b"II*\x00", b"MM\x00*")):
+                ext = ".tiff"
+            elif raw_bytes.startswith(b"%PDF"):
+                ext = ".pdf"
+            elif mime_low.startswith("image/"):
+                ext = ".png"
+            else:
+                ext = orig_suffix or ".bin"
+
+        needs_png_transcode = ext in {".tiff", ".tif", ".gif", ".heic", ".heif"} or (
+            mime_low.startswith("image/") and ext not in {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        )
+        stem = re.sub(r"[^0-9A-Za-z_\-\u4e00-\u9fff]+", "_", Path(name or "").stem).strip("_")[:32] or "clipboard"
+        stamp = f"{int(time.time() * 1000)}_{uuid.uuid4().hex[:6]}"
+
+        if needs_png_transcode:
+            try:
+                from PIL import Image, ImageOps
+
+                with Image.open(io.BytesIO(raw_bytes)) as im:
+                    im = ImageOps.exif_transpose(im)
+                    if im.mode not in ("RGB", "RGBA"):
+                        im = im.convert("RGBA" if "A" in im.getbands() else "RGB")
+                    dst = out_dir / f"{stem}_{stamp}.png"
+                    im.save(dst, format="PNG")
+                    return dst
+            except Exception:
+                if ext in {".tiff", ".tif", ".heic", ".heif"}:
+                    return None
+
+        dst = out_dir / f"{stem}_{stamp}{ext}"
+        dst.write_bytes(raw_bytes)
+        return dst
+
+    def _pending_attachment_snapshot(self) -> tuple[Any, ...]:
+        return (
+            tuple(self._pending_images),
+            tuple(self._pending_audios),
+            tuple(self._pending_docs),
+            tuple(self._pending_ref_images),
+            self._pending_end_image,
+            tuple(self._pending_ref_videos),
+            tuple(self._pending_ref_audios),
+            self._pending_speaker_audio,
+        )
+
+    def _clean_finder_filename_residue(self, bare_names: list[str]) -> None:
+        """macOS Finder 复制文件后粘贴时，系统剪贴板常同时附带纯文件名文本；若输入框恰好仅被填入该文件名则自动清理。"""
+        if not bare_names:
+            return
+        cur_val = (self.prompt_input.value or "").strip()
+        if not cur_val:
+            return
+        candidates = {n.strip() for n in bare_names if n and n.strip()}
+        joined_nl = "\n".join(n.strip() for n in bare_names if n and n.strip())
+        if cur_val in candidates or (joined_nl and cur_val == joined_nl):
+            self.prompt_input.value = ""
+
+    def _ingest_pasted_paths(self, paths: list[Path], bare_names: Optional[list[str]] = None) -> bool:
+        valid = [p for p in paths if p is not None and p.is_file()]
+        if not valid:
+            return False
+        before = self._pending_attachment_snapshot()
+        self._clean_finder_filename_residue(bare_names or [p.name for p in valid])
+        self.add_files([str(p) for p in valid])
+        after = self._pending_attachment_snapshot()
+        if after != before:
+            img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
+            if len(valid) == 1 and valid[0].suffix.lower() in img_exts:
+                self._toast("已从剪贴板粘贴图片")
+            elif len(valid) == 1:
+                self._toast(f"已从剪贴板粘贴：{valid[0].name}")
+            else:
+                self._toast(f"已从剪贴板粘贴 {len(valid)} 个文件")
+            return True
+        return False
+
+    def _on_prompt_paste_files(self, e) -> None:
+        """响应输入框原生的 Ctrl+V / Cmd+V 粘贴截图、复制图片或本地文件事件。"""
+        if getattr(self, "_is_generating", False):
+            return
+        pasted_list = list(getattr(e, "files", None) or [])
+        if not pasted_list:
+            return
+
+        h = hashlib.sha1()
+        for pf in pasted_list:
+            b = getattr(pf, "bytes", b"") or b""
+            h.update(str(len(b)).encode("ascii") + b":")
+            h.update(b[:4096])
+        sig = f"pf:{len(pasted_list)}:{h.hexdigest()[:16]}"
+        now = time.monotonic()
+        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45:
+            return
+
+        saved: list[Path] = []
+        bare_names: list[str] = []
+        for pf in pasted_list:
+            raw_b = getattr(pf, "bytes", None)
+            if not raw_b:
+                continue
+            pf_name = str(getattr(pf, "name", "") or "")
+            pf_mime = str(getattr(pf, "mime_type", "") or "")
+            if pf_name:
+                bare_names.append(pf_name)
+                bare_names.append(Path(pf_name).name)
+            dst = self._save_pasted_file_bytes(pf_name, pf_mime, raw_b)
+            if dst is not None:
+                saved.append(dst)
+
+        if saved:
+            self._last_clipboard_paste_ts = time.monotonic()
+            self._last_clipboard_paste_sig = sig
+            self._ingest_pasted_paths(saved, bare_names)
+
+    def _extract_system_clipboard_files_or_image(self) -> tuple[list[Path], list[str], str]:
+        """读取操作系统剪贴板中的复制文件路径或位图截图（纯文本不拦截，保持原生文本粘贴）。"""
+        if sys.platform == "darwin":
+            try:
+                from AppKit import NSPasteboard, NSPasteboardTypeString
+                from Foundation import NSURL
+
+                pb = NSPasteboard.generalPasteboard()
+                file_paths: list[Path] = []
+                try:
+                    url_objs = pb.readObjectsForClasses_options_([NSURL], None)
+                    for u in url_objs or []:
+                        if u is not None and u.isFileURL():
+                            resolved_u = u.filePathURL() or u
+                            if resolved_u is not None and resolved_u.path():
+                                cand = Path(str(resolved_u.path()))
+                                if cand.is_file():
+                                    file_paths.append(cand)
+                except Exception:
+                    pass
+                if file_paths:
+                    raw_txt = pb.stringForType_(NSPasteboardTypeString)
+                    bare = [str(raw_txt)] if raw_txt else []
+                    bare.extend(p.name for p in file_paths)
+                    sig = "mac_files:" + "|".join(str(p) for p in file_paths)
+                    return file_paths, bare, sig
+            except Exception:
+                pass
+        elif sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.windll.user32
+                shell32 = ctypes.windll.shell32
+                CF_HDROP = 15
+                user32.OpenClipboard.argtypes = [wintypes.HWND]
+                user32.OpenClipboard.restype = wintypes.BOOL
+                user32.CloseClipboard.argtypes = []
+                user32.CloseClipboard.restype = wintypes.BOOL
+                user32.IsClipboardFormatAvailable.argtypes = [wintypes.UINT]
+                user32.IsClipboardFormatAvailable.restype = wintypes.BOOL
+                user32.GetClipboardData.argtypes = [wintypes.UINT]
+                user32.GetClipboardData.restype = wintypes.HANDLE
+                shell32.DragQueryFileW.argtypes = [wintypes.HANDLE, wintypes.UINT, wintypes.LPWSTR, wintypes.UINT]
+                shell32.DragQueryFileW.restype = wintypes.UINT
+
+                win_files: list[Path] = []
+                if user32.IsClipboardFormatAvailable(CF_HDROP) and user32.OpenClipboard(None):
+                    try:
+                        h_drop = user32.GetClipboardData(CF_HDROP)
+                        if h_drop:
+                            cnt = int(shell32.DragQueryFileW(h_drop, 0xFFFFFFFF, None, 0))
+                            for idx_f in range(min(cnt, 32)):
+                                need = int(shell32.DragQueryFileW(h_drop, idx_f, None, 0))
+                                if need > 0:
+                                    fbuf = ctypes.create_unicode_buffer(need + 2)
+                                    shell32.DragQueryFileW(h_drop, idx_f, fbuf, need + 1)
+                                    if fbuf.value:
+                                        cand = Path(fbuf.value)
+                                        if cand.is_file():
+                                            win_files.append(cand)
+                    finally:
+                        user32.CloseClipboard()
+                if win_files:
+                    sig = "win_files:" + "|".join(str(p) for p in win_files)
+                    return win_files, [p.name for p in win_files], sig
+            except Exception:
+                pass
+
+        try:
+            from services.platform_productivity_service import ClipboardHistoryService
+
+            payload = ClipboardHistoryService.read_system_clipboard_payload()
+            if payload and payload.get("kind") == "image" and payload.get("image") is not None:
+                im = payload["image"]
+                buf = io.BytesIO()
+                im.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+                sig = f"clip_img:{hashlib.sha1(png_bytes[:8192]).hexdigest()[:16]}:{len(png_bytes)}"
+                dst = self._save_pasted_file_bytes("clipboard.png", "image/png", png_bytes)
+                if dst is not None:
+                    return [dst], [], sig
+        except Exception:
+            pass
+        return [], [], ""
+
+    def handle_key_event(self, e: ft.KeyboardEvent) -> bool:
+        """在对话创作页支持全局 Cmd+V / Ctrl+V 直接粘贴截图、网页复制图片或本地文件。"""
+        if self._active_mode != "studio" or getattr(self, "_is_generating", False):
+            return False
+        key_up = str(getattr(e, "key", "") or "").upper()
+        if key_up != "V" or not (getattr(e, "meta", False) or getattr(e, "ctrl", False)):
+            return False
+        if getattr(e, "shift", False) or getattr(e, "alt", False):
+            return False
+
+        now = time.monotonic()
+        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45:
+            return False
+
+        paths, bare_names, sig = self._extract_system_clipboard_files_or_image()
+        if not paths:
+            return False
+
+        self._last_clipboard_paste_ts = time.monotonic()
+        self._last_clipboard_paste_sig = sig
+        self._ingest_pasted_paths(paths, bare_names)
+        return True
+
     def add_files(self, files: list) -> None:
         imported = 0
         pol = self._active_reference_policy()
         cap = str(pol.get("capability") or "chat")
         mode = str(pol.get("mode") or "")
-        _img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+        _img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
         _vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
         _aud_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
         warn_msgs: list[str] = []

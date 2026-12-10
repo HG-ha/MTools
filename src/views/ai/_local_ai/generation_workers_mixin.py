@@ -182,9 +182,11 @@ class LocalAiGenerationWorkersMixin:
             extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
             code_theme=ft.MarkdownCodeTheme.ATOM_ONE_DARK if self._is_dark_mode() else ft.MarkdownCodeTheme.ATOM_ONE_LIGHT,
         )
-        live_prog = ft.ProgressBar(value=None, height=4, border_radius=2, visible=not is_warm_chat)
+        live_prog = ft.ProgressBar(value=None, width=240, height=4, border_radius=2, visible=not is_warm_chat)
         live_steps_col = ft.Column(spacing=3, tight=True, visible=False)
         live_confirm_box = ft.Container(visible=False)
+        live_perf_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT, visible=False)
+        live_perf_box = ft.Container(content=live_perf_txt, padding=ft.Padding.only(left=4), visible=False)
 
         live_card = SurfaceContainer(
             surface_role="card",
@@ -193,11 +195,12 @@ class LocalAiGenerationWorkersMixin:
                     ft.Row(
                         [
                             ft.Icon(ft.Icons.AUTO_AWESOME, size=14, color=ft.Colors.PRIMARY),
-                            ft.Text(clean_name, size=11, weight=ft.FontWeight.W_600),
-                            ft.Container(expand=True),
+                            ft.Text(clean_name, size=11, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
                             live_status_txt,
                         ],
-                        spacing=6,
+                        spacing=8,
+                        tight=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     live_prog,
                     live_steps_col,
@@ -207,19 +210,31 @@ class LocalAiGenerationWorkersMixin:
                 ],
                 spacing=6,
                 tight=True,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=12,
-            padding=12,
+            border_radius=ft.BorderRadius.only(top_left=4, top_right=12, bottom_left=12, bottom_right=12),
+            padding=ft.Padding.symmetric(horizontal=12, vertical=9),
+        )
+        live_bubble = ft.Container(
+            content=ft.Column(
+                [
+                    live_card,
+                    live_perf_box,
+                ],
+                spacing=3,
+                tight=True,
+            ),
+            alignment=ft.Alignment.CENTER_LEFT,
+            padding=ft.Padding.only(right=48),
         )
         self._active_live_state = {
             "session_id": session["id"],
-            "card": live_card,
+            "card": live_bubble,
         }
         self._render_current_conversation()
         self._safe_update()
+        self._scroll_messages_to_bottom(animate=True, settle=True, force=True)
 
         def _parse_aligned_dim(raw_s: str, fallback: int, max_dim: int) -> int:
             try:
@@ -409,6 +424,8 @@ class LocalAiGenerationWorkersMixin:
                     live_prog,
                     live_steps_col,
                     live_confirm_box,
+                    live_perf_txt,
+                    live_perf_box,
                 ),
                 daemon=True,
                 name="local-ai-chat",
@@ -427,6 +444,8 @@ class LocalAiGenerationWorkersMixin:
         live_prog: ft.ProgressBar,
         live_steps_col: Optional[ft.Column] = None,
         live_confirm_box: Optional[ft.Container] = None,
+        live_perf_txt: Optional[ft.Text] = None,
+        live_perf_box: Optional[ft.Container] = None,
     ) -> None:
         t_start = time.perf_counter()
         last_ui_push = 0.0
@@ -483,7 +502,8 @@ class LocalAiGenerationWorkersMixin:
                 nonlocal last_ui_push, saw_first_ans
                 th = pkt.get("thinking") or ""
                 ans = _clean_live_preview_text(pkt.get("answer") or "")
-                tps = pkt.get("tps") or 0
+                tps = float(pkt.get("tps") or 0.0)
+                tok_cnt = int(pkt.get("tokens") or 0)
                 now = time.monotonic()
                 is_milestone = (last_ui_push == 0.0) or (bool(ans) and not saw_first_ans)
                 if not is_milestone and (now - last_ui_push) < (0.12 if is_img2svg else 0.045):
@@ -501,16 +521,25 @@ class LocalAiGenerationWorkersMixin:
                         live_ans_md.value = f"```xml\n{prefix}{tail}\n```"
                     else:
                         live_ans_md.value = ans
-                spd_txt = f" · {tps} 字/秒" if tps else ""
+                if live_perf_txt is not None and tps > 0:
+                    live_perf_txt.value = (
+                        f"{tps:.1f} tokens/s · 已生成 {tok_cnt} tokens"
+                        if tok_cnt > 0
+                        else f"{tps:.1f} tokens/s"
+                    )
+                    live_perf_txt.visible = True
+                    if live_perf_box is not None:
+                        live_perf_box.visible = True
                 if is_img2svg:
                     live_status_txt.value = (
-                        f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符{spd_txt}"
+                        f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符"
                         if ans
                         else "正在编码图片并准备矢量输出…"
                     )
                 else:
-                    live_status_txt.value = ("正在输出…" if ans else "正在思考…") + spd_txt
+                    live_status_txt.value = "正在输出…" if ans else "正在思考…"
                 self._safe_update(self.messages_col)
+                self._scroll_messages_to_bottom(animate=False, throttle_s=0.14)
 
             def _on_step_event(evt: dict[str, Any]) -> None:
                 nonlocal saw_first_ans
@@ -531,6 +560,7 @@ class LocalAiGenerationWorkersMixin:
                 elif ev_type == "step_done":
                     live_status_txt.value = "正在汇总工具结果…"
                 self._safe_update(self.messages_col)
+                self._scroll_messages_to_bottom(animate=False, throttle_s=0.14)
 
             def _on_confirm_request(ticket: ConfirmationTicket) -> None:
                 if live_confirm_box is None:
@@ -607,6 +637,7 @@ class LocalAiGenerationWorkersMixin:
                 )
                 live_confirm_box.visible = True
                 self._safe_update(self.messages_col)
+                self._scroll_messages_to_bottom(animate=True, settle=True)
 
             lp_cur = self.engine_service.get_launch_params(rec["id"])
             eff_max_tok = self._effective_max_tokens_for_model(rec)
@@ -648,6 +679,11 @@ class LocalAiGenerationWorkersMixin:
                     svg_saved_path = self.engine_service.save_svg_artifact(svg_final)
                 except Exception:
                     svg_saved_path = ""
+            tokens_val = int(res.get("tokens") or 0)
+            tps_val = round(float(res.get("tps") or 0.0), 1)
+            if tps_val <= 0 and tokens_val > 0 and elapsed_s > 0:
+                tps_val = round(tokens_val / max(elapsed_s, 0.05), 1)
+            ttft_val = round(float(res.get("ttft_ms") or 0.0), 1)
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "model": _friendly_model_name(rec["title"]),
@@ -657,6 +693,10 @@ class LocalAiGenerationWorkersMixin:
                 "svg_path": svg_saved_path,
                 "svg_truncated": bool(is_img2svg and not svg_final and "<svg" in ans_final.lower()),
                 "sources": web_sources,
+                "tps": tps_val,
+                "tokens": tokens_val,
+                "ttft_ms": ttft_val,
+                "elapsed_s": elapsed_s,
                 "metrics": f"用时 {elapsed_s} 秒",
             }
             if res.get("agent_steps"):
@@ -699,6 +739,7 @@ class LocalAiGenerationWorkersMixin:
             self._refresh_top_status()
             self._render_current_conversation()
             self._safe_update()
+            self._scroll_messages_to_bottom(animate=False, settle=True)
 
     def _run_image_gen_worker(
         self,
@@ -762,6 +803,7 @@ class LocalAiGenerationWorkersMixin:
             self._refresh_top_status()
             self._render_current_conversation()
             self._safe_update()
+            self._scroll_messages_to_bottom(animate=False, settle=True)
 
     def _run_video_gen_worker(
         self,
@@ -837,6 +879,7 @@ class LocalAiGenerationWorkersMixin:
             self._refresh_top_status()
             self._render_current_conversation()
             self._safe_update()
+            self._scroll_messages_to_bottom(animate=False, settle=True)
 
     def _run_audio_gen_worker(
         self,
@@ -926,3 +969,4 @@ class LocalAiGenerationWorkersMixin:
             self._refresh_top_status()
             self._render_current_conversation()
             self._safe_update()
+            self._scroll_messages_to_bottom(animate=False, settle=True)

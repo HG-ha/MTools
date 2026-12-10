@@ -155,7 +155,20 @@ def _mtools_image_impl():
                 groups = ImageExtraService().find_similar_images([resolve_input(p) for p in raw_paths], max_distance=max_distance)
                 return ok({"groups": groups, "group_count": len(groups)})
 
-            src = resolve_input(input_path) if input_path else None
+            src = resolve_input(input_path) if input_path.strip() else None
+            _single_file_actions = {
+                "compress", "format", "resize", "crop", "rotate",
+                "watermark", "watermark_remove", "exif", "color_space",
+                "border", "puzzle_split", "gif", "search", "background",
+                "enhance", "depth", "ocr", "qrcode_decode", "doc_scan",
+                "app_icon", "screenshot_beautify", "face_blur", "diff",
+                "palette", "filter", "blind_watermark",
+            }
+            if action in _single_file_actions or (action == "social_ascii" and social_op != "barcode"):
+                if src is None:
+                    return fail(f"{action} 缺少必填参数 input_path（请传入真实本地图片路径）")
+                if not src.is_file():
+                    return fail(f"输入图片文件不存在: {src}")
 
             if action == "compress":
                 out = resolve_output(src, output_path or None)
@@ -405,6 +418,8 @@ def _mtools_image_impl():
                 return ok(extra.detect_and_blur_faces(src, out, detector, style=blur_style, strength=blur_strength))
             if action == "diff":
                 from services.image_pro_service import ImageProService
+                if not secondary_path.strip():
+                    return fail("diff 缺少必填参数 secondary_path（第二张对比图片路径）")
                 src_b = resolve_input(secondary_path)
                 out = resolve_output(src, output_path or None, suffix="_diff.png")
                 return ok(ImageProService.compare_images(src, src_b, out, mode=diff_mode, threshold=int(threshold)))
