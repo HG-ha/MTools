@@ -428,11 +428,11 @@ class SpeechRecognitionService:
         import os
         num_threads = min(os.cpu_count() or 4, 8)
         
-        from utils.onnx_helper import get_sherpa_provider
+        from utils.onnx_helper import get_sherpa_provider, parse_onnx_error
         provider = get_sherpa_provider()
 
-        try:
-            self.recognizer = sherpa_onnx.OfflineRecognizer.from_whisper(
+        def _create_whisper(prov: str):
+            return sherpa_onnx.OfflineRecognizer.from_whisper(
                 encoder=str(encoder_path),
                 decoder=str(decoder_path),
                 tokens=tokens_str,
@@ -440,12 +440,24 @@ class SpeechRecognitionService:
                 task=task,
                 num_threads=num_threads,
                 debug=self.debug_mode,
-                provider=provider,
+                provider=prov,
                 tail_paddings=1500,
                 decoding_method="greedy_search",
             )
+
+        try:
+            try:
+                self.recognizer = _create_whisper(provider)
+            except Exception as gpu_err:
+                if provider != "cpu" and parse_onnx_error(gpu_err)["type"] in ("gpu_memory", "cuda_not_available"):
+                    logger.warning(f"Whisper CUDA 加载失败或显存不足，自动回退 CPU 模式: {gpu_err}")
+                    provider = "cpu"
+                    self.recognizer = _create_whisper("cpu")
+                else:
+                    raise
             self.current_model = encoder_path.stem
             self.current_provider = provider
+            self._cpu_reload_fn = lambda: _create_whisper("cpu")
             
             logger.info(
                 f"Whisper模型已加载: {encoder_path.name} + {decoder_path.name}, "
@@ -508,7 +520,7 @@ class SpeechRecognitionService:
         if not tokens_path.exists():
             raise FileNotFoundError(f"tokens 文件不存在: {tokens_path}")
         
-        from utils.onnx_helper import get_sherpa_provider
+        from utils.onnx_helper import get_sherpa_provider, parse_onnx_error
         provider = get_sherpa_provider()
 
         try:
@@ -517,30 +529,40 @@ class SpeechRecognitionService:
             if provider == "cuda":
                 self._diagnose_cuda_provider()
 
-            if model_type == "paraformer":
-                self.recognizer = sherpa_onnx.OfflineRecognizer.from_paraformer(
-                    paraformer=str(model_path),
-                    tokens=str(tokens_path),
-                    num_threads=num_threads,
-                    debug=self.debug_mode,
-                    provider=provider,
-                )
-                model_name = "Paraformer"
-            else:
-                self.recognizer = sherpa_onnx.OfflineRecognizer.from_sense_voice(
+            def _create_sv_or_pf(prov: str):
+                if model_type == "paraformer":
+                    return sherpa_onnx.OfflineRecognizer.from_paraformer(
+                        paraformer=str(model_path),
+                        tokens=str(tokens_path),
+                        num_threads=num_threads,
+                        debug=self.debug_mode,
+                        provider=prov,
+                    )
+                return sherpa_onnx.OfflineRecognizer.from_sense_voice(
                     model=str(model_path),
                     tokens=str(tokens_path),
                     num_threads=num_threads,
                     debug=self.debug_mode,
-                    provider=provider,
+                    provider=prov,
                     use_itn=True,
                     language=language if language != "auto" else "",
                 )
-                model_name = "SenseVoice"
+
+            model_name = "Paraformer" if model_type == "paraformer" else "SenseVoice"
+            try:
+                self.recognizer = _create_sv_or_pf(provider)
+            except Exception as gpu_err:
+                if provider != "cpu" and parse_onnx_error(gpu_err)["type"] in ("gpu_memory", "cuda_not_available"):
+                    logger.warning(f"{model_name} CUDA 加载失败或显存不足，自动回退 CPU 模式: {gpu_err}")
+                    provider = "cpu"
+                    self.recognizer = _create_sv_or_pf("cpu")
+                else:
+                    raise
             
             self.current_model = model_path.stem
             self.model_type = model_type
             self.current_provider = provider
+            self._cpu_reload_fn = lambda: _create_sv_or_pf("cpu")
             
             logger.info(
                 f"{model_name}模型已加载: {model_path.name}, "
@@ -582,19 +604,21 @@ class SpeechRecognitionService:
                 else:
                     raise FileNotFoundError(f"标点恢复模型文件不存在于: {model_path}")
             
-            from utils.onnx_helper import get_sherpa_provider
+            from utils.onnx_helper import get_sherpa_provider, parse_onnx_error
             provider = get_sherpa_provider()
 
             model_file_str = str(model_file).replace("\\", "/")
-            model_config = sherpa_onnx.OfflinePunctuationModelConfig(
-                ct_transformer=model_file_str,
-                num_threads=num_threads,
-                debug=self.debug_mode,
-                provider=provider,
-            )
-            
-            # 创建配置
-            config = sherpa_onnx.OfflinePunctuationConfig(model=model_config)
+
+            def _build_punct_cfg(prov: str):
+                mc = sherpa_onnx.OfflinePunctuationModelConfig(
+                    ct_transformer=model_file_str,
+                    num_threads=num_threads,
+                    debug=self.debug_mode,
+                    provider=prov,
+                )
+                return sherpa_onnx.OfflinePunctuationConfig(model=mc)
+
+            config = _build_punct_cfg(provider)
             
             # 验证配置
             if not config.validate():
@@ -603,8 +627,16 @@ class SpeechRecognitionService:
                 logger.error(f"模型目录内容: {[f.name for f in files_in_dir]}")
                 raise RuntimeError(f"标点恢复模型配置无效，请确保目录包含正确的模型文件: {model_path}")
             
-            # 创建标点恢复器
-            self.punctuator = sherpa_onnx.OfflinePunctuation(config=config)
+            # 创建标点恢复器（若 CUDA 显存不足或不可用则自动降级 CPU）
+            try:
+                self.punctuator = sherpa_onnx.OfflinePunctuation(config=config)
+            except Exception as gpu_err:
+                if provider != "cpu" and parse_onnx_error(gpu_err)["type"] in ("gpu_memory", "cuda_not_available"):
+                    logger.warning(f"标点恢复模型 CUDA 初始化显存不足，自动回退 CPU 模式: {gpu_err}")
+                    provider = "cpu"
+                    self.punctuator = sherpa_onnx.OfflinePunctuation(config=_build_punct_cfg("cpu"))
+                else:
+                    raise
             self.punctuation_model_path = model_path
             
             logger.info(f"标点恢复模型已加载: {model_path.name}, 执行提供者: {provider.upper()}")
@@ -893,6 +925,33 @@ class SpeechRecognitionService:
         
         return filtered
     
+    def _decode_stream_with_oom_fallback(self, audio_chunk: np.ndarray):
+        """解码单个音频片段流；若运行期触发 CUDA 显存不足则自动释放并切换至 CPU 识别器继续处理。"""
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(self.sample_rate, audio_chunk)
+        try:
+            self.recognizer.decode_stream(stream)
+            return stream.result
+        except Exception as e:
+            from utils.onnx_helper import parse_onnx_error
+            reload_fn = getattr(self, "_cpu_reload_fn", None)
+            if (
+                getattr(self, "current_provider", "cpu") != "cpu"
+                and callable(reload_fn)
+                and parse_onnx_error(e)["type"] == "gpu_memory"
+            ):
+                import gc
+                logger.warning("语音识别运行期 GPU 显存不足，自动释放显存并切换至 CPU 模式继续识别")
+                self.recognizer = None
+                gc.collect()
+                self.recognizer = reload_fn()
+                self.current_provider = "cpu"
+                retry_stream = self.recognizer.create_stream()
+                retry_stream.accept_waveform(self.sample_rate, audio_chunk)
+                self.recognizer.decode_stream(retry_stream)
+                return retry_stream.result
+            raise
+
     def _recognize_audio_chunk(self, audio_chunk: np.ndarray) -> str:
         """识别单个音频片段（内部方法）。
         
@@ -902,20 +961,8 @@ class SpeechRecognitionService:
         Returns:
             识别的文字内容
         """
-        import sherpa_onnx
-        
         try:
-            # 创建离线音频流
-            stream = self.recognizer.create_stream()
-            
-            # 接受音频样本
-            stream.accept_waveform(self.sample_rate, audio_chunk)
-            
-            # 解码
-            self.recognizer.decode_stream(stream)
-            
-            # 获取结果
-            result = stream.result
+            result = self._decode_stream_with_oom_fallback(audio_chunk)
             return result.text.strip()
             
         except Exception as e:
@@ -1601,15 +1648,7 @@ class SpeechRecognitionService:
         Returns:
             (文本, token列表, 时间戳列表)
         """
-        import sherpa_onnx
-        
-        # 创建离线音频流
-        stream = self.recognizer.create_stream()
-        stream.accept_waveform(self.sample_rate, audio_chunk)
-        self.recognizer.decode_stream(stream)
-        
-        # 获取结果
-        result = stream.result
+        result = self._decode_stream_with_oom_fallback(audio_chunk)
         return result.text.strip(), result.tokens, result.timestamps
     
     def _tokens_to_segments(

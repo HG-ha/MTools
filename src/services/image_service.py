@@ -2145,11 +2145,26 @@ class BackgroundRemover:
         if not model_path.exists():
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
         
-        # 使用统一的工具函数创建会话
-        self.sess = create_onnx_session(
-            model_path=model_path,
-            config_service=config_service
-        )
+        self._model_path = model_path
+        self._config_service = config_service
+
+        # 使用统一的工具函数创建会话（若加载阶段即遭遇显存不足则自动回退 CPU）
+        try:
+            self.sess = create_onnx_session(
+                model_path=model_path,
+                config_service=config_service
+            )
+        except Exception as load_err:
+            from utils import parse_onnx_error
+            if parse_onnx_error(load_err)["type"] == "gpu_memory":
+                logger.warning(f"BackgroundRemover GPU 加载显存不足，自动回退 CPU 模式: {load_err}")
+                self.sess = create_onnx_session(
+                    model_path=model_path,
+                    config_service=config_service,
+                    use_gpu=False,
+                )
+            else:
+                raise
         
         # 记录实际使用的提供者
         actual_provider = self.sess.get_providers()[0]
@@ -2263,6 +2278,31 @@ class BackgroundRemover:
         except Exception:
             pass  # 静默处理清理异常
     
+    def _run_seg_with_oom_fallback(self, image_tensor: np.ndarray) -> np.ndarray:
+        """执行背景分割推理；若运行时触发 GPU 显存不足则自动释放并回退 CPU 会话重试。"""
+        try:
+            return self.sess.run([self.output_name], {self.input_name: image_tensor})[0]
+        except Exception as e:
+            from utils import parse_onnx_error
+            error_info = parse_onnx_error(e)
+            if error_info["type"] == "gpu_memory" and getattr(self, "using_gpu", False) and getattr(self, "_model_path", None) is not None and Path(self._model_path).is_file():
+                logger.warning("BackgroundRemover 推理显存不足，释放 GPU 会话并切换 CPU 重试")
+                try:
+                    self.sess = None
+                    gc.collect()
+                    self.sess = create_onnx_session(
+                        model_path=self._model_path,
+                        config_service=getattr(self, "_config_service", None),
+                        use_gpu=False,
+                    )
+                    self.using_gpu = False
+                    self.device_info = "CPUExecutionProvider"
+                    return self.sess.run([self.output_name], {self.input_name: image_tensor})[0]
+                except Exception as retry_e:
+                    retry_info = parse_onnx_error(retry_e)
+                    raise RuntimeError(f"{retry_info['message']}: {retry_info['suggestion']}") from retry_e
+            raise RuntimeError(f"{error_info['message']}: {error_info['suggestion']}")
+
     def remove_background(self, image: Image.Image) -> Image.Image:
         """处理图像并去除背景，返回RGBA格式的PIL图像。
         
@@ -2286,13 +2326,8 @@ class BackgroundRemover:
             # 预处理图像
             image_tensor = self._preprocess_image(image_np, self.model_input_size)
             
-            # 模型推理
-            try:
-                result = self.sess.run([self.output_name], {self.input_name: image_tensor})[0]
-            except Exception as e:
-                from utils import parse_onnx_error
-                error_info = parse_onnx_error(e)
-                raise RuntimeError(f"{error_info['message']}: {error_info['suggestion']}")
+            # 模型推理（含显存不足自动降级 CPU）
+            result = self._run_seg_with_oom_fallback(image_tensor)
             
             # 后处理图像
             mask = self._postprocess_image(result, orig_im_size)
@@ -2332,12 +2367,7 @@ class BackgroundRemover:
                 image_np = np.array(orig_im)
                 image_tensor = self._preprocess_image(image_np, self.model_input_size)
                 
-                try:
-                    result = self.sess.run([self.output_name], {self.input_name: image_tensor})[0]
-                except Exception as e:
-                    from utils import parse_onnx_error
-                    error_info = parse_onnx_error(e)
-                    raise RuntimeError(f"{error_info['message']}: {error_info['suggestion']}")
+                result = self._run_seg_with_oom_fallback(image_tensor)
                 
                 mask = self._postprocess_image(result, orig_im_size)
                 rgba_image = Image.new("RGBA", orig_im.size)
@@ -2451,9 +2481,33 @@ class ImageEnhancer:
             sess_options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         
         self._model_path = model_path
+        self._data_path = data_path
+        self._gpu_device_id = gpu_device_id
+        self._gpu_memory_limit = gpu_memory_limit
+        self._enable_memory_arena = enable_memory_arena
+        self._execution_mode = execution_mode
+        self._sess_options = sess_options
+        self._sess_providers = providers
         self._cpu_threads = sess_options.intra_op_num_threads
         self._coreml_enabled = False
         self._coreml_sessions: dict[tuple[int, int, int], object] = {}
+
+        # 统计模型总权重体积，区分重型 RRDBNet（如 RealESRGAN_x4plus 67MB / anime_6B 18MB）与轻量 SRVGGNet V3（3~5MB）
+        weight_bytes = 0
+        try:
+            weight_bytes += model_path.stat().st_size
+            for cand in (
+                data_path,
+                model_path.parent / f"{model_path.name}.data",
+                model_path.with_suffix(".onnx.data"),
+            ):
+                if cand is not None and cand.is_file():
+                    weight_bytes += cand.stat().st_size
+                    break
+        except OSError:
+            pass
+        self._model_weight_bytes = weight_bytes
+        self._is_heavy_model = weight_bytes >= 12 * 1024 * 1024
 
         try:
             self.sess = ort.InferenceSession(
@@ -2461,23 +2515,36 @@ class ImageEnhancer:
                 sess_options=sess_options,
                 providers=providers
             )
-            
-            actual_provider = self.sess.get_providers()[0]
-            prov_name = actual_provider[0] if isinstance(actual_provider, tuple) else actual_provider
-            can_coreml = (
-                is_darwin
-                and bool(use_gpu)
-                and prov_name == 'CPUExecutionProvider'
-                and 'CoreMLExecutionProvider' in ort.get_available_providers()
-                and isinstance(self.sess, ort.InferenceSession)
-            )
-            if can_coreml:
-                prov_name = 'CoreMLExecutionProvider'
-                self._coreml_enabled = True
-            self.using_gpu = prov_name != 'CPUExecutionProvider'
-                
         except Exception as e:
-            raise RuntimeError(f"加载ONNX模型失败: {e}")
+            from utils import parse_onnx_error
+            if use_gpu and parse_onnx_error(e)["type"] == "gpu_memory":
+                logger.warning(f"ImageEnhancer GPU 会话初始化显存不足，自动切换至 CPU 模式: {e}")
+                providers = ["CPUExecutionProvider"]
+                self._sess_providers = providers
+                try:
+                    self.sess = ort.InferenceSession(
+                        str(model_path),
+                        sess_options=sess_options,
+                        providers=providers,
+                    )
+                except Exception as cpu_e:
+                    raise RuntimeError(f"加载ONNX模型失败: {cpu_e}") from cpu_e
+            else:
+                raise RuntimeError(f"加载ONNX模型失败: {e}")
+
+        actual_provider = self.sess.get_providers()[0]
+        prov_name = actual_provider[0] if isinstance(actual_provider, tuple) else actual_provider
+        can_coreml = (
+            is_darwin
+            and bool(use_gpu)
+            and prov_name == 'CPUExecutionProvider'
+            and 'CoreMLExecutionProvider' in ort.get_available_providers()
+            and isinstance(self.sess, ort.InferenceSession)
+        )
+        if can_coreml:
+            prov_name = 'CoreMLExecutionProvider'
+            self._coreml_enabled = True
+        self.using_gpu = prov_name != 'CPUExecutionProvider'
         
         self.input_name: str = self.sess.get_inputs()[0].name
         self.output_name: str = self.sess.get_outputs()[0].name
@@ -2490,14 +2557,18 @@ class ImageEnhancer:
         # 获取模型的输入尺寸要求
         input_shape = self.sess.get_inputs()[0].shape
         self._symbolic_input_shape = list(input_shape)
-        # 动态尺寸模型在 GPU 下默认采用 512 分块（较 128 分块减少 16 倍推理调度与边缘羽化开销）
-        if len(input_shape) >= 3 and isinstance(input_shape[-2], int) and isinstance(input_shape[-1], int):
-            self.tile_size = input_shape[-1]
-        else:
-            self.tile_size = 512 if self.using_gpu else 256
-        
+        self._dynamic_spatial = not (
+            len(input_shape) >= 3 and isinstance(input_shape[-2], int) and isinstance(input_shape[-1], int)
+        )
         # tile之间的重叠像素（用于避免边缘伪影）
         self.tile_overlap = 8
+        self.tile_size = self._choose_initial_tile_size(
+            input_shape=input_shape,
+            prov_name=prov_name,
+            providers=providers,
+            gpu_device_id=gpu_device_id,
+            gpu_memory_limit=gpu_memory_limit,
+        )
 
         # Apple Silicon CoreML Metal 1-Partition 融合会话预热（将 PRelu 转为纯 GPU 图并固定分块尺寸）
         if self._coreml_enabled:
@@ -2508,7 +2579,7 @@ class ImageEnhancer:
                 self._coreml_enabled = False
                 self.using_gpu = False
                 self.device_info = 'CPUExecutionProvider'
-                self.tile_size = 256
+                self.tile_size = 192 if self._is_heavy_model else 256
     
     def __del__(self):
         """析构函数：确保对象销毁时清理 ONNX Runtime 会话。"""
@@ -2964,6 +3035,203 @@ class ImageEnhancer:
         flush(height * scale)
         return output, cache
 
+    _TILE_SIZE_LADDER: tuple[int, ...] = (512, 384, 256, 192, 128, 96, 64)
+
+    def _estimate_gpu_vram_budget_mb(
+        self,
+        prov_name: str,
+        providers: list,
+        gpu_device_id: int,
+        gpu_memory_limit: int,
+    ) -> int:
+        """估算当前 ONNX 会话可安全使用的显存预算（MB），避免重型 4x 模型首次分块即冲破显存上限。"""
+        limit_mb = max(256, int(gpu_memory_limit or 8192))
+        if prov_name == "CUDAExecutionProvider":
+            for p in providers or []:
+                if isinstance(p, tuple) and p[0] == "CUDAExecutionProvider" and isinstance(p[1], dict):
+                    raw_bytes = p[1].get("gpu_mem_limit")
+                    if isinstance(raw_bytes, (int, float)) and raw_bytes > 0:
+                        return max(256, int(raw_bytes // (1024 * 1024)))
+        if prov_name in ("CUDAExecutionProvider", "DmlExecutionProvider", "ROCMExecutionProvider"):
+            try:
+                from services._gguf.hardware import _probe_discrete_gpus
+                gpus = _probe_discrete_gpus()
+                if gpus:
+                    idx = gpu_device_id if 0 <= int(gpu_device_id or 0) < len(gpus) else 0
+                    g = gpus[idx]
+                    free_gb = float(g.get("free_gb") or 0.0)
+                    total_gb = float(g.get("vram_gb") or 0.0)
+                    avail_mb = int((free_gb * 0.85 if free_gb > 0 else total_gb * 0.72) * 1024)
+                    if avail_mb > 0:
+                        return min(limit_mb, max(256, avail_mb))
+                elif prov_name == "DmlExecutionProvider":
+                    # 未探测到独立显卡（如轻薄本核显共享内存），采用保守 2GB 预算
+                    return min(limit_mb, 2048)
+            except Exception:
+                pass
+        return min(limit_mb, 3072 if prov_name == "DmlExecutionProvider" else limit_mb)
+
+    def _choose_initial_tile_size(
+        self,
+        *,
+        input_shape,
+        prov_name: str,
+        providers: list,
+        gpu_device_id: int,
+        gpu_memory_limit: int,
+    ) -> int:
+        """按模型权重体量与实际可用显存分档选择初始分块尺寸。
+
+        重型 23 层 RRDBNet（如 RealESRGAN_x4plus 67MB）在 512x512 输入下仅 4x 上采样尾部单张特征图
+        (2048x2048x64 FP32) 即占 1.07GB，峰值需 2.6~3.2GB 连续显存；按显存自适应选择 128~384 可彻底避免首次 OOM。
+        """
+        if len(input_shape) >= 3 and isinstance(input_shape[-2], int) and isinstance(input_shape[-1], int):
+            return int(input_shape[-1])
+        is_heavy = bool(getattr(self, "_is_heavy_model", False))
+        if not self.using_gpu:
+            return 192 if is_heavy else 256
+        if prov_name == "CoreMLExecutionProvider":
+            return 256 if is_heavy else 512
+
+        budget_mb = self._estimate_gpu_vram_budget_mb(prov_name, providers, gpu_device_id, gpu_memory_limit)
+        if is_heavy:
+            # DirectML 下重型 RRDB 最高限制 256，兼顾 D3D12 堆分配安全与 WDDM 2 秒 TDR 防超时
+            if prov_name != "DmlExecutionProvider" and budget_mb >= 6144:
+                return 384
+            if budget_mb >= 2560:
+                return 256
+            if budget_mb >= 1400:
+                return 192
+            return 128
+
+        # 轻量 SRVGGNet V3 系列（3~5MB）激活占用低，高显存保持 512 高吞吐
+        if prov_name == "DmlExecutionProvider":
+            if budget_mb >= 4096:
+                return 384
+            return 256 if budget_mb >= 2048 else 192
+        if budget_mb >= 3072:
+            return 512
+        return 256 if budget_mb >= 1536 else 192
+
+    def _is_dynamic_spatial(self) -> bool:
+        if hasattr(self, "_dynamic_spatial"):
+            return bool(self._dynamic_spatial)
+        try:
+            shape = self.sess.get_inputs()[0].shape
+            return all(not isinstance(dim, int) for dim in shape[-2:])
+        except Exception:
+            return True
+
+    def _recommended_tile_batch_size(self) -> int:
+        shape = self.sess.get_inputs()[0].shape
+        use_coreml = getattr(self, "_coreml_enabled", False)
+        is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
+        if not self.using_gpu or use_coreml or shape[0] == 1 or getattr(self, "_is_heavy_model", False):
+            return 1
+        if is_dml:
+            return 1 if self.tile_size >= 512 else 2
+        return max(1, min(8, 1024 // max(64, self.tile_size)))
+
+    @staticmethod
+    def _is_oom_exception(exc: BaseException) -> bool:
+        if isinstance(exc, MemoryError):
+            return True
+        from utils import parse_onnx_error
+        return parse_onnx_error(exc)["type"] == "gpu_memory"
+
+    def _rebuild_gpu_session(self) -> bool:
+        """在缩减分块后重建真实 ONNX GPU 会话，彻底释放前次 OOM 遗留的 BFCArena 显存碎片。"""
+        try:
+            import onnxruntime as ort
+        except ImportError:
+            return True
+        if not isinstance(getattr(self, "sess", None), ort.InferenceSession):
+            return True
+        m_path = getattr(self, "_model_path", None)
+        if m_path is None or not Path(m_path).is_file():
+            return True
+        sess_opts = getattr(self, "_sess_options", None)
+        providers = getattr(self, "_sess_providers", None)
+        if sess_opts is None or not providers:
+            return True
+        try:
+            self.sess = None
+            gc.collect()
+            self.sess = ort.InferenceSession(
+                str(m_path),
+                sess_options=sess_opts,
+                providers=providers,
+            )
+            return True
+        except Exception as rebuild_err:
+            if self._is_oom_exception(rebuild_err):
+                return self._fallback_to_cpu_session()
+            raise
+
+    def _fallback_to_cpu_session(self) -> bool:
+        """当最小 GPU 分块仍显存不足（或固定输入模型 GPU 显存不足）时，自动释放显存并切换至 CPU 会话完成推理。"""
+        if not getattr(self, "using_gpu", False):
+            return False
+        if hasattr(self, "_coreml_sessions") and self._coreml_sessions:
+            self._coreml_sessions.clear()
+        cpu_factory = getattr(self, "_cpu_session_factory", None)
+        if callable(cpu_factory):
+            self.sess = None
+            gc.collect()
+            self.sess = cpu_factory()
+        else:
+            try:
+                import onnxruntime as ort
+            except ImportError:
+                return False
+            m_path = getattr(self, "_model_path", None)
+            if m_path is None or not Path(m_path).is_file():
+                return False
+            sess_opts = getattr(self, "_sess_options", None)
+            if sess_opts is None:
+                sess_opts = ort.SessionOptions()
+            self.sess = None
+            gc.collect()
+            self.sess = ort.InferenceSession(
+                str(m_path),
+                sess_options=sess_opts,
+                providers=["CPUExecutionProvider"],
+            )
+        self.using_gpu = False
+        self._coreml_enabled = False
+        self.device_info = "CPUExecutionProvider"
+        if self._is_dynamic_spatial():
+            self.tile_size = 192 if getattr(self, "_is_heavy_model", False) else 256
+        logger.warning("图像增强 GPU 显存不足，已自动释放显存并切换至 CPU 模式继续完成处理")
+        return True
+
+    def _step_down_on_oom(self) -> bool:
+        """显存/内存不足时的阶梯自愈：先逐级缩小 tile_size (512->384->256->192->128->96->64)，触底后自动回退 CPU。"""
+        if self._is_dynamic_spatial():
+            min_tile = max(64, int(getattr(self, "tile_overlap", 8)) * 4)
+            cur_tile = int(getattr(self, "tile_size", 256))
+            next_tile = None
+            for cand in self._TILE_SIZE_LADDER:
+                if min_tile <= cand < cur_tile:
+                    next_tile = cand
+                    break
+            if next_tile is None and cur_tile > min_tile:
+                half_aligned = max(min_tile, (cur_tile // 2) // 16 * 16)
+                if half_aligned < cur_tile:
+                    next_tile = half_aligned
+            if next_tile is not None:
+                self.tile_size = next_tile
+                if hasattr(self, "_coreml_sessions") and self._coreml_sessions:
+                    self._coreml_sessions.clear()
+                gc.collect()
+                logger.warning(f"图像增强显存不足，自动将分块尺寸从 {cur_tile} 降至 {self.tile_size} 重试")
+                if getattr(self, "using_gpu", False):
+                    self._rebuild_gpu_session()
+                return True
+        if getattr(self, "using_gpu", False):
+            return self._fallback_to_cpu_session()
+        return False
+
     def enhance_video_frames(self, frames, *, cancelled=None):
         """Yield BGR frames in order. Reuse only byte-identical inputs within this clip."""
         from utils.inference_memory import InferenceMemoryGuard
@@ -2971,19 +3239,7 @@ class ImageEnhancer:
         scale = self.current_scale
         previous = last_output = None
         previous_tiles = {}
-        shape = self.sess.get_inputs()[0].shape
-        dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
-        use_coreml = getattr(self, "_coreml_enabled", False)
-        is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
-        if not self.using_gpu or use_coreml or shape[0] == 1:
-            batch_size = 1
-        elif is_dml:
-            # Windows DirectML 单次提交 8 张 512x512 4x 超分图块极易超过 WDDM 2 秒 TDR 阈值导致桌面与界面假死
-            batch_size = 1 if self.tile_size >= 512 else 2
-        else:
-            # CUDA/ROCm 在 tile_size=512 时限制为 2（避免 8 块 4x 超分触发 4GB+ 内存守卫或 8GB 显卡 OOM）
-            batch_size = max(1, min(8, 1024 // self.tile_size))
-        direct_pixel_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
+        dynamic_spatial = self._is_dynamic_spatial()
         checked_shape = None
         frame_idx = 0
         for frame in frames:
@@ -2994,25 +3250,45 @@ class ImageEnhancer:
                 continue
 
             h, w = frame.shape[:2]
-            if checked_shape != (h, w) or (frame_idx & 31) == 0:
-                native_pixels = h * w * self.model_scale**2
-                target_pixels = int(h * scale) * int(w * scale)
-                memory_guard.check(native_pixels * 3 + target_pixels * 6 + self.tile_size**2 * 2048 * batch_size)
-                checked_shape = (h, w)
             frame_idx += 1
 
-            output = None
-            # 中小尺寸视频帧在预算内直接整帧单次 GPU 推理，省去分块拆分与浮点羽化开销
-            if dynamic_spatial and h * w <= direct_pixel_budget and h % 4 == 0 and w % 4 == 0:
+            while True:
+                if cancelled is not None and cancelled():
+                    raise InterruptedError("已取消视频增强")
+                cur_tile = self.tile_size
+                batch_size = self._recommended_tile_batch_size()
+                if checked_shape != (h, w, cur_tile) or (frame_idx & 31) == 1:
+                    native_pixels = h * w * self.model_scale**2
+                    target_pixels = int(h * scale) * int(w * scale)
+                    memory_guard.check(native_pixels * 3 + target_pixels * 6 + cur_tile**2 * 2048 * batch_size)
+                    checked_shape = (h, w, cur_tile)
+
                 try:
-                    output = self._process_tile(frame)
-                except RuntimeError:
-                    dynamic_spatial = False
-            if output is None:
-                output, previous_tiles = self._enhance_video_tiles(frame, previous, previous_tiles,
-                                                                   batch_size, cancelled)
-            else:
-                previous_tiles = {}
+                    output = None
+                    # 仅在严格不超出当前安全分块面积 (cur_tile^2) 时整帧直跑，杜绝 640x480 绕过分块上限冲爆显存
+                    if dynamic_spatial and h <= cur_tile and w <= cur_tile and h % 4 == 0 and w % 4 == 0:
+                        try:
+                            output = self._process_tile(frame)
+                        except RuntimeError as direct_err:
+                            if self._is_oom_exception(direct_err):
+                                raise
+                            dynamic_spatial = False
+                    if output is None:
+                        output, previous_tiles = self._enhance_video_tiles(
+                            frame, previous, previous_tiles, batch_size, cancelled
+                        )
+                    else:
+                        previous_tiles = {}
+                    break
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    if self._is_oom_exception(exc) and self._step_down_on_oom():
+                        previous_tiles = {}
+                        checked_shape = None
+                        continue
+                    raise
+
             if cancelled is not None and cancelled():
                 raise InterruptedError("已取消视频增强")
             if abs(scale - self.model_scale) > 0.01:
@@ -3022,7 +3298,7 @@ class ImageEnhancer:
             yield output
 
     def enhance_image(self, image: Image.Image, *, cancelled=None) -> Image.Image:
-        """增强单张图像（流式行带融合 + CoreML 静态分块复用 + RGBA 透明通道保留）。"""
+        """增强单张图像（流式行带融合 + 显存阶梯缩块自愈 + CoreML 静态分块复用 + RGBA 透明通道保留）。"""
         has_alpha = image.mode in ('RGBA', 'LA') or (image.mode == 'P' and 'transparency' in image.info)
         alpha_np = None
         if has_alpha:
@@ -3039,39 +3315,52 @@ class ImageEnhancer:
                 image_np = np.ascontiguousarray(arr[:, :, ::-1])
 
         h, w = image_np.shape[:2]
-        shape = self.sess.get_inputs()[0].shape
-        dynamic_spatial = all(not isinstance(dim, int) for dim in shape[-2:])
-        use_coreml = getattr(self, "_coreml_enabled", False)
-        is_dml = getattr(self, "device_info", "") == "DmlExecutionProvider"
-        if not self.using_gpu or use_coreml or shape[0] == 1:
-            batch_size = 1
-        elif is_dml:
-            batch_size = 1 if self.tile_size >= 512 else 2
-        else:
-            batch_size = max(1, min(8, 1024 // self.tile_size))
-        direct_budget = max(self.tile_size ** 2, 640 * 480 if self.using_gpu else self.tile_size ** 2)
+        dynamic_spatial = self._is_dynamic_spatial()
 
-        result_np = None
-        if dynamic_spatial and h * w <= direct_budget:
-            # 补齐到 4 的整数倍后直接单次过卡，省去零填充到 512x512 的无效算力浪费与黑边伪影
-            pad_h = (-h) % 4
-            pad_w = (-w) % 4
-            inp_bgr = np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge") if (pad_h or pad_w) else image_np
+        while True:
+            if cancelled is not None and cancelled():
+                raise InterruptedError("已取消图像增强")
+            cur_tile = self.tile_size
+            batch_size = self._recommended_tile_batch_size()
             try:
-                out_padded = self._process_tile(inp_bgr)
-                result_np = out_padded[: h * self.model_scale, : w * self.model_scale]
-            except RuntimeError:
                 result_np = None
+                if dynamic_spatial and h <= cur_tile and w <= cur_tile:
+                    # 补齐到 4 的整数倍后单次过卡（严格受限于 cur_tile，不再越界放大或反向补成 512x512）
+                    pad_h = (-h) % 4
+                    pad_w = (-w) % 4
+                    inp_bgr = (
+                        np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+                        if (pad_h or pad_w)
+                        else image_np
+                    )
+                    try:
+                        out_padded = self._process_tile(inp_bgr)
+                        result_np = out_padded[: h * self.model_scale, : w * self.model_scale]
+                    except RuntimeError as direct_err:
+                        if self._is_oom_exception(direct_err):
+                            raise
+                        result_np = None
 
-        if result_np is None:
-            if h <= self.tile_size and w <= self.tile_size:
-                pad_h = self.tile_size - h
-                pad_w = self.tile_size - w
-                padded = np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge") if (pad_h or pad_w) else image_np
-                result_np = self._process_tile(padded)[: h * self.model_scale, : w * self.model_scale]
-            else:
-                # 采用与视频一致的行带流式浮点羽化，峰值内存降低 10 倍以上并支持随时取消
-                result_np, _ = self._enhance_video_tiles(image_np, None, {}, batch_size, cancelled)
+                if result_np is None:
+                    if h <= cur_tile and w <= cur_tile:
+                        pad_h = cur_tile - h
+                        pad_w = cur_tile - w
+                        padded = (
+                            np.pad(image_np, ((0, pad_h), (0, pad_w), (0, 0)), mode="edge")
+                            if (pad_h or pad_w)
+                            else image_np
+                        )
+                        result_np = self._process_tile(padded)[: h * self.model_scale, : w * self.model_scale]
+                    else:
+                        # 采用与视频一致的行带流式浮点羽化，峰值内存降低 10 倍以上并支持随时取消
+                        result_np, _ = self._enhance_video_tiles(image_np, None, {}, batch_size, cancelled)
+                break
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if self._is_oom_exception(exc) and self._step_down_on_oom():
+                    continue
+                raise
 
         target_h = max(1, int(h * self.current_scale))
         target_w = max(1, int(w * self.current_scale))
@@ -3285,6 +3574,10 @@ class ImageEnhancer:
                 results.append(result_image)
             
             return results
+        except Exception as e:
+            if self._is_oom_exception(e) and self._step_down_on_oom():
+                return [self.enhance_image(img) for img in images]
+            raise
         finally:
             self._clear_memory()
 

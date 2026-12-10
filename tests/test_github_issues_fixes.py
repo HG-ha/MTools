@@ -505,3 +505,316 @@ def test_windows_startup_with_custom_font_when_page_fonts_is_none(tmp_path):
         NotepadService._instance = prev_notepad_inst
         ReminderService._instance = prev_reminder_inst
 
+
+def test_issue41_image_enhancer_adaptive_tiling_and_oom_self_healing(tmp_path):
+    """验证 Issue #41 修复：重型/轻量超分模型按显存智能分块、DirectML 0x8007000E 与二次包装异常识别、<=512px 防反向扩容、阶梯缩块自愈与 CPU 终极回退。"""
+    from types import SimpleNamespace
+    import numpy as np
+    from PIL import Image
+    from services.image_service import ImageEnhancer
+    from utils.onnx_helper import parse_onnx_error
+
+    # 1. DirectML D3D12 E_OUTOFMEMORY (0x8007000E) 与二次包装的中文「GPU 显存不足」均须识别为 gpu_memory
+    dml_oom = RuntimeError(
+        "[ONNXRuntimeError] : 1 : FAIL : DmlExecutionProvider D3D12 CreateCommittedResource failed 0x8007000E (Not enough memory resources are available)"
+    )
+    assert parse_onnx_error(dml_oom)["type"] == "gpu_memory"
+    wrapped_oom = RuntimeError("GPU 显存不足: 建议：降低显存限制")
+    assert parse_onnx_error(wrapped_oom)["type"] == "gpu_memory"
+
+    # 2. 重型 RRDB 模型 (RealESRGAN_x4plus >= 12MB) 与轻量 V3 模型 (3~5MB) 按显存预算分档初始 tile_size 与 batch_size
+    enh_cfg = ImageEnhancer.__new__(ImageEnhancer)
+    enh_cfg.using_gpu = True
+    enh_cfg._coreml_enabled = False
+    enh_cfg.sess = SimpleNamespace(get_inputs=lambda: [SimpleNamespace(shape=["b", 3, "h", "w"])])
+
+    # 重型模型在不同 CUDA gpu_mem_limit 下的初始分块
+    enh_cfg._is_heavy_model = True
+    enh_cfg.device_info = "CUDAExecutionProvider"
+    assert enh_cfg._choose_initial_tile_size(
+        input_shape=["b", 3, "h", "w"],
+        prov_name="CUDAExecutionProvider",
+        providers=[("CUDAExecutionProvider", {"gpu_mem_limit": 1100 * 1024 * 1024})],
+        gpu_device_id=0,
+        gpu_memory_limit=8192,
+    ) == 128
+    assert enh_cfg._choose_initial_tile_size(
+        input_shape=["b", 3, "h", "w"],
+        prov_name="CUDAExecutionProvider",
+        providers=[("CUDAExecutionProvider", {"gpu_mem_limit": 2000 * 1024 * 1024})],
+        gpu_device_id=0,
+        gpu_memory_limit=8192,
+    ) == 192
+    assert enh_cfg._choose_initial_tile_size(
+        input_shape=["b", 3, "h", "w"],
+        prov_name="CUDAExecutionProvider",
+        providers=[("CUDAExecutionProvider", {"gpu_mem_limit": 4096 * 1024 * 1024})],
+        gpu_device_id=0,
+        gpu_memory_limit=8192,
+    ) == 256
+    enh_cfg.tile_size = 256
+    assert enh_cfg._recommended_tile_batch_size() == 1
+
+    # DirectML 下重型模型上限不超过 256
+    with patch("services._gguf.hardware._probe_discrete_gpus", return_value=[{"vram_gb": 16.0, "free_gb": 14.0}]):
+        assert enh_cfg._choose_initial_tile_size(
+            input_shape=["b", 3, "h", "w"],
+            prov_name="DmlExecutionProvider",
+            providers=["DmlExecutionProvider"],
+            gpu_device_id=0,
+            gpu_memory_limit=8192,
+        ) == 256
+
+    # 轻量 V3 模型在 4GB+ CUDA 下仍保持 512 + batch_size=2 高吞吐
+    enh_cfg._is_heavy_model = False
+    assert enh_cfg._choose_initial_tile_size(
+        input_shape=["b", 3, "h", "w"],
+        prov_name="CUDAExecutionProvider",
+        providers=[("CUDAExecutionProvider", {"gpu_mem_limit": 4096 * 1024 * 1024})],
+        gpu_device_id=0,
+        gpu_memory_limit=8192,
+    ) == 512
+
+    # 3. 验证 <=512px (480x480 RGBA) 图片在运行时遭遇显存不足时不会反向 Pad 成 512x512 崩溃，而是阶梯缩块至 128x128 无损完成
+    enh = ImageEnhancer.__new__(ImageEnhancer)
+    enh._video_cancel_lock = __import__("threading").Lock()
+    enh._video_cancel_event = None
+    enh._active_run_options = None
+    enh.input_name = "input"
+    enh.output_name = "output"
+    enh.using_gpu = True
+    enh._coreml_enabled = False
+    enh._is_heavy_model = True
+    enh._dynamic_spatial = True
+    enh.device_info = "DmlExecutionProvider"
+    enh.tile_size = 512
+    enh.tile_overlap = 8
+    enh.model_scale = 4
+    enh.current_scale = 4.0
+
+    attempted_shapes: list[tuple[int, int, int]] = []
+
+    def _gpu_run_max_128(_, feeds, **__):
+        x = feeds["input"]
+        b, c, h, w = x.shape
+        attempted_shapes.append((b, h, w))
+        if h > 128 or w > 128 or b > 1:
+            raise RuntimeError("DmlExecutionProvider 0x8007000E Not enough memory resources are available")
+        return [np.repeat(np.repeat(x, 4, axis=2), 4, axis=3)]
+
+    enh.sess = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="input", shape=["b", 3, "h", "w"])],
+        run=_gpu_run_max_128,
+    )
+
+    src_rgba = Image.new("RGBA", (480, 480), (40, 120, 210, 180))
+    out_img = enh.enhance_image(src_rgba)
+    assert out_img.mode == "RGBA"
+    assert out_img.size == (1920, 1920)
+    assert enh.tile_size == 128
+    assert enh.using_gpu is True
+
+    # 同批次下一张图直接复用已收敛的 tile_size=128，零重复 OOM
+    attempted_shapes.clear()
+    out_img2 = enh.enhance_image(Image.new("RGB", (300, 200), (80, 90, 100)))
+    assert out_img2.size == (1200, 800)
+    assert all(h <= 128 and w <= 128 for _, h, w in attempted_shapes)
+
+    # 4. 极端场景：连最小 64x64 GPU 分块都显存耗尽时，自动释放显存并回退 CPU 会话保底完成（含视频流帧增强）
+    def _always_gpu_oom(_, feeds, **__):
+        raise RuntimeError("BFCArena::AllocateRawInternal available memory of 0 is smaller than requested bytes")
+
+    def _build_cpu_sess():
+        return SimpleNamespace(
+            get_inputs=lambda: [SimpleNamespace(name="input", shape=["b", 3, "h", "w"])],
+            run=lambda _, feeds, **__: [np.repeat(np.repeat(feeds["input"], 4, axis=2), 4, axis=3)],
+        )
+
+    enh.sess = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="input", shape=["b", 3, "h", "w"])],
+        run=_always_gpu_oom,
+    )
+    enh._cpu_session_factory = _build_cpu_sess
+    vid_frames = [np.full((160, 240, 3), 64, dtype=np.uint8)]
+    vid_out = list(enh.enhance_video_frames(vid_frames))
+    assert len(vid_out) == 1 and vid_out[0].shape == (640, 960, 3)
+    assert enh.using_gpu is False
+    assert enh.device_info == "CPUExecutionProvider"
+
+
+def test_cross_tool_onnx_and_sherpa_oom_cpu_fallbacks(tmp_path):
+    """验证全站其余 ONNX / sherpa-onnx GPU 工具（create_onnx_session、人脸检测超大图缩放、STTN 去水印、MDX 人声分离、OCR、语音识别与 TTS）的显存自愈回退。"""
+    from types import SimpleNamespace
+    import numpy as np
+    import onnxruntime as ort
+    from services.face_detection_service import FaceDetector, PriorBox, RETINAFACE_CONFIG
+    from services.ocr_service import OCRService
+    from services.speech_recognition_service import SpeechRecognitionService
+    from services.subtitle_remove_service import SubtitleRemoveService
+    from services.tts_service import TTSService
+    from services.vocal_separation_service import VocalSeparationService
+    from utils.onnx_helper import create_onnx_session
+
+    dummy_onnx = tmp_path / "dummy.onnx"
+    dummy_onnx.write_bytes(b"ONNX")
+
+    # 1. create_onnx_session: GPU 会话创建期显存不足自动降级为 CPUExecutionProvider
+    seen_provs: list = []
+
+    def _fake_ort_init(path, sess_options=None, providers=None):
+        seen_provs.append(list(providers))
+        first = providers[0][0] if isinstance(providers[0], tuple) else providers[0]
+        if first != "CPUExecutionProvider":
+            raise RuntimeError("CUDA out of memory while allocating weights")
+        return SimpleNamespace(get_providers=lambda: ["CPUExecutionProvider"])
+
+    with (
+        patch("utils.onnx_helper.create_onnx_session_config", return_value=(ort.SessionOptions(), ["DmlExecutionProvider", "CPUExecutionProvider"])),
+        patch.object(ort, "InferenceSession", side_effect=_fake_ort_init),
+    ):
+        sess = create_onnx_session(dummy_onnx)
+    assert sess.get_providers() == ["CPUExecutionProvider"]
+    assert len(seen_provs) == 2 and seen_provs[1] == ["CPUExecutionProvider"]
+
+    # 2. FaceDetector: 4800x3600 超大图自动等比预缩放至 1920x1440 推理，解码坐标精准还原至 4800x3600，且运行期 GPU OOM 自动切 CPU
+    det = FaceDetector.__new__(FaceDetector)
+    det.model_path = dummy_onnx
+    det._config_service = None
+    det.confidence_threshold = 0.5
+    det.nms_threshold = 0.2
+    det.top_k = 100
+    det.keep_top_k = 10
+    det.max_detect_side = 1920
+    det.using_gpu = True
+
+    seen_det_hw: list[tuple[int, int]] = []
+
+    def _make_retina_outputs(h_in: int, w_in: int):
+        n_anchors = PriorBox(RETINAFACE_CONFIG, image_size=(h_in, w_in)).forward().shape[0]
+        loc = np.zeros((1, n_anchors, 4), dtype=np.float32)
+        conf = np.zeros((1, n_anchors, 2), dtype=np.float32)
+        conf[0, -1, 1] = 0.99
+        landms = np.zeros((1, n_anchors, 10), dtype=np.float32)
+        return [loc, conf, landms]
+
+    det.sess = SimpleNamespace(
+        run=lambda _, inp: (_ for _ in ()).throw(RuntimeError("0x8007000E E_OUTOFMEMORY")),
+        get_providers=lambda: ["DmlExecutionProvider"],
+    )
+
+    def _cpu_det_sess(model_path, config_service=None, use_gpu=None, **kw):
+        assert use_gpu is False
+        return SimpleNamespace(
+            get_providers=lambda: ["CPUExecutionProvider"],
+            run=lambda _, inp: (
+                seen_det_hw.append((inp["input"].shape[2], inp["input"].shape[3]))
+                or _make_retina_outputs(inp["input"].shape[2], inp["input"].shape[3])
+            ),
+        )
+
+    big_portrait = np.zeros((3600, 4800, 3), dtype=np.uint8)
+    with patch("services.face_detection_service.create_onnx_session", side_effect=_cpu_det_sess):
+        faces = det.detect(big_portrait)
+    assert seen_det_hw == [(1440, 1920)]
+    assert det.using_gpu is False
+    assert len(faces) == 1
+    fx, fy, fw, fh = faces[0].rectangle
+    # 最后一个先验框（右下角）必须精准映射回 4800x3600 原图右下角，而非缩略图 1920x1440 坐标
+    assert fx + fw / 2 > 4500 and fy + fh / 2 > 3300
+
+    # 3. SubtitleRemoveService (STTN 去水印/去字幕): 运行期 GPU OOM 自动重载 3 个 CPU 会话完成修复
+    sttn = SubtitleRemoveService()
+    sttn.using_gpu = True
+    sttn.encoder_session = SimpleNamespace(run=lambda *_: (_ for _ in ()).throw(RuntimeError("BFCArena::AllocateRawInternal out of memory")))
+    sttn.infer_session = SimpleNamespace(run=lambda *_: None)
+    sttn.decoder_session = SimpleNamespace(run=lambda *_: None)
+    sttn._cpu_sessions_factory = lambda: (
+        SimpleNamespace(run=lambda _, d: [d["frames"]]),
+        SimpleNamespace(run=lambda _, d: [d["features"][0]]),
+        SimpleNamespace(run=lambda _, d: [d["pred_features"]]),
+    )
+    frames_in = [np.full((8, 8, 3), 120, dtype=np.uint8) for _ in range(4)]
+    frames_out = sttn.inpaint(frames_in, fast=True)
+    assert len(frames_out) == 4 and sttn.using_gpu is False
+
+    # 4. VocalSeparationService (MDX-Net): 音频块推理 GPU OOM 自动切 CPU 续跑
+    vs = VocalSeparationService.__new__(VocalSeparationService)
+    vs.config_service = None
+    vs._model_path = dummy_onnx
+    vs.using_gpu = True
+    vs.n_fft = 64
+    vs.hop_length = 16
+    vs.model_freq_bins = 32
+    vs.model_time_frames = 8
+    vs.model_channels = 2
+    vs.overlap = 0.25
+    vs.compensate = 1.0
+    vs.invert_output = False
+    vs.session = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="in")],
+        get_outputs=lambda: [SimpleNamespace(name="out")],
+        run=lambda *_: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")),
+    )
+    cpu_mdx_sess = SimpleNamespace(
+        get_inputs=lambda: [SimpleNamespace(name="in")],
+        get_outputs=lambda: [SimpleNamespace(name="out")],
+        run=lambda _, d: [np.ones_like(d["in"]) * 0.5],
+    )
+    with patch("services.vocal_separation_service.create_onnx_session", return_value=cpu_mdx_sess) as mock_vs_cpu:
+        v_audio, i_audio = vs._process_audio(np.zeros((2, 256), dtype=np.float32))
+    assert vs.using_gpu is False
+    assert mock_vs_cpu.call_args.kwargs.get("use_gpu") is False
+    assert v_audio.shape == (2, 256)
+
+    # 5. OCRService: 检测阶段 GPU OOM 自动将 det/cls/rec 全部切换至 CPU 完成检测
+    ocr = OCRService.__new__(OCRService)
+    ocr.config_service = None
+    ocr.use_angle_cls = False
+    det_f = tmp_path / "det.onnx"
+    rec_f = tmp_path / "rec.onnx"
+    det_f.write_bytes(b"DET")
+    rec_f.write_bytes(b"REC")
+    ocr._loaded_model_paths = (det_f, None, rec_f)
+    ocr.det_session = SimpleNamespace(
+        get_providers=lambda: ["CUDAExecutionProvider"],
+        get_inputs=lambda: [SimpleNamespace(name="x")],
+        run=lambda *_: (_ for _ in ()).throw(RuntimeError("failed to allocate memory")),
+    )
+    ocr.cls_session = None
+    ocr.rec_session = SimpleNamespace(get_providers=lambda: ["CUDAExecutionProvider"])
+    cpu_ocr_sess = SimpleNamespace(
+        get_providers=lambda: ["CPUExecutionProvider"],
+        get_inputs=lambda: [SimpleNamespace(name="x")],
+        run=lambda _, d: [np.zeros((1, 1, d["x"].shape[2], d["x"].shape[3]), dtype=np.float32)],
+    )
+    with patch("services.ocr_service.create_onnx_session", return_value=cpu_ocr_sess):
+        boxes = ocr.detect_text(np.zeros((64, 64, 3), dtype=np.uint8))
+    assert boxes == []
+    assert ocr.det_session.get_providers() == ["CPUExecutionProvider"]
+
+    # 6. SpeechRecognitionService & TTSService: sherpa-onnx CUDA 运行期 OOM 自动重载 CPU
+    sr = SpeechRecognitionService.__new__(SpeechRecognitionService)
+    sr.sample_rate = 16000
+    sr.current_provider = "cuda"
+    sr.recognizer = SimpleNamespace(
+        create_stream=lambda: SimpleNamespace(accept_waveform=lambda *_: None, result=SimpleNamespace(text="bad")),
+        decode_stream=lambda *_: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")),
+    )
+    sr._cpu_reload_fn = lambda: SimpleNamespace(
+        create_stream=lambda: SimpleNamespace(accept_waveform=lambda *_: None, result=SimpleNamespace(text=" cpu ok ")),
+        decode_stream=lambda *_: None,
+    )
+    assert sr._recognize_audio_chunk(np.zeros(1600, dtype=np.float32)) == "cpu ok"
+    assert sr.current_provider == "cpu"
+
+    tts = TTSService.__new__(TTSService)
+    tts.current_model_type = "vits"
+    tts.current_provider = "cuda"
+    tts.sample_rate = 22050
+    tts.tts = SimpleNamespace(generate=lambda **_: (_ for _ in ()).throw(RuntimeError("CUDA out of memory")))
+    tts._tts_cpu_reload_fn = lambda: SimpleNamespace(
+        generate=lambda **_: SimpleNamespace(samples=[0.1, -0.1, 0.05], sample_rate=22050)
+    )
+    samples, out_sr = tts.generate("你好世界")
+    assert out_sr == 22050 and len(samples) == 3 and tts.current_provider == "cpu"
+

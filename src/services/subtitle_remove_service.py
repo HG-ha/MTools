@@ -49,6 +49,8 @@ class SubtitleRemoveService:
         self.encoder_session = None  # Optional[ort.InferenceSession]
         self.infer_session = None   # Optional[ort.InferenceSession]
         self.decoder_session = None # Optional[ort.InferenceSession]
+        self._model_paths: Optional[Tuple[str, str, str]] = None
+        self.using_gpu: bool = False
         
         # 模型参数
         self.encoder_batch_size = 10
@@ -69,7 +71,9 @@ class SubtitleRemoveService:
         infer_path: str,
         decoder_path: str,
         neighbor_stride: int = 5,
-        ref_length: int = 10
+        ref_length: int = 10,
+        *,
+        force_cpu: bool = False,
     ) -> None:
         """加载STTN模型。
         
@@ -101,11 +105,29 @@ class SubtitleRemoveService:
             encoder_path_obj = Path(encoder_path)
             infer_path_obj = Path(infer_path)
             decoder_path_obj = Path(decoder_path)
+            self._model_paths = (encoder_path, infer_path, decoder_path)
+            use_gpu_arg = False if force_cpu else None
             
-            # 加载三个模型
-            self.encoder_session = create_onnx_session(encoder_path_obj, self.config_service)
-            self.infer_session = create_onnx_session(infer_path_obj, self.config_service)
-            self.decoder_session = create_onnx_session(decoder_path_obj, self.config_service)
+            # 加载三个模型（若中途某子模型触发显存不足，统一卸载并全部回退 CPU）
+            try:
+                self.encoder_session = create_onnx_session(encoder_path_obj, self.config_service, use_gpu=use_gpu_arg)
+                self.infer_session = create_onnx_session(infer_path_obj, self.config_service, use_gpu=use_gpu_arg)
+                self.decoder_session = create_onnx_session(decoder_path_obj, self.config_service, use_gpu=use_gpu_arg)
+            except Exception as sess_err:
+                from utils import parse_onnx_error
+                if not force_cpu and parse_onnx_error(sess_err)["type"] == "gpu_memory":
+                    logger.warning(f"STTN 多模型加载显存不足，自动释放并全部回退 CPU 模式: {sess_err}")
+                    self.unload_model()
+                    self.encoder_session = create_onnx_session(encoder_path_obj, self.config_service, use_gpu=False)
+                    self.infer_session = create_onnx_session(infer_path_obj, self.config_service, use_gpu=False)
+                    self.decoder_session = create_onnx_session(decoder_path_obj, self.config_service, use_gpu=False)
+                else:
+                    raise
+
+            self.using_gpu = any(
+                hasattr(s, "get_providers") and s.get_providers() and s.get_providers()[0] != "CPUExecutionProvider"
+                for s in (self.encoder_session, self.infer_session, self.decoder_session)
+            )
             
             # 获取模型期望的batch size
             encoder_input_shape = self.encoder_session.get_inputs()[0].shape
@@ -187,18 +209,43 @@ class SubtitleRemoveService:
                 ref_index.append(i)
         return ref_index
     
+    def _fallback_to_cpu(self) -> bool:
+        """运行期 STTN 推理显存不足时释放三个 GPU 会话并重载为 CPU 会话。"""
+        cpu_factory = getattr(self, "_cpu_sessions_factory", None)
+        if callable(cpu_factory):
+            self.unload_model()
+            self.encoder_session, self.infer_session, self.decoder_session = cpu_factory()
+            self.using_gpu = False
+            return True
+        paths = getattr(self, "_model_paths", None)
+        if not getattr(self, "using_gpu", False) or not paths:
+            return False
+        if not all(os.path.exists(p) for p in paths):
+            return False
+        logger.warning("STTN 去水印/去字幕推理显存不足，自动释放 GPU 会话并切换至 CPU 继续完成修复")
+        self.unload_model()
+        self.load_model(
+            paths[0],
+            paths[1],
+            paths[2],
+            neighbor_stride=self.neighbor_stride,
+            ref_length=self.ref_length,
+            force_cpu=True,
+        )
+        return True
+
     def inpaint(self, frames: List[np.ndarray], *, fast: bool = False) -> List[np.ndarray]:
-        """使用STTN完成空洞填充。
-        
-        Args:
-            frames: 输入帧列表
-        
-        Returns:
-            修复后的帧列表
-        
-        Raises:
-            RuntimeError: 模型未加载或推理失败
-        """
+        """使用STTN完成空洞填充（含运行时 GPU 显存不足自动降级 CPU 重试）。"""
+        try:
+            return self._inpaint_once(frames, fast=fast)
+        except Exception as exc:
+            from utils import parse_onnx_error
+            if parse_onnx_error(exc)["type"] == "gpu_memory" and self._fallback_to_cpu():
+                return self._inpaint_once(frames, fast=fast)
+            raise
+
+    def _inpaint_once(self, frames: List[np.ndarray], *, fast: bool = False) -> List[np.ndarray]:
+        """执行单轮 STTN 帧序列修复。"""
         if not self.is_model_loaded():
             raise RuntimeError("STTN模型未加载")
         

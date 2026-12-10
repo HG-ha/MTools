@@ -702,11 +702,27 @@ def create_onnx_session(
     except UnicodeEncodeError:
         pass  # 如果路径本身无法编码为 UTF-8，ONNX Runtime 会处理错误
     
-    session = ort.InferenceSession(
-        model_path_str,
-        sess_options=sess_options,
-        providers=providers
-    )
+    first_prov = providers[0] if providers else "CPUExecutionProvider"
+    first_prov_name = first_prov[0] if isinstance(first_prov, tuple) else first_prov
+    try:
+        session = ort.InferenceSession(
+            model_path_str,
+            sess_options=sess_options,
+            providers=providers
+        )
+    except Exception as sess_err:
+        if first_prov_name != "CPUExecutionProvider" and parse_onnx_error(sess_err)["type"] == "gpu_memory":
+            import gc
+            from utils import logger
+            logger.warning(f"ONNX 会话 GPU 初始化显存不足 ({model_path.name})，自动降级至 CPU 模式: {sess_err}")
+            gc.collect()
+            session = ort.InferenceSession(
+                model_path_str,
+                sess_options=sess_options,
+                providers=["CPUExecutionProvider"],
+            )
+        else:
+            raise
     
     return session
 
@@ -727,7 +743,7 @@ def parse_onnx_error(error: Exception) -> Dict[str, Any]:
     error_msg = str(error).lower()
     original_msg = str(error)
     
-    # 1. GPU 显存不足
+    # 1. GPU 显存不足（覆盖 CUDA BFCArena、DirectML D3D12 E_OUTOFMEMORY 0x8007000E 及二次包装异常）
     if any(keyword in error_msg for keyword in [
         "available memory of",
         "smaller than requested bytes",
@@ -737,6 +753,13 @@ def parse_onnx_error(error: Exception) -> Dict[str, Any]:
         "failed to allocate",
         "memory allocation failed",
         "insufficient memory",
+        "not enough memory",
+        "not enough storage",
+        "e_outofmemory",
+        "8007000e",
+        "device_out_of_gpu_memory",
+        "bad_alloc",
+        "显存不足",
     ]):
         return {
             "type": "gpu_memory",

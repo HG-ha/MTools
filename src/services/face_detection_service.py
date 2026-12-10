@@ -233,10 +233,12 @@ class FaceDetector:
             raise FileNotFoundError(f"模型文件不存在: {model_path}")
         
         self.model_path = model_path
+        self._config_service = config_service
         self.confidence_threshold = confidence_threshold
         self.nms_threshold = nms_threshold
         self.top_k = 5000
         self.keep_top_k = 750
+        self.max_detect_side = 1920
         
         # 使用统一的工具函数创建会话
         self.sess = create_onnx_session(
@@ -267,8 +269,32 @@ class FaceDetector:
         else:
             return "CPU"
     
+    def _run_det_with_oom_fallback(self, inputs: dict) -> tuple:
+        """执行人脸检测推理；若运行时触发 GPU 显存不足则自动释放并回退 CPU 会话续跑。"""
+        try:
+            return self.sess.run(None, inputs)
+        except Exception as exc:
+            from utils import parse_onnx_error
+            if (
+                parse_onnx_error(exc)["type"] == "gpu_memory"
+                and getattr(self, "using_gpu", False)
+                and getattr(self, "model_path", None) is not None
+                and Path(self.model_path).is_file()
+            ):
+                logger.warning("RetinaFace 人脸检测显存不足，自动释放 GPU 会话并切换 CPU 重试")
+                self.sess = None
+                gc.collect()
+                self.sess = create_onnx_session(
+                    model_path=self.model_path,
+                    config_service=getattr(self, "_config_service", None),
+                    use_gpu=False,
+                )
+                self.using_gpu = False
+                return self.sess.run(None, inputs)
+            raise
+
     def detect(self, image: np.ndarray) -> List[FaceDetectionResult]:
-        """检测图像中的人脸。
+        """检测图像中的人脸（超大图自动等比预缩放 + 显存不足自动降级 CPU）。
         
         Args:
             image: 输入图像 (BGR 格式)
@@ -276,24 +302,34 @@ class FaceDetector:
         Returns:
             人脸检测结果列表
         """
+        orig_height, orig_width = image.shape[:2]
+        max_side = int(getattr(self, "max_detect_side", 1920) or 1920)
+        if max(orig_height, orig_width) > max_side:
+            det_scale = max_side / float(max(orig_height, orig_width))
+            det_width = max(32, int(round(orig_width * det_scale)))
+            det_height = max(32, int(round(orig_height * det_scale)))
+            det_bgr = cv2.resize(image, (det_width, det_height), interpolation=cv2.INTER_AREA)
+        else:
+            det_bgr = image
+            det_height, det_width = orig_height, orig_width
+
         # 转换为 RGB
-        img_rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        img_rgb = cv2.cvtColor(det_bgr, cv2.COLOR_BGR2RGB)
         img = np.float32(img_rgb)
         
-        im_height, im_width = img.shape[:2]
-        scale = np.array([im_width, im_height, im_width, im_height])
+        scale = np.array([orig_width, orig_height, orig_width, orig_height])
         
         # 预处理：减去均值
         img -= (104, 117, 123)
         img = img.transpose(2, 0, 1)
         img = np.expand_dims(img, axis=0)
         
-        # 推理
+        # 推理（含显存不足自动回退 CPU）
         inputs = {"input": img}
-        loc, conf, landms = self.sess.run(None, inputs)
+        loc, conf, landms = self._run_det_with_oom_fallback(inputs)
         
-        # 生成先验框
-        priorbox = PriorBox(RETINAFACE_CONFIG, image_size=(im_height, im_width))
+        # 生成与检测分辨率匹配的归一化先验框，解码后直接按原图尺寸映射回原始像素坐标
+        priorbox = PriorBox(RETINAFACE_CONFIG, image_size=(det_height, det_width))
         priors = priorbox.forward()
         prior_data = priors
         
@@ -307,9 +343,9 @@ class FaceDetector:
         )
         
         scale1 = np.array([
-            im_width, im_height, im_width, im_height,
-            im_width, im_height, im_width, im_height,
-            im_width, im_height,
+            orig_width, orig_height, orig_width, orig_height,
+            orig_width, orig_height, orig_width, orig_height,
+            orig_width, orig_height,
         ])
         landms_decoded = landms_decoded * scale1
         

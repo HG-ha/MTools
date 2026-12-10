@@ -205,50 +205,65 @@ class OCRService:
             if not all(p.exists() for p in required_files):
                 return False, "模型文件不存在，请先下载"
             
-            # 保存配置
+            # 保存配置与路径供运行期显存不足自动回退 CPU 使用
             self.use_angle_cls = model_info.use_angle_cls
+            self._loaded_model_paths = (det_path, cls_path, rec_path)
             
             if progress_callback:
                 progress_callback(0.2, "正在加载检测模型...")
             
-            # 使用统一的工具函数加载检测模型（禁用内存池，便于释放）
+            # 使用统一的工具函数加载检测/方向/识别模型（禁用内存池便于释放；若多模型中途显存不足则整体回退 CPU）
             os.environ.setdefault("ORT_DISABLE_MEMORY_ARENA", "1")
-            self.det_session = create_onnx_session(
-                model_path=det_path,
-                config_service=self.config_service,
-                enable_memory_arena=False,
-                enable_mem_pattern=False,
-                enable_mem_reuse=False,
-                enable_model_cache=False,
-            )
-            
-            # 加载方向分类模型（如果启用）
-            if self.use_angle_cls and cls_path:
-                if progress_callback:
-                    progress_callback(0.4, "正在加载方向分类模型...")
-                
-                self.cls_session = create_onnx_session(
-                    model_path=cls_path,
+
+            def _create_all_ocr_sessions(force_cpu: bool = False) -> None:
+                ug = False if force_cpu else None
+                self.det_session = create_onnx_session(
+                    model_path=det_path,
                     config_service=self.config_service,
+                    use_gpu=ug,
                     enable_memory_arena=False,
                     enable_mem_pattern=False,
                     enable_mem_reuse=False,
                     enable_model_cache=False,
                 )
-                logger.info("  方向分类模型已加载 [OK]")
-            
-            if progress_callback:
-                progress_callback(0.6, "正在加载识别模型...")
-            
-            # 加载识别模型
-            self.rec_session = create_onnx_session(
-                model_path=rec_path,
-                config_service=self.config_service,
-                enable_memory_arena=False,
-                enable_mem_pattern=False,
-                enable_mem_reuse=False,
-                enable_model_cache=False,
-            )
+                if self.use_angle_cls and cls_path:
+                    if progress_callback and not force_cpu:
+                        progress_callback(0.4, "正在加载方向分类模型...")
+                    self.cls_session = create_onnx_session(
+                        model_path=cls_path,
+                        config_service=self.config_service,
+                        use_gpu=ug,
+                        enable_memory_arena=False,
+                        enable_mem_pattern=False,
+                        enable_mem_reuse=False,
+                        enable_model_cache=False,
+                    )
+                    logger.info("  方向分类模型已加载 [OK]")
+                if progress_callback and not force_cpu:
+                    progress_callback(0.6, "正在加载识别模型...")
+                self.rec_session = create_onnx_session(
+                    model_path=rec_path,
+                    config_service=self.config_service,
+                    use_gpu=ug,
+                    enable_memory_arena=False,
+                    enable_mem_pattern=False,
+                    enable_mem_reuse=False,
+                    enable_model_cache=False,
+                )
+
+            try:
+                _create_all_ocr_sessions(force_cpu=False)
+            except Exception as load_err:
+                from utils import parse_onnx_error
+                if parse_onnx_error(load_err)["type"] == "gpu_memory":
+                    logger.warning(f"OCR 多模型加载显存不足，自动回退 CPU 模式: {load_err}")
+                    self.det_session = None
+                    self.cls_session = None
+                    self.rec_session = None
+                    gc.collect()
+                    _create_all_ocr_sessions(force_cpu=True)
+                else:
+                    raise
             
             if progress_callback:
                 progress_callback(0.9, "正在加载字典...")
@@ -417,6 +432,54 @@ class OCRService:
         }
         return provider_map.get(provider, provider)
     
+    def _fallback_ocr_sessions_to_cpu(self) -> bool:
+        """当 OCR 检测/分类/识别在运行时遭遇 GPU 显存不足时，释放 GPU 会话并无缝切换为 CPU 会话。"""
+        if not self.det_session:
+            return False
+        provs = self.det_session.get_providers() if hasattr(self.det_session, "get_providers") else []
+        if not provs or provs[0] == "CPUExecutionProvider":
+            return False
+        paths = getattr(self, "_loaded_model_paths", None)
+        if not paths:
+            return False
+        det_path, cls_path, rec_path = paths
+        if not (Path(det_path).is_file() and Path(rec_path).is_file()):
+            return False
+        logger.warning("OCR 推理显存不足，自动释放 GPU 会话并切换至 CPU 模式继续识别")
+        self.det_session = None
+        self.cls_session = None
+        self.rec_session = None
+        gc.collect()
+        self.det_session = create_onnx_session(
+            model_path=det_path,
+            config_service=self.config_service,
+            use_gpu=False,
+            enable_memory_arena=False,
+            enable_mem_pattern=False,
+            enable_mem_reuse=False,
+            enable_model_cache=False,
+        )
+        if self.use_angle_cls and cls_path and Path(cls_path).is_file():
+            self.cls_session = create_onnx_session(
+                model_path=cls_path,
+                config_service=self.config_service,
+                use_gpu=False,
+                enable_memory_arena=False,
+                enable_mem_pattern=False,
+                enable_mem_reuse=False,
+                enable_model_cache=False,
+            )
+        self.rec_session = create_onnx_session(
+            model_path=rec_path,
+            config_service=self.config_service,
+            use_gpu=False,
+            enable_memory_arena=False,
+            enable_mem_pattern=False,
+            enable_mem_reuse=False,
+            enable_model_cache=False,
+        )
+        return True
+
     def detect_text(self, image: np.ndarray) -> List[np.ndarray]:
         """检测图像中的文本区域。
         
@@ -432,9 +495,17 @@ class OCRService:
         # 预处理
         img_resized, ratio_h, ratio_w = self._preprocess_det(image)
         
-        # 推理
+        # 推理（含显存不足自动降级 CPU）
         input_name = self.det_session.get_inputs()[0].name
-        outputs = self.det_session.run(None, {input_name: img_resized})
+        try:
+            outputs = self.det_session.run(None, {input_name: img_resized})
+        except Exception as det_err:
+            from utils import parse_onnx_error
+            if parse_onnx_error(det_err)["type"] == "gpu_memory" and self._fallback_ocr_sessions_to_cpu():
+                input_name = self.det_session.get_inputs()[0].name
+                outputs = self.det_session.run(None, {input_name: img_resized})
+            else:
+                raise
         
         # 后处理
         boxes = self._postprocess_det(outputs[0], ratio_h, ratio_w, image.shape[:2])
@@ -486,9 +557,17 @@ class OCRService:
                 # 预处理
                 img_preprocessed = self._preprocess_rec(text_img)
                 
-                # 推理
+                # 推理（含显存不足自动降级 CPU）
                 input_name = self.rec_session.get_inputs()[0].name
-                outputs = self.rec_session.run(None, {input_name: img_preprocessed})
+                try:
+                    outputs = self.rec_session.run(None, {input_name: img_preprocessed})
+                except Exception as rec_err:
+                    from utils import parse_onnx_error
+                    if parse_onnx_error(rec_err)["type"] == "gpu_memory" and self._fallback_ocr_sessions_to_cpu():
+                        input_name = self.rec_session.get_inputs()[0].name
+                        outputs = self.rec_session.run(None, {input_name: img_preprocessed})
+                    else:
+                        raise
                 
                 # 解码
                 text, confidence = self._decode_text(outputs[0])
@@ -1004,9 +1083,17 @@ class OCRService:
             # 预处理
             img_preprocessed = self._preprocess_cls(image)
             
-            # 推理
+            # 推理（含显存不足自动降级 CPU）
             input_name = self.cls_session.get_inputs()[0].name
-            outputs = self.cls_session.run(None, {input_name: img_preprocessed})
+            try:
+                outputs = self.cls_session.run(None, {input_name: img_preprocessed})
+            except Exception as cls_err:
+                from utils import parse_onnx_error
+                if parse_onnx_error(cls_err)["type"] == "gpu_memory" and self._fallback_ocr_sessions_to_cpu():
+                    input_name = self.cls_session.get_inputs()[0].name
+                    outputs = self.cls_session.run(None, {input_name: img_preprocessed})
+                else:
+                    raise
             
             # 后处理
             prob = outputs[0][0]

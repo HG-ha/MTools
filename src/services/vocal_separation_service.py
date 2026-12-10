@@ -178,6 +178,7 @@ class VocalSeparationService:
         
         # 设置是否反转输出
         self.invert_output = invert_output
+        self._model_path = model_path
         
         # 使用统一的工具函数创建会话
         # 会自动从config_service读取所有ONNX配置（GPU加速、内存限制、线程数等）
@@ -760,10 +761,34 @@ class VocalSeparationService:
             else:
                 max_mag = 1.0 # 幅度掩码模式下通常不需要
 
-            # 模型推理
+            # 模型推理（若运行期触发 GPU 显存不足，自动释放并切换 CPU 会话续跑当前及后续音频块）
             input_name = self.session.get_inputs()[0].name
             output_name = self.session.get_outputs()[0].name
-            output = self.session.run([output_name], {input_name: input_data})[0]
+            try:
+                output = self.session.run([output_name], {input_name: input_data})[0]
+            except Exception as run_err:
+                from utils import parse_onnx_error, logger
+                if (
+                    parse_onnx_error(run_err)["type"] == "gpu_memory"
+                    and getattr(self, "using_gpu", False)
+                    and getattr(self, "_model_path", None) is not None
+                    and Path(self._model_path).is_file()
+                ):
+                    import gc
+                    logger.warning("人声分离 MDX-Net 显存不足，自动释放 GPU 会话并切换至 CPU 模式继续分离")
+                    self.session = None
+                    gc.collect()
+                    self.session = create_onnx_session(
+                        model_path=self._model_path,
+                        config_service=self.config_service,
+                        use_gpu=False,
+                    )
+                    self.using_gpu = False
+                    input_name = self.session.get_inputs()[0].name
+                    output_name = self.session.get_outputs()[0].name
+                    output = self.session.run([output_name], {input_name: input_data})[0]
+                else:
+                    raise
             
             # 解析输出 (batch, channels, freq_bins, time_frames)
             output_data = output[0]

@@ -275,77 +275,88 @@ class TTSService:
         if self.tts is not None:
             self.unload_model()
 
-        from utils.onnx_helper import get_sherpa_provider
+        from utils.onnx_helper import get_sherpa_provider, parse_onnx_error
         provider = get_sherpa_provider()
 
         model_type = model_info.model_type
 
-        if model_type == "vits":
-            tts_config = sherpa_onnx.OfflineTtsConfig(
-                model=sherpa_onnx.OfflineTtsModelConfig(
-                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                        model=model_path,
-                        tokens=tokens_path,
-                        lexicon=lexicon,
-                        data_dir=data_dir,
-                        dict_dir=dict_dir,
+        def _build_tts_config(prov: str):
+            if model_type == "vits":
+                return sherpa_onnx.OfflineTtsConfig(
+                    model=sherpa_onnx.OfflineTtsModelConfig(
+                        vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                            model=model_path,
+                            tokens=tokens_path,
+                            lexicon=lexicon,
+                            data_dir=data_dir,
+                            dict_dir=dict_dir,
+                        ),
+                        num_threads=num_threads,
+                        provider=prov,
                     ),
-                    num_threads=num_threads,
-                    provider=provider,
-                ),
-                rule_fsts=rule_fsts,
-                rule_fars=rule_fars,
-                max_num_sentences=2,
-            )
-        elif model_type == "kokoro":
-            voices = ""
-            if model_info.voices_filename:
-                voices = str(model_dir / model_info.voices_filename)
-            tts_config = sherpa_onnx.OfflineTtsConfig(
-                model=sherpa_onnx.OfflineTtsModelConfig(
-                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
-                        model=model_path,
-                        tokens=tokens_path,
-                        voices=voices,
-                        data_dir=data_dir,
-                        dict_dir=dict_dir,
-                        lexicon=lexicon,
+                    rule_fsts=rule_fsts,
+                    rule_fars=rule_fars,
+                    max_num_sentences=2,
+                )
+            elif model_type == "kokoro":
+                voices = ""
+                if model_info.voices_filename:
+                    voices = str(model_dir / model_info.voices_filename)
+                return sherpa_onnx.OfflineTtsConfig(
+                    model=sherpa_onnx.OfflineTtsModelConfig(
+                        kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                            model=model_path,
+                            tokens=tokens_path,
+                            voices=voices,
+                            data_dir=data_dir,
+                            dict_dir=dict_dir,
+                            lexicon=lexicon,
+                        ),
+                        num_threads=num_threads,
+                        provider=prov,
                     ),
-                    num_threads=num_threads,
-                    provider=provider,
-                ),
-                rule_fsts=rule_fsts,
-                rule_fars=rule_fars,
-                max_num_sentences=1,
-            )
-        elif model_type == "matcha":
-            vocoder = ""
-            if model_info.vocoder_filename:
-                vocoder = str(model_dir / model_info.vocoder_filename)
-            tts_config = sherpa_onnx.OfflineTtsConfig(
-                model=sherpa_onnx.OfflineTtsModelConfig(
-                    matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
-                        acoustic_model=model_path,
-                        vocoder=vocoder,
-                        tokens=tokens_path,
-                        lexicon=lexicon,
-                        data_dir=data_dir,
-                        dict_dir=dict_dir,
+                    rule_fsts=rule_fsts,
+                    rule_fars=rule_fars,
+                    max_num_sentences=1,
+                )
+            elif model_type == "matcha":
+                vocoder = ""
+                if model_info.vocoder_filename:
+                    vocoder = str(model_dir / model_info.vocoder_filename)
+                return sherpa_onnx.OfflineTtsConfig(
+                    model=sherpa_onnx.OfflineTtsModelConfig(
+                        matcha=sherpa_onnx.OfflineTtsMatchaModelConfig(
+                            acoustic_model=model_path,
+                            vocoder=vocoder,
+                            tokens=tokens_path,
+                            lexicon=lexicon,
+                            data_dir=data_dir,
+                            dict_dir=dict_dir,
+                        ),
+                        num_threads=num_threads,
+                        provider=prov,
                     ),
-                    num_threads=num_threads,
-                    provider=provider,
-                ),
-                rule_fsts=rule_fsts,
-                rule_fars=rule_fars,
-                max_num_sentences=2,
-            )
-        else:
-            raise ValueError(f"不支持的模型类型: {model_type}")
+                    rule_fsts=rule_fsts,
+                    rule_fars=rule_fars,
+                    max_num_sentences=2,
+                )
+            else:
+                raise ValueError(f"不支持的模型类型: {model_type}")
 
-        self.tts = sherpa_onnx.OfflineTts(tts_config)
+        try:
+            self.tts = sherpa_onnx.OfflineTts(_build_tts_config(provider))
+        except Exception as gpu_err:
+            if provider != "cpu" and parse_onnx_error(gpu_err)["type"] in ("gpu_memory", "cuda_not_available"):
+                logger.warning(f"本地 TTS 模型 CUDA 加载失败或显存不足，自动回退 CPU 模式: {gpu_err}")
+                provider = "cpu"
+                self.tts = sherpa_onnx.OfflineTts(_build_tts_config("cpu"))
+            else:
+                raise
 
         self.current_model = model_key
         self.current_model_type = model_type
+        self.current_provider = provider
+        self._tts_cpu_reload_fn = lambda: sherpa_onnx.OfflineTts(_build_tts_config("cpu"))
         self.sample_rate = self.tts.sample_rate
 
         device_label = "CUDA" if provider == "cuda" else "CPU"
@@ -376,6 +387,26 @@ class TTSService:
     # Generate
     # ------------------------------------------------------------------
 
+    def _generate_with_oom_fallback(self, text: str, sid: int, speed: float):
+        try:
+            return self.tts.generate(text=text, sid=sid, speed=speed)
+        except Exception as e:
+            from utils.onnx_helper import parse_onnx_error
+            reload_fn = getattr(self, "_tts_cpu_reload_fn", None)
+            if (
+                getattr(self, "current_provider", "cpu") != "cpu"
+                and callable(reload_fn)
+                and parse_onnx_error(e)["type"] == "gpu_memory"
+            ):
+                import gc
+                logger.warning("本地 TTS 运行期 GPU 显存不足，自动释放显存并切换至 CPU 模式继续合成")
+                self.tts = None
+                gc.collect()
+                self.tts = reload_fn()
+                self.current_provider = "cpu"
+                return self.tts.generate(text=text, sid=sid, speed=speed)
+            raise
+
     def generate(
         self,
         text: str,
@@ -396,7 +427,7 @@ class TTSService:
         if self.current_model_type == "kokoro":
             return self.generate_long_text(text, sid, speed)
 
-        audio = self.tts.generate(text=text, sid=sid, speed=speed)
+        audio = self._generate_with_oom_fallback(text=text, sid=sid, speed=speed)
 
         samples = np.array(audio.samples, dtype=np.float32)
         return samples, audio.sample_rate
@@ -436,7 +467,7 @@ class TTSService:
         for i, seg in enumerate(segments):
             if progress_callback:
                 progress_callback(i, total)
-            audio = self.tts.generate(text=seg, sid=sid, speed=speed)
+            audio = self._generate_with_oom_fallback(text=seg, sid=sid, speed=speed)
             seg_samples = np.array(audio.samples, dtype=np.float32)
             if len(seg_samples) > 0:
                 all_samples.append(seg_samples)
