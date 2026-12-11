@@ -818,3 +818,57 @@ def test_cross_tool_onnx_and_sherpa_oom_cpu_fallbacks(tmp_path):
     samples, out_sr = tts.generate("你好世界")
     assert out_sr == 22050 and len(samples) == 3 and tts.current_provider == "cpu"
 
+
+
+def test_create_onnx_session_accepts_every_kwarg_used_by_callers_and_use_gpu_false_forces_cpu(tmp_path: Path) -> None:
+    """回归：v0.2.17 在多个服务中以 use_gpu= 调用 create_onnx_session，但函数签名缺失该参数，
+    导致去水印 / OCR 等工具加载模型即抛出 TypeError。此处静态校验全部调用点的关键字参数均存在于真实签名，并验证 use_gpu=False 强制 CPU。"""
+    import ast
+    import inspect
+    from types import SimpleNamespace
+
+    from utils import onnx_helper
+
+    sigs = {
+        "create_onnx_session": inspect.signature(onnx_helper.create_onnx_session),
+        "create_onnx_session_config": inspect.signature(onnx_helper.create_onnx_session_config),
+    }
+    src_root = Path(__file__).resolve().parent.parent / "src"
+    bad: list[str] = []
+    for py in src_root.rglob("*.py"):
+        if "__pycache__" in py.parts:
+            continue
+        tree = ast.parse(py.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            name = fn.id if isinstance(fn, ast.Name) else (fn.attr if isinstance(fn, ast.Attribute) else "")
+            if name not in sigs:
+                continue
+            for kw in node.keywords:
+                if kw.arg is not None and kw.arg not in sigs[name].parameters:
+                    bad.append(f"{py.relative_to(src_root)}:{node.lineno} {name}({kw.arg}=...)")
+    assert bad == []
+
+    model = tmp_path / "m.onnx"
+    model.write_bytes(b"x")
+    seen: dict[str, object] = {}
+
+    class _FakeOrt:
+        @staticmethod
+        def get_available_providers():
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        class SessionOptions:
+            pass
+
+        class InferenceSession:
+            def __init__(self, path, sess_options=None, providers=None):
+                seen["providers"] = providers
+
+    cfg = SimpleNamespace(get_config_value=lambda k, d=None: True if k == "gpu_acceleration" else d)
+    with patch.object(onnx_helper, "_get_ort", return_value=_FakeOrt), \
+         patch.object(onnx_helper, "create_session_options", return_value=object()):
+        onnx_helper.create_onnx_session(model, cfg, use_gpu=False)
+    assert seen["providers"] == ["CPUExecutionProvider"]

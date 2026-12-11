@@ -508,6 +508,7 @@ def create_onnx_session_config(
     model_path: Optional[Path] = None,
     auto_optimize_for_provider: bool = True,
     allow_darwin_gpu: bool = False,
+    use_gpu: Optional[bool] = None,
 ) -> Tuple[Any, List[Union[str, Tuple[str, dict]]]]:
     """创建完整的ONNX Runtime会话配置（SessionOptions + Providers）。
     
@@ -595,15 +596,18 @@ def create_onnx_session_config(
         auto_optimize_for_provider=auto_optimize_for_provider
     )
     
-    # 创建 Providers
-    providers = create_provider_options(
-        gpu_device_id=gpu_device_id,
-        gpu_memory_limit=gpu_memory_limit,
-        config_service=config_service,
-        allow_darwin_gpu=allow_darwin_gpu,
-        enable_model_cache=enable_model_cache,
-        model_path=model_path,
-    )
+    # 创建 Providers（use_gpu=False 表示调用方强制 CPU，优先级高于全局 GPU 加速开关，用于显存不足降级）
+    if use_gpu is False:
+        providers = ["CPUExecutionProvider"]
+    else:
+        providers = create_provider_options(
+            gpu_device_id=gpu_device_id,
+            gpu_memory_limit=gpu_memory_limit,
+            config_service=config_service,
+            allow_darwin_gpu=allow_darwin_gpu,
+            enable_model_cache=enable_model_cache,
+            model_path=model_path,
+        )
     
     return sess_options, providers
 
@@ -619,6 +623,7 @@ def create_onnx_session(
     cpu_threads: Optional[int] = None,
     execution_mode: Optional[str] = None,
     enable_model_cache: Optional[bool] = None,
+    use_gpu: Optional[bool] = None,
 ) -> Any:  # ort.InferenceSession
     """创建配置好的ONNX Runtime推理会话（一步到位）。
     
@@ -634,6 +639,7 @@ def create_onnx_session(
         cpu_threads: CPU推理线程数（None则从配置读取，默认0=自动）
         execution_mode: 执行模式sequential/parallel（None则从配置读取，默认sequential）
         enable_model_cache: 是否启用模型缓存（None则从配置读取，默认False）
+        use_gpu: 传 False 强制使用 CPU（用于显存不足降级）；None 则按全局 GPU 加速设置自动选择
         
     Returns:
         配置好的 InferenceSession 对象
@@ -675,7 +681,8 @@ def create_onnx_session(
         cpu_threads=cpu_threads,
         execution_mode=execution_mode,
         enable_model_cache=enable_model_cache,
-        model_path=model_path
+        model_path=model_path,
+        use_gpu=use_gpu,
     )
     
     # 创建会话
