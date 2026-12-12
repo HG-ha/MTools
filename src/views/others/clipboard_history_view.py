@@ -10,10 +10,12 @@ from typing import Callable, List, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
     ResizableSplitRow,
     segmented_tabs,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_switch,
@@ -165,7 +167,8 @@ class ClipboardHistoryView(ft.Container):
                 subtitle=self.image_meta_txt.value or "",
             )
 
-        self.image_preview_box = ft.Container(
+        self.image_preview_box = SurfaceContainer(
+            surface_role="card",
             visible=False,
             expand=True,
             padding=12,
@@ -528,39 +531,34 @@ class ClipboardHistoryView(ft.Container):
             self._page.show_dialog(ft.SnackBar(ft.Text(f"剪贴板快捷键已保存为 {self._hotkey_display()}"), duration=2200))
             self._safe_update()
 
-        dlg = ft.AlertDialog(
-            title=ft.Text("自定义剪贴板历史全局快捷键", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=410,
-                content=ft.Column(
-                    controls=[
-                        en_sw,
-                        ft.Row(
-                            controls=[
-                                ft.Row([cb_ctrl], tight=True),
-                                ft.Row([cb_alt], tight=True),
-                                ft.Row([cb_shift], tight=True),
-                                key_dd,
-                            ],
-                            spacing=8,
-                            run_spacing=8,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        preview_txt,
-                        ft.Text(
-                            "支持 Windows 与 macOS 系统级全局快捷键：在任意软件按下呼出浮窗，再按一次或按 Esc 收起。",
-                            size=11.5,
-                            color=ft.Colors.ON_SURFACE_VARIANT,
-                        ),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title="剪贴板历史全局快捷键",
+            icon=ft.Icons.KEYBOARD_ALT_OUTLINED,
+            width=430,
+            content=ft.Column(
+                controls=[
+                    en_sw,
+                    ft.Row(
+                        controls=[
+                            ft.Row([cb_ctrl], tight=True),
+                            ft.Row([cb_alt], tight=True),
+                            ft.Row([cb_shift], tight=True),
+                            key_dd,
+                        ],
+                        spacing=8,
+                        run_spacing=8,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    preview_txt,
+                ],
+                spacing=10,
+                tight=True,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.FilledButton("保存并生效", on_click=_save),
+                ft.FilledButton("保存并生效", icon=ft.Icons.CHECK, on_click=_save),
             ],
         )
         self._page.show_dialog(dlg)

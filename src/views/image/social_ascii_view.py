@@ -10,18 +10,20 @@ from typing import Callable, Optional
 
 import flet as ft
 
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
+    StructuredResultPanel,
     WorkspacePreviewPanel,
     tool_header,
     workspace_dropdown,
-    workspace_panel,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_pro_service import ImageProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class SocialAsciiView(ft.Container):
@@ -87,12 +89,17 @@ class SocialAsciiView(ft.Container):
             dense=True,
         )
         self.pick_btn = ft.OutlinedButton("选择图片", icon=ft.Icons.UPLOAD_FILE, on_click=self._on_pick)
-        self.output_field = workspace_text_field(label="输出文本 / 结果路径", multiline=True, min_lines=14, read_only=True, expand=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.result_panel = StructuredResultPanel(
+            "处理结果",
+            empty_icon=ft.Icons.IMAGE_ASPECT_RATIO_OUTLINED,
+            empty_title="选择图片或输入条形码内容",
+            expand=2,
+        )
         self.preview_panel = WorkspacePreviewPanel(
             "图片预览",
             empty_icon=ft.Icons.CROP_ORIGINAL,
-            empty_title="暂无图片预览",
-            empty_hint="裁剪社媒图或生成条形码后将在此预览",
+            empty_title="暂无预览",
             expand=1,
         )
 
@@ -108,14 +115,15 @@ class SocialAsciiView(ft.Container):
                 ft.Row([
                     self.img_or_text_input,
                     self.pick_btn,
-                    ft.FilledButton("生成 / 执行", icon=ft.Icons.PLAY_ARROW, on_click=self._on_run),
-                    ft.OutlinedButton("复制文本", icon=ft.Icons.COPY, on_click=self._on_copy),
+                    ft.FilledButton("执行", icon=ft.Icons.PLAY_ARROW, on_click=self._on_run),
+                    ft.OutlinedButton("复制", icon=ft.Icons.COPY, on_click=self._on_copy),
                 ], spacing=PADDING_SMALL, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 ResizableSplitRow(
-                    workspace_panel(self.output_field, expand=2),
+                    self.result_panel,
                     self.preview_panel,
                     page=self._page,
-                    initial_ratio=0.58,
+                    initial_ratio=0.55,
                 ),
             ],
             expand=True,
@@ -128,6 +136,7 @@ class SocialAsciiView(ft.Container):
         self.fit_dropdown.visible = mode == "social"
         self.barcode_type.visible = mode == "barcode"
         self.pick_btn.visible = mode in ("social", "ascii")
+        self.output_bar.visible = mode in ("social", "barcode")
         if mode == "barcode":
             self.img_or_text_input.label = "条形码内容"
             self.img_or_text_input.hint_text = "输入条形码编码内容（如 MTOOLS-2026）"
@@ -161,34 +170,42 @@ class SocialAsciiView(ft.Container):
         mode = self.mode_dropdown.value or "social"
         raw = (self.img_or_text_input.value or "").strip()
         if not raw:
-            self.output_field.value = "// 请先输入条形码内容" if mode == "barcode" else "// 请先选择或拖入图片文件"
+            self.result_panel.set_message("请先输入条形码内容" if mode == "barcode" else "请先选择或拖入图片文件", tone="info")
             self._safe_update()
             return
         try:
             if mode == "social":
                 src = Path(raw)
                 preset = self.preset_dropdown.value or "xiaohongshu_3_4"
-                out = Path(self.config_service.get_output_dir()) / f"{src.stem}_{preset}.png"
+                out_dir = self.output_bar.resolve_dir(src)
+                out = get_unique_path(out_dir / f"{src.stem}_{preset}.png")
                 res = await asyncio.to_thread(ImageProService.social_crop, src, out, preset, self.fit_dropdown.value or "cover")
-                self.output_field.value = json.dumps(res, ensure_ascii=False, indent=2)
+                self.output_bar.set_last_output(out)
+                self.result_panel.set_dict_result(res, badge="裁剪完成", output_path=out)
                 self.preview_panel.set_image(str(out), meta=out.name)
             elif mode == "barcode":
-                out = Path(self.config_service.get_output_dir()) / f"barcode_{self.barcode_type.value}.png"
+                out_dir = self.output_bar.resolve_dir()
+                out = get_unique_path(out_dir / f"barcode_{self.barcode_type.value}.png")
                 await asyncio.to_thread(ImageProService.generate_barcode, raw, out, self.barcode_type.value or "code128")
-                self.output_field.value = f"条形码已生成: {out}"
+                self.output_bar.set_last_output(out)
+                self.result_panel.set_dict_result({"output_path": str(out), "format": self.barcode_type.value, "text": raw}, badge="条形码已生成", output_path=out)
                 self.preview_panel.set_image(str(out), meta=out.name)
             else:
                 art = await asyncio.to_thread(ImageProService.image_to_ascii, Path(raw), 72)
-                self.output_field.value = art
+                self.result_panel.set_sections(
+                    [ft.Text(art, size=10, font_family=MONO_FONT_FAMILY, selectable=True)],
+                    raw_text=art,
+                    badge="ASCII 已生成",
+                )
                 self.preview_panel.clear()
         except Exception as exc:
-            self.output_field.value = f"// 执行失败: {exc}"
+            self.result_panel.set_message(f"执行失败: {exc}", tone="error")
         self._safe_update()
 
     async def _on_copy(self, e=None) -> None:
-        if self.output_field.value:
-            await ft.Clipboard().set(self.output_field.value)
-            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=2000))
+        if self.result_panel.raw_text:
+            await ft.Clipboard().set(self.result_panel.raw_text)
+            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:

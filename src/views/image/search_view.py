@@ -69,7 +69,9 @@ class ImageSearchView(ft.Container):
            horizontal_alignment=ft.CrossAxisAlignment.CENTER, spacing=8), alignment=ft.Alignment.CENTER)
         self.image_preview_container = SurfaceContainer(
             ft.Stack([self.query_placeholder, self.image_preview], fit=ft.StackFit.EXPAND),
-            height=180, bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST, border_radius=8,
+            surface_role="card",
+            height=180, bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT), border_radius=8,
             on_click=self._on_query_preview_click, tooltip="选择搜索图片")
         self.image_path_text = ft.Text("未选择图片", size=12, max_lines=2,
             overflow=ft.TextOverflow.ELLIPSIS, color=ft.Colors.ON_SURFACE_VARIANT)
@@ -116,7 +118,6 @@ class ImageSearchView(ft.Container):
                    alignment=ft.MainAxisAlignment.SPACE_BETWEEN),
             self.progress_container, self.results_container, self.pagination_row,
         ], expand=True, spacing=8), expand=True)
-        self.results_panel.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
         self.content = ft.Column([
             tool_header("图片搜索", "", self._handle_back),
             ResizableSplitRow(

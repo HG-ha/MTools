@@ -77,7 +77,7 @@ class TextDiffView(ft.Container):
         # 操作按钮栏
         action_bar = ft.Row(
             controls=[
-                ft.Button(
+                ft.FilledButton(
                     "开始对比",
                     icon=ft.Icons.COMPARE_ARROWS,
                     on_click=self._compare,
@@ -170,39 +170,33 @@ class TextDiffView(ft.Container):
             spacing=PADDING_SMALL,
         )
 
-        result_area = ft.Container(
-            content=ft.Column(
-                ref=self.diff_container,
-                controls=[
-                    ft.Container(
-                        content=ft.Column(
-                            controls=[
-                                ft.Icon(ft.Icons.COMPARE_ARROWS, size=48, color=ft.Colors.ON_SURFACE_VARIANT),
-                                ft.Text(
-                                    "在上方输入文本后点击「开始对比」",
-                                    size=13,
-                                    color=ft.Colors.ON_SURFACE_VARIANT,
-                                ),
-                            ],
-                            horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                            spacing=PADDING_SMALL,
-                        ),
-                        alignment=ft.Alignment.CENTER,
-                        padding=ft.Padding.symmetric(vertical=48),
-                    )
-                ],
-                scroll=ft.ScrollMode.AUTO,
-                expand=True,
-            ),
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=8,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-            padding=PADDING_SMALL,
+        result_area = ft.Column(
+            ref=self.diff_container,
+            controls=[
+                ft.Container(
+                    content=ft.Column(
+                        controls=[
+                            ft.Icon(ft.Icons.COMPARE_ARROWS, size=32, color=ft.Colors.PRIMARY),
+                            ft.Text(
+                                "在上方输入文本后点击「开始对比」",
+                                size=13,
+                                color=ft.Colors.ON_SURFACE_VARIANT,
+                            ),
+                        ],
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=PADDING_SMALL,
+                    ),
+                    alignment=ft.Alignment.CENTER,
+                    padding=ft.Padding.symmetric(vertical=36),
+                )
+            ],
+            scroll=ft.ScrollMode.AUTO,
             expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         result_panel = workspace_panel(
-            ft.Column([result_header, result_area], spacing=6, expand=True),
+            ft.Column([result_header, result_area], spacing=6, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
             expand=True,
         )
 

@@ -12,16 +12,15 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_pro_service import MediaProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class VideoBgmMixView(ft.Container):
@@ -62,11 +61,11 @@ class VideoBgmMixView(ft.Container):
         self.orig_vol = workspace_text_field(label="原声音量 (0-2)", value="1.0", width=130, dense=True)
         self.bgm_vol = workspace_text_field(label="BGM 音量 (0-2)", value="0.35", width=130, dense=True)
         self.loop_cb = ft.Checkbox(label="BGM 短于视频时自动循环", value=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
             "配乐合成结果",
             empty_icon=ft.Icons.LIBRARY_MUSIC_OUTLINED,
             empty_title="选择视频与 BGM 音频开始合成",
-            empty_hint="无损保留原视频画面，支持原声与 BGM 按比例混音或完全替换音轨",
             expand=True,
         )
 
@@ -86,10 +85,11 @@ class VideoBgmMixView(ft.Container):
                     ft.Container(self.loop_cb, width=205),
                     ft.FilledButton("开始合成", icon=ft.Icons.LIBRARY_MUSIC, on_click=self._on_run),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -135,7 +135,8 @@ class VideoBgmMixView(ft.Container):
         self.result_panel.set_message("正在合成音轨，请稍候...", tone="info")
         self._safe_update()
         try:
-            out = Path(self.config_service.get_output_dir()) / f"{v_src.stem}_bgm{v_src.suffix or '.mp4'}"
+            out_dir = self.output_bar.resolve_dir(v_src)
+            out = get_unique_path(out_dir / f"{v_src.stem}_bgm{v_src.suffix or '.mp4'}")
             res = await asyncio.to_thread(
                 self.service.mix_video_bgm,
                 v_src,
@@ -146,9 +147,8 @@ class VideoBgmMixView(ft.Container):
                 bgm_volume=float((self.bgm_vol.value or "0.35").strip() or "0.35"),
                 loop_bgm=bool(self.loop_cb.value),
             )
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("音轨合成完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out)
+            self.result_panel.set_dict_result(res, badge="音轨合成完成", output_path=out)
         except Exception as exc:
             self.result_panel.set_message(f"合成失败: {exc}", tone="error")
         self._safe_update()

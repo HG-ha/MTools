@@ -12,16 +12,15 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_pro_service import MediaProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class VideoTransformView(ft.Container):
@@ -58,11 +57,11 @@ class VideoTransformView(ft.Container):
         )
         self.fliph_cb = ft.Checkbox(label="水平镜像", value=False)
         self.flipv_cb = ft.Checkbox(label="垂直翻转", value=False)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
-            "处理日志与输出",
+            "处理结果",
             empty_icon=ft.Icons.CROP_ROTATE,
             empty_title="选择视频进行去黑边、裁切或旋转",
-            empty_hint="可先点「仅探测黑边」自动填入 cropdetect 裁切区域，再执行转换",
             expand=True,
         )
 
@@ -72,7 +71,7 @@ class VideoTransformView(ft.Container):
                 ft.Row([
                     self.video_input,
                     ft.OutlinedButton("选择视频", icon=ft.Icons.VIDEO_FILE, on_click=self._on_pick),
-                    ft.OutlinedButton("仅探测黑边", icon=ft.Icons.CROP_FREE, on_click=self._on_detect),
+                    ft.OutlinedButton("探测黑边", icon=ft.Icons.CROP_FREE, on_click=self._on_detect),
                 ], spacing=PADDING_SMALL, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Row([
                     self.crop_input,
@@ -82,10 +81,11 @@ class VideoTransformView(ft.Container):
                     ft.Container(self.flipv_cb, width=106),
                     ft.FilledButton("开始转换", icon=ft.Icons.TRANSFORM, on_click=self._on_run),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def add_files(self, files: list[Path]) -> None:
@@ -120,9 +120,7 @@ class VideoTransformView(ft.Container):
             res = await asyncio.to_thread(self.service.detect_black_bars, src)
             if res.get("crop"):
                 self.crop_input.value = res["crop"]
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("黑边探测完成", tone="info")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.result_panel.set_dict_result(res, badge="黑边探测完成", tone="info")
         except Exception as exc:
             self.result_panel.set_message(f"探测失败: {exc}", tone="error")
         self._safe_update()
@@ -145,7 +143,8 @@ class VideoTransformView(ft.Container):
         self.result_panel.set_message("正在处理视频，请稍候...", tone="info")
         self._safe_update()
         try:
-            out = Path(self.config_service.get_output_dir()) / f"{src.stem}_transformed{src.suffix or '.mp4'}"
+            out_dir = self.output_bar.resolve_dir(src)
+            out = get_unique_path(out_dir / f"{src.stem}_transformed{src.suffix or '.mp4'}")
             res = await asyncio.to_thread(
                 self.service.transform_video,
                 src,
@@ -156,9 +155,8 @@ class VideoTransformView(ft.Container):
                 flip_v=bool(self.flipv_cb.value),
                 auto_crop=bool(self.auto_crop_cb.value),
             )
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("视频裁切转换完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out)
+            self.result_panel.set_dict_result(res, badge="转换完成", output_path=out)
         except Exception as exc:
             self.result_panel.set_message(f"处理失败: {exc}", tone="error")
         self._safe_update()

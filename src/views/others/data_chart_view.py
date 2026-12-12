@@ -11,15 +11,20 @@ import flet as ft
 
 from components.workspace_ui import (
     ResizableSplitRow,
+    StructuredResultPanel,
+    WorkspacePreviewPanel,
+    metric_card,
+    progress_bar_row,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.others_advanced_service import OthersAdvancedService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class DataChartView(ft.Container):
@@ -81,8 +86,19 @@ class DataChartView(ft.Container):
             multiline=True,
             expand=True,
         )
-        self.result_output = workspace_text_field(label="聚合统计结果", multiline=True, read_only=True, expand=True)
-        self.chart_img = ft.Image(src="", height=280, fit=ft.BoxFit.CONTAIN, visible=False)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=False)
+        self.stats_panel = StructuredResultPanel(
+            "聚合统计明细",
+            empty_icon=ft.Icons.LEADERBOARD_OUTLINED,
+            empty_title="粘贴或导入数据后执行统计",
+            expand=1,
+        )
+        self.chart_panel = WorkspacePreviewPanel(
+            "图表预览",
+            empty_icon=ft.Icons.BAR_CHART_ROUNDED,
+            empty_title="暂无图表",
+            expand=1,
+        )
 
         toolbar = ft.Row(
             controls=[
@@ -104,25 +120,28 @@ class DataChartView(ft.Container):
             controls=[
                 header,
                 toolbar,
+                self.output_bar,
                 ResizableSplitRow(
                     workspace_panel(self.data_input, expand=1),
-                    workspace_panel(
-                            ft.Column([self.chart_img, self.result_output], expand=True, spacing=8, horizontal_alignment=ft.CrossAxisAlignment.CENTER),
-                            expand=1,
-                        ),
+                    ResizableSplitRow(
+                        self.stats_panel,
+                        self.chart_panel,
+                        page=self._page,
+                        initial_ratio=0.46,
+                    ),
                     page=self._page,
-                    initial_ratio=0.45,
+                    initial_ratio=0.38,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _run(self) -> None:
         raw = self.data_input.value or ""
         if not raw.strip():
-            self.result_output.value = ""
-            self.chart_img.visible = False
+            self.stats_panel.set_empty()
+            self.chart_panel.clear()
             self._safe_update()
             return
         try:
@@ -132,9 +151,11 @@ class DataChartView(ft.Container):
                 value_col=self.val_input.value or "",
                 agg=self.agg_dropdown.value or "sum",
             )
-            labels = [it["label"] for it in agg["items"]]
-            values = [it["value"] for it in agg["items"]]
-            out_png = Path(self.config_service.get_output_dir()) / f"chart_{self.chart_dropdown.value}.png"
+            items = agg.get("items") or []
+            labels = [it["label"] for it in items]
+            values = [it["value"] for it in items]
+            out_dir = self.output_bar.resolve_dir()
+            out_png = get_unique_path(out_dir / f"chart_{self.chart_dropdown.value}.png")
             chart_res = OthersAdvancedService.render_chart_png(
                 labels,
                 values,
@@ -142,13 +163,36 @@ class DataChartView(ft.Container):
                 chart_type=self.chart_dropdown.value or "bar",
                 title=self.title_input.value or "Chart",
             )
+            self.output_bar.set_last_output(out_png)
             agg["chart_path"] = chart_res["output_path"]
-            self.result_output.value = json.dumps(agg, ensure_ascii=False, indent=2)
-            self.chart_img.src = str(out_png)
-            self.chart_img.visible = True
+            max_v = max((abs(float(v)) for v in values), default=1.0) or 1.0
+            total_v = sum(float(v) for v in values)
+            kpis = ft.Row(
+                [
+                    metric_card("分组数", str(len(items)), accent_color=ft.Colors.PRIMARY, min_width=95),
+                    metric_card("总计", f"{total_v:.2f}", min_width=105),
+                ],
+                spacing=8,
+                wrap=True,
+            )
+            bars = [
+                progress_bar_row(
+                    str(it["label"]),
+                    f"{float(it['value']):.2f}" if isinstance(it["value"], float) else str(it["value"]),
+                    abs(float(it["value"])) / max_v,
+                )
+                for it in items
+            ]
+            self.stats_panel.set_sections(
+                [kpis, ft.Column(bars, spacing=2, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text=json.dumps(agg, ensure_ascii=False, indent=2),
+                badge="统计完成",
+                output_path=out_png,
+            )
+            self.chart_panel.set_image(str(out_png), meta=out_png.name)
         except Exception as exc:
-            self.result_output.value = f"// 统计失败: {exc}"
-            self.chart_img.visible = False
+            self.stats_panel.set_message(f"统计失败: {exc}", tone="error")
+            self.chart_panel.clear()
         self._safe_update()
 
     def add_files(self, files: list[Path]) -> None:

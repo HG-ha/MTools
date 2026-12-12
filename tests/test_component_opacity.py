@@ -60,7 +60,7 @@ class ComponentOpacityTests(unittest.TestCase):
         self.update_surface(card)
         self.assertEqual(card.bgcolor, ft.Colors.SURFACE_CONTAINER_HIGH)
 
-    def test_transparent_inputs_keep_content_focus_and_menu_opaque(self):
+    def test_transparent_inputs_keep_content_focus_and_menu_follows_opacity(self):
         self.config.set_config_value('input_background_opacity', 0)
         field = workspace_text_field(value='原文')
         selector = workspace_dropdown(options=[ft.DropdownOption('a', '选项')], value='a')
@@ -72,7 +72,8 @@ class ComponentOpacityTests(unittest.TestCase):
         self.assertEqual(field.value, '原文')
         self.assertEqual(field.border, border)
         self.assertEqual(selector.value, 'a')
-        self.assertEqual(selector.menu_style.bgcolor, ft.Colors.SURFACE_CONTAINER_HIGH)
+        self.assertEqual(selector.menu_style.bgcolor, 'surfacecontainerhigh,0.0')
+        self.assertEqual(selector.menu_style.elevation, 0)
 
     def test_settings_save_one_category_and_restore_defaults(self):
         view = SettingsView.__new__(SettingsView)

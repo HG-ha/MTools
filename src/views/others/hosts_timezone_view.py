@@ -13,6 +13,9 @@ from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
     ResizableSplitRow,
+    StructuredResultPanel,
+    metric_card,
+    result_list_tile,
     tool_header,
     workspace_dropdown,
     workspace_panel,
@@ -102,12 +105,11 @@ class HostsTimezoneView(ft.Container):
         today = date.today()
         self.date_a_input = workspace_text_field(label="开始日期", value=today.isoformat(), width=118, dense=True, on_change=lambda e: self._refresh_tz())
         self.date_b_input = workspace_text_field(label="结束日期", value=(today + timedelta(days=30)).isoformat(), width=118, dense=True, on_change=lambda e: self._refresh_tz())
-        self.tz_output = workspace_text_field(
-            label="多城市 24h 会议对齐表与工作日统计",
-            multiline=True,
-            read_only=True,
+        self.tz_output = StructuredResultPanel(
+            "多城市 24h 会议对齐与工作日统计",
+            empty_icon=ft.Icons.PUBLIC,
+            empty_title="正在计算时区对齐",
             expand=True,
-            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
 
         left_panel = workspace_panel(
@@ -248,9 +250,53 @@ class HostsTimezoneView(ft.Container):
                     cols.append(f"{mark}{hhmm}{day_tag}")
                 star = "★" if slot["all_working"] else ""
                 lines.append(f"{slot['base_hour']}  " + " ".join(cols) + star)
-            self.tz_output.value = "\n".join(lines)
+
+            golden_str = ", ".join(plan["golden_hours"][:4]) if plan["golden_hours"] else "无全员重叠"
+            kpis = ft.Row(
+                [
+                    metric_card("自然日", f"{diff['calendar_days']} 天", subtitle=f"{diff['weeks']} 周", min_width=95),
+                    metric_card("工作日", f"{diff['workdays']} 天", accent_color=ft.Colors.PRIMARY, min_width=95),
+                    metric_card("周末", f"{diff['weekend_days']} 天", min_width=88),
+                    metric_card("推荐黄金时段", golden_str, accent_color=ft.Colors.GREEN if plan["golden_hours"] else None, min_width=135),
+                ],
+                spacing=6,
+                run_spacing=6,
+                wrap=True,
+            )
+            slot_tiles: list[ft.Control] = []
+            for slot in plan["slots"]:
+                city_parts = []
+                work_cnt = 0
+                for s_code, z in zip(short, tzs):
+                    c = slot["cities"][z]
+                    if c["working"]:
+                        work_cnt += 1
+                    parts = c["time"].split()
+                    mmdd, hhmm = (parts[0], parts[1]) if len(parts) == 2 else (base_mmdd, c["time"])
+                    day_tag = "(+1)" if mmdd > base_mmdd else ("(-1)" if mmdd < base_mmdd else "")
+                    dot = "●" if c["working"] else "○"
+                    city_parts.append(f"{dot} {s_code} {hhmm}{day_tag}")
+                is_gold = bool(slot["all_working"])
+                slot_tiles.append(
+                    result_list_tile(
+                        f"基准 {slot['base_hour']}",
+                        subtitle="  ·  ".join(city_parts),
+                        badge="黄金时段" if is_gold else f"{work_cnt}/{len(tzs)} 在岗",
+                        badge_tone="ok" if is_gold else ("info" if work_cnt >= len(tzs) - 1 else "neutral"),
+                        copy_value=f"{slot['base_hour']} -> " + " | ".join(city_parts),
+                    )
+                )
+            self.tz_output.set_sections(
+                [
+                    kpis,
+                    ft.Column(slot_tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                ],
+                raw_text="\n".join(lines),
+                badge=plan["date"],
+                badge_tone="info",
+            )
         except Exception as exc:
-            self.tz_output.value = f"// 计算失败: {exc}"
+            self.tz_output.set_message(f"计算失败: {exc}", tone="error")
         self._safe_update()
 
     async def _on_copy_hosts(self, e=None) -> None:

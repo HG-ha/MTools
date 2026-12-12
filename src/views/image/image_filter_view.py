@@ -16,13 +16,14 @@ from components.workspace_ui import (
     WorkspacePreviewPanel,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_pro_service import ImageProService
-from utils.file_utils import pick_files, reveal_in_file_manager
+from utils.file_utils import get_unique_path, pick_files, reveal_in_file_manager
 
 
 class ImageFilterView(ft.Container):
@@ -53,7 +54,8 @@ class ImageFilterView(ft.Container):
     def _build_ui(self) -> None:
         header = tool_header("滤镜调色", "", self._on_back_click)
         self.img_input = workspace_text_field(
-            label="图片路径（支持拖入，调整左侧滑块即时预览）",
+            label="图片路径",
+            hint_text="选择或拖入图片",
             expand=True,
             dense=True,
             on_submit=lambda _: self._trigger_live_preview(),
@@ -96,7 +98,8 @@ class ImageFilterView(ft.Container):
             on_change_end=lambda _: self._trigger_live_preview(),
         )
 
-        self.status_text = ft.Text("选择图片后自动实时预览效果，满意后点击「保存导出」", size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.status_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT, expand=True)
         self.reveal_btn = ft.TextButton(
             content="定位文件",
             icon=ft.Icons.FOLDER_OPEN,
@@ -107,8 +110,7 @@ class ImageFilterView(ft.Container):
         self.preview_panel = WorkspacePreviewPanel(
             "实时效果预览",
             empty_icon=ft.Icons.AUTO_FIX_HIGH,
-            empty_title="选择或拖入图片即时预览",
-            empty_hint="切换滤镜或拖动滑块松手后自动渲染预览，不会提前生成废图",
+            empty_title="选择或拖入图片",
             expand=2,
         )
 
@@ -117,7 +119,7 @@ class ImageFilterView(ft.Container):
                 ft.Row(
                     [
                         self.preset_dropdown,
-                        ft.TextButton("重置参数", icon=ft.Icons.RESTART_ALT, on_click=self._on_reset_params),
+                        ft.TextButton("重置", icon=ft.Icons.RESTART_ALT, on_click=self._on_reset_params),
                     ],
                     spacing=6,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -130,6 +132,7 @@ class ImageFilterView(ft.Container):
             ],
             spacing=2,
             scroll=ft.ScrollMode.AUTO,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         self.content = ft.Column(
@@ -144,6 +147,7 @@ class ImageFilterView(ft.Container):
                     spacing=PADDING_SMALL,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
+                self.output_bar,
                 ft.Row([self.status_text, self.reveal_btn], vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ResizableSplitRow(
                     workspace_panel(controls_col, expand=1),
@@ -200,8 +204,9 @@ class ImageFilterView(ft.Container):
                 return
             preset = self.preset_dropdown.value or "none"
             if save_to_output:
-                out = Path(self.config_service.get_output_dir()) / f"{src.stem}_{preset}.png"
-                out.parent.mkdir(parents=True, exist_ok=True)
+                out_dir = self.output_bar.resolve_dir(src)
+                out = get_unique_path(out_dir / f"{src.stem}_{preset}.png")
+                self.output_bar.set_last_output(out)
             else:
                 fd, tmp_str = tempfile.mkstemp(prefix="mt_flt_prev_", suffix=".png")
                 import os

@@ -11,8 +11,11 @@ import flet as ft
 
 from components.workspace_ui import (
     ResizableSplitRow,
+    StructuredResultPanel,
+    result_list_tile,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
@@ -58,23 +61,24 @@ class ShamirSecretView(ft.Container):
             ],
             on_select=lambda e: self._on_mode_change(),
         )
-        self.total_input = workspace_text_field(label="总份数 N", value="5", width=85, dense=True)
-        self.thresh_input = workspace_text_field(label="门限 K", value="3", width=85, dense=True)
-        self.card_title_input = workspace_text_field(label="应急卡标题", value="", hint_text="Backup Key", width=135, dense=True)
+        self.total_input = workspace_text_field(label="总份数 N", value="5", width=92, dense=True)
+        self.thresh_input = workspace_text_field(label="门限 K", value="3", width=90, dense=True)
+        self.card_title_input = workspace_text_field(label="卡片标题", value="", hint_text="Backup Key", width=135, dense=True)
         self.export_cards_btn = ft.OutlinedButton("导出二维码卡", icon=ft.Icons.QR_CODE_2, on_click=self._on_export_cards)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, subdir="shamir_cards", allow_same_as_source=False)
 
         self.input_field = workspace_text_field(
-            label="原始密钥 / 助记词 / 恢复码",
+            label="原始密钥 / 助记词",
             value="",
-            hint_text="输入要拆分的密钥、助记词或待体检口令（全程本地离线计算）...",
+            hint_text="输入要拆分的密钥、分片或待检测口令...",
             multiline=True,
             expand=True,
         )
-        self.output_field = workspace_text_field(
-            label="分片输出 / 还原结果 / 口令报告",
-            multiline=True,
-            read_only=True,
-            expand=True,
+        self.result_panel = StructuredResultPanel(
+            "分片列表 / 还原结果",
+            empty_icon=ft.Icons.KEY_OUTLINED,
+            empty_title="输入内容并点击「执行」",
+            expand=1,
         )
 
         toolbar = ft.Row(
@@ -85,7 +89,7 @@ class ShamirSecretView(ft.Container):
                 self.card_title_input,
                 ft.FilledButton("执行", icon=ft.Icons.SECURITY, on_click=lambda e: self._run()),
                 self.export_cards_btn,
-                ft.OutlinedButton("复制", icon=ft.Icons.COPY, on_click=self._on_copy),
+                ft.OutlinedButton("复制全部", icon=ft.Icons.COPY, on_click=self._on_copy),
             ],
             spacing=PADDING_SMALL,
             run_spacing=PADDING_SMALL,
@@ -97,15 +101,16 @@ class ShamirSecretView(ft.Container):
             controls=[
                 header,
                 toolbar,
+                self.output_bar,
                 ResizableSplitRow(
                     workspace_panel(self.input_field, expand=1),
-                    workspace_panel(self.output_field, expand=1),
+                    self.result_panel,
                     page=self._page,
-                    initial_ratio=0.50,
+                    initial_ratio=0.45,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -115,17 +120,18 @@ class ShamirSecretView(ft.Container):
         self.thresh_input.visible = is_split
         self.card_title_input.visible = is_split
         self.export_cards_btn.visible = is_split
+        self.output_bar.visible = is_split
         if m == "split":
-            self.input_field.label = "原始密钥 / 助记词 / 恢复码"
+            self.input_field.label = "原始密钥 / 助记词"
             self.input_field.hint_text = "输入要拆分的密钥或助记词..."
         elif m == "combine":
-            self.input_field.label = "粘贴至少 K 行 MTOOLS-SSS-v1:... 分片"
-            self.input_field.hint_text = "每行粘贴一条分片..."
+            self.input_field.label = "粘贴至少 K 行分片"
+            self.input_field.hint_text = "每行一条 MTOOLS-SSS-v1:... 分片"
             if self._last_shares:
                 k = int((self.thresh_input.value or "3").strip() or "3")
                 self.input_field.value = "\n".join(self._last_shares[:k])
         else:
-            self.input_field.label = "待体检口令（每行一个，仅本地离线计算）"
+            self.input_field.label = "待检测口令（每行一个）"
             self.input_field.hint_text = "每行输入一个待评估强度的口令..."
         self._safe_update()
 
@@ -133,26 +139,67 @@ class ShamirSecretView(ft.Container):
         m = self.mode_dropdown.value or "split"
         raw = self.input_field.value or ""
         if not raw.strip():
-            self.output_field.value = ""
+            self.result_panel.set_empty()
             self._safe_update()
             return
         try:
             if m == "split":
+                n_val = int((self.total_input.value or "5").strip())
+                k_val = int((self.thresh_input.value or "3").strip())
                 shares = OthersAdvancedService.shamir_split(
                     raw.strip(),
-                    total_shares=int((self.total_input.value or "5").strip()),
-                    threshold=int((self.thresh_input.value or "3").strip()),
+                    total_shares=n_val,
+                    threshold=k_val,
                 )
                 self._last_shares = shares
-                self.output_field.value = "\n".join(shares)
+                tiles = [
+                    result_list_tile(s, index=idx, badge=f"{k_val}-of-{n_val}", badge_tone="info", copy_value=s)
+                    for idx, s in enumerate(shares, 1)
+                ]
+                self.result_panel.set_sections(
+                    [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                    raw_text="\n".join(shares),
+                    badge=f"已生成 {len(shares)} 份分片",
+                )
             elif m == "combine":
                 recovered = OthersAdvancedService.shamir_combine(raw.splitlines())
-                self.output_field.value = f"=== 还原成功 ===\n\n{recovered}"
+                self.result_panel.set_sections(
+                    [result_list_tile(recovered, badge="还原成功", badge_tone="ok", copy_value=recovered)],
+                    raw_text=recovered,
+                    badge="还原成功",
+                )
             else:
                 res = OthersAdvancedService.audit_passwords(raw)
-                self.output_field.value = json.dumps(res, ensure_ascii=False, indent=2)
+                items = res.get("items") if isinstance(res, dict) else (res if isinstance(res, list) else [])
+                tiles = []
+                for idx, it in enumerate(items, 1):
+                    if not isinstance(it, dict):
+                        continue
+                    lvl = str(it.get("level") or it.get("rating") or "")
+                    tone = "ok" if any(x in lvl.lower() for x in ("strong", "高", "强")) else ("error" if any(x in lvl.lower() for x in ("weak", "低", "弱")) else "warn")
+                    ent = it.get("entropy_bits", it.get("entropy", ""))
+                    pwd_disp = str(it.get("masked") or it.get("password") or f"口令 #{idx}")
+                    advice = " · ".join(it.get("issues") or []) if isinstance(it.get("issues"), list) else str(it.get("advice") or "")
+                    tiles.append(
+                        result_list_tile(
+                            pwd_disp,
+                            index=idx,
+                            subtitle=advice,
+                            meta=f"{ent} bits" if ent != "" else "",
+                            badge=lvl or "已评估",
+                            badge_tone=tone,
+                        )
+                    )
+                if tiles:
+                    self.result_panel.set_sections(
+                        [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                        raw_text=json.dumps(res, ensure_ascii=False, indent=2),
+                        badge=f"共检测 {len(tiles)} 项",
+                    )
+                else:
+                    self.result_panel.set_dict_result(res if isinstance(res, dict) else {"items": res}, badge="检测完成")
         except Exception as exc:
-            self.output_field.value = f"// 执行失败: {exc}"
+            self.result_panel.set_message(f"执行失败: {exc}", tone="error")
         self._safe_update()
 
     def _on_export_cards(self, e=None) -> None:
@@ -161,21 +208,31 @@ class ShamirSecretView(ft.Container):
         if not self._last_shares:
             return
         try:
-            out_dir = Path(self.config_service.get_output_dir()) / "shamir_cards"
+            out_dir = self.output_bar.resolve_dir()
             files = OthersAdvancedService.render_shamir_cards(
                 self._last_shares,
                 out_dir,
                 title=self.card_title_input.value or "MTools Backup Key",
             )
-            self.output_field.value = f"已导出 {len(files)} 张二维码应急恢复卡:\n" + "\n".join(files) + "\n\n" + "\n".join(self._last_shares)
+            self.output_bar.set_last_output(out_dir)
+            tiles = [
+                result_list_tile(str(fp), index=idx, copy_value=str(fp), reveal_path=str(fp))
+                for idx, fp in enumerate(files, 1)
+            ]
+            self.result_panel.set_sections(
+                [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text="\n".join(self._last_shares),
+                badge=f"已导出 {len(files)} 张应急卡",
+                output_path=out_dir,
+            )
         except Exception as exc:
-            self.output_field.value = f"// 导出失败: {exc}"
+            self.result_panel.set_message(f"导出失败: {exc}", tone="error")
         self._safe_update()
 
     async def _on_copy(self, e=None) -> None:
-        if self.output_field.value:
-            await ft.Clipboard().set(self.output_field.value)
-            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=2000))
+        if self.result_panel.raw_text:
+            await ft.Clipboard().set(self.result_panel.raw_text)
+            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:

@@ -1,8 +1,14 @@
 """Shared building blocks for task-oriented tool views."""
 
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any, Callable, Optional
+import unicodedata
+
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
-import unicodedata
 from components.surface import SurfaceContainer, SurfaceTextField, SurfaceDropdown
 
 
@@ -121,7 +127,7 @@ def compact_file_toolbar(control) -> None:
             control.expand = True
             control.border = None
             control.padding = 8
-            control.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
+            control.bgcolor = ft.Colors.TRANSPARENT
         compact_file_toolbar(control.content)
     elif isinstance(control, (ft.Column, ft.Row)):
         if isinstance(control, ft.Row) and any(
@@ -290,32 +296,44 @@ def _dock_file_actions(file_area):
 def tool_header(title: str, description: str = "", on_back=None, actions=None) -> ft.Row:
     """A compact single-line title with a predictable back action and optional tools."""
     _ = description  # 卡片入口已展示简介，工具内页顶部统一保持简洁单行标题
-    controls = [
-        ft.IconButton(
+    back_btn = SurfaceContainer(
+        surface_role="input",
+        width=30,
+        height=30,
+        border_radius=7,
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        alignment=ft.Alignment.CENTER,
+        content=ft.IconButton(
             icon=ft.Icons.ARROW_BACK,
-            icon_size=16,
-            width=30,
-            height=30,
+            icon_size=15,
+            width=28,
+            height=28,
             padding=0,
             tooltip="返回 (⌘[ / Alt+←)",
             on_click=on_back,
             style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=7),
-                bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                shape=ft.RoundedRectangleBorder(radius=6),
+                bgcolor=ft.Colors.TRANSPARENT,
                 color=ft.Colors.ON_SURFACE,
                 padding=0,
             ),
         ),
+    )
+    controls = [
+        back_btn,
         ft.Text(title, size=16, weight=ft.FontWeight.W_600, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS, expand=True),
     ]
     controls.extend(actions or [])
-    return ft.Row(controls=controls, spacing=6,
+    return ft.Row(controls=controls, spacing=8,
                   vertical_alignment=ft.CrossAxisAlignment.CENTER)
 
 
 def workspace_panel(content: ft.Control, *, scroll: ft.ScrollMode | None = None, **kwargs) -> ft.Container:
     """A quiet surface shared by file, canvas and editor workspaces."""
     inset = kwargs.pop("padding", 9)
+    if isinstance(content, ft.Column) and content.horizontal_alignment in (None, ft.CrossAxisAlignment.START):
+        content.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
     if scroll is not None:
         # Keep the inset inside the viewport so outlined fields can paint their
         # floating labels above their own bounds at the start of the form.
@@ -420,10 +438,16 @@ def _simplify_option_groups(control: ft.Control) -> None:
     elif isinstance(control, (ft.Column, ft.Row)):
         if isinstance(control, ft.Column):
             control.horizontal_alignment = ft.CrossAxisAlignment.STRETCH
-        elif control.controls and all(isinstance(c, (ft.Icon, ft.Text)) for c in control.controls):
-            for child in control.controls:
-                if isinstance(child, ft.Text):
-                    child.expand = True
+        else:
+            if getattr(control, "wrap", False):
+                control.controls = [
+                    ft.Row([c], tight=True) if isinstance(c, ft.Checkbox) else c
+                    for c in control.controls
+                ]
+            if control.controls and all(isinstance(c, (ft.Icon, ft.Text)) for c in control.controls):
+                for child in control.controls:
+                    if isinstance(child, ft.Text):
+                        child.expand = True
         for child in control.controls:
             _simplify_option_groups(child)
 
@@ -941,31 +965,38 @@ def batch_file_workspace(header, file_area, file_list, options, action, status=N
     _wrap_file_hints(file_area)
     compact_file_toolbar(file_area)
     if isinstance(file_area, ft.Container):
-        file_area.expand = True
-        file_area.padding = 12
-        file_area.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
-        file_area.border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
         inner = file_area.content
+        if isinstance(file_area, SurfaceContainer):
+            file_area.expand = True
+            file_area.padding = 12
+            file_area.bgcolor = ft.Colors.SURFACE_CONTAINER_LOW
+            file_area.border = ft.Border.all(1, ft.Colors.OUTLINE_VARIANT)
+            file_panel_ctrl = file_area
+        else:
+            file_panel_ctrl = workspace_panel(inner, expand=True, padding=12)
     else:
         inner = file_area
         file_area.expand = True
+        file_panel_ctrl = file_area
     if isinstance(inner, ft.Column):
         inner.expand = True
         for control in inner.controls:
             if isinstance(control, ft.Row):
                 # A wrapping row cannot contain an expanding spacer: Flutter's
                 # Wrap gives children unbounded horizontal constraints.
-                control.controls = [item for item in control.controls if not (
-                    isinstance(item, ft.Container) and item.expand and item.content is None
-                )]
+                control.controls = [
+                    ft.Row([item], tight=True) if isinstance(item, ft.Checkbox) else item
+                    for item in control.controls
+                    if not (isinstance(item, ft.Container) and item.expand and item.content is None)
+                ]
                 control.wrap = True
                 control.spacing = 8
             if isinstance(control, ft.Container) and control.content is file_list:
                 control.height = None
                 control.expand = True
-                control.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
+                control.bgcolor = ft.Colors.TRANSPARENT
                 control.border = None
-    _dock_file_actions(file_area)
+    _dock_file_actions(file_panel_ctrl)
     for section in options:
         _simplify_option_groups(section)
         section.expand = None
@@ -1006,7 +1037,7 @@ def batch_file_workspace(header, file_area, file_list, options, action, status=N
     controls = [
         header,
         ResizableSplitRow(
-            file_area,
+            file_panel_ctrl,
             options_panel,
             initial_ratio=round(1.0 - opt_ratio, 3),
             min_ratio=0.36,
@@ -1121,11 +1152,16 @@ def workspace_text_field(*args, **kwargs) -> ft.TextField:
             ),
         )
         if kwargs.get("label"):
-            # Do NOT set size_constraints when label is set (Flutter reserves floating-label notch
-            # above the border, and InputDecoration.constraints only adds invisible outer height rather
-            # than expanding the drawn OutlineInputBorder). Instead use label_style.size == text_size
-            # (13) + vertical=13 content_padding so under VisualDensity.COMPACT (-8px vertical),
-            # BOTH empty and filled TextField borders measure the exact same 36px as Dropdown & Button!
+            raw_w = kwargs.get("width")
+            if isinstance(raw_w, (int, float)) and 0 < raw_w < 1000:
+                lbl_units = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(kwargs["label"]))
+                icon_pad = (
+                    (36 if (kwargs.get("can_reveal_password") or kwargs.get("suffix_icon")) else 0)
+                    + (34 if kwargs.get("prefix_icon") else 0)
+                )
+                min_single_line_w = int(lbl_units * 6.8 + 26 + icon_pad)
+                if raw_w < min_single_line_w:
+                    kwargs["width"] = min_single_line_w
             kwargs.setdefault("label_style", ft.TextStyle(size=13, color=ft.Colors.ON_SURFACE_VARIANT))
             kwargs.setdefault("content_padding", ft.Padding.symmetric(horizontal=12, vertical=13))
         else:
@@ -1153,12 +1189,15 @@ class _SwitchChangeEvent:
 
 
 class WorkspaceSwitch(ft.Container):
-    """精致桌面级紧凑开关（34×19 轨道 + 15×15 圆点 + 原生无缩放清晰文字），与 ft.Switch API 完全兼容。"""
+    """精致桌面级紧凑开关（34×20 轨道 + 1px 等宽内缩边框 + 14×14 同心圆点），与 ft.Switch API 完全兼容。"""
 
     _TRACK_W = 34
-    _TRACK_H = 19
-    _THUMB_SIZE = 15
-    _THUMB_PAD = 2
+    _TRACK_H = 20
+    _BORDER_W = 1
+    _INNER_W = _TRACK_W - 2 * _BORDER_W  # 32
+    _INNER_H = _TRACK_H - 2 * _BORDER_W  # 18
+    _THUMB_SIZE = 14
+    _THUMB_PAD = (_INNER_H - _THUMB_SIZE) // 2  # 2 (上下左右内边距均为精确整数 2px，圆心与两侧半圆完全同心)
 
     def __init__(
         self,
@@ -1200,7 +1239,7 @@ class WorkspaceSwitch(ft.Container):
             border_radius=self._TRACK_H / 2,
             clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
             animate=ft.Animation(150, ft.AnimationCurve.EASE_OUT),
-            content=ft.Stack([self._thumb], width=self._TRACK_W, height=self._TRACK_H),
+            content=ft.Stack([self._thumb], width=self._INNER_W, height=self._INNER_H),
         )
         txt_size = (label_text_style.size if label_text_style and label_text_style.size else 12.5)
         txt_weight = (label_text_style.weight if label_text_style else None)
@@ -1242,18 +1281,18 @@ class WorkspaceSwitch(ft.Container):
 
     @classmethod
     def _thumb_left(cls, on: bool) -> float:
-        return float(cls._TRACK_W - cls._THUMB_SIZE - cls._THUMB_PAD if on else cls._THUMB_PAD)
+        return float(cls._INNER_W - cls._THUMB_SIZE - cls._THUMB_PAD if on else cls._THUMB_PAD)
 
     def _sync_visual(self) -> None:
         on = self._value
         self._thumb.left = self._thumb_left(on)
         if on:
             self._track.bgcolor = ft.Colors.PRIMARY
-            self._track.border = None
+            self._track.border = ft.Border.all(self._BORDER_W, ft.Colors.PRIMARY)
             self._thumb.bgcolor = ft.Colors.ON_PRIMARY
         else:
             self._track.bgcolor = ft.Colors.SURFACE_CONTAINER_HIGHEST
-            self._track.border = ft.Border.all(1, ft.Colors.OUTLINE)
+            self._track.border = ft.Border.all(self._BORDER_W, ft.Colors.OUTLINE)
             self._thumb.bgcolor = ft.Colors.ON_SURFACE_VARIANT
         self.opacity = 0.45 if self.disabled else 1.0
 
@@ -1308,7 +1347,7 @@ class WorkspaceSwitch(ft.Container):
 
 
 def workspace_switch(*args, **kwargs) -> WorkspaceSwitch:
-    """精致桌面级紧凑开关（34×19 轨道 + 无缩放清晰文字，告别臃肿 Material 3 大药丸）。"""
+    """精致桌面级紧凑开关（34×20 轨道 + 无缩放清晰文字，告别臃肿 Material 3 大药丸）。"""
     return WorkspaceSwitch(*args, **kwargs)
 
 
@@ -1351,16 +1390,17 @@ def empty_state_box(
     """Centered empty-state placeholder matching MTools native workspace style."""
     items: list[ft.Control] = [
         ft.Container(
-            content=ft.Icon(icon, size=30, color=ft.Colors.ON_SURFACE_VARIANT),
-            width=56,
-            height=56,
-            border_radius=28,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            content=ft.Icon(icon, size=24, color=ft.Colors.PRIMARY),
+            width=48,
+            height=48,
+            border_radius=24,
+            bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.PRIMARY),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.20, ft.Colors.PRIMARY)),
             alignment=ft.Alignment.CENTER,
         ),
         ft.Text(
             title,
-            size=14,
+            size=13.5,
             weight=ft.FontWeight.W_500,
             color=ft.Colors.ON_SURFACE,
             text_align=ft.TextAlign.CENTER,
@@ -1607,23 +1647,229 @@ def progress_bar_row(
     )
 
 
+_STRUCTURED_KEY_LABELS: dict[str, str] = {
+    "output_path": "输出文件",
+    "output_dir": "输出目录",
+    "path": "路径",
+    "source": "源文件",
+    "src": "源文件",
+    "dst": "目标路径",
+    "original_bytes": "原始大小",
+    "encrypted_bytes": "加密后大小",
+    "decrypted_bytes": "还原后大小",
+    "size_bytes": "文件大小",
+    "total_uncompressed_bytes": "原始总大小",
+    "total_size": "总大小",
+    "count": "数量",
+    "packed_count": "打包文件数",
+    "entry_count": "条目数",
+    "total_entries": "总条目数",
+    "fixed_entries": "修复乱码数",
+    "garbled_count": "修复编码项",
+    "detected_encoding": "识别编码",
+    "width": "宽度",
+    "height": "高度",
+    "psnr": "PSNR (dB)",
+    "mae": "平均像素误差",
+    "diff_ratio": "差异像素占比",
+    "watermark": "提取内容",
+    "text": "文本内容",
+    "mode": "模式",
+    "format": "格式",
+    "kind": "类型",
+    "duration": "时长",
+    "rows": "行数",
+    "row_count": "行数",
+    "col_count": "列数",
+    "matches": "命中项",
+    "match_count": "命中总数",
+    "replaced_files": "已修改文件数",
+    "replaced_count": "替换总处数",
+}
+
+_BYTE_SIZE_KEYS = {
+    "original_bytes",
+    "encrypted_bytes",
+    "decrypted_bytes",
+    "size_bytes",
+    "total_uncompressed_bytes",
+    "total_size",
+}
+
+
+def _human_bytes(num: int | float) -> str:
+    val = float(num)
+    for unit in ("B", "KB", "MB", "GB"):
+        if abs(val) < 1024.0 or unit == "GB":
+            return f"{int(val)} B" if unit == "B" else f"{val:.1f} {unit}"
+        val /= 1024.0
+    return f"{val:.1f} TB"
+
+
+async def _copy_to_clipboard_with_snack(page: ft.Page | None, text: str, label: str = "已复制到剪贴板") -> None:
+    if not text:
+        return
+    await ft.Clipboard().set(text)
+    if page is not None:
+        try:
+            page.show_dialog(ft.SnackBar(ft.Text(label), duration=1600))
+        except Exception:
+            pass
+
+
+def result_list_tile(
+    title: str,
+    *,
+    index: int | None = None,
+    subtitle: str = "",
+    meta: str = "",
+    badge: str = "",
+    badge_tone: str = "neutral",
+    leading: ft.Control | None = None,
+    copy_value: str | None = None,
+    reveal_path: str | Path | None = None,
+    on_click=None,
+    trailing: list[ft.Control] | None = None,
+    mono: bool = True,
+) -> ft.Control:
+    """高密度单行桌面级列表条目（支持序号、状态徽章、一键复制与打开所在目录）。"""
+    row_controls: list[ft.Control] = []
+    if leading is not None:
+        row_controls.append(leading)
+    elif index is not None:
+        row_controls.append(
+            ft.Container(
+                content=ft.Text(f"#{index}", size=10.5, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY, weight=ft.FontWeight.W_600),
+                bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
+                border_radius=5,
+                padding=ft.Padding.symmetric(horizontal=6, vertical=2),
+            )
+        )
+
+    if subtitle:
+        main_col: ft.Control = ft.Column(
+            [
+                ft.Text(
+                    title,
+                    size=12,
+                    font_family=MONO_FONT_FAMILY if mono else None,
+                    selectable=on_click is None,
+                    max_lines=2,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                ),
+                ft.Text(subtitle, size=11, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+            ],
+            spacing=1,
+            tight=True,
+            expand=True,
+        )
+    else:
+        main_col = ft.Text(
+            title,
+            size=12,
+            font_family=MONO_FONT_FAMILY if mono else None,
+            selectable=on_click is None,
+            expand=True,
+            max_lines=2,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
+    row_controls.append(main_col)
+
+    if meta:
+        row_controls.append(
+            ft.Text(meta, size=11, font_family=MONO_FONT_FAMILY, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True)
+        )
+    if badge:
+        row_controls.append(status_pill(badge, tone=badge_tone))
+    if trailing:
+        row_controls.extend(trailing)
+
+    if reveal_path is not None:
+        def _do_reveal(_e, p=reveal_path):
+            from utils.file_utils import reveal_in_file_manager
+            reveal_in_file_manager(p)
+
+        row_controls.append(
+            ft.IconButton(
+                icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                icon_size=14,
+                width=26,
+                height=26,
+                padding=0,
+                tooltip="在文件管理器中定位",
+                on_click=_do_reveal,
+            )
+        )
+
+    if copy_value is not None:
+        def _do_copy(e, val=copy_value):
+            pg = getattr(e, "page", None) or _try_get_page(e.control)
+            if pg is not None and hasattr(pg, "run_task"):
+                pg.run_task(_copy_to_clipboard_with_snack, pg, val)
+
+        row_controls.append(
+            ft.IconButton(
+                icon=ft.Icons.CONTENT_COPY_OUTLINED,
+                icon_size=14,
+                width=26,
+                height=26,
+                padding=0,
+                tooltip="复制",
+                on_click=_do_copy,
+            )
+        )
+
+    return SurfaceContainer(
+        surface_role="card",
+        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        border_radius=7,
+        padding=ft.Padding.symmetric(horizontal=9, vertical=5),
+        ink=on_click is not None,
+        on_click=on_click,
+        content=ft.Row(row_controls, spacing=8, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+    )
+
+
 class StructuredResultPanel(SurfaceContainer):
-    """Structured Material 3 output panel (KPI cards + badges + bars + KV rows + copyable raw text)."""
+    """Structured Material 3 output panel (KPI cards + badges + list tiles + KV rows + copy/open header actions)."""
 
     def __init__(
         self,
-        title: str = "分析结果",
+        title: str = "处理结果",
         *,
         empty_icon=ft.Icons.ANALYTICS_OUTLINED,
         empty_title: str = "暂无结果",
-        empty_hint: str = "配置参数并执行后将在此展示结构化结果",
+        empty_hint: str = "",
         expand: int | bool = 1,
         width: int | None = None,
         visible: bool = True,
     ) -> None:
-        self._title_text = ft.Text(title, size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._title_text = ft.Text(title, size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._badge_slot = ft.Container(visible=False)
         self._subtitle_text = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
-        self._body_col = ft.Column(spacing=8, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self._output_path: Optional[Path] = None
+        self._open_dir_btn = ft.IconButton(
+            icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+            icon_size=15,
+            width=26,
+            height=26,
+            padding=0,
+            tooltip="打开所在目录",
+            visible=False,
+            on_click=self._on_open_output_dir,
+        )
+        self._copy_btn = ft.IconButton(
+            icon=ft.Icons.CONTENT_COPY_OUTLINED,
+            icon_size=14,
+            width=26,
+            height=26,
+            padding=0,
+            tooltip="复制结果",
+            visible=False,
+            on_click=self._on_copy_raw,
+        )
+        self._body_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
         self._empty = empty_state_box(empty_icon, empty_title, empty_hint, expand=True)
         self._empty.visible = True
         self._body_col.visible = False
@@ -1633,7 +1879,15 @@ class StructuredResultPanel(SurfaceContainer):
             content=ft.Column(
                 controls=[
                     ft.Row(
-                        [self._title_text, ft.Container(expand=True), self._subtitle_text],
+                        [
+                            self._title_text,
+                            self._badge_slot,
+                            ft.Container(expand=True),
+                            self._subtitle_text,
+                            self._open_dir_btn,
+                            self._copy_btn,
+                        ],
+                        spacing=6,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     self._empty,
@@ -1652,9 +1906,36 @@ class StructuredResultPanel(SurfaceContainer):
             visible=visible,
         )
 
+    def _on_open_output_dir(self, _e=None) -> None:
+        if self._output_path is not None:
+            from utils.file_utils import reveal_in_file_manager
+            reveal_in_file_manager(self._output_path)
+
+    @property
+    def value(self) -> str:
+        return self.raw_text
+
+    def _on_copy_raw(self, e) -> None:
+        if not self.raw_text:
+            return
+        pg = getattr(e, "page", None) or _try_get_page(self)
+        if pg is not None and hasattr(pg, "run_task"):
+            pg.run_task(_copy_to_clipboard_with_snack, pg, self.raw_text)
+
+    def _sync_header_actions(self, *, badge: str = "", badge_tone: str = "ok", output_path: str | Path | None = None) -> None:
+        if badge:
+            self._badge_slot.content = status_pill(badge, tone=badge_tone)
+            self._badge_slot.visible = True
+        else:
+            self._badge_slot.visible = False
+        self._output_path = Path(output_path) if output_path else None
+        self._open_dir_btn.visible = self._output_path is not None
+        self._copy_btn.visible = bool(self.raw_text)
+
     def set_empty(self, subtitle: str = "") -> None:
         self.raw_text = ""
         self._subtitle_text.value = subtitle
+        self._sync_header_actions()
         self._body_col.controls.clear()
         self._body_col.visible = False
         self._empty.visible = True
@@ -1662,34 +1943,328 @@ class StructuredResultPanel(SurfaceContainer):
     def set_message(self, message: str, *, tone: str = "info") -> None:
         self.raw_text = message
         self._subtitle_text.value = ""
+        self._sync_header_actions()
         self._body_col.controls = [
             ft.Container(
                 content=ft.Row(
                     [
                         ft.Icon(
                             ft.Icons.ERROR_OUTLINE if tone == "error" else ft.Icons.INFO_OUTLINE,
-                            size=18,
+                            size=17,
                             color=ft.Colors.ERROR if tone == "error" else ft.Colors.PRIMARY,
                         ),
-                        ft.Text(message, size=13, expand=True, selectable=True),
+                        ft.Text(message, size=12.5, expand=True, selectable=True),
                     ],
                     spacing=8,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
                 bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR if tone == "error" else ft.Colors.PRIMARY),
-                border_radius=8,
-                padding=10,
+                border_radius=7,
+                padding=9,
             )
         ]
         self._empty.visible = False
         self._body_col.visible = True
 
-    def set_sections(self, controls: list[ft.Control], *, raw_text: str = "", subtitle: str = "") -> None:
+    def set_sections(
+        self,
+        controls: list[ft.Control],
+        *,
+        raw_text: str = "",
+        subtitle: str = "",
+        badge: str = "",
+        badge_tone: str = "ok",
+        output_path: str | Path | None = None,
+    ) -> None:
         self.raw_text = raw_text
         self._subtitle_text.value = subtitle
+        self._sync_header_actions(badge=badge, badge_tone=badge_tone, output_path=output_path)
         self._body_col.controls = controls
         self._empty.visible = False
         self._body_col.visible = True
+
+    def set_dict_result(
+        self,
+        data: dict[str, Any],
+        *,
+        badge: str = "已完成",
+        tone: str = "ok",
+        label_map: dict[str, str] | None = None,
+        output_path: str | Path | None = None,
+        extra_sections: list[ft.Control] | None = None,
+    ) -> None:
+        """将字典结果自动渲染为中文键值表 + 交互式文件/条目列表（告别英文 key 与 JSON 裸文本）。"""
+        eff_output = output_path or data.get("output_path") or data.get("output_dir")
+        kv_controls: list[ft.Control] = []
+        list_sections: list[ft.Control] = []
+        merged_labels = {**_STRUCTURED_KEY_LABELS, **(label_map or {})}
+
+        for k, v in data.items():
+            lbl = merged_labels.get(str(k), str(k))
+            if isinstance(v, list):
+                if not v:
+                    continue
+                list_sections.append(
+                    ft.Text(f"{lbl} ({len(v)})", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT)
+                )
+                tiles: list[ft.Control] = []
+                for idx, item in enumerate(v[:150], 1):
+                    if isinstance(item, dict):
+                        t_main = str(item.get("name") or item.get("path") or item.get("text") or json.dumps(item, ensure_ascii=False))
+                        t_sub = str(item.get("detail") or item.get("subtitle") or "")
+                        t_meta = _human_bytes(item["size"]) if isinstance(item.get("size"), (int, float)) else ""
+                        tiles.append(result_list_tile(t_main, index=idx, subtitle=t_sub, meta=t_meta, copy_value=t_main))
+                    else:
+                        s_val = str(item)
+                        is_p = ("/" in s_val or "\\" in s_val) and len(s_val) < 512 and Path(s_val).exists()
+                        tiles.append(
+                            result_list_tile(
+                                s_val,
+                                index=idx,
+                                copy_value=s_val,
+                                reveal_path=s_val if is_p else None,
+                            )
+                        )
+                list_sections.append(ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            elif isinstance(v, dict):
+                sub_str = "  ·  ".join(f"{merged_labels.get(str(sk), str(sk))}: {sv}" for sk, sv in v.items())
+                kv_controls.append(kv_row(lbl, sub_str))
+            else:
+                if str(k) in _BYTE_SIZE_KEYS and isinstance(v, (int, float)):
+                    disp = f"{_human_bytes(v)} ({int(v):,} B)"
+                elif isinstance(v, float):
+                    disp = f"{v:.4f}" if abs(v) < 10 else f"{v:.2f}"
+                else:
+                    disp = str(v)
+                kv_controls.append(kv_row(lbl, disp))
+
+        sections: list[ft.Control] = []
+        if kv_controls:
+            sections.append(ft.Column(kv_controls, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+        sections.extend(list_sections)
+        if extra_sections:
+            sections.extend(extra_sections)
+        self.set_sections(
+            sections,
+            raw_text=json.dumps(data, ensure_ascii=False, indent=2),
+            badge=badge,
+            badge_tone=tone,
+            output_path=eff_output,
+        )
+
+
+class OutputDirBar(ft.Row):
+    """紧凑统一的桌面端输出目录设置栏（支持默认目录、选择目录、同源文件目录与一键打开目录）。"""
+
+    def __init__(
+        self,
+        page: ft.Page | None,
+        config_service: Any = None,
+        *,
+        subdir: str = "",
+        label: str = "输出目录",
+        allow_same_as_source: bool = True,
+        default_same_as_source: bool = False,
+    ) -> None:
+        self._page = page
+        self.config_service = config_service
+        base = Path(config_service.get_output_dir()) if (config_service and hasattr(config_service, "get_output_dir")) else (Path.cwd() / "output")
+        self._default_dir = (base / subdir) if subdir else base
+        self._last_output: Optional[Path] = None
+
+        self.path_input = workspace_text_field(
+            label=label,
+            value=str(self._default_dir),
+            expand=True,
+            dense=True,
+            disabled=default_same_as_source,
+        )
+        self.same_dir_switch: Optional[WorkspaceSwitch] = None
+        controls: list[ft.Control] = [self.path_input]
+        if allow_same_as_source:
+            self.same_dir_switch = workspace_switch(
+                label="同源文件目录",
+                value=default_same_as_source,
+                on_change=self._on_same_dir_toggle,
+            )
+            controls.append(self.same_dir_switch)
+
+        self.browse_btn = ft.IconButton(
+            icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+            icon_size=17,
+            tooltip="选择输出目录",
+            disabled=default_same_as_source,
+            on_click=self._on_browse,
+        )
+        self.open_btn = ft.IconButton(
+            icon=ft.Icons.LAUNCH_ROUNDED,
+            icon_size=16,
+            tooltip="打开输出目录",
+            on_click=self._on_open_dir,
+        )
+        controls.extend([self.browse_btn, self.open_btn])
+        super().__init__(
+            controls=controls,
+            spacing=6,
+            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        )
+
+    def _on_same_dir_toggle(self, _e=None) -> None:
+        use_src = bool(self.same_dir_switch and self.same_dir_switch.value)
+        self.path_input.disabled = use_src
+        self.browse_btn.disabled = use_src
+        try:
+            self.update()
+        except Exception:
+            pass
+
+    async def _on_browse(self, _e=None) -> None:
+        if self._page is None:
+            return
+        from utils.file_utils import get_directory_path
+        chosen = await get_directory_path(self._page, dialog_title="选择输出目录")
+        if chosen:
+            self.path_input.value = chosen
+            if self.same_dir_switch and self.same_dir_switch.value:
+                self.same_dir_switch.value = False
+                self.path_input.disabled = False
+                self.browse_btn.disabled = False
+            try:
+                self.update()
+            except Exception:
+                pass
+
+    def _on_open_dir(self, _e=None) -> None:
+        from utils.file_utils import reveal_in_file_manager
+        target = self._last_output if (self._last_output and self._last_output.exists()) else self.resolve_dir()
+        target.mkdir(parents=True, exist_ok=True) if target.suffix == "" and not target.exists() else None
+        reveal_in_file_manager(target)
+
+    def set_last_output(self, path: str | Path | None) -> None:
+        self._last_output = Path(path) if path else None
+
+    def resolve_dir(self, source_path: str | Path | None = None) -> Path:
+        if self.same_dir_switch and self.same_dir_switch.value and source_path is not None:
+            sp = Path(source_path).expanduser().resolve()
+            out = sp if sp.is_dir() else sp.parent
+        else:
+            raw = (self.path_input.value or "").strip()
+            out = Path(raw).expanduser() if raw else self._default_dir
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+
+def workspace_output_dir_bar(
+    page: ft.Page | None,
+    config_service: Any = None,
+    *,
+    subdir: str = "",
+    label: str = "输出目录",
+    allow_same_as_source: bool = True,
+    default_same_as_source: bool = False,
+) -> OutputDirBar:
+    """创建统一的输出目录设置栏。"""
+    return OutputDirBar(
+        page,
+        config_service,
+        subdir=subdir,
+        label=label,
+        allow_same_as_source=allow_same_as_source,
+        default_same_as_source=default_same_as_source,
+    )
+
+
+def workspace_dialog(
+    page: ft.Page | None,
+    *,
+    title: str,
+    content: ft.Control,
+    actions: list[ft.Control] | None = None,
+    icon=None,
+    header_trailing: ft.Control | None = None,
+    width: int = 520,
+    height: int | None = None,
+    modal: bool = True,
+    on_close: Callable[[], None] | None = None,
+) -> ft.AlertDialog:
+    """统一桌面端模态弹窗与表单弹窗骨架（清晰标题栏 + 右上角关闭键 + 分隔线 + 底部操作栏）。"""
+    def _close(_e=None) -> None:
+        if callable(on_close):
+            on_close()
+        elif page is not None:
+            try:
+                page.pop_dialog()
+            except Exception:
+                pass
+
+    page_w = getattr(page, "width", None) or getattr(getattr(page, "window", None), "width", None) or 1080
+    page_h = getattr(page, "height", None) or getattr(getattr(page, "window", None), "height", None) or 760
+    eff_w = int(min(width, max(340, float(page_w) - 96)))
+    eff_h = int(min(height, max(240, float(page_h) - 168))) if height is not None else None
+
+    header_row = ft.Row(
+        controls=[
+            *([ft.Icon(icon, size=18, color=ft.Colors.PRIMARY)] if icon else []),
+            ft.Text(title, size=15, weight=ft.FontWeight.W_600, expand=True, no_wrap=True, overflow=ft.TextOverflow.ELLIPSIS),
+            *([header_trailing] if header_trailing is not None else []),
+            ft.IconButton(
+                icon=ft.Icons.CLOSE_ROUNDED,
+                icon_size=17,
+                width=28,
+                height=28,
+                padding=0,
+                tooltip="关闭",
+                on_click=_close,
+            ),
+        ],
+        spacing=8,
+        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+    )
+
+    title_block = ft.Column(
+        controls=[
+            header_row,
+            ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+        ],
+        spacing=8,
+        tight=True,
+        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+    )
+
+    body_controls: list[ft.Control] = [content]
+    body_container = ft.Container(
+        width=eff_w,
+        height=eff_h,
+        content=content,
+    )
+
+    footer_actions = list(actions) if actions is not None else [ft.FilledButton("确定", on_click=_close)]
+    _ = body_controls
+    return ft.AlertDialog(
+        modal=modal,
+        title=title_block,
+        title_padding=ft.Padding.only(left=18, right=14, top=13, bottom=0),
+        content=body_container,
+        content_padding=ft.Padding.only(left=18, right=18, top=12, bottom=12),
+        actions=[
+            ft.Column(
+                controls=[
+                    ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+                    ft.Row(
+                        controls=footer_actions,
+                        spacing=8,
+                        alignment=ft.MainAxisAlignment.END,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                ],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            )
+        ],
+        actions_padding=ft.Padding.only(left=18, right=18, top=0, bottom=13),
+        actions_alignment=ft.MainAxisAlignment.END,
+    )
 
 
 def segmented_tabs(

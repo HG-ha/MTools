@@ -12,16 +12,15 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_creative_service import MediaCreativeService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class VideoComposeFxView(ft.Container):
@@ -81,11 +80,11 @@ class VideoComposeFxView(ft.Container):
         )
         self.key_color_input = workspace_text_field(label="抠像色 HEX", value="#00FF00", width=115, dense=True, visible=False)
         self.sim_input = workspace_text_field(label="容差 (0.05-0.6)", value="0.25", width=130, dense=True, visible=False)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
-            "视频合成结果",
+            "合成结果",
             empty_icon=ft.Icons.MOVIE_FILTER,
             empty_title="选择两路素材并开始合成",
-            empty_hint="支持左右/上下双视频对比、画中画小窗叠加 (PiP) 与绿幕/蓝幕抠像换背景",
             expand=True,
         )
 
@@ -118,10 +117,11 @@ class VideoComposeFxView(ft.Container):
                 header,
                 row_files,
                 row_opts,
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -170,7 +170,8 @@ class VideoComposeFxView(ft.Container):
         self._safe_update()
         try:
             mode = self.mode_dropdown.value or "hstack"
-            out = Path(self.config_service.get_output_dir()) / f"{pa.stem}_{mode}.mp4"
+            out_dir = self.output_bar.resolve_dir(pa)
+            out = get_unique_path(out_dir / f"{pa.stem}_{mode}.mp4")
             if mode in ("hstack", "vstack"):
                 res = await asyncio.to_thread(self.service.compare_videos_split, pa, pb, out, mode)
             elif mode == "pip":
@@ -184,9 +185,8 @@ class VideoComposeFxView(ft.Container):
                     self.key_color_input.value or "#00FF00",
                     float((self.sim_input.value or "0.25").strip() or "0.25"),
                 )
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("视频合成完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out)
+            self.result_panel.set_dict_result(res, badge="视频合成完成", output_path=out)
         except Exception as exc:
             self.result_panel.set_message(f"合成失败: {exc}", tone="error")
         self._safe_update()

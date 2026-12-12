@@ -7,6 +7,9 @@ from typing import Any, List, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer, normalized_opacity
+from components.workspace_ui import workspace_dialog
+from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 from services.active_tools_service import ActiveToolInfo, ActiveToolsManager
 from utils.lifecycle import is_control_mounted
 
@@ -56,6 +59,16 @@ def toggle_active_tools_panel(page: Any) -> None:
     list_col = ft.Column(spacing=8, tight=True, scroll=ft.ScrollMode.AUTO)
     header_count = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
 
+    def _resolve_surface_opacity(role_key: str) -> float:
+        default_val = DEFAULT_COMPONENT_OPACITIES[role_key]
+        cfg = getattr(page, "_surface_config", None)
+        if cfg is None:
+            mv = getattr(page, "_main_view", None) or getattr(page, "_main_view_instance", None)
+            cfg = getattr(mv, "config_service", None) if mv is not None else None
+        if cfg is not None and hasattr(cfg, "get_config_value"):
+            return normalized_opacity(cfg.get_config_value(role_key, default_val), default_val)
+        return default_val
+
     def _confirm_or_release(info: ActiveToolInfo) -> None:
         if not info.is_busy:
             mgr.release(info.tool_id)
@@ -74,22 +87,25 @@ def toggle_active_tools_panel(page: Any) -> None:
             except Exception:
                 pass
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text(f"停止并释放「{info.name}」？", size=16, weight=ft.FontWeight.W_600),
+        dlg = workspace_dialog(
+            page,
+            title=f"停止并释放「{info.name}」",
+            icon=ft.Icons.STOP_CIRCLE_OUTLINED,
+            width=430,
             content=ft.Text(
                 "该工具当前仍在后台运行任务或服务，确认停止后将中断当前操作并释放占用的内存与端口。",
-                size=13,
+                size=12.5,
             ),
             actions=[
                 ft.TextButton("取消", on_click=_cancel),
                 ft.FilledButton(
                     "停止并释放",
                     icon=ft.Icons.STOP_CIRCLE_OUTLINED,
+                    style=ft.ButtonStyle(bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR),
                     on_click=_do_stop,
                 ),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
+            on_close=_cancel,
         )
         try:
             page.show_dialog(dlg)
@@ -158,7 +174,7 @@ def toggle_active_tools_panel(page: Any) -> None:
                 )
             )
 
-        return ft.Container(
+        item_card = SurfaceContainer(
             content=ft.Row(
                 controls=[
                     ft.Container(
@@ -175,11 +191,14 @@ def toggle_active_tools_panel(page: Any) -> None:
                 spacing=10,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
+            surface_role="card",
             padding=ft.Padding.symmetric(horizontal=10, vertical=8),
             border_radius=10,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
         )
+        item_card.apply_background_opacity(_resolve_surface_opacity("card_background_opacity"))
+        return item_card
 
     def _render_snapshot(snap: List[ActiveToolInfo], *, do_update: bool = True) -> None:
         header_count.value = f"共 {len(snap)} 项" if snap else "空闲"
@@ -214,7 +233,8 @@ def toggle_active_tools_panel(page: Any) -> None:
             except Exception:
                 pass
 
-    panel_card = ft.Container(
+    panel_opacity = _resolve_surface_opacity("panel_background_opacity")
+    panel_card = SurfaceContainer(
         content=ft.Column(
             controls=[
                 ft.Row(
@@ -243,18 +263,22 @@ def toggle_active_tools_panel(page: Any) -> None:
             spacing=8,
             tight=True,
         ),
+        surface_role="panel",
         width=380,
         padding=14,
         border_radius=14,
-        bgcolor=ft.Colors.SURFACE,
-        border=ft.Border.all(1, ft.Colors.OUTLINE),
+        bgcolor=ft.Colors.SURFACE_CONTAINER,
+        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+        blur=ft.Blur(16, 16, ft.BlurTileMode.CLAMP) if panel_opacity < 0.99 else None,
+        clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
         shadow=ft.BoxShadow(
             spread_radius=0,
             blur_radius=16,
-            color=ft.Colors.with_opacity(0.24, ft.Colors.BLACK),
+            color=ft.Colors.with_opacity(0.22, ft.Colors.BLACK),
             offset=ft.Offset(0, 6),
         ),
     )
+    panel_card.apply_background_opacity(panel_opacity)
 
     # 限制滚动高度以防工具过多超出窗口
     panel_card.content.controls[2].constraints = ft.BoxConstraints(max_height=420)

@@ -14,7 +14,9 @@ from typing import Any, Callable, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    workspace_dialog,
     workspace_switch,
     FileWorkspaceColumn,
     ResizableSplitRow,
@@ -130,7 +132,8 @@ class VisualPipelineBuilder(ft.Column):
             max_lines=2,
             overflow=ft.TextOverflow.ELLIPSIS,
         )
-        summary_banner = ft.Container(
+        summary_banner = SurfaceContainer(
+            surface_role="card",
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,
@@ -243,7 +246,7 @@ class VisualPipelineBuilder(ft.Column):
 
     def _refresh_summary_only(self) -> None:
         if not self.steps:
-            self.summary_txt.value = "当前流程为空：点击右上角或下方「添加步骤」，从图片、视频、音频、文档工具中挑选步骤串联"
+            self.summary_txt.value = "当前流程为空，点击「添加步骤」串联工具"
         else:
             self.summary_txt.value = f"共 {len(self.steps)} 步：{describe_workflow_steps(self.steps)}"
 
@@ -253,31 +256,14 @@ class VisualPipelineBuilder(ft.Column):
 
         if not self.steps:
             items.append(
-                ft.Container(
-                    padding=ft.Padding.symmetric(vertical=24, horizontal=16),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                    border_radius=10,
-                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-                    content=ft.Column(
-                        controls=[
-                            ft.Icon(ft.Icons.ADD_TASK_ROUNDED, size=34, color=ft.Colors.PRIMARY),
-                            ft.Text("还没有添加处理步骤", size=14, weight=ft.FontWeight.W_600),
-                            ft.Text(
-                                "点击下方按钮挑选第 1 个工具（如：去除 EXIF、调整尺寸、视频静音切除、图片合成 PDF 等），系统会自动将上一步输出传入下一步",
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                text_align=ft.TextAlign.CENTER,
-                            ),
-                            ft.FilledButton(
-                                "选择第 1 个处理工具",
-                                icon=ft.Icons.ADD_ROUNDED,
-                                on_click=lambda _: self._open_tool_picker_dialog(replace_index=None),
-                            ),
-                        ],
-                        spacing=8,
-                        tight=True,
-                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
+                empty_state_box(
+                    ft.Icons.ADD_TASK_ROUNDED,
+                    "尚未添加处理步骤",
+                    "点击下方按钮添加第 1 个工具，输出将自动传递给下一步",
+                    on_click=lambda _: self._open_tool_picker_dialog(replace_index=None),
+                    button_label="添加第 1 步工具",
+                    button_icon=ft.Icons.ADD_ROUNDED,
+                    expand=False,
                 )
             )
             self.steps_col.controls = items
@@ -286,24 +272,13 @@ class VisualPipelineBuilder(ft.Column):
         total = len(self.steps)
         for idx, step in enumerate(self.steps):
             items.append(self._build_step_card(idx, step, total))
-            if idx + 1 < total:
-                items.append(
-                    ft.Row(
-                        controls=[
-                            ft.Icon(ft.Icons.ARROW_DOWNWARD_ROUNDED, size=15, color=ft.Colors.PRIMARY),
-                            ft.Text("自动把上一步处理结果传给下一步", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                        ],
-                        spacing=4,
-                        alignment=ft.MainAxisAlignment.CENTER,
-                    )
-                )
 
         items.append(
             ft.Container(
-                padding=ft.Padding.only(top=4, bottom=8),
-                alignment=ft.Alignment.CENTER,
-                content=ft.FilledTonalButton(
-                    "继续添加下一步工具",
+                padding=ft.Padding.only(top=2, bottom=4),
+                alignment=ft.Alignment.CENTER_LEFT,
+                content=ft.OutlinedButton(
+                    "添加下一步",
                     icon=ft.Icons.ADD_ROUNDED,
                     on_click=lambda _: self._open_tool_picker_dialog(replace_index=None),
                 ),
@@ -446,11 +421,12 @@ class VisualPipelineBuilder(ft.Column):
             )
             body_rows.append(merge_chk)
 
-        return ft.Container(
+        return SurfaceContainer(
+            surface_role="card",
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=10,
-            padding=12,
+            border_radius=9,
+            padding=10,
             content=ft.Column(
                 controls=body_rows,
                 spacing=8,
@@ -487,9 +463,11 @@ class VisualPipelineBuilder(ft.Column):
             if opts and str_val not in {k for k, _ in opts}:
                 str_val = opts[0][0]
                 params[pname] = coerce_step_param_value(spec, str_val)
+            max_txt_len = max((len(str(txt)) for _, txt in opts), default=8)
+            sel_w = max(188, min(255, max_txt_len * 13 + 42))
             return workspace_dropdown(
                 label=label,
-                width=192,
+                width=sel_w,
                 dense=True,
                 value=str_val,
                 options=[ft.dropdown.Option(key=k, text=txt) for k, txt in opts],
@@ -662,7 +640,8 @@ class VisualPipelineBuilder(ft.Column):
                 tid = item["tool_id"]
                 tone = _CATEGORY_TONES.get(item["category_key"], "neutral")
                 cards.append(
-                    ft.Container(
+                    SurfaceContainer(
+                        surface_role="card",
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                         border_radius=8,
@@ -719,24 +698,22 @@ class VisualPipelineBuilder(ft.Column):
         search_tf.on_change = _on_q_change
         _render_picker()
 
-        title_str = f"更换第 {(replace_index or 0) + 1} 步的处理工具" if replace_index is not None else "选择要加入流水线的处理工具"
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text(title_str, size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=680,
-                height=470,
-                content=ft.Column(
-                    controls=[search_tf, cat_row, ft.Divider(height=1), list_col],
-                    spacing=8,
-                    expand=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                ),
+        title_str = f"更换第 {(replace_index or 0) + 1} 步工具" if replace_index is not None else "添加流水线工具"
+        dlg = workspace_dialog(
+            self._page,
+            title=title_str,
+            icon=ft.Icons.ADD_TASK_ROUNDED,
+            width=640,
+            height=430,
+            content=ft.Column(
+                controls=[search_tf, cat_row, ft.Divider(height=1), list_col],
+                spacing=8,
+                expand=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._page.show_dialog(dlg)
 
@@ -780,27 +757,21 @@ class VisualPipelineBuilder(ft.Column):
                 self._emit_toast(f"保存失败：{exc}", error=True)
 
         name_tf.on_submit = _do_save
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("保存为可复用工作流预设", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=440,
-                content=ft.Column(
-                    controls=[
-                        ft.Text("保存后可在「工具流水线」与「目录监控」中随时一键选用。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                        name_tf,
-                        desc_tf,
-                    ],
-                    spacing=10,
-                    tight=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title="保存流水线预设",
+            icon=ft.Icons.SAVE_OUTLINED,
+            width=430,
+            content=ft.Column(
+                controls=[name_tf, desc_tf],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.FilledButton("保存预设", icon=ft.Icons.SAVE_OUTLINED, on_click=_do_save),
+                ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("保存", icon=ft.Icons.SAVE_OUTLINED, on_click=_do_save),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._page.show_dialog(dlg)
 
@@ -821,21 +792,16 @@ def open_visual_workflow_editor_dialog(
         initial_preset_name=initial_preset_name,
         on_preset_saved=on_saved,
     )
-    dlg = ft.AlertDialog(
-        modal=True,
-        title=ft.Row(
-            controls=[
-                ft.Icon(ft.Icons.ACCOUNT_TREE_OUTLINED, size=20, color=ft.Colors.PRIMARY),
-                ft.Text("可视化配置流水线预设", size=16, weight=ft.FontWeight.W_600),
-            ],
-            spacing=8,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-        ),
-        content=ft.Container(width=780, height=520, content=builder),
+    dlg = workspace_dialog(
+        page,
+        title="配置流水线预设",
+        icon=ft.Icons.ACCOUNT_TREE_OUTLINED,
+        width=700,
+        height=460,
+        content=builder,
         actions=[
-            ft.TextButton("完成关闭", on_click=lambda _: page.pop_dialog()),
+            ft.FilledButton("完成", icon=ft.Icons.CHECK_ROUNDED, on_click=lambda _: page.pop_dialog()),
         ],
-        actions_alignment=ft.MainAxisAlignment.END,
     )
     page.show_dialog(dlg)
 
@@ -896,7 +862,8 @@ class WorkflowView(ft.Container):
         )
         self.status_banner_txt = ft.Text("就绪：在右侧编排好处理步骤、左侧添加文件后点击右下角「运行流水线」", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.result_files_col = ft.Column(spacing=4, tight=True)
-        self.result_box = ft.Container(
+        self.result_box = SurfaceContainer(
+            surface_role="panel",
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,

@@ -12,16 +12,15 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_pro_service import ImageProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class BlindWatermarkView(ft.Container):
@@ -56,14 +55,14 @@ class BlindWatermarkView(ft.Container):
             ],
             on_select=lambda e: self._on_mode_change(),
         )
-        self.img_input = workspace_text_field(label="图片路径（支持拖入）", expand=True, dense=True)
-        self.wm_text_input = workspace_text_field(label="隐形水印文本（最多 120 字节）", value="", hint_text="输入要嵌入的版权/溯源文本", width=260, dense=True)
-        self.strength_input = workspace_text_field(label="嵌入强度 (10-60)", value="28", width=130, dense=True)
+        self.img_input = workspace_text_field(label="图片路径", hint_text="选择或拖入图片", expand=True, dense=True)
+        self.wm_text_input = workspace_text_field(label="水印文本", value="", hint_text="最多 120 字节", width=250, dense=True)
+        self.strength_input = workspace_text_field(label="强度 (10-60)", value="28", width=130, dense=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
-            "盲水印执行结果",
+            "执行结果",
             empty_icon=ft.Icons.VERIFIED_USER_OUTLINED,
             empty_title="选择图片嵌入或提取隐形水印",
-            empty_hint="基于 8×8 DCT 频域调制，肉眼不可见且支持无原图直接提取校验",
             expand=True,
         )
 
@@ -80,16 +79,18 @@ class BlindWatermarkView(ft.Container):
                     self.strength_input,
                     ft.FilledButton("执行", icon=ft.Icons.VERIFIED_USER, on_click=self._on_run),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
         is_embed = (self.mode_dropdown.value or "embed") == "embed"
         self.wm_text_input.visible = is_embed
         self.strength_input.visible = is_embed
+        self.output_bar.visible = is_embed
         self._safe_update()
 
     def add_files(self, files: list[Path]) -> None:
@@ -125,7 +126,8 @@ class BlindWatermarkView(ft.Container):
                     self.result_panel.set_message("请输入要嵌入的隐形水印文本", tone="info")
                     self._safe_update()
                     return
-                out = Path(self.config_service.get_output_dir()) / f"{src.stem}_blind_wm.png"
+                out_dir = self.output_bar.resolve_dir(src)
+                out = get_unique_path(out_dir / f"{src.stem}_blind_wm.png")
                 res = await asyncio.to_thread(
                     ImageProService.embed_blind_watermark,
                     src,
@@ -133,14 +135,11 @@ class BlindWatermarkView(ft.Container):
                     self.wm_text_input.value or "",
                     float((self.strength_input.value or "28").strip() or "28"),
                 )
+                self.output_bar.set_last_output(out)
+                self.result_panel.set_dict_result(res, badge="水印嵌入完成", output_path=out)
             else:
                 res = await asyncio.to_thread(ImageProService.extract_blind_watermark, src)
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections(
-                [ft.Row([status_pill("水印嵌入完成" if mode == "embed" else "水印提取完成", tone="ok")]), ft.Column(rows, spacing=0)],
-                raw_text=raw_json,
-            )
+                self.result_panel.set_dict_result(res, badge="水印提取完成")
         except Exception as exc:
             self.result_panel.set_message(f"执行失败: {exc}", tone="error")
         self._safe_update()

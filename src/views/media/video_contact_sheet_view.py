@@ -14,15 +14,14 @@ from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
     WorkspacePreviewPanel,
-    kv_row,
-    status_pill,
     tool_header,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_creative_service import MediaCreativeService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class VideoContactSheetView(ft.Container):
@@ -56,18 +55,17 @@ class VideoContactSheetView(ft.Container):
         self.rows_input = workspace_text_field(label="行数", value="4", width=85, dense=True)
         self.tile_w_input = workspace_text_field(label="单帧宽度 (px)", value="320", width=130, dense=True)
         self.ts_cb = ft.Checkbox(label="叠加每帧时间戳", value=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
             "生成结果",
             empty_icon=ft.Icons.MOVIE_FILTER,
             empty_title="选择视频生成预览墙",
-            empty_hint="将按设定行列均匀抽帧并拼合带时间戳的大图",
             expand=1,
         )
         self.preview_panel = WorkspacePreviewPanel(
             "预览墙缩略图",
             empty_icon=ft.Icons.GRID_ON,
-            empty_title="暂无预览墙图片",
-            empty_hint="生成完成后将在此展示 Contact Sheet 预览",
+            empty_title="暂无预览",
             expand=2,
         )
 
@@ -98,6 +96,7 @@ class VideoContactSheetView(ft.Container):
                 header,
                 row1,
                 row2,
+                self.output_bar,
                 ResizableSplitRow(
                     self.result_panel,
                     self.preview_panel,
@@ -106,7 +105,7 @@ class VideoContactSheetView(ft.Container):
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def add_files(self, files: list[Path]) -> None:
@@ -138,7 +137,8 @@ class VideoContactSheetView(ft.Container):
         self.result_panel.set_message("正在抽帧合成预览墙，请稍候...", tone="info")
         self._safe_update()
         try:
-            out = Path(self.config_service.get_output_dir()) / f"{src.stem}_contact_sheet.png"
+            out_dir = self.output_bar.resolve_dir(src)
+            out = get_unique_path(out_dir / f"{src.stem}_contact_sheet.png")
             res = await asyncio.to_thread(
                 MediaCreativeService.generate_contact_sheet,
                 src,
@@ -148,9 +148,8 @@ class VideoContactSheetView(ft.Container):
                 tile_width=int((self.tile_w_input.value or "320").strip() or "320"),
                 show_timestamps=bool(self.ts_cb.value),
             )
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("生成完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out)
+            self.result_panel.set_dict_result(res, badge="生成完成", output_path=out)
             self.preview_panel.set_image(str(out), meta=out.name)
         except Exception as exc:
             self.result_panel.set_message(f"生成失败: {exc}", tone="error")

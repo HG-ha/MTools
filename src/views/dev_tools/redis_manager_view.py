@@ -10,6 +10,7 @@ from typing import Any, Callable, Optional
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
     workspace_switch,
     ResizableSplitRow,
@@ -20,6 +21,7 @@ from components.workspace_ui import (
     segmented_tabs,
     status_pill,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_text_field,
@@ -804,15 +806,16 @@ class RedisManagerView(ft.Container):
             else (ft.Colors.GREEN if output in ("OK", "PONG") else ft.Colors.ON_SURFACE)
         )
         self.cli_log_col.controls.append(
-            ft.Container(
+            SurfaceContainer(
+                surface_role="card",
                 padding=ft.Padding.symmetric(horizontal=10, vertical=8),
                 border_radius=8,
-                bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+                bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
                 border=ft.Border.all(
                     1,
                     ft.Colors.with_opacity(0.35, ft.Colors.ERROR)
                     if not ok
-                    else ft.Colors.with_opacity(0.10, ft.Colors.ON_SURFACE),
+                    else ft.Colors.OUTLINE_VARIANT,
                 ),
                 content=ft.Column(
                     [
@@ -989,27 +992,27 @@ class RedisManagerView(ft.Container):
                 test_status.color = ft.Colors.ERROR
                 self._safe_update()
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("编辑 Redis 连接" if cur else "新建 Redis 连接", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=460,
-                content=ft.Column(
-                    controls=[
-                        name_tf,
-                        ft.Row([host_tf, port_tf], spacing=8),
-                        ft.Row([user_tf, pwd_tf], spacing=8),
-                        ft.Row([db_tf, ft.Row([ssl_cb], tight=True)], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                        test_status,
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title="编辑 Redis 连接" if cur else "新建 Redis 连接",
+            icon=ft.Icons.MEMORY_ROUNDED,
+            width=480,
+            content=ft.Column(
+                controls=[
+                    name_tf,
+                    ft.Row([host_tf, port_tf], spacing=8),
+                    ft.Row([user_tf, pwd_tf], spacing=8),
+                    ft.Row([db_tf, ft.Row([ssl_cb], tight=True)], spacing=12, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                    test_status,
+                ],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.OutlinedButton("测试连接", icon=ft.Icons.BOLT, on_click=lambda _: self._page.run_task(_test_async)),
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.FilledButton("保存并连接", on_click=_save),
+                ft.FilledButton("保存并连接", icon=ft.Icons.CHECK, on_click=_save),
             ],
         )
         self._page.show_dialog(dlg)

@@ -19,12 +19,14 @@ from components.workspace_ui import (
     status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_creative_service import ImageCreativeService
+from utils.file_utils import get_unique_path
 
 
 class WcagWallpaperView(ft.Container):
@@ -102,13 +104,13 @@ class WcagWallpaperView(ft.Container):
             width=265,
             dense=True,
         )
-        self.seed_input = workspace_text_field(label="随机种子", value="42", width=85, dense=True)
-        self.wp_status = ft.Text("调整色板与风格后点击「生成高清壁纸」离线渲染", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.seed_input = workspace_text_field(label="种子", value="42", width=88, dense=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=False)
+        self.wp_status = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.wp_preview = WorkspacePreviewPanel(
-            "壁纸实时预览",
+            "壁纸预览",
             empty_icon=ft.Icons.WALLPAPER_OUTLINED,
             empty_title="暂无壁纸预览",
-            empty_hint="点击上方「生成高清壁纸」后将在此展示高清壁纸缩略图并保存 PNG",
             expand=True,
         )
 
@@ -153,13 +155,14 @@ class WcagWallpaperView(ft.Container):
                     ft.Row(
                         [
                             self.colors_input,
-                            ft.FilledButton("生成高清壁纸", icon=ft.Icons.WALLPAPER, on_click=self._on_gen_wp),
+                            ft.FilledButton("生成壁纸", icon=ft.Icons.WALLPAPER, on_click=self._on_gen_wp),
                         ],
                         spacing=PADDING_SMALL,
                         run_spacing=PADDING_SMALL,
                         wrap=True,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
+                    self.output_bar,
                     self.wp_status,
                     self.wp_preview,
                 ],
@@ -249,7 +252,8 @@ class WcagWallpaperView(ft.Container):
             cols = [c.strip() for c in (self.colors_input.value or "").split(",") if c.strip()]
             style = self.style_dropdown.value or "mesh"
             seed = int((self.seed_input.value or "42").strip())
-            out = Path(self.config_service.get_output_dir()) / f"wallpaper_{style}_{seed}.png"
+            out_dir = self.output_bar.resolve_dir()
+            out = get_unique_path(out_dir / f"wallpaper_{style}_{seed}.png")
             res = await asyncio.to_thread(
                 ImageCreativeService.generate_wallpaper,
                 out,
@@ -259,6 +263,7 @@ class WcagWallpaperView(ft.Container):
                 colors=cols,
                 seed=seed,
             )
+            self.output_bar.set_last_output(out)
             self.wp_status.value = f"已保存: {res['output_path']}"
             self.wp_preview.set_image(res["output_path"], meta=f"{res['width']}×{res['height']}")
         except Exception as exc:

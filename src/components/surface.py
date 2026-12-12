@@ -7,7 +7,7 @@ import flet as ft
 from constants.app_config import DEFAULT_COMPONENT_OPACITIES
 
 
-# Keep foregrounds, focus outlines, popup menus and image pixels opaque.
+# Keep foregrounds and focus outlines crisp while letting surfaces obey custom opacity.
 COMPONENT_SURFACES = {
     "card": ("card_background_opacity", "工具卡片"),
     "panel": ("panel_background_opacity", "工作面板"),
@@ -115,6 +115,36 @@ class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
         # 选项较少时不设 menu_height 以紧密贴合内容（消除底部大片空白），仅在长列表（> 8 项）时限制滚动高度。
         if not self._explicit_menu_height:
             self.menu_height = 300 if len(opts) > 8 else None
+
+    def apply_background_opacity(self, opacity):
+        super().apply_background_opacity(opacity)
+        ms = getattr(self, "menu_style", None)
+        if ms is not None:
+            sources = getattr(self, "_surface_sources", {})
+            cur_bg = getattr(ms, "bgcolor", None)
+            src_bg, applied_bg = sources.get("__menu_bgcolor__", (cur_bg, cur_bg))
+            if cur_bg != applied_bg:
+                src_bg = cur_bg
+            resolved_bg = background_color(src_bg, opacity)
+            sources["__menu_bgcolor__"] = (src_bg, resolved_bg)
+            self._surface_sources = sources
+            new_elev = 0 if opacity < 0.85 else 6
+            new_shadow = ft.Colors.TRANSPARENT if opacity < 0.85 else None
+            if cur_bg != resolved_bg or getattr(ms, "elevation", None) != new_elev:
+                self.menu_style = ft.MenuStyle(
+                    alignment=ms.alignment,
+                    bgcolor=resolved_bg,
+                    shadow_color=new_shadow,
+                    elevation=new_elev,
+                    padding=ms.padding,
+                    side=ms.side or ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
+                    shape=ms.shape or ft.RoundedRectangleBorder(radius=8),
+                    mouse_cursor=ms.mouse_cursor,
+                    fixed_size=ms.fixed_size,
+                    max_size=ms.max_size,
+                    min_size=ms.min_size,
+                    visual_density=ms.visual_density,
+                )
 
     def before_update(self):
         self._apply_comfortable_menu_metrics()

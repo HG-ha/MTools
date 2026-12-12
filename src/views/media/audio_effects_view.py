@@ -14,16 +14,15 @@ from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
     WorkspacePreviewPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_pro_service import MediaProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class AudioEffectsView(ft.Container):
@@ -78,18 +77,17 @@ class AudioEffectsView(ft.Container):
         self.bass_input = workspace_text_field(label="低音 dB", value="0", width=95, dense=True)
         self.treble_input = workspace_text_field(label="高音 dB", value="0", width=95, dense=True)
         self.wave_color_input = workspace_text_field(label="波形颜色", value="#4FACFE", width=115, dense=True, visible=False)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
             "处理结果",
             empty_icon=ft.Icons.GRAPHIC_EQ,
             empty_title="选择音频并开始处理",
-            empty_hint="支持 FFT 降噪、高低音 EQ、声道分离与高清波形图导出",
             expand=1,
         )
         self.wave_panel = WorkspacePreviewPanel(
             "波形图预览",
             empty_icon=ft.Icons.WAVES,
             empty_title="暂无波形预览",
-            empty_hint="切换至「导出高清波形图 PNG」执行后将在此预览",
             expand=1,
         )
 
@@ -109,6 +107,7 @@ class AudioEffectsView(ft.Container):
                     self.treble_input,
                     self.wave_color_input,
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 ResizableSplitRow(
                     self.result_panel,
                     self.wave_panel,
@@ -117,7 +116,7 @@ class AudioEffectsView(ft.Container):
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -158,8 +157,9 @@ class AudioEffectsView(ft.Container):
         self.result_panel.set_message("正在处理音频，请稍候...", tone="info")
         self._safe_update()
         try:
+            out_dir = self.output_bar.resolve_dir(src)
             if (self.mode_dropdown.value or "effects") == "waveform":
-                out = Path(self.config_service.get_output_dir()) / f"{src.stem}_waveform.png"
+                out = get_unique_path(out_dir / f"{src.stem}_waveform.png")
                 res = await asyncio.to_thread(
                     self.service.render_waveform_png,
                     src,
@@ -168,7 +168,7 @@ class AudioEffectsView(ft.Container):
                 )
                 self.wave_panel.set_image(str(out), meta=out.name)
             else:
-                out = Path(self.config_service.get_output_dir()) / f"{src.stem}_fx{src.suffix or '.mp3'}"
+                out = get_unique_path(out_dir / f"{src.stem}_fx{src.suffix or '.mp3'}")
                 res = await asyncio.to_thread(
                     self.service.process_audio_effects,
                     src,
@@ -179,9 +179,8 @@ class AudioEffectsView(ft.Container):
                     treble_db=float((self.treble_input.value or "0").strip() or "0"),
                 )
                 self.wave_panel.clear()
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("处理完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out)
+            self.result_panel.set_dict_result(res, badge="处理完成", output_path=out)
         except Exception as exc:
             self.result_panel.set_message(f"处理失败: {exc}", tone="error")
         self._safe_update()

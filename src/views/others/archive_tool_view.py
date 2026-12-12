@@ -12,17 +12,18 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
     metric_card,
-    status_pill,
+    result_list_tile,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.others_pro_service import OthersProService
-from utils.file_utils import get_directory_path, pick_files
+from utils import format_file_size
+from utils.file_utils import get_directory_path, get_unique_path, pick_files
 
 
 class ArchiveToolView(ft.Container):
@@ -43,7 +44,7 @@ class ArchiveToolView(ft.Container):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        header = tool_header("压缩包工具", "免解压预览 ZIP/TAR 列表、通配符过滤解压、批量打包与 ZIP 中文文件名乱码修复", self._on_back_click)
+        header = tool_header("压缩包工具", "", self._on_back_click)
         self.mode_dropdown = workspace_dropdown(
             label="操作模式",
             value="list",
@@ -51,27 +52,31 @@ class ArchiveToolView(ft.Container):
             dense=True,
             options=[
                 ft.dropdown.Option(key="list", text="免解压预览目录"),
-                ft.dropdown.Option(key="extract", text="解压（自动修乱码）"),
-                ft.dropdown.Option(key="fix_zip", text="重写修复乱码 ZIP"),
+                ft.dropdown.Option(key="extract", text="解压文件"),
+                ft.dropdown.Option(key="fix_zip", text="修复乱码 ZIP"),
                 ft.dropdown.Option(key="pack_zip", text="打包为 ZIP"),
+                ft.dropdown.Option(key="pack_7z", text="打包为 7Z"),
                 ft.dropdown.Option(key="pack_tgz", text="打包为 TAR.GZ"),
             ],
             on_select=lambda e: self._on_mode_change(),
         )
-        self.path_input = workspace_text_field(label="压缩包路径或待打包文件/目录（多路径逗号分隔）", expand=True, dense=True)
-        self.pattern_input = workspace_text_field(label="解压过滤通配符 (如 *.pdf)", value="", width=190, dense=True, visible=False)
-        self.enc_dropdown = workspace_dropdown(
-            label="乱码源编码",
-            value="gbk",
-            width=125,
+        self.path_input = workspace_text_field(label="文件路径", hint_text="压缩包路径，或待打包文件/目录（多路径用逗号分隔）", expand=True, dense=True)
+        self.pattern_input = workspace_text_field(label="过滤规则", hint_text="可选，如 *.pdf", value="", width=165, dense=True, visible=False)
+        self.password_input = workspace_text_field(
+            label="解压密码",
+            hint_text="无密码留空",
+            password=True,
+            can_reveal_password=True,
+            width=165,
             dense=True,
-            options=[ft.dropdown.Option(key=e, text=e.upper()) for e in ("gbk", "gb18030", "big5", "shift_jis")],
+            visible=False,
         )
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.output_bar.visible = False
         self.result_panel = StructuredResultPanel(
-            "压缩包内容与处理结果",
+            "压缩包内容",
             empty_icon=ft.Icons.FOLDER_ZIP_OUTLINED,
             empty_title="选择压缩包或待打包文件",
-            empty_hint="支持免解压预览目录、按通配符解压、打包 ZIP/TAR.GZ 与修复 Windows GBK 中文乱码",
             expand=True,
         )
 
@@ -86,27 +91,30 @@ class ArchiveToolView(ft.Container):
                 ft.Row([
                     self.mode_dropdown,
                     self.pattern_input,
-                    self.enc_dropdown,
+                    self.password_input,
                     ft.FilledButton("执行", icon=ft.Icons.FOLDER_ZIP, on_click=self._on_run),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
         mode = self.mode_dropdown.value or "list"
         self.pattern_input.visible = mode == "extract"
-        self.enc_dropdown.visible = mode in ("list", "extract", "fix_zip")
+        self.password_input.visible = mode in ("list", "extract")
+        self.output_bar.visible = mode != "list"
         self._safe_update()
 
     def add_files(self, files: list[Path]) -> None:
         if not files:
             return
         self.path_input.value = ",".join(str(Path(f)) for f in files)
-        if len(files) == 1 and Path(files[0]).suffix.lower() in (".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz"):
+        if len(files) == 1 and Path(files[0]).suffix.lower() in (".zip", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"):
             self.mode_dropdown.value = "list"
+            self._on_mode_change()
         self._safe_update()
 
     async def _on_pick_files(self, e=None) -> None:
@@ -119,7 +127,7 @@ class ArchiveToolView(ft.Container):
         if d:
             self.path_input.value = d
             self.mode_dropdown.value = "pack_zip"
-            self._safe_update()
+            self._on_mode_change()
 
     def _on_run(self, e=None) -> None:
         if self._page and hasattr(self._page, "run_task"):
@@ -129,51 +137,96 @@ class ArchiveToolView(ft.Container):
         mode = self.mode_dropdown.value or "list"
         raw = (self.path_input.value or "").strip()
         paths = [Path(p.strip()) for p in raw.split(",") if p.strip()]
-        out_root = Path(self.config_service.get_output_dir()) if self.config_service else Path.cwd()
-        enc = self.enc_dropdown.value or "gbk"
+        pwd = self.password_input.value or ""
         try:
             if not paths:
                 raise ValueError("请先选择文件或目录")
+            out_root = self.output_bar.resolve_dir(paths[0])
             if mode == "list":
-                res = await asyncio.to_thread(OthersProService.list_archive, paths[0], enc)
+                res = await asyncio.to_thread(OthersProService.list_archive, paths[0], "auto", pwd)
             elif mode == "extract":
+                target_dir = out_root / f"{paths[0].stem}_extracted"
                 res = await asyncio.to_thread(
-                    OthersProService.extract_archive, paths[0], out_root / f"{paths[0].stem}_extracted", self.pattern_input.value or "", True, enc
+                    OthersProService.extract_archive,
+                    paths[0],
+                    target_dir,
+                    self.pattern_input.value or "",
+                    True,
+                    "auto",
+                    pwd,
                 )
+                self.output_bar.set_last_output(target_dir)
             elif mode == "fix_zip":
-                res = await asyncio.to_thread(
-                    OthersProService.fix_zip_encoding, paths[0], out_root / f"{paths[0].stem}_utf8.zip", enc
-                )
+                dst_zip = get_unique_path(out_root / f"{paths[0].stem}_utf8.zip")
+                res = await asyncio.to_thread(OthersProService.fix_zip_encoding, paths[0], dst_zip, "auto")
+                self.output_bar.set_last_output(dst_zip)
+            elif mode == "pack_7z":
+                dst_7z = get_unique_path(out_root / f"{paths[0].stem}.7z")
+                res = await asyncio.to_thread(OthersProService.pack_archive, paths, dst_7z, "7z")
+                self.output_bar.set_last_output(dst_7z)
             elif mode == "pack_tgz":
-                res = await asyncio.to_thread(OthersProService.pack_archive, paths, out_root / f"{paths[0].stem}.tar.gz", "tar.gz")
+                dst_tgz = get_unique_path(out_root / f"{paths[0].stem}.tar.gz")
+                res = await asyncio.to_thread(OthersProService.pack_archive, paths, dst_tgz, "tar.gz")
+                self.output_bar.set_last_output(dst_tgz)
             else:
-                res = await asyncio.to_thread(OthersProService.pack_archive, paths, out_root / f"{paths[0].stem}.zip", "zip")
+                dst_zip = get_unique_path(out_root / f"{paths[0].stem}.zip")
+                res = await asyncio.to_thread(OthersProService.pack_archive, paths, dst_zip, "zip")
+                self.output_bar.set_last_output(dst_zip)
+
             raw_json = json.dumps(res, ensure_ascii=False, indent=2)
             entries = res.get("entries") or res.get("files")
             if mode == "list" and isinstance(entries, list):
                 total_bytes = res.get("total_uncompressed_bytes") or res.get("total_size") or 0
+                garbled_cnt = int(res.get("garbled_count") or 0)
+                det_enc = str(res.get("detected_encoding") or "UTF-8")
                 kpis = ft.Row(
                     [
-                        metric_card("条目数", str(res.get("entry_count", res.get("count", len(entries)))), accent_color=ft.Colors.PRIMARY, min_width=110),
-                        metric_card("归档格式", str(res.get("kind") or res.get("format") or "-").upper(), min_width=110),
-                        metric_card("原始总大小", f"{round(total_bytes / 1024, 1)} KB" if total_bytes >= 1024 else f"{total_bytes} B", min_width=130),
-                        *([metric_card("疑似乱码", str(res.get("garbled_count", 0)), accent_color=ft.Colors.AMBER, min_width=110)] if res.get("garbled_count") else []),
+                        metric_card("条目数", str(res.get("entry_count", len(entries))), accent_color=ft.Colors.PRIMARY, min_width=100),
+                        metric_card("格式", str(res.get("kind") or "-").upper(), min_width=95),
+                        metric_card("总大小", format_file_size(int(total_bytes)), min_width=115),
+                        *(
+                            [metric_card("自动修复编码", f"{det_enc} ({garbled_cnt}项)", accent_color=ft.Colors.GREEN, min_width=135)]
+                            if garbled_cnt > 0
+                            else []
+                        ),
                     ],
                     spacing=8,
                     run_spacing=8,
                     wrap=True,
                 )
-                rows = []
-                for it in entries[:200]:
+                tiles: list[ft.Control] = []
+                for idx, it in enumerate(entries[:200], 1):
                     if isinstance(it, dict):
-                        sz = it.get("size", 0)
-                        rows.append(kv_row(f"{sz} B", str(it.get("name", "")), label_width=95))
+                        is_dir = bool(it.get("is_dir"))
+                        sz = int(it.get("size") or 0)
+                        icon = ft.Icon(
+                            ft.Icons.FOLDER_OUTLINED if is_dir else ft.Icons.INSERT_DRIVE_FILE_OUTLINED,
+                            size=15,
+                            color=ft.Colors.AMBER if is_dir else ft.Colors.ON_SURFACE_VARIANT,
+                        )
+                        tiles.append(
+                            result_list_tile(
+                                str(it.get("name", "")),
+                                leading=icon,
+                                meta="目录" if is_dir else format_file_size(sz),
+                                badge="已转 UTF-8" if it.get("garbled") else "",
+                                badge_tone="ok",
+                                copy_value=str(it.get("name", "")),
+                            )
+                        )
                     else:
-                        rows.append(kv_row("文件", str(it), label_width=65))
-                self.result_panel.set_sections([kpis, ft.Column(rows, spacing=0)], raw_text=raw_json)
+                        tiles.append(result_list_tile(str(it), index=idx, copy_value=str(it)))
+                self.result_panel.set_sections(
+                    [kpis, ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                    raw_text=raw_json,
+                    badge=f"共 {res.get('entry_count', len(entries))} 项",
+                )
             else:
-                rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-                self.result_panel.set_sections([ft.Row([status_pill("执行完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+                self.result_panel.set_dict_result(
+                    res,
+                    badge="执行完成",
+                    label_map={"extracted": "解压文件清单"},
+                )
         except Exception as exc:
             self.result_panel.set_message(f"执行失败: {exc}", tone="error")
         self._safe_update()

@@ -789,8 +789,24 @@ def get_unique_path(path: Path, add_sequence: bool = True) -> Path:
             return path
 
 
+def _ensure_file_picker_file_subscriptable() -> None:
+    """兼容部分调用方对 FilePickerFile 使用 item['path'] / item.get('path') 的字典式读取。"""
+    try:
+        import flet as ft_mod
+        cls = getattr(ft_mod, "FilePickerFile", None)
+        if cls is not None and not hasattr(cls, "__getitem__"):
+            cls.__getitem__ = lambda self, key: getattr(self, key)
+            cls.get = lambda self, key, default=None: getattr(self, key, default)
+    except Exception:
+        pass
+
+
+_ensure_file_picker_file_subscriptable()
+
+
 def _get_shared_file_picker(page: ft.Page) -> Any:
     """获取注册在 page 上的共享 FilePicker 实例。"""
+    _ensure_file_picker_file_subscriptable()
     fp = getattr(page, "_shared_file_picker", None)
     if fp is None:
         import flet as ft_mod

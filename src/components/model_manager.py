@@ -316,12 +316,21 @@ def show_model_manager(page, config_service, family=None, model_id=None):
         manager.store.notify_tools()
         page.update()
 
-    def close(_):
+    def close(_=None):
         page.pop_dialog()
         dismissed()
 
-    page.show_dialog(ft.AlertDialog(modal=True, title=ft.Text("模型管理", size=20),
-        content=ft.Container(manager, width=width, height=height),
-        actions=[ft.TextButton("完成", on_click=close)], on_dismiss=dismissed,
-        shape=ft.RoundedRectangleBorder(radius=12)))
+    from components.workspace_ui import workspace_dialog
+    dlg = workspace_dialog(
+        page,
+        title="模型管理",
+        icon=ft.Icons.AUTO_AWESOME_OUTLINED,
+        width=int(width),
+        height=int(height),
+        content=manager,
+        actions=[ft.FilledButton("完成", on_click=close)],
+        on_close=close,
+    )
+    dlg.on_dismiss = dismissed
+    page.show_dialog(dlg)
     return manager

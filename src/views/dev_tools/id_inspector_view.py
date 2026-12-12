@@ -12,10 +12,10 @@ from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
     kv_row,
+    result_list_tile,
     status_pill,
     tool_header,
     workspace_dropdown,
-    workspace_panel,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -78,18 +78,16 @@ class IdInspectorView(ft.Container):
             on_change=lambda e: self._inspect(),
         )
 
-        self.gen_output = workspace_text_field(
-            label="批量生成结果",
-            multiline=True,
-            min_lines=12,
-            read_only=True,
-            expand=True,
+        self.gen_panel = StructuredResultPanel(
+            "批量生成列表（点击任意项反解）",
+            empty_icon=ft.Icons.LIST_ALT_ROUNDED,
+            empty_title="点击上方「批量生成」",
+            expand=1,
         )
         self.inspect_panel = StructuredResultPanel(
             "ID 反解详情",
             empty_icon=ft.Icons.FINGERPRINT,
-            empty_title="粘贴或生成任意 ID 自动反解",
-            empty_hint="支持 UUID v1~v7 / ULID / KSUID / ObjectId / Snowflake / NanoID",
+            empty_title="粘贴或点击左侧 ID 自动反解",
             expand=1,
         )
 
@@ -117,26 +115,44 @@ class IdInspectorView(ft.Container):
                 gen_bar,
                 inspect_bar,
                 ResizableSplitRow(
-                    workspace_panel(self.gen_output, expand=1),
+                    self.gen_panel,
                     self.inspect_panel,
                     page=self._page,
                     initial_ratio=0.48,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
+
+    def _select_generated_id(self, val: str) -> None:
+        self.inspect_input.value = val
+        self._inspect()
 
     def _generate(self) -> None:
         try:
             cnt = int((self.count_input.value or "5").strip())
-            ids = DevOpsService.generate_ids(kind=self.kind_dropdown.value or "uuid7", count=cnt)
-            self.gen_output.value = "\n".join(ids)
+            kind = self.kind_dropdown.value or "uuid7"
+            ids = DevOpsService.generate_ids(kind=kind, count=cnt)
+            tiles = [
+                result_list_tile(
+                    id_val,
+                    index=idx,
+                    copy_value=id_val,
+                    on_click=lambda _, v=id_val: self._select_generated_id(v),
+                )
+                for idx, id_val in enumerate(ids, 1)
+            ]
+            self.gen_panel.set_sections(
+                [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text="\n".join(ids),
+                badge=f"{len(ids)} 条 {kind.upper()}",
+            )
             if ids:
                 self.inspect_input.value = ids[0]
                 self._inspect()
         except Exception as exc:
-            self.gen_output.value = f"// 生成失败: {exc}"
+            self.gen_panel.set_message(f"生成失败: {exc}", tone="error")
         self._safe_update()
 
     def _inspect(self) -> None:
@@ -201,9 +217,9 @@ class IdInspectorView(ft.Container):
             self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
 
     async def _on_copy(self, e=None) -> None:
-        if self.gen_output.value:
-            await ft.Clipboard().set(self.gen_output.value)
-            self._page.show_dialog(ft.SnackBar(ft.Text("ID 列表已复制"), duration=2000))
+        if self.gen_panel.raw_text:
+            await ft.Clipboard().set(self.gen_panel.raw_text)
+            self._page.show_dialog(ft.SnackBar(ft.Text("ID 列表已复制"), duration=1800))
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:

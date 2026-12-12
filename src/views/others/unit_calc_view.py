@@ -9,6 +9,7 @@ from typing import Callable, Optional
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
@@ -155,13 +156,14 @@ class UnitCalcView(ft.Container):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     self.vars_row,
-                    ft.Container(
+                    SurfaceContainer(
+                        surface_role="card",
                         expand=True,
                         padding=8,
-                        border_radius=10,
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+                        border_radius=9,
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
                         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                        content=ft.Column([self.tape_empty, self.tape_col], expand=True, spacing=0),
+                        content=ft.Column([self.tape_empty, self.tape_col], expand=True, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
                     ),
                     ft.Row(
                         [

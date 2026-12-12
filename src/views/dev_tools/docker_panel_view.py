@@ -24,6 +24,7 @@ from components.workspace_ui import (
     segmented_tabs,
     status_pill,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_text_field,
@@ -1208,25 +1209,25 @@ class DockerPanelView(ft.Container):
             try:
                 txt = await asyncio.to_thread(self.service.read_container_file, container_id, cpath)
                 self._modal_open += 1
-                dlg = ft.AlertDialog(
-                    title=ft.Text(f"容器文件预览 — {posixpath.basename(cpath)}", size=14),
-                    on_dismiss=lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1)),
-                    content=ft.Container(
-                        width=640,
-                        height=420,
-                        content=workspace_text_field(
-                            value=txt,
-                            multiline=True,
-                            read_only=True,
-                            expand=True,
-                            text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
-                        ),
+                dlg = workspace_dialog(
+                    self._page,
+                    title=f"容器文件预览 — {posixpath.basename(cpath)}",
+                    icon=ft.Icons.DESCRIPTION_OUTLINED,
+                    width=640,
+                    height=420,
+                    content=workspace_text_field(
+                        value=txt,
+                        multiline=True,
+                        read_only=True,
+                        expand=True,
+                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
                     ),
                     actions=[
-                        ft.TextButton("复制内容", on_click=lambda _: self._page.run_task(self._copy_text, txt)),
-                        ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                        ft.OutlinedButton("复制内容", icon=ft.Icons.COPY, on_click=lambda _: self._page.run_task(self._copy_text, txt)),
+                        ft.FilledTonalButton("关闭", on_click=lambda _: self._page.pop_dialog()),
                     ],
                 )
+                dlg.on_dismiss = lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1))
                 self._page.show_dialog(dlg)
             except Exception as exc:
                 self._show_snack(f"预览失败：{exc}", error=True)
@@ -1548,15 +1549,18 @@ class DockerPanelView(ft.Container):
 
         ref_tf.on_submit = _do_pull
         self._modal_open += 1
-        dlg = ft.AlertDialog(
-            title=ft.Text("拉取 Docker 镜像 (docker pull)", size=15),
-            on_dismiss=lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1)),
-            content=ft.Container(width=400, content=ref_tf),
+        dlg = workspace_dialog(
+            self._page,
+            title="拉取 Docker 镜像 (docker pull)",
+            icon=ft.Icons.CLOUD_DOWNLOAD_OUTLINED,
+            width=440,
+            content=ref_tf,
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
                 ft.FilledButton("开始拉取", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=_do_pull),
             ],
         )
+        dlg.on_dismiss = lambda _: setattr(self, "_modal_open", max(0, self._modal_open - 1))
         self._page.show_dialog(dlg)
 
     def _on_remove_image(self, image_id: str) -> None:

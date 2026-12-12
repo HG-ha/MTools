@@ -10,7 +10,18 @@ from typing import Callable, Optional
 
 import flet as ft
 
-from components.workspace_ui import ResizableSplitRow, pinned_action_bar, tool_header, workspace_panel, workspace_text_field
+from components.workspace_ui import (
+    ResizableSplitRow,
+    StructuredResultPanel,
+    kv_row,
+    metric_card,
+    pinned_action_bar,
+    result_list_tile,
+    tool_header,
+    workspace_output_dir_bar,
+    workspace_panel,
+    workspace_text_field,
+)
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_edit_service import MediaEditService
@@ -55,25 +66,23 @@ class MediaInfoView(ft.Container):
         header = tool_header("媒体信息", "ffprobe 音视频流详情分析、ID3/容器元数据与封面编辑", self._on_back_click)
 
         self.file_label = ft.Text("未选择媒体文件", size=13, color=ft.Colors.ON_SURFACE_VARIANT)
-        self.info_field = workspace_text_field(
-            label="媒体流详细信息",
-            hint_text="点击「选择媒体文件」或直接拖入音视频文件，将使用 ffprobe 解析编码、码率、流详情与标签...",
-            multiline=True,
-            min_lines=16,
+        self.info_panel = StructuredResultPanel(
+            "媒体流与标签详情",
+            empty_icon=ft.Icons.PERM_MEDIA_OUTLINED,
+            empty_title="选择或拖入音视频文件",
             expand=True,
-            read_only=True,
         )
 
         left_col = ft.Column(
             controls=[
                 ft.Row(
                     controls=[
-                        ft.Button("选择媒体文件", icon=ft.Icons.PERM_MEDIA, on_click=self._on_select_file),
+                        ft.OutlinedButton("选择媒体文件", icon=ft.Icons.PERM_MEDIA, on_click=self._on_select_file),
                         ft.OutlinedButton("复制详情", icon=ft.Icons.COPY, on_click=self._on_copy_info),
                     ],
                     spacing=PADDING_SMALL,
                 ),
-                self.info_field,
+                self.info_panel,
             ],
             expand=True,
             spacing=PADDING_SMALL,
@@ -85,6 +94,7 @@ class MediaInfoView(ft.Container):
         self.album_input = workspace_text_field(label="专辑 (album)", dense=True)
         self.comment_input = workspace_text_field(label="备注 (comment)", dense=True)
         self.cover_label = ft.Text("封面: 未选择", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, subdir="media_tags", allow_same_as_source=True)
         self.save_meta_btn = ft.FilledButton(
             "导出带新标签文件",
             icon=ft.Icons.SAVE,
@@ -95,7 +105,7 @@ class MediaInfoView(ft.Container):
         right_panel = workspace_panel(
             ft.Column(
                 controls=[
-                    ft.Text("元数据 / 封面编辑（无损拷贝）", size=14, weight=ft.FontWeight.W_600),
+                    ft.Text("元数据 / 封面编辑", size=14, weight=ft.FontWeight.W_600),
                     self.title_input,
                     self.artist_input,
                     self.album_input,
@@ -107,12 +117,14 @@ class MediaInfoView(ft.Container):
                         ],
                         spacing=8,
                     ),
+                    ft.Divider(height=4),
+                    self.output_bar,
                 ],
                 spacing=10,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             scroll=ft.ScrollMode.AUTO,
-            width=330,
+            width=340,
         )
 
         self.content = ft.Column(
@@ -135,6 +147,10 @@ class MediaInfoView(ft.Container):
     def _on_back_click(self, e=None) -> None:
         if self.on_back:
             self.on_back()
+
+    @property
+    def info_field(self) -> StructuredResultPanel:
+        return self.info_panel
 
     def add_files(self, files: list[Path]) -> None:
         valid = [Path(f) for f in files if Path(f).is_file() and Path(f).suffix.lower() in self.SUPPORTED_EXTENSIONS]
@@ -159,15 +175,63 @@ class MediaInfoView(ft.Container):
                 "音频流": info["audio_streams"],
                 "字幕流": info["subtitle_streams"],
             }
-            self.info_field.value = json.dumps(summary, ensure_ascii=False, indent=2)
+            dur = info.get("duration") or 0
+            br = info.get("bit_rate") or 0
+            kpis = ft.Row(
+                [
+                    metric_card("格式", str(info["format_name"] or "-").upper(), min_width=105),
+                    metric_card("时长", f"{float(dur):.2f} s" if isinstance(dur, (int, float)) else str(dur), min_width=105),
+                    metric_card("码率", f"{round(float(br) / 1000)} kbps" if isinstance(br, (int, float)) and br > 0 else "-", min_width=115),
+                    metric_card("大小", format_file_size(info["size_bytes"]), min_width=105),
+                ],
+                spacing=8,
+                run_spacing=8,
+                wrap=True,
+            )
+            stream_tiles: list[ft.Control] = []
+            for vs in info.get("video_streams") or []:
+                stream_tiles.append(
+                    result_list_tile(
+                        f"视频 · {vs.get('codec', '-')}",
+                        subtitle=f"{vs.get('width', '?')}×{vs.get('height', '?')} · {vs.get('pix_fmt', '')}",
+                        badge=f"{vs.get('fps', '')} fps" if vs.get("fps") else "VIDEO",
+                        badge_tone="info",
+                    )
+                )
+            for aus in info.get("audio_streams") or []:
+                stream_tiles.append(
+                    result_list_tile(
+                        f"音频 · {aus.get('codec', '-')}",
+                        subtitle=f"{aus.get('sample_rate', '?')} Hz · {aus.get('channels', '?')} ch",
+                        badge="AUDIO",
+                        badge_tone="ok",
+                    )
+                )
+            for ss in info.get("subtitle_streams") or []:
+                stream_tiles.append(
+                    result_list_tile(
+                        f"字幕 · {ss.get('codec', '-')}",
+                        subtitle=str(ss.get("language") or ""),
+                        badge="SUB",
+                        badge_tone="neutral",
+                    )
+                )
             tags = info["tags"]
+            tag_rows = [kv_row(str(k), str(v), label_width=115) for k, v in tags.items()] if tags else []
+            sections: list[ft.Control] = [kpis]
+            if stream_tiles:
+                sections.append(ft.Column(stream_tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            if tag_rows:
+                sections.append(ft.Text("标签信息", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT))
+                sections.append(ft.Column(tag_rows, spacing=0, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            self.info_panel.set_sections(sections, raw_text=json.dumps(summary, ensure_ascii=False, indent=2), badge="解析完成")
             self.title_input.value = str(tags.get("title") or tags.get("TITLE") or "")
             self.artist_input.value = str(tags.get("artist") or tags.get("ARTIST") or "")
             self.album_input.value = str(tags.get("album") or tags.get("ALBUM") or "")
             self.comment_input.value = str(tags.get("comment") or tags.get("COMMENT") or "")
             self.save_meta_btn.disabled = False
         except Exception as exc:
-            self.info_field.value = f"探测失败: {exc}"
+            self.info_panel.set_message(f"探测失败: {exc}", tone="error")
             self.save_meta_btn.disabled = True
         self._safe_update()
 
@@ -185,8 +249,8 @@ class MediaInfoView(ft.Container):
             self._safe_update()
 
     async def _on_copy_info(self, e=None) -> None:
-        if self.info_field.value:
-            await ft.Clipboard().set(self.info_field.value)
+        if self.info_panel.raw_text:
+            await ft.Clipboard().set(self.info_panel.raw_text)
             self._show_snackbar("已复制媒体信息", ft.Colors.GREEN)
 
     async def _on_save_metadata(self, e=None) -> None:
@@ -195,10 +259,10 @@ class MediaInfoView(ft.Container):
         self.save_meta_btn.disabled = True
         self._safe_update()
         try:
-            out_dir = self.config_service.get_output_dir() / "media_tags"
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = self.output_bar.resolve_dir(self.current_file)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
             out = get_unique_path(out_dir / f"{self.current_file.stem}_tagged{self.current_file.suffix}", add_sequence=add_seq)
+            self.output_bar.set_last_output(out)
             meta = {
                 "title": self.title_input.value or "",
                 "artist": self.artist_input.value or "",

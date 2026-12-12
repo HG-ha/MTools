@@ -26,141 +26,17 @@ from components.workspace_ui import (
     workspace_panel,
     workspace_text_field,
 )
-from services import ConfigService, EncodingService, FFmpegService, ImageService
+from services import AudioService, ConfigService, EncodingService, FFmpegService, ImageService
 
 
 VIEWS_ROOT = Path(__file__).resolve().parent.parent / "src" / "views"
 
-# 涵盖全部新增和修改过的视图模块
-AUDITED_VIEW_MODULES = [
-    # DevTools (新增 + 修改)
-    "views.dev_tools.base64_to_image_view",
-    "views.dev_tools.chmod_cheatsheet_view",
-    "views.dev_tools.cloud_dns_view",
-    "views.dev_tools.color_tool_view",
-    "views.dev_tools.config_gen_view",
-    "views.dev_tools.crypto_tool_view",
-    "views.dev_tools.csv_tool_view",
-    "views.dev_tools.curl_convert_view",
-    "views.dev_tools.dev_tools_view",
-    "views.dev_tools.dns_lookup_view",
-    "views.dev_tools.docker_convert_view",
-    "views.dev_tools.encoder_decoder_view",
-    "views.dev_tools.encoding_convert_view",
-    "views.dev_tools.env_tool_view",
-    "views.dev_tools.format_convert_view",
-    "views.dev_tools.git_changelog_view",
-    "views.dev_tools.hex_inspector_view",
-    "views.dev_tools.http_bench_view",
-    "views.dev_tools.http_client_view",
-    "views.dev_tools.http_probe_view",
-    "views.dev_tools.id_inspector_view",
-    "views.dev_tools.json_query_diff_view",
-    "views.dev_tools.json_to_code_view",
-    "views.dev_tools.json_viewer_view",
-    "views.dev_tools.jwt_tool_view",
-    "views.dev_tools.keygen_view",
-    "views.dev_tools.llm_token_view",
-    "views.dev_tools.local_server_view",
-    "views.dev_tools.log_analyzer_view",
-    "views.dev_tools.markdown_viewer_view",
-    "views.dev_tools.mermaid_table_view",
-    "views.dev_tools.mock_data_view",
-    "views.dev_tools.openapi_mock_view",
-    "views.dev_tools.port_process_view",
-    "views.dev_tools.radix_calc_view",
-    "views.dev_tools.redis_manager_view",
-    "views.dev_tools.regex_tester_view",
-    "views.dev_tools.remote_manager_view",
-    "views.dev_tools.reverse_proxy_view",
-    "views.dev_tools.sql_formatter_view",
-    "views.dev_tools.sqlite_viewer_view",
-    "views.dev_tools.ssl_cert_view",
-    "views.dev_tools.subnet_calc_view",
-    "views.dev_tools.text_diff_view",
-    "views.dev_tools.text_process_view",
-    "views.dev_tools.totp_tool_view",
-    "views.dev_tools.cron_tool_view",
-    "views.dev_tools.timestamp_tool_view",
-    "views.dev_tools.mcp_inspector_view",
-    "views.dev_tools.docker_panel_view",
-    "views.dev_tools.har_analyzer_view",
-    "views.dev_tools.mqtt_client_view",
-    "views.dev_tools.mtr_tool_view",
-    "views.dev_tools.github_accel_view",
-    "views.dev_tools.port_scanner_view",
-    "views.dev_tools.unicode_inspector_view",
-    "views.dev_tools.url_parser_view",
-    "views.dev_tools.web_css_tool_view",
-    "views.dev_tools.webhook_inspector_view",
-    "views.dev_tools.websocket_client_view",
-    # Image
-    "views.image.app_icon_view",
-    "views.image.blind_watermark_view",
-    "views.image.doc_scan_view",
-    "views.image.exif_gps_view",
-    "views.image.face_blur_view",
-    "views.image.image_dedup_view",
-    "views.image.image_diff_view",
-    "views.image.image_filter_view",
-    "views.image.image_palette_view",
-    "views.image.image_view",
-    "views.image.qrcode_decode_view",
-    "views.image.screenshot_beautify_view",
-    "views.image.social_ascii_view",
-    "views.image.sprite_sheet_view",
-    "views.image.subtitle_long_view",
-    "views.image.wcag_wallpaper_view",
-    # Media
-    "views.media.audio_edit_view",
-    "views.media.audio_effects_view",
-    "views.media.audio_split_view",
-    "views.media.media_info_view",
-    "views.media.media_view",
-    "views.media.silence_remove_view",
-    "views.media.subtitle_tool_view",
-    "views.media.text_to_speech_view",
-    "views.media.video_bgm_mix_view",
-    "views.media.video_compose_fx_view",
-    "views.media.video_contact_sheet_view",
-    "views.media.video_subtitle_view",
-    "views.media.video_to_gif_view",
-    "views.media.video_transform_view",
-    "views.media.video_trim_merge_view",
-    # Others
-    "views.others.archive_tool_view",
-    "views.others.batch_rename_view",
-    "views.others.clipboard_history_view",
-    "views.others.data_chart_view",
-    "views.others.dir_sync_view",
-    "views.others.disk_analyzer_view",
-    "views.others.docx_tool_view",
-    "views.others.excel_tool_view",
-    "views.others.file_encrypt_view",
-    "views.others.file_hash_view",
-    "views.others.folder_watcher_view",
-    "views.others.fulltext_search_view",
-    "views.others.hosts_timezone_view",
-    "views.others.lan_transfer_view",
-    "views.others.others_view",
-    "views.others.pdf_tool_view",
-    "views.others.pii_redact_view",
-    "views.others.project_stats_view",
-    "views.others.shamir_secret_view",
-    "views.others.snippet_vault_view",
-    "views.others.svg_tool_view",
-    "views.others.translate_view",
-    "views.others.unit_calc_view",
-    "views.others.system_monitor_view",
-    "views.others.pptx_epub_view",
-    "views.others.notepad_view",
-    "views.others.reminder_view",
-    "views.others.workflow_view",
-    # Top-level
-    "views.recommendations_view",
-    "views.settings_view",
-    "views.ai.local_ai_view",
-]
+# 自动发现并覆盖全部工具视图模块（170+ 视图全量走查）
+AUDITED_VIEW_MODULES = sorted(
+    ".".join(p.relative_to(VIEWS_ROOT.parent).with_suffix("").parts)
+    for p in VIEWS_ROOT.rglob("*_view.py")
+    if p.stem != "main_view"
+)
 
 
 def _make_fake_page() -> MagicMock:
@@ -247,6 +123,8 @@ def _instantiate_view(cls, page, services):
             kwargs[pname] = services["config"]
         elif pname == "image_service":
             kwargs[pname] = services["image"]
+        elif pname == "audio_service":
+            kwargs[pname] = services["audio"]
         elif pname == "ffmpeg_service":
             kwargs[pname] = services["ffmpeg"]
         elif pname == "encoding_service":
@@ -265,10 +143,12 @@ def _instantiate_view(cls, page, services):
 @pytest.fixture(scope="module")
 def shared_services():
     config_service = ConfigService()
+    ffmpeg_service = FFmpegService(config_service)
     return {
         "config": config_service,
         "image": ImageService(config_service),
-        "ffmpeg": FFmpegService(config_service),
+        "audio": AudioService(ffmpeg_service),
+        "ffmpeg": ffmpeg_service,
         "encoding": EncodingService(),
     }
 

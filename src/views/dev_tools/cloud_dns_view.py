@@ -14,6 +14,7 @@ from components.workspace_ui import (
     ResizableSplitRow,
     empty_state_box,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_text_field,
@@ -706,20 +707,20 @@ class CloudDnsView(ft.Container):
             except Exception as ex:
                 self._snack(f"保存失败：{ex}")
 
-        dlg = ft.AlertDialog(
-            title=ft.Text("编辑云 DNS 账号" if is_edit else "添加云 DNS 账号"),
-            content=ft.Container(
-                width=500,
-                content=ft.Column(
-                    [
-                        ft.Row([prov_dd, name_tf], spacing=8),
-                        cred_col,
-                        notes_tf,
-                        ft.Text("所有 API 密钥均使用本机派生的 Fernet 密钥加密持久化，不落明文。", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title="编辑云 DNS 账号" if is_edit else "添加云 DNS 账号",
+            icon=ft.Icons.CLOUD_OUTLINED,
+            width=520,
+            content=ft.Column(
+                [
+                    ft.Row([prov_dd, name_tf], spacing=8),
+                    cred_col,
+                    notes_tf,
+                ],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
@@ -802,23 +803,24 @@ class CloudDnsView(ft.Container):
 
             threading.Thread(target=_w, daemon=True).start()
 
-        dlg = ft.AlertDialog(
-            title=ft.Text(f"{'编辑' if existing else '新增'}解析记录 · {zone['name']}"),
-            content=ft.Container(
-                width=500,
-                content=ft.Column(
-                    [
-                        ft.Row([rr_tf, type_dd], spacing=8),
-                        ft.Row(
-                            [val_tf, ft.OutlinedButton("填本机 IP", icon=ft.Icons.MY_LOCATION, on_click=_fill_my_ip)],
-                            spacing=8,
-                        ),
-                        ft.Row([ttl_tf, prio_tf, line_tf], spacing=8),
-                        proxied_cb,
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title=f"{'编辑' if existing else '新增'}解析记录 · {zone['name']}",
+            icon=ft.Icons.DNS_OUTLINED,
+            width=520,
+            content=ft.Column(
+                [
+                    ft.Row([rr_tf, type_dd], spacing=8),
+                    ft.Row(
+                        [val_tf, ft.OutlinedButton("填本机 IP", icon=ft.Icons.MY_LOCATION, on_click=_fill_my_ip)],
+                        spacing=8,
+                    ),
+                    ft.Row([ttl_tf, prio_tf, line_tf], spacing=8),
+                    proxied_cb,
+                ],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
@@ -846,12 +848,19 @@ class CloudDnsView(ft.Container):
             threading.Thread(target=_w, daemon=True).start()
 
         self._page.show_dialog(
-            ft.AlertDialog(
-                title=ft.Text("确认删除解析记录"),
-                content=ft.Text(f"确定删除 {rec['fqdn']} [{rec['type']}] → {rec['value']} ？"),
+            workspace_dialog(
+                self._page,
+                title="删除解析记录",
+                icon=ft.Icons.WARNING_AMBER_ROUNDED,
+                width=430,
+                content=ft.Text(f"确定删除 {rec['fqdn']} [{rec['type']}] → {rec['value']} ？", size=12.5),
                 actions=[
                     ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                    ft.FilledButton("确认删除", on_click=_confirm),
+                    ft.FilledButton(
+                        "确认删除",
+                        style=ft.ButtonStyle(bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR),
+                        on_click=_confirm,
+                    ),
                 ],
             )
         )
@@ -926,18 +935,17 @@ class CloudDnsView(ft.Container):
 
             threading.Thread(target=_w, daemon=True).start()
 
-        dlg = ft.AlertDialog(
-            title=ft.Text(f"BIND Zone 备份与批量导入 · {zone_name}"),
-            content=ft.Container(
-                width=580,
-                content=ft.Column([zone_tf, parse_info], spacing=8, tight=True),
-            ),
+        dlg = workspace_dialog(
+            self._page,
+            title=f"BIND Zone 备份与批量导入 · {zone_name}",
+            icon=ft.Icons.IMPORT_EXPORT_ROUNDED,
+            width=600,
+            content=ft.Column([zone_tf, parse_info], spacing=8, tight=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
             actions=[
                 ft.OutlinedButton("解析预览", on_click=_parse_preview),
                 ft.OutlinedButton("复制", icon=ft.Icons.CONTENT_COPY, on_click=lambda _: self._copy_text(zone_tf.value or "")),
                 ft.OutlinedButton("保存 .zone", icon=ft.Icons.SAVE_ALT, on_click=_save_zone_file),
-                ft.FilledButton("批量导入当前域名", icon=ft.Icons.CLOUD_UPLOAD, on_click=_batch_import),
-                ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("批量导入", icon=ft.Icons.CLOUD_UPLOAD, on_click=_batch_import),
             ],
         )
         self._page.show_dialog(dlg)

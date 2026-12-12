@@ -179,7 +179,11 @@ class FtpServerView(ft.Container):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row(
-                        [self.ftp_port_tf, self.ftp_anon_cb, self.ftp_write_cb],
+                        [
+                            self.ftp_port_tf,
+                            ft.Row([self.ftp_anon_cb], tight=True),
+                            ft.Row([self.ftp_write_cb], tight=True),
+                        ],
                         spacing=8,
                         run_spacing=4,
                         wrap=True,
@@ -222,7 +226,7 @@ class FtpServerView(ft.Container):
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row(
-                        [self.tftp_port_tf, self.tftp_write_cb],
+                        [self.tftp_port_tf, ft.Row([self.tftp_write_cb], tight=True)],
                         spacing=10,
                         run_spacing=4,
                         wrap=True,

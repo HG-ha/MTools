@@ -427,20 +427,21 @@ def show_extension_manager(page, config, focus=None, on_close=None):
             except Exception:
                 pass
 
-    def close(_):
+    def close(_=None):
         page.pop_dialog()
         dismissed()
 
-    page.show_dialog(ft.AlertDialog(
-        modal=True,
-        title=ft.Text('扩展管理', size=17, weight=ft.FontWeight.W_600),
-        content=ft.Container(
-            manager,
-            width=max(540, min((page.width or 1120) - 100, 920)),
-            height=max(340, min((page.height or 760) - 170, 540)),
-        ),
-        actions=[ft.TextButton('完成', on_click=close)],
-        on_dismiss=dismissed,
-        shape=ft.RoundedRectangleBorder(radius=10),
-    ))
+    from components.workspace_ui import workspace_dialog
+    dlg = workspace_dialog(
+        page,
+        title='扩展管理',
+        icon=ft.Icons.EXTENSION_OUTLINED,
+        width=max(540, min(int((page.width or 1120) - 120), 860)),
+        height=max(320, min(int((page.height or 760) - 180), 500)),
+        content=manager,
+        actions=[ft.FilledButton('完成', on_click=close)],
+        on_close=close,
+    )
+    dlg.on_dismiss = dismissed
+    page.show_dialog(dlg)
     return manager

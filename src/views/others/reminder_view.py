@@ -15,6 +15,7 @@ from typing import Callable, Dict, List, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
     ResizableSplitRow,
     empty_state_box,
@@ -205,10 +206,10 @@ class ReminderView(ft.Container):
             visible=False,
         )
 
-        self.sw_sys_notify = workspace_switch(label="发送操作系统桌面通知", value=True)
-        self.sw_corner_banner = workspace_switch(label="屏幕右上角悬浮提醒卡（不抢打字焦点，支持延后 5 分钟）", value=True)
-        self.sw_sound = workspace_switch(label="播放轻柔系统提示音", value=True)
-        self.sw_sticky = workspace_switch(label="强提醒模式（悬浮卡常驻直到手动点击关闭）", value=False)
+        self.sw_sys_notify = workspace_switch(label="系统桌面通知", value=True)
+        self.sw_corner_banner = workspace_switch(label="屏幕右上角悬浮提醒卡", value=True)
+        self.sw_sound = workspace_switch(label="播放系统提示音", value=True)
+        self.sw_sticky = workspace_switch(label="强提醒模式（常驻需手动关闭）", value=False)
 
         form_actions = ft.Row(
             controls=[
@@ -228,30 +229,41 @@ class ReminderView(ft.Container):
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
+        form_scroll_col = ft.Column(
+            controls=[
+                ft.Container(height=2),
+                self.title_input,
+                self.msg_input,
+                self.mode_dd,
+                self.duration_row,
+                self.time_row,
+                self.cron_input,
+                ft.Divider(height=4),
+                ft.Text("送达方式", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                self.sw_sys_notify,
+                self.sw_corner_banner,
+                self.sw_sound,
+                self.sw_sticky,
+            ],
+            spacing=9,
+            scroll=ft.ScrollMode.AUTO,
+            expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+
         left_panel = workspace_panel(
             ft.Column(
                 controls=[
                     ft.Text("新建定时提醒", size=14, weight=ft.FontWeight.W_600),
-                    self.title_input,
-                    self.msg_input,
-                    self.mode_dd,
-                    self.duration_row,
-                    self.time_row,
-                    self.cron_input,
-                    ft.Divider(height=6),
-                    ft.Text("送达方式", size=12, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
-                    self.sw_sys_notify,
-                    self.sw_corner_banner,
-                    self.sw_sound,
-                    self.sw_sticky,
-                    ft.Container(expand=True),
+                    form_scroll_col,
+                    ft.Divider(height=1),
                     form_actions,
                 ],
-                spacing=10,
+                spacing=8,
                 expand=True,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            padding=14,
+            padding=12,
         )
 
         # ── 右侧：提醒队列与触发历史 ──
@@ -611,15 +623,16 @@ class ReminderView(ft.Container):
             )
         )
 
-        return ft.Container(
-            padding=12,
-            border_radius=10,
+        return SurfaceContainer(
+            surface_role="card",
+            padding=10,
+            border_radius=9,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(
                 1,
                 ft.Colors.with_opacity(0.35, ft.Colors.PRIMARY) if enabled else ft.Colors.OUTLINE_VARIANT,
             ),
-            content=ft.Column(controls=body_controls, spacing=6, tight=True),
+            content=ft.Column(controls=body_controls, spacing=5, tight=True),
         )
 
     @staticmethod
@@ -640,8 +653,9 @@ class ReminderView(ft.Container):
 
     @staticmethod
     def _build_history_card(hist: Dict[str, Any]) -> ft.Control:
-        return ft.Container(
-            padding=10,
+        return SurfaceContainer(
+            surface_role="card",
+            padding=9,
             border_radius=8,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),

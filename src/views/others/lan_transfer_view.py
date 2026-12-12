@@ -341,7 +341,13 @@ class LanTransferView(ft.Container):
     async def _on_pick_shared_files(self, e=None) -> None:
         picked = await pick_files(self._page, dialog_title="选择要发送给手机的文件", allow_multiple=True)
         if picked:
-            self.add_files([Path(it["path"]) for it in picked])
+            paths = [
+                Path(it["path"] if isinstance(it, dict) else it.path)
+                for it in picked
+                if (it.get("path") if isinstance(it, dict) else getattr(it, "path", None))
+            ]
+            if paths:
+                self.add_files(paths)
 
     def _on_clear_shared(self, e=None) -> None:
         self.service.clear_shared_files()

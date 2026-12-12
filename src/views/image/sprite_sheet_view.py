@@ -11,16 +11,20 @@ from typing import Callable, Optional
 import flet as ft
 
 from components.workspace_ui import (
+    FileWorkspaceColumn,
     ResizableSplitRow,
+    StructuredResultPanel,
+    result_list_tile,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_creative_service import ImageCreativeService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class SpriteSheetView(ft.Container):
@@ -61,10 +65,22 @@ class SpriteSheetView(ft.Container):
             ],
             on_select=lambda e: self._on_mode_change(),
         )
-        self.pad_input = workspace_text_field(label="间距 (px)", value="4", width=90, dense=True)
-        self.prefix_input = workspace_text_field(label="CSS 前缀", value="icon", width=95, dense=True)
-        self.files_field = workspace_text_field(label="已选图片路径（每行一个）", multiline=True, expand=True)
-        self.output_field = workspace_text_field(label="CSS 样式 / Atlas 坐标 / 拆图列表", multiline=True, read_only=True, expand=True)
+        self.pad_input = workspace_text_field(label="间距 (px)", value="4", width=98, dense=True)
+        self.prefix_input = workspace_text_field(label="CSS 前缀", value="icon", width=108, dense=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.files_list = FileWorkspaceColumn(
+            on_empty_click=self._on_pick,
+            empty_title="选择小图标或图集图片",
+            empty_hint="点击选择或直接拖入多张图片",
+            empty_icon=ft.Icons.GRID_VIEW_OUTLINED,
+            spacing=4,
+        )
+        self.result_panel = StructuredResultPanel(
+            "打包 / 拆图结果",
+            empty_icon=ft.Icons.GRID_ON_OUTLINED,
+            empty_title="执行后显示雪碧图坐标与文件列表",
+            expand=1,
+        )
 
         toolbar = ft.Row(
             controls=[
@@ -74,7 +90,7 @@ class SpriteSheetView(ft.Container):
                 ft.OutlinedButton("选图", icon=ft.Icons.ADD_PHOTO_ALTERNATE, on_click=self._on_pick),
                 ft.OutlinedButton("清空", icon=ft.Icons.CLEAR_ALL, on_click=self._on_clear),
                 ft.FilledButton("开始执行", icon=ft.Icons.GRID_VIEW, on_click=self._on_run),
-                ft.OutlinedButton("复制", icon=ft.Icons.COPY, on_click=self._on_copy),
+                ft.OutlinedButton("复制 CSS", icon=ft.Icons.COPY, on_click=self._on_copy),
             ],
             spacing=PADDING_SMALL,
             run_spacing=PADDING_SMALL,
@@ -86,15 +102,16 @@ class SpriteSheetView(ft.Container):
             controls=[
                 header,
                 toolbar,
+                self.output_bar,
                 ResizableSplitRow(
-                    workspace_panel(self.files_field, expand=1),
-                    workspace_panel(self.output_field, expand=1),
+                    workspace_panel(self.files_list, expand=1),
+                    self.result_panel,
                     page=self._page,
-                    initial_ratio=0.46,
+                    initial_ratio=0.44,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -103,16 +120,43 @@ class SpriteSheetView(ft.Container):
         self.prefix_input.visible = is_pack
         self._safe_update()
 
+    def _refresh_files_ui(self) -> None:
+        self.files_list.set_items([
+            result_list_tile(
+                p.name,
+                index=idx,
+                subtitle=str(p.parent),
+                trailing=[
+                    ft.IconButton(
+                        icon=ft.Icons.CLOSE_ROUNDED,
+                        icon_size=14,
+                        width=24,
+                        height=24,
+                        padding=0,
+                        tooltip="移除",
+                        on_click=lambda _, i=idx - 1: self._remove_at(i),
+                    )
+                ],
+            )
+            for idx, p in enumerate(self._files, 1)
+        ])
+
+    def _remove_at(self, idx: int) -> None:
+        if 0 <= idx < len(self._files):
+            self._files.pop(idx)
+            self._refresh_files_ui()
+            self._safe_update()
+
     def add_files(self, files: list[Path]) -> None:
         valid = [Path(f) for f in files if Path(f).is_file()]
         if valid:
             self._files.extend(valid)
-            self.files_field.value = "\n".join(str(p) for p in self._files)
+            self._refresh_files_ui()
             self._safe_update()
 
     def _on_clear(self, e=None) -> None:
         self._files.clear()
-        self.files_field.value = ""
+        self._refresh_files_ui()
         self._safe_update()
 
     async def _on_pick(self, e=None) -> None:
@@ -130,12 +174,16 @@ class SpriteSheetView(ft.Container):
             self._page.run_task(self._run_async)
 
     async def _run_async(self) -> None:
-        paths = [Path(ln.strip()) for ln in (self.files_field.value or "").splitlines() if ln.strip()]
+        paths = list(self._files)
         mode = self.mode_dropdown.value or "pack"
-        out_root = Path(self.config_service.get_output_dir())
+        if not paths:
+            self.result_panel.set_message("请先选择或拖入图片文件", tone="info")
+            self._safe_update()
+            return
+        out_root = self.output_bar.resolve_dir(paths[0])
         try:
             if mode == "pack":
-                out_img = out_root / "sprite_sheet.png"
+                out_img = get_unique_path(out_root / "sprite_sheet.png")
                 res = await asyncio.to_thread(
                     ImageCreativeService.pack_sprite_sheet,
                     paths,
@@ -143,24 +191,41 @@ class SpriteSheetView(ft.Container):
                     padding=int((self.pad_input.value or "4").strip()),
                     css_prefix=(self.prefix_input.value or "icon").strip(),
                 )
-                self.output_field.value = (
-                    f"/* 雪碧图已保存: {res['sprite_path']} ({res['width']}x{res['height']}, {res['count']} 张) */\n\n"
-                    f"{res['css']}\n\n/* JSON Atlas */\n{json.dumps(res['atlas'], ensure_ascii=False, indent=2)}"
+                self.output_bar.set_last_output(out_img)
+                atlas = res.get("atlas") or {}
+                atlas_tiles = [
+                    result_list_tile(
+                        name,
+                        index=idx,
+                        meta=f"x={rect.get('x', 0)}, y={rect.get('y', 0)} · {rect.get('w', 0)}×{rect.get('h', 0)}",
+                        copy_value=f".{(self.prefix_input.value or 'icon').strip()}-{name}",
+                    )
+                    for idx, (name, rect) in enumerate(atlas.items(), 1)
+                    if isinstance(rect, dict)
+                ]
+                self.result_panel.set_dict_result(
+                    {"output_path": res["sprite_path"], "width": res["width"], "height": res["height"], "count": res["count"]},
+                    badge="打包完成",
+                    output_path=out_img,
+                    extra_sections=[
+                        ft.Text(f"图块坐标 ({len(atlas_tiles)})", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ft.Column(atlas_tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+                    ],
                 )
+                self.result_panel.raw_text = res.get("css") or self.result_panel.raw_text
             else:
-                if not paths:
-                    raise ValueError("请先选择雪碧图集文件")
                 out_dir = out_root / f"{paths[0].stem}_sprites"
                 res = await asyncio.to_thread(ImageCreativeService.unpack_sprite_sheet, paths[0], out_dir)
-                self.output_field.value = json.dumps(res, ensure_ascii=False, indent=2)
+                self.output_bar.set_last_output(out_dir)
+                self.result_panel.set_dict_result(res, badge="拆图完成", output_path=out_dir)
         except Exception as exc:
-            self.output_field.value = f"// 执行失败: {exc}"
+            self.result_panel.set_message(f"执行失败: {exc}", tone="error")
         self._safe_update()
 
     async def _on_copy(self, e=None) -> None:
-        if self.output_field.value:
-            await ft.Clipboard().set(self.output_field.value)
-            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=2000))
+        if self.result_panel.raw_text:
+            await ft.Clipboard().set(self.result_panel.raw_text)
+            self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:

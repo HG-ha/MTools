@@ -10,6 +10,7 @@ from typing import Callable, Optional, Dict, List
 
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
+from components.surface import SurfaceContainer
 from components.workspace_ui import ResizableSplitRow, tool_header, workspace_text_field
 from flet_gpt_markdown import FletGptMarkdown
 
@@ -648,7 +649,8 @@ class MarkdownViewerView(ft.Container):
         # 左侧：Markdown 编辑器（现代化设计）
         left_panel = ft.Container(
             ref=self.left_panel_ref,
-            content=ft.Container(
+            content=SurfaceContainer(
+                surface_role="panel",
                 content=ft.Column(
                     controls=[
                         tabs_bar,
@@ -658,17 +660,12 @@ class MarkdownViewerView(ft.Container):
                     ],
                     spacing=0,
                     expand=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 ),
-                border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                 border_radius=10,
                 clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                bgcolor=ft.Colors.SURFACE,
-                shadow=ft.BoxShadow(
-                    spread_radius=0,
-                    blur_radius=8,
-                    color=ft.Colors.with_opacity(0.08, ft.Colors.BLACK),
-                    offset=ft.Offset(0, 2),
-                ),
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                 expand=True,
             ),
             expand=self.left_flex,
@@ -737,7 +734,8 @@ class MarkdownViewerView(ft.Container):
         # 右侧：预览区（现代化设计）
         right_panel = ft.Container(
             ref=self.right_panel_ref,
-            content=ft.Container(
+            content=SurfaceContainer(
+                surface_role="panel",
                 content=ft.Column(
                     controls=[
                         preview_toolbar,
@@ -769,17 +767,12 @@ class MarkdownViewerView(ft.Container):
                     ],
                     spacing=0,
                     expand=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 ),
-                border=ft.Border.all(1, ft.Colors.with_opacity(0.15, ft.Colors.ON_SURFACE)),
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                 border_radius=10,
                 clip_behavior=ft.ClipBehavior.ANTI_ALIAS,
-                bgcolor=ft.Colors.SURFACE,
-                shadow=ft.BoxShadow(
-                    spread_radius=0,
-                    blur_radius=8,
-                    color=ft.Colors.with_opacity(0.08, ft.Colors.BLACK),
-                    offset=ft.Offset(0, 2),
-                ),
+                bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                 expand=True,
             ),
             expand=self.right_flex,

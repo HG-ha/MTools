@@ -131,7 +131,6 @@ class GifAdjustmentView(ft.Container):
             self.source_bar,
             ft.Stack([self.preview_placeholder, self.gif_preview], fit=ft.StackFit.EXPAND, expand=True),
         ], expand=True, spacing=6), expand=True)
-        self.preview_canvas.bgcolor = ft.Colors.SURFACE_CONTAINER_LOWEST
 
         self.cover_frame_slider = ft.Slider(min=0, max=1, value=0, divisions=1,
             label="{value}", disabled=True, on_change=self._on_cover_frame_change)

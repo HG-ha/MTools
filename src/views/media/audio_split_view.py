@@ -13,10 +13,9 @@ import flet as ft
 from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_panel,
     workspace_text_field,
 )
@@ -75,12 +74,12 @@ class AudioSplitView(ft.Container):
             multiline=True,
             expand=True,
         )
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.cue_panel = workspace_panel(self.cue_input, expand=1)
         self.result_panel = StructuredResultPanel(
             "切分输出列表",
             empty_icon=ft.Icons.CONTENT_CUT,
             empty_title="选择音频并设置切分方式",
-            empty_hint="支持按章节时间点 / CUE 表、固定时长或静音停顿无损分轨",
             expand=1,
         )
 
@@ -106,6 +105,7 @@ class AudioSplitView(ft.Container):
                 header,
                 row1,
                 row2,
+                self.output_bar,
                 ResizableSplitRow(
                     self.cue_panel,
                     self.result_panel,
@@ -114,7 +114,7 @@ class AudioSplitView(ft.Container):
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -158,7 +158,7 @@ class AudioSplitView(ft.Container):
         self.result_panel.set_message("正在切分音频，请稍候...", tone="info")
         self._safe_update()
         try:
-            out_dir = Path(self.config_service.get_output_dir()) / f"{src.stem}_tracks"
+            out_dir = self.output_bar.resolve_dir(src) / f"{src.stem}_tracks"
             mode = self.mode_dropdown.value or "timestamps"
             if mode == "fixed":
                 res = await asyncio.to_thread(self.service.split_audio_fixed, src, out_dir, int((self.seg_input.value or "300").strip() or "300"))
@@ -166,13 +166,14 @@ class AudioSplitView(ft.Container):
                 res = await asyncio.to_thread(self.service.split_audio_by_silence, src, out_dir, float((self.noise_input.value or "-35").strip() or "-35"))
             else:
                 res = await asyncio.to_thread(self.service.split_audio_by_timestamps, src, out_dir, self.cue_input.value or "")
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
+            self.output_bar.set_last_output(out_dir)
             files = res.get("files") or res.get("outputs") or []
-            rows = [kv_row("输出目录", str(res.get("output_dir", out_dir)))]
-            if isinstance(files, list):
-                for idx, f in enumerate(files[:100], 1):
-                    rows.append(kv_row(f"音轨 #{idx}", str(f), label_width=85))
-            self.result_panel.set_sections([ft.Row([status_pill(f"已切分 {res.get('count', len(files))} 段", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.result_panel.set_dict_result(
+                res,
+                badge=f"已切分 {res.get('count', len(files))} 段",
+                label_map={"files": "生成音轨", "outputs": "生成音轨"},
+                output_path=out_dir,
+            )
         except Exception as exc:
             self.result_panel.set_message(f"切分失败: {exc}", tone="error")
         self._safe_update()

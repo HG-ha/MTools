@@ -7,6 +7,7 @@ from typing import Optional, List, Dict
 import webbrowser
 from utils import logger
 import flet as ft
+from components.app_theme import apply_page_themes
 from components.workspace_ui import workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
 from components.surface import COMPONENT_SURFACES, SurfaceContainer, SurfaceTextField, SurfaceDropdown, normalized_opacity
 import httpx
@@ -350,10 +351,12 @@ class SettingsAppearanceWallpaperMixin:
                 for child in control.controls:
                     apply(child)
         apply(preview)
-        self._saved_page.update(self._component_opacity_labels[role], preview)
+        apply_page_themes(self._saved_page, self.config_service)
+        self._saved_page.update()
 
     def _save_appearance_changes(self, event=None) -> None:
         self.config_service.save_config()
+        apply_page_themes(self._saved_page, self.config_service)
         main_view = getattr(self._saved_page, "_main_view", None)
         if main_view is not None and hasattr(main_view, "refresh_category_surfaces"):
             main_view.refresh_category_surfaces()
@@ -1163,11 +1166,8 @@ class SettingsAppearanceWallpaperMixin:
         if self.config_service.set_config_value("theme_color", color_value.upper()):
             # 通过 _saved_page 获取页面引用(因为 self._page 可能在布局重建后失效)
             page = getattr(self, '_saved_page', self._page)
-            # 立即更新页面主题色
-            if page and page.theme:
-                page.theme.color_scheme_seed = color_value
-            if page and page.dark_theme:
-                page.dark_theme.color_scheme_seed = color_value
+            if page:
+                apply_page_themes(page, self.config_service, accent=color_value.upper())
             
             self._refresh_theme_color_cards(color_value)
 
@@ -1195,11 +1195,8 @@ class SettingsAppearanceWallpaperMixin:
         if self.config_service.set_config_value("theme_color", clicked_color):
             # 通过 _saved_page 获取页面引用(因为 self._page 可能在布局重建后失效)
             page = getattr(self, '_saved_page', self._page)
-            # 立即更新页面主题色
-            if page and page.theme:
-                page.theme.color_scheme_seed = clicked_color
-            if page and page.dark_theme:
-                page.dark_theme.color_scheme_seed = clicked_color
+            if page:
+                apply_page_themes(page, self.config_service, accent=clicked_color)
             
             self._refresh_theme_color_cards(clicked_color)
 

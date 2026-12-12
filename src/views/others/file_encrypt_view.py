@@ -12,16 +12,15 @@ import flet as ft
 
 from components.workspace_ui import (
     StructuredResultPanel,
-    kv_row,
-    status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.others_pro_service import OthersProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class FileEncryptView(ft.Container):
@@ -42,11 +41,11 @@ class FileEncryptView(ft.Container):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        header = tool_header("文件加密", "采用 PBKDF2-SHA256 + AES-256-GCM 认证加密任意文件 (.mtenc)，防篡改防泄露", self._on_back_click)
+        header = tool_header("文件加密", "", self._on_back_click)
         self.mode_dropdown = workspace_dropdown(
             label="操作模式",
             value="encrypt",
-            width=205,
+            width=195,
             dense=True,
             options=[
                 ft.dropdown.Option(key="encrypt", text="加密文件 (.mtenc)"),
@@ -54,14 +53,14 @@ class FileEncryptView(ft.Container):
             ],
             on_select=lambda e: self._on_mode_change(),
         )
-        self.file_input = workspace_text_field(label="文件路径（支持拖入任意文件）", expand=True, dense=True)
-        self.password_input = workspace_text_field(label="加密 / 解密口令", password=True, can_reveal_password=True, width=260, dense=True)
+        self.file_input = workspace_text_field(label="文件路径", hint_text="选择或拖入任意文件", expand=True, dense=True)
+        self.password_input = workspace_text_field(label="口令", password=True, can_reveal_password=True, width=240, dense=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.run_btn = ft.FilledButton("开始加密", icon=ft.Icons.ENHANCED_ENCRYPTION, on_click=self._on_run)
         self.result_panel = StructuredResultPanel(
             "加解密结果",
             empty_icon=ft.Icons.ENHANCED_ENCRYPTION_OUTLINED,
-            empty_title="选择文件并输入口令开始加解密",
-            empty_hint="采用 PBKDF2-SHA256 + AES-256-GCM 本地认证加密，文件全程不上传网络",
+            empty_title="选择文件并输入口令",
             expand=True,
         )
 
@@ -77,10 +76,11 @@ class FileEncryptView(ft.Container):
                     self.password_input,
                     self.run_btn,
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -121,20 +121,20 @@ class FileEncryptView(ft.Container):
             self._safe_update()
             return
         try:
-            out_dir = Path(self.config_service.get_output_dir()) if self.config_service else src.parent
+            out_dir = self.output_bar.resolve_dir(src)
             mode = self.mode_dropdown.value or "encrypt"
             if mode == "encrypt":
-                dst = out_dir / f"{src.name}.mtenc"
+                dst = get_unique_path(out_dir / f"{src.name}.mtenc")
                 res = await asyncio.to_thread(OthersProService.encrypt_file, src, dst, pwd)
             else:
                 orig_name = src.name[:-6] if src.name.endswith(".mtenc") else f"{src.stem}_decrypted{src.suffix}"
-                dst = out_dir / orig_name
+                dst = get_unique_path(out_dir / orig_name)
                 res = await asyncio.to_thread(OthersProService.decrypt_file, src, dst, pwd)
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections(
-                [ft.Row([status_pill("加密完成 (AES-256-GCM)" if mode == "encrypt" else "解密还原完成", tone="ok")]), ft.Column(rows, spacing=0)],
-                raw_text=raw_json,
+            self.output_bar.set_last_output(dst)
+            self.result_panel.set_dict_result(
+                res,
+                badge="加密完成" if mode == "encrypt" else "解密完成",
+                output_path=dst,
             )
         except Exception as exc:
             self.result_panel.set_message(f"操作失败: {exc}", tone="error")

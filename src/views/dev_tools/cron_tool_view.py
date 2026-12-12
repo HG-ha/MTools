@@ -9,9 +9,15 @@ from typing import Callable, Optional
 
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
-from components.workspace_ui import workspace_dropdown, workspace_text_field
-
-from components.workspace_ui import tool_header
+from components.workspace_ui import (
+    StructuredResultPanel,
+    metric_card,
+    result_list_tile,
+    tool_header,
+    workspace_dialog,
+    workspace_dropdown,
+    workspace_text_field,
+)
 from croniter import croniter
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -53,8 +59,8 @@ class CronToolView(ft.Container):
         # 控件引用
         self.cron_input = ft.Ref[ft.TextField]()
         self.template_dropdown = ft.Ref[ft.Dropdown]()
-        self.output_text = ft.Ref[ft.TextField]()
-        
+        self.result_panel: Optional[StructuredResultPanel] = None
+
         self._build_ui()
     
     def _build_ui(self):
@@ -71,9 +77,9 @@ class CronToolView(ft.Container):
                 workspace_text_field(
                     ref=self.cron_input,
                     key="cron_input",
-                    label="Cron 表达式（输入或选模板实时解析）",
+                    label="Cron 表达式",
                     hint_text="* * * * *",
-                    width=270,
+                    width=240,
                     text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                     on_change=lambda _: self._parse(None, quiet=True),
                     on_submit=self._parse,
@@ -86,8 +92,7 @@ class CronToolView(ft.Container):
                     hint_text="选择模板...",
                     on_select=self._on_template_select,
                 ),
-                ft.Container(expand=True),
-                ft.Button(
+                ft.FilledButton(
                     content="解析",
                     icon=ft.Icons.PLAY_ARROW,
                     on_click=self._parse,
@@ -99,63 +104,29 @@ class CronToolView(ft.Container):
                 ),
             ],
             spacing=PADDING_SMALL,
+            wrap=True,
         )
-        
-        # 输出区域
-        output_section = ft.Column(
-            controls=[
-                ft.Row(
-                    controls=[
-                        ft.Text("解析结果", weight=ft.FontWeight.BOLD, size=16),
-                        ft.Container(expand=True),
-                        ft.IconButton(
-                            icon=ft.Icons.COPY,
-                            tooltip="复制",
-                            icon_size=16,
-                            on_click=lambda _: self._page.run_task(self._copy_text, self.output_text.current.value),
-                        ),
-                    ],
-                ),
-                ft.Container(
-                    content=workspace_text_field(
-                        ref=self.output_text,
-                        multiline=True,
-                        min_lines=18,
-                        read_only=True,
-                        text_size=13,
-                        border=ft.InputBorder.NONE,
-                        text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
-                        bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                    ),
-                    border=ft.Border.all(1, ft.Colors.OUTLINE),
-                    border_radius=8,
-                    padding=PADDING_SMALL,
-                    bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
-                    expand=True,
-                ),
-            ],
-            spacing=5,
+
+        self.result_panel = StructuredResultPanel(
+            "字段解析与未来 10 次执行时间",
+            empty_icon=ft.Icons.SCHEDULE_ROUNDED,
+            empty_title="输入或选择 Cron 模板实时预测执行时间",
             expand=True,
         )
-        
+
         info_card = ft.Row([
-            ft.Text('* * * * *', size=14, font_family='monospace', color=ft.Colors.PRIMARY),
-            ft.Text('分钟 · 小时 · 日期 · 月份 · 星期', size=12,
-                    color=ft.Colors.ON_SURFACE_VARIANT),
-            ft.Text('例：0 9 * * 1-5', size=12, tooltip='每个工作日早上 9 点'),
+            ft.Text('* * * * *', size=13, font_family=MONO_FONT_FAMILY, color=ft.Colors.PRIMARY),
+            ft.Text('分 · 时 · 日 · 月 · 周', size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+            ft.Text('例：0 9 * * 1-5（工作日 09:00）', size=12, color=ft.Colors.ON_SURFACE_VARIANT),
         ], wrap=True, spacing=12)
         self.content = ft.Column(
             controls=[
                 header,
-                ft.Divider(),
-                ft.Container(height=PADDING_SMALL),
                 operation_bar,
-                ft.Container(height=PADDING_SMALL),
                 info_card,
-                ft.Container(height=PADDING_SMALL),
-                output_section,
+                self.result_panel,
             ],
-            spacing=0,
+            spacing=8,
             expand=True,
         )
     
@@ -173,63 +144,74 @@ class CronToolView(ft.Container):
 
         if not cron_expr:
             if quiet:
-                self.output_text.current.value = ""
-                self.output_text.current.update()
+                self.result_panel.set_empty()
+                try:
+                    self.update()
+                except Exception:
+                    pass
             else:
                 self._show_snack("请输入 Cron 表达式", error=True)
             return
-        
+
         try:
-            # 验证并解析表达式
             base_time = datetime.now()
             cron = croniter(cron_expr, base_time)
-            
-            # 生成描述
-            result = f"Cron 表达式: {cron_expr}\n"
-            result += "=" * 50 + "\n\n"
-            
-            # 解析字段
             fields = cron_expr.split()
+            desc = self._generate_description(cron_expr)
+            weekdays_zh = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+            field_cards = []
             if len(fields) >= 5:
-                result += "字段解析：\n"
-                result += f"  分钟: {fields[0]}\n"
-                result += f"  小时: {fields[1]}\n"
-                result += f"  日期: {fields[2]}\n"
-                result += f"  月份: {fields[3]}\n"
-                result += f"  星期: {fields[4]}\n"
-                result += "\n"
-            
-            # 计算未来10次执行时间
-            result += "未来 10 次执行时间：\n"
-            result += "-" * 50 + "\n"
-            
-            for i in range(10):
+                for lbl, val in zip(("分钟", "小时", "日期", "月份", "星期"), fields[:5]):
+                    field_cards.append(metric_card(lbl, val, min_width=88))
+
+            tiles: list[ft.Control] = []
+            raw_lines = [f"Cron: {cron_expr}", desc, ""]
+            for i in range(1, 11):
                 next_time = cron.get_next(datetime)
-                result += f"{i+1:2d}. {next_time.strftime('%Y-%m-%d %H:%M:%S %A')}\n"
-            
-            # 简单的人类可读描述
-            result += "\n" + "=" * 50 + "\n"
-            result += self._generate_description(cron_expr)
-            
-            self.output_text.current.value = result
-            self.output_text.current.update()
+                ts_str = next_time.strftime("%Y-%m-%d %H:%M:%S")
+                wk_str = weekdays_zh[next_time.weekday()]
+                delta_sec = max(0, int((next_time - base_time).total_seconds()))
+                if delta_sec < 3600:
+                    rel = f"{delta_sec // 60} 分钟后"
+                elif delta_sec < 86400:
+                    rel = f"{delta_sec // 3600} 小时 {(delta_sec % 3600) // 60} 分后"
+                else:
+                    rel = f"{delta_sec // 86400} 天后"
+                raw_lines.append(f"{i:2d}. {ts_str} ({wk_str})")
+                tiles.append(
+                    result_list_tile(
+                        ts_str,
+                        index=i,
+                        meta=f"{wk_str} · {rel}",
+                        copy_value=ts_str,
+                    )
+                )
+
+            sections: list[ft.Control] = []
+            if field_cards:
+                sections.append(ft.Row(field_cards, spacing=8, run_spacing=6, wrap=True))
+            sections.append(ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            self.result_panel.set_sections(
+                sections,
+                raw_text="\n".join(raw_lines),
+                badge=desc.replace("执行规则: ", ""),
+            )
+            try:
+                self.update()
+            except Exception:
+                pass
             if not quiet:
                 self._show_snack("解析成功")
 
         except Exception as e:
             if quiet and len(cron_expr.split()) < 5:
                 return
-            error_msg = "❌ 解析失败\n\n"
-            error_msg += f"Cron 表达式: {cron_expr}\n"
-            error_msg += f"错误信息: {str(e)}\n\n"
-            error_msg += "提示：\n"
-            error_msg += "- Cron 表达式格式: 分 时 日 月 周\n"
-            error_msg += "- 每个字段用空格分隔\n"
-            error_msg += "- 支持: * , - / 等符号\n"
-            error_msg += "- 示例: 0 9 * * 1-5 (工作日早上9点)\n"
-
-            self.output_text.current.value = error_msg
-            self.output_text.current.update()
+            self.result_panel.set_message(f"表达式无效 ({cron_expr}): {e}（标准 5 字段格式：分 时 日 月 周）", tone="error")
+            try:
+                self.update()
+            except Exception:
+                pass
             if not quiet:
                 self._show_snack(f"错误: {str(e)}", error=True)
     
@@ -263,9 +245,12 @@ class CronToolView(ft.Container):
     
     def _clear(self, e):
         self.cron_input.current.value = ""
-        self.output_text.current.value = ""
+        self.result_panel.set_empty()
         self.template_dropdown.current.value = None
-        self.update()
+        try:
+            self.update()
+        except Exception:
+            pass
     
     async def _copy_text(self, text: str):
         if not text:
@@ -327,29 +312,29 @@ class CronToolView(ft.Container):
 - 本工具支持标准 5 字段格式
         """
         
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("使用说明"),
-            content=ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Markdown(
-                            help_text,
-                            selectable=True,
-                            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                            code_theme="atom-one-dark",
-                        ),
-                    ],
-                    scroll=ft.ScrollMode.AUTO,
-                ),
-                width=550,
-                height=500,
+        dialog = workspace_dialog(
+            self._page,
+            title="Cron 表达式说明",
+            icon=ft.Icons.HELP_OUTLINE,
+            width=520,
+            height=420,
+            content=ft.Column(
+                controls=[
+                    ft.Markdown(
+                        help_text,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                        code_theme="atom-one-dark",
+                    ),
+                ],
+                scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("关闭", on_click=lambda _: self._page.pop_dialog()),
             ],
         )
-        
+
         self._page.show_dialog(dialog)
     
     def _show_snack(self, message: str, error: bool = False):

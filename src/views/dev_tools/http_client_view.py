@@ -12,6 +12,7 @@ from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_text_field,
@@ -428,8 +429,11 @@ class HttpClientView(ft.Container):
             should_pick_file = True
             self._page.pop_dialog()
             
-        dialog = ft.AlertDialog(
-            title=ft.Text("添加文件"),
+        dialog = workspace_dialog(
+            self._page,
+            title="添加上传文件字段",
+            icon=ft.Icons.ATTACH_FILE_ROUNDED,
+            width=400,
             content=workspace_text_field(
                 ref=field_name_ref,
                 label="字段名 (Key)",
@@ -438,7 +442,7 @@ class HttpClientView(ft.Container):
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.TextButton("选择文件", on_click=confirm_add),
+                ft.FilledButton("选择文件", icon=ft.Icons.FOLDER_OPEN, on_click=confirm_add),
             ],
         )
         self._page.show_dialog(dialog)
@@ -1005,13 +1009,15 @@ class HttpClientView(ft.Container):
             except Exception as exc:
                 self._show_snack(f"导入失败: {exc}", error=True)
 
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("导入 cURL 命令"),
-            content=ft.Container(content=curl_field, width=520),
+        dialog = workspace_dialog(
+            self._page,
+            title="导入 cURL 命令",
+            icon=ft.Icons.TERMINAL_ROUNDED,
+            width=540,
+            content=curl_field,
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.FilledButton("导入", on_click=_do_import),
+                ft.FilledButton("导入", icon=ft.Icons.CHECK, on_click=_do_import),
             ],
         )
         self._page.show_dialog(dialog)
@@ -1059,25 +1065,24 @@ http://user:pass@proxy.com:8080
 - ✅ 一键生成 cURL 命令
         """
         
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("使用说明"),
-            content=ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Markdown(
-                            help_text,
-                            selectable=True,
-                            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                        ),
-                    ],
-                    scroll=ft.ScrollMode.AUTO,
-                ),
-                width=500,
-                height=400,
+        dialog = workspace_dialog(
+            self._page,
+            title="HTTP 客户端说明",
+            icon=ft.Icons.HELP_OUTLINE_ROUNDED,
+            width=520,
+            height=400,
+            content=ft.Column(
+                controls=[
+                    ft.Markdown(
+                        help_text,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                    ),
+                ],
+                scroll=ft.ScrollMode.AUTO,
             ),
             actions=[
-                ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledTonalButton("关闭", on_click=lambda _: self._page.pop_dialog()),
             ],
         )
         

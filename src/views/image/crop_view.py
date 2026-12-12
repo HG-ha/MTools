@@ -193,7 +193,8 @@ class ImageCropView(ft.Container):
             content=image_picker_prompt("选择图片", "也可以将图片拖到这里裁剪", self._on_select_file),
             alignment=ft.Alignment.CENTER,
             expand=True,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=BORDER_RADIUS_MEDIUM,
         )
 
@@ -483,7 +484,7 @@ class ImageCropView(ft.Container):
             icon=ft.Icons.SAVE_ALT,
             on_click=self._on_save_result,
             disabled=True,
-            expand=True,
+            width=float("inf"),
             tooltip="导出裁剪后的图片",
         )
 
@@ -667,10 +668,12 @@ class ImageCropView(ft.Container):
                 ],
                 spacing=PADDING_SMALL,
                 scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             width=320,
             padding=PADDING_MEDIUM,
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,
         )
 
@@ -682,10 +685,10 @@ class ImageCropView(ft.Container):
             ],
             spacing=12,
             expand=True,
-            vertical_alignment=ft.CrossAxisAlignment.START,
+            vertical_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
-        # 可滚动内容区域
+        # 工作区内容区域（右侧配置栏内部已独立滚动，外层保持有界 Flex 以兼容 expand 子项）
         scrollable_content = ft.Column(
             controls=[
                 hints_row,
@@ -693,8 +696,8 @@ class ImageCropView(ft.Container):
                 main_content,
             ],
             spacing=0,
-            scroll=ft.ScrollMode.AUTO,
             expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         # 组装主界面 - 标题固定，分隔线固定，内容可滚动

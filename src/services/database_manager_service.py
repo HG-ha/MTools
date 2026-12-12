@@ -106,6 +106,105 @@ def _quote_ident(engine: str, name: str) -> str:
     return '"' + raw.replace('"', '""') + '"'
 
 
+_COLUMN_TYPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_()\s,]*$")
+_SAFE_SQL_DEFAULT_KEYWORDS = {
+    "CURRENT_TIMESTAMP",
+    "CURRENT_TIMESTAMP()",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "NOW()",
+    "TRUE",
+    "FALSE",
+}
+
+
+def _check_writable(read_only: bool) -> None:
+    if read_only:
+        raise PermissionError("当前处于「只读保护」模式，已拦截数据修改或表结构变更（如需操作请先关闭顶部只读开关）")
+
+
+def _validate_column_type(col_type: str) -> str:
+    cleaned = " ".join(str(col_type or "").strip().split())
+    if not cleaned or not _COLUMN_TYPE_RE.fullmatch(cleaned):
+        raise ValueError(f"非法字段类型: {col_type!r}")
+    return cleaned
+
+
+def _format_sql_default(default_val: Optional[str]) -> str:
+    if default_val is None:
+        return ""
+    s = str(default_val).strip()
+    if not s:
+        return ""
+    up = s.upper()
+    if up == "NULL":
+        return "DEFAULT NULL"
+    if up in _SAFE_SQL_DEFAULT_KEYWORDS:
+        return f"DEFAULT {up}"
+    if re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)", s):
+        return f"DEFAULT {s}"
+    if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
+        s = s[1:-1]
+    escaped = s.replace("'", "''")
+    return f"DEFAULT '{escaped}'"
+
+
+def coerce_input_value(raw_val: Any, col_type: str = "", *, is_null: bool = False) -> Any:
+    """将表单输入的字符串按目标列类型温和转换为对应 Python 参数值。"""
+    if is_null or raw_val is None:
+        return None
+    if isinstance(raw_val, (int, float, bool)):
+        return raw_val
+    s = str(raw_val)
+    st = s.strip()
+    ut = (col_type or "").upper()
+    if any(k in ut for k in ("INT", "SERIAL")) and re.fullmatch(r"[+-]?\d+", st):
+        try:
+            return int(st)
+        except ValueError:
+            return s
+    if any(k in ut for k in ("REAL", "FLOA", "DOUB")) and re.fullmatch(r"[+-]?(?:\d+\.?\d*|\.\d+)", st):
+        try:
+            return float(st)
+        except ValueError:
+            return s
+    if "BOOL" in ut and st.lower() in ("true", "false", "1", "0"):
+        return st.lower() in ("true", "1")
+    return s
+
+
+def _placeholder(engine: str) -> str:
+    return "?" if engine == "sqlite" else "%s"
+
+
+def _build_row_where(
+    engine: str,
+    original_row: dict[str, Any],
+    pk_columns: Optional[list[str]] = None,
+) -> tuple[str, list[Any], bool]:
+    """构建定位单行记录的参数化 WHERE 子句，优先按主键匹配，无主键表回退全字段匹配。"""
+    ph = _placeholder(engine)
+    usable_pks = [c for c in (pk_columns or []) if c in original_row]
+    target_cols = usable_pks if usable_pks else [
+        c for c, v in original_row.items()
+        if not (isinstance(v, str) and v.startswith("<BLOB ") and v.endswith(">"))
+    ]
+    if not target_cols:
+        raise ValueError("无法唯一定位目标行（该表无主键且无可匹配字段）")
+
+    conds: list[str] = []
+    params: list[Any] = []
+    for col in target_cols:
+        qcol = _quote_ident(engine, col)
+        val = original_row.get(col)
+        if val is None:
+            conds.append(f"{qcol} IS NULL")
+        else:
+            conds.append(f"{qcol} = {ph}")
+            params.append(val)
+    return " AND ".join(conds), params, bool(usable_pks)
+
+
 class DatabaseManagerService:
     """统一多引擎数据库管理服务（SQLite / MySQL / PostgreSQL）。"""
 
@@ -823,3 +922,592 @@ class DatabaseManagerService:
                 lines.append(f'INSERT INTO "{table_name}" ({col_sql}) VALUES ({", ".join(vals)});')
             return "\n".join(lines)
         raise ValueError(f"不支持的导出格式: {fmt}")
+
+    # ── 可视化数据行增删改（双击改单元格、新增记录、整行修改与删除） ──
+
+    @classmethod
+    def insert_row(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        values: dict[str, Any],
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            ph = _placeholder(engine)
+            cur = conn.cursor()
+            try:
+                if not values:
+                    sql = f"INSERT INTO {qtbl} () VALUES ()" if engine == "mysql" else f"INSERT INTO {qtbl} DEFAULT VALUES"
+                    cur.execute(sql)
+                else:
+                    col_names = list(values.keys())
+                    cols_sql = ", ".join(_quote_ident(engine, c) for c in col_names)
+                    phs_sql = ", ".join(ph for _ in col_names)
+                    sql = f"INSERT INTO {qtbl} ({cols_sql}) VALUES ({phs_sql})"
+                    cur.execute(sql, [values[c] for c in col_names])
+                affected = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 1)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "affected_rows": affected, "sql": sql}
+
+    @classmethod
+    def update_row(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        new_values: dict[str, Any],
+        original_row: dict[str, Any],
+        pk_columns: Optional[list[str]] = None,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        if not new_values:
+            raise ValueError("未提供任何需要更新的字段")
+
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            ph = _placeholder(engine)
+            set_parts: list[str] = []
+            set_params: list[Any] = []
+            for col, val in new_values.items():
+                set_parts.append(f"{_quote_ident(engine, col)} = {ph}")
+                set_params.append(val)
+            set_sql = ", ".join(set_parts)
+            where_sql, where_params, has_pk = _build_row_where(engine, original_row, pk_columns)
+
+            cur = conn.cursor()
+            try:
+                if has_pk:
+                    sql = f"UPDATE {qtbl} SET {set_sql} WHERE {where_sql}"
+                    cur.execute(sql, [*set_params, *where_params])
+                elif engine == "sqlite":
+                    try:
+                        sql = f"UPDATE {qtbl} SET {set_sql} WHERE rowid IN (SELECT rowid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
+                        cur.execute(sql, [*set_params, *where_params])
+                    except sqlite3.OperationalError:
+                        sql = f"UPDATE {qtbl} SET {set_sql} WHERE {where_sql}"
+                        cur.execute(sql, [*set_params, *where_params])
+                elif engine == "postgres":
+                    sql = f"UPDATE {qtbl} SET {set_sql} WHERE ctid IN (SELECT ctid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
+                    cur.execute(sql, [*set_params, *where_params])
+                else:
+                    sql = f"UPDATE {qtbl} SET {set_sql} WHERE {where_sql} LIMIT 1"
+                    cur.execute(sql, [*set_params, *where_params])
+                affected = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "affected_rows": affected, "sql": sql}
+
+    @classmethod
+    def update_cell(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        column: str,
+        new_value: Any,
+        original_row: dict[str, Any],
+        pk_columns: Optional[list[str]] = None,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        return cls.update_row(
+            conn_cfg,
+            table_name,
+            new_values={column: new_value},
+            original_row=original_row,
+            pk_columns=pk_columns,
+            database=database,
+            read_only=read_only,
+        )
+
+    @classmethod
+    def delete_row(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        original_row: dict[str, Any],
+        pk_columns: Optional[list[str]] = None,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            where_sql, where_params, has_pk = _build_row_where(engine, original_row, pk_columns)
+            cur = conn.cursor()
+            try:
+                if has_pk:
+                    sql = f"DELETE FROM {qtbl} WHERE {where_sql}"
+                    cur.execute(sql, where_params)
+                elif engine == "sqlite":
+                    try:
+                        sql = f"DELETE FROM {qtbl} WHERE rowid IN (SELECT rowid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
+                        cur.execute(sql, where_params)
+                    except sqlite3.OperationalError:
+                        sql = f"DELETE FROM {qtbl} WHERE {where_sql}"
+                        cur.execute(sql, where_params)
+                elif engine == "postgres":
+                    sql = f"DELETE FROM {qtbl} WHERE ctid IN (SELECT ctid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
+                    cur.execute(sql, where_params)
+                else:
+                    sql = f"DELETE FROM {qtbl} WHERE {where_sql} LIMIT 1"
+                    cur.execute(sql, where_params)
+                affected = int(cur.rowcount if cur.rowcount is not None and cur.rowcount >= 0 else 0)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "affected_rows": affected, "sql": sql}
+
+    # ── 可视化表结构管理（新建表、新增字段、修改/重命名字段、删除字段、重命名/删除表） ──
+
+    @classmethod
+    def build_create_table_sql(
+        cls,
+        engine: str,
+        table_name: str,
+        columns: list[dict[str, Any]],
+        *,
+        foreign_keys: Optional[list[dict[str, str]]] = None,
+    ) -> str:
+        eng = (engine or "sqlite").lower()
+        qtbl = _quote_ident(eng, table_name)
+        if not columns:
+            raise ValueError("新建数据表至少需要 1 个字段")
+
+        seen_names: set[str] = set()
+        pks: list[str] = []
+        for c in columns:
+            cname = str(c.get("name") or "").strip()
+            if not cname:
+                raise ValueError("字段名不能为空")
+            low = cname.lower()
+            if low in seen_names:
+                raise ValueError(f"存在重复字段名: {cname}")
+            seen_names.add(low)
+            if c.get("pk"):
+                pks.append(cname)
+
+        single_pk = len(pks) == 1
+        inline_pk_handled = False
+        col_lines: list[str] = []
+
+        for c in columns:
+            cname = str(c.get("name") or "").strip()
+            qcol = _quote_ident(eng, cname)
+            ctype = _validate_column_type(str(c.get("type") or "TEXT"))
+            is_pk = bool(c.get("pk"))
+            auto_inc = bool(c.get("auto_increment")) and is_pk
+            nullable = False if is_pk else bool(c.get("nullable", True))
+            dflt_clause = _format_sql_default(c.get("default"))
+            comment = str(c.get("comment") or "").strip()
+
+            if eng == "sqlite":
+                if is_pk and single_pk and auto_inc:
+                    col_lines.append(f"    {qcol} INTEGER PRIMARY KEY AUTOINCREMENT")
+                    inline_pk_handled = True
+                else:
+                    parts = [f"    {qcol} {ctype}"]
+                    if not nullable:
+                        parts.append("NOT NULL")
+                    if dflt_clause:
+                        parts.append(dflt_clause)
+                    col_lines.append(" ".join(parts))
+            elif eng == "mysql":
+                parts = [f"    {qcol} {ctype}"]
+                if not nullable:
+                    parts.append("NOT NULL")
+                if auto_inc:
+                    parts.append("AUTO_INCREMENT")
+                elif dflt_clause:
+                    parts.append(dflt_clause)
+                if comment:
+                    esc_c = comment.replace("'", "''")
+                    parts.append(f"COMMENT '{esc_c}'")
+                col_lines.append(" ".join(parts))
+            else:
+                if auto_inc:
+                    pg_serial = "BIGSERIAL" if "BIG" in ctype.upper() else "SERIAL"
+                    parts = [f"    {qcol} {pg_serial}"]
+                else:
+                    parts = [f"    {qcol} {ctype}"]
+                    if not nullable:
+                        parts.append("NOT NULL")
+                    if dflt_clause:
+                        parts.append(dflt_clause)
+                col_lines.append(" ".join(parts))
+
+        if pks and not inline_pk_handled:
+            pk_sql = ", ".join(_quote_ident(eng, p) for p in pks)
+            col_lines.append(f"    PRIMARY KEY ({pk_sql})")
+
+        for fk in (foreign_keys or []):
+            fk_col = _quote_ident(eng, fk["column"])
+            ref_tbl = _quote_ident(eng, fk["ref_table"])
+            ref_col = _quote_ident(eng, fk["ref_column"])
+            col_lines.append(f"    FOREIGN KEY ({fk_col}) REFERENCES {ref_tbl} ({ref_col})")
+
+        suffix = " ENGINE=InnoDB DEFAULT CHARSET=utf8mb4" if eng == "mysql" else ""
+        return f"CREATE TABLE {qtbl} (\n" + ",\n".join(col_lines) + f"\n){suffix};"
+
+    @classmethod
+    def create_table(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        columns: list[dict[str, Any]],
+        *,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        engine = str(conn_cfg.get("engine") or "sqlite").lower()
+        ddl = cls.build_create_table_sql(engine, table_name, columns)
+        with cls._connect(conn_cfg, database=database, read_only=False) as (eng, conn):
+            cur = conn.cursor()
+            try:
+                cur.execute(ddl)
+                if eng == "postgres":
+                    qtbl = _quote_ident(eng, table_name)
+                    for c in columns:
+                        cm = str(c.get("comment") or "").strip()
+                        if cm:
+                            qcol = _quote_ident(eng, str(c["name"]).strip())
+                            esc_cm = cm.replace("'", "''")
+                            cur.execute(f"COMMENT ON COLUMN {qtbl}.{qcol} IS '{esc_cm}'")
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "table": table_name.strip(), "sql": ddl}
+
+    @classmethod
+    def add_column(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        col_name: str,
+        col_type: str,
+        nullable: bool = True,
+        default: Optional[str] = None,
+        comment: str = "",
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        clean_type = _validate_column_type(col_type)
+        dflt_clause = _format_sql_default(default)
+        clean_comment = str(comment or "").strip()
+
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            qcol = _quote_ident(engine, col_name)
+            eff_dflt = dflt_clause
+            if engine == "sqlite" and not nullable and not eff_dflt:
+                ut = clean_type.upper()
+                eff_dflt = "DEFAULT 0" if any(k in ut for k in ("INT", "REAL", "FLOA", "DOUB", "NUM", "DEC", "BOOL")) else "DEFAULT ''"
+
+            parts = [f"ALTER TABLE {qtbl} ADD COLUMN {qcol} {clean_type}"]
+            if not nullable:
+                parts.append("NOT NULL")
+            if eff_dflt:
+                parts.append(eff_dflt)
+            if engine == "mysql" and clean_comment:
+                esc_c = clean_comment.replace("'", "''")
+                parts.append(f"COMMENT '{esc_c}'")
+            sql = " ".join(parts)
+
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+                if engine == "postgres" and clean_comment:
+                    esc_c = clean_comment.replace("'", "''")
+                    cur.execute(f"COMMENT ON COLUMN {qtbl}.{qcol} IS '{esc_c}'")
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "sql": sql}
+
+    @classmethod
+    def alter_column(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        old_name: str,
+        new_name: str = "",
+        col_type: str = "",
+        nullable: Optional[bool] = None,
+        default: Optional[str] = None,
+        comment: Optional[str] = None,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        clean_old = str(old_name or "").strip()
+        clean_new = str(new_name or clean_old).strip()
+        if not clean_old or not clean_new:
+            raise ValueError("字段名不能为空")
+
+        schema = cls.inspect_table(conn_cfg, table_name, database=database)
+        cur_col = next((c for c in schema["columns"] if c["name"] == clean_old), None)
+        if cur_col is None:
+            raise ValueError(f"表 {table_name} 中不存在字段: {clean_old}")
+
+        eff_type = _validate_column_type(col_type or cur_col["type"])
+        eff_nullable = bool(cur_col["nullable"] if nullable is None else nullable)
+        if cur_col.get("pk"):
+            eff_nullable = False
+        eff_default_raw = cur_col.get("default", "") if default is None else default
+        dflt_clause = _format_sql_default(eff_default_raw)
+        eff_comment = str(cur_col.get("comment", "") if comment is None else comment).strip()
+        engine = schema["engine"]
+
+        if engine == "mysql":
+            with cls._connect(conn_cfg, database=database, read_only=False) as (_, conn):
+                qtbl = _quote_ident("mysql", table_name)
+                qold = _quote_ident("mysql", clean_old)
+                qnew = _quote_ident("mysql", clean_new)
+                parts = [f"ALTER TABLE {qtbl} CHANGE COLUMN {qold} {qnew} {eff_type}"]
+                parts.append("NULL" if eff_nullable else "NOT NULL")
+                if "auto_increment" in str(cur_col.get("extra") or "").lower():
+                    parts.append("AUTO_INCREMENT")
+                elif dflt_clause:
+                    parts.append(dflt_clause)
+                if eff_comment:
+                    esc_c = eff_comment.replace("'", "''")
+                    parts.append(f"COMMENT '{esc_c}'")
+                sql = " ".join(parts)
+                cur = conn.cursor()
+                try:
+                    cur.execute(sql)
+                finally:
+                    cur.close()
+                if hasattr(conn, "commit"):
+                    conn.commit()
+            return {"ok": True, "sql": sql}
+
+        if engine == "postgres":
+            stmts: list[str] = []
+            qtbl = _quote_ident("postgres", table_name)
+            qold = _quote_ident("postgres", clean_old)
+            qnew = _quote_ident("postgres", clean_new)
+            if clean_old != clean_new:
+                stmts.append(f"ALTER TABLE {qtbl} RENAME COLUMN {qold} TO {qnew}")
+            if eff_type.upper() != str(cur_col["type"]).strip().upper():
+                stmts.append(f"ALTER TABLE {qtbl} ALTER COLUMN {qnew} TYPE {eff_type}")
+            if eff_nullable != bool(cur_col["nullable"]):
+                stmts.append(f"ALTER TABLE {qtbl} ALTER COLUMN {qnew} {'DROP NOT NULL' if eff_nullable else 'SET NOT NULL'}")
+            if default is not None:
+                if dflt_clause:
+                    set_dflt = dflt_clause.replace("DEFAULT ", "SET DEFAULT ", 1)
+                    stmts.append(f"ALTER TABLE {qtbl} ALTER COLUMN {qnew} {set_dflt}")
+                elif cur_col.get("default"):
+                    stmts.append(f"ALTER TABLE {qtbl} ALTER COLUMN {qnew} DROP DEFAULT")
+            if comment is not None and eff_comment != str(cur_col.get("comment") or ""):
+                esc_c = eff_comment.replace("'", "''")
+                stmts.append(f"COMMENT ON COLUMN {qtbl}.{qnew} IS '{esc_c}'")
+            if not stmts:
+                return {"ok": True, "sql": ""}
+            with cls._connect(conn_cfg, database=database, read_only=False) as (_, conn):
+                cur = conn.cursor()
+                try:
+                    for s in stmts:
+                        cur.execute(s)
+                finally:
+                    cur.close()
+                if hasattr(conn, "commit"):
+                    conn.commit()
+            return {"ok": True, "sql": ";\n".join(stmts) + ";"}
+
+        # SQLite: 若仅重命名字段则直接原生 RENAME COLUMN；若修改了类型/非空/默认值则走原子事务重建表并保留数据、外键与索引
+        type_changed = eff_type.upper() != str(cur_col["type"] or "").strip().upper()
+        null_changed = eff_nullable != bool(cur_col["nullable"])
+        cur_dflt_norm = str(cur_col.get("default") or "").strip().strip("'")
+        new_dflt_norm = str(eff_default_raw or "").strip().strip("'")
+        dflt_changed = (default is not None) and (new_dflt_norm != cur_dflt_norm)
+
+        qtbl = _quote_ident("sqlite", table_name)
+        qold = _quote_ident("sqlite", clean_old)
+        qnew = _quote_ident("sqlite", clean_new)
+
+        if not (type_changed or null_changed or dflt_changed):
+            if clean_old == clean_new:
+                return {"ok": True, "sql": ""}
+            sql = f"ALTER TABLE {qtbl} RENAME COLUMN {qold} TO {qnew}"
+            with cls._connect(conn_cfg, database=database, read_only=False) as (_, conn):
+                cur = conn.cursor()
+                try:
+                    cur.execute(sql)
+                finally:
+                    cur.close()
+                conn.commit()
+            return {"ok": True, "sql": sql}
+
+        has_autoinc = "AUTOINCREMENT" in str(schema.get("ddl") or "").upper()
+        single_pk = sum(1 for c in schema["columns"] if c.get("pk")) == 1
+        rebuilt_cols: list[dict[str, Any]] = []
+        for c in schema["columns"]:
+            if c["name"] == clean_old:
+                is_pk = bool(c.get("pk"))
+                rebuilt_cols.append({
+                    "name": clean_new,
+                    "type": eff_type,
+                    "pk": is_pk,
+                    "auto_increment": bool(is_pk and single_pk and has_autoinc and "INT" in eff_type.upper()),
+                    "nullable": False if is_pk else eff_nullable,
+                    "default": eff_default_raw,
+                })
+            else:
+                is_pk = bool(c.get("pk"))
+                rebuilt_cols.append({
+                    "name": c["name"],
+                    "type": c["type"] or "TEXT",
+                    "pk": is_pk,
+                    "auto_increment": bool(is_pk and single_pk and has_autoinc and "INT" in str(c["type"]).upper()),
+                    "nullable": False if is_pk else bool(c["nullable"]),
+                    "default": c.get("default") or None,
+                })
+
+        rebuilt_fks = [
+            {
+                "column": clean_new if fk["column"] == clean_old else fk["column"],
+                "ref_table": fk["ref_table"],
+                "ref_column": fk["ref_column"],
+            }
+            for fk in schema.get("foreign_keys", [])
+        ]
+        tmp_name = f"__mtools_tmp_{uuid.uuid4().hex[:8]}"
+        qtmp = _quote_ident("sqlite", tmp_name)
+        create_tmp_sql = cls.build_create_table_sql("sqlite", tmp_name, rebuilt_cols, foreign_keys=rebuilt_fks)
+        dst_cols = ", ".join(_quote_ident("sqlite", rc["name"]) for rc in rebuilt_cols)
+        src_cols = ", ".join(_quote_ident("sqlite", oc["name"]) for oc in schema["columns"])
+
+        with cls._connect(conn_cfg, database=database, read_only=False) as (_, conn):
+            conn.isolation_level = None
+            cur = conn.cursor()
+            try:
+                cur.execute("PRAGMA foreign_keys = OFF")
+                cur.execute("BEGIN IMMEDIATE")
+                try:
+                    cur.execute(create_tmp_sql)
+                    cur.execute(f"INSERT INTO {qtmp} ({dst_cols}) SELECT {src_cols} FROM {qtbl}")
+                    cur.execute(f"DROP TABLE {qtbl}")
+                    cur.execute(f"ALTER TABLE {qtmp} RENAME TO {qtbl}")
+                    for idx in schema.get("indexes", []):
+                        iname = str(idx.get("name") or "")
+                        if not iname or iname.startswith("sqlite_autoindex_"):
+                            continue
+                        mapped_idx_cols = [
+                            _quote_ident("sqlite", clean_new if ic == clean_old else ic)
+                            for ic in idx.get("columns", [])
+                        ]
+                        if mapped_idx_cols:
+                            uniq = "UNIQUE " if idx.get("unique") else ""
+                            cur.execute(
+                                f"CREATE {uniq}INDEX IF NOT EXISTS {_quote_ident('sqlite', iname)} "
+                                f"ON {qtbl} ({', '.join(mapped_idx_cols)})"
+                            )
+                    cur.execute("COMMIT")
+                except Exception:
+                    cur.execute("ROLLBACK")
+                    raise
+                finally:
+                    cur.execute("PRAGMA foreign_keys = ON")
+            finally:
+                cur.close()
+        return {"ok": True, "sql": create_tmp_sql}
+
+    @classmethod
+    def drop_column(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        col_name: str,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            qcol = _quote_ident(engine, col_name)
+            sql = f"ALTER TABLE {qtbl} DROP COLUMN {qcol}"
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "sql": sql}
+
+    @classmethod
+    def rename_table(
+        cls,
+        conn_cfg: dict[str, Any],
+        old_name: str,
+        new_name: str,
+        *,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        clean_old = str(old_name or "").strip()
+        clean_new = str(new_name or "").strip()
+        if not clean_old or not clean_new:
+            raise ValueError("原表名与新表名均不能为空")
+        if clean_old == clean_new:
+            return {"ok": True, "sql": ""}
+
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qold = _quote_ident(engine, clean_old)
+            qnew = _quote_ident(engine, clean_new)
+            sql = f"RENAME TABLE {qold} TO {qnew}" if engine == "mysql" else f"ALTER TABLE {qold} RENAME TO {qnew}"
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "table": clean_new, "sql": sql}
+
+    @classmethod
+    def drop_table(
+        cls,
+        conn_cfg: dict[str, Any],
+        table_name: str,
+        *,
+        is_view: bool = False,
+        database: Optional[str] = None,
+        read_only: bool = False,
+    ) -> dict[str, Any]:
+        _check_writable(read_only)
+        with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
+            qtbl = _quote_ident(engine, table_name)
+            kw = "VIEW" if is_view else "TABLE"
+            sql = f"DROP {kw} {qtbl}"
+            cur = conn.cursor()
+            try:
+                cur.execute(sql)
+            finally:
+                cur.close()
+            if hasattr(conn, "commit"):
+                conn.commit()
+        return {"ok": True, "sql": sql}

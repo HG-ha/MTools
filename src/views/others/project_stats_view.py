@@ -13,6 +13,10 @@ import flet as ft
 
 from components.workspace_ui import (
     ResizableSplitRow,
+    StructuredResultPanel,
+    metric_card,
+    progress_bar_row,
+    result_list_tile,
     tool_header,
     workspace_dropdown,
     workspace_panel,
@@ -21,6 +25,7 @@ from components.workspace_ui import (
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.project_svg_service import ProjectStatsService
+from utils import format_file_size
 from utils.file_utils import get_directory_path
 
 
@@ -87,11 +92,10 @@ class ProjectStatsView(ft.Container):
             read_only=True,
             expand=True,
         )
-        self.stats_output = workspace_text_field(
-            label="代码行数与体积报告",
-            multiline=True,
-            min_lines=14,
-            read_only=True,
+        self.stats_panel = StructuredResultPanel(
+            "代码行数与语言分布",
+            empty_icon=ft.Icons.ANALYTICS_OUTLINED,
+            empty_title="选择项目目录并点击「开始扫描」",
             expand=True,
         )
 
@@ -110,7 +114,7 @@ class ProjectStatsView(ft.Container):
                 self.depth_input,
                 self.ignore_input,
                 ft.OutlinedButton("复制目录树", icon=ft.Icons.COPY, on_click=lambda e: self._page.run_task(self._copy_text, self.tree_output.value)),
-                ft.OutlinedButton("复制统计", icon=ft.Icons.COPY_ALL, on_click=lambda e: self._page.run_task(self._copy_text, self.stats_output.value)),
+                ft.OutlinedButton("复制统计", icon=ft.Icons.COPY_ALL, on_click=lambda e: self._page.run_task(self._copy_text, self.stats_panel.raw_text)),
             ],
             spacing=PADDING_SMALL,
             run_spacing=PADDING_SMALL,
@@ -125,13 +129,13 @@ class ProjectStatsView(ft.Container):
                 toolbar,
                 ResizableSplitRow(
                     workspace_panel(self.tree_output, expand=True),
-                    workspace_panel(self.stats_output, expand=True),
+                    self.stats_panel,
                     page=self._page,
-                    initial_ratio=0.46,
+                    initial_ratio=0.44,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -167,19 +171,70 @@ class ProjectStatsView(ft.Container):
 
     async def _scan_async(self) -> None:
         self.tree_output.value = "正在扫描..."
+        self.stats_panel.set_message("正在统计代码行数...", tone="info")
         self._safe_update()
-        tree_text, stats_text = await asyncio.to_thread(self._execute_scan)
-        self.tree_output.value = tree_text
-        self.stats_output.value = stats_text
-        self._safe_update()
+        tree_text, loc_res, err = await asyncio.to_thread(self._execute_scan)
+        self._apply_scan_result(tree_text, loc_res, err)
 
     def _run_scan_sync(self) -> None:
-        tree_text, stats_text = self._execute_scan()
+        tree_text, loc_res, err = self._execute_scan()
+        self._apply_scan_result(tree_text, loc_res, err)
+
+    def _apply_scan_result(self, tree_text: str, loc_res: Optional[dict], err: str) -> None:
         self.tree_output.value = tree_text
-        self.stats_output.value = stats_text
+        if err:
+            self.stats_panel.set_message(f"扫描失败: {err}", tone="error")
+        elif loc_res is None:
+            self.stats_panel.set_empty()
+        else:
+            t = loc_res["totals"]
+            root_path = Path(loc_res["root"])
+            kpis = ft.Row(
+                [
+                    metric_card("文件数", f"{t['files']:,}", accent_color=ft.Colors.PRIMARY, min_width=95),
+                    metric_card("代码行", f"{t['code_lines']:,}", min_width=105),
+                    metric_card("注释行", f"{t['comment_lines']:,}", min_width=95),
+                    metric_card("总行数", f"{t['total_lines']:,}", min_width=105),
+                ],
+                spacing=8,
+                run_spacing=8,
+                wrap=True,
+            )
+            total_code = max(1, int(t["code_lines"]))
+            lang_bars = [
+                progress_bar_row(
+                    f"{row['language']} ({row['files']} 文件)",
+                    f"{row['code_lines']:,} 行 ({row['code_lines'] * 100 / total_code:.1f}%)",
+                    row["code_lines"] / total_code,
+                    subtitle=f"注释 {row['comment_lines']:,} · 空行 {row['blank_lines']:,}",
+                )
+                for row in loc_res["languages"]
+            ]
+            top_files = [
+                result_list_tile(
+                    str(f["path"]),
+                    index=idx,
+                    meta=f"{f['lines']:,} 行 · {format_file_size(int(f['bytes']))}",
+                    copy_value=str(f["path"]),
+                    reveal_path=(root_path / f["path"]) if (root_path / f["path"]).exists() else None,
+                )
+                for idx, f in enumerate(loc_res["largest_files"], 1)
+            ]
+            sections: list[ft.Control] = [kpis]
+            if lang_bars:
+                sections.append(ft.Text("按语言分布", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT))
+                sections.append(ft.Column(lang_bars, spacing=2, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            if top_files:
+                sections.append(ft.Text("最大文件 Top 10", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT))
+                sections.append(ft.Column(top_files, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            self.stats_panel.set_sections(
+                sections,
+                raw_text=json.dumps(loc_res, ensure_ascii=False, indent=2),
+                badge=f"{len(loc_res['languages'])} 种语言",
+            )
         self._safe_update()
 
-    def _execute_scan(self) -> tuple[str, str]:
+    def _execute_scan(self) -> tuple[str, Optional[dict], str]:
         try:
             root = Path((self.dir_input.value or "").strip())
             depth = max(1, min(int((self.depth_input.value or "4").strip()), 12))
@@ -194,31 +249,13 @@ class ProjectStatsView(ft.Container):
                     f"{tree_res['markdown']}"
                 )
 
-            stats_str = ""
+            loc_res = None
             if mode in ("both", "loc"):
                 loc_res = self.service.analyze_code(root, ignore_patterns=ignores)
-                t = loc_res["totals"]
-                lines = [
-                    f"=== 总览 ({loc_res['root']}) ===",
-                    f"文件总数: {t['files']}  |  总行数: {t['total_lines']}  |  "
-                    f"代码行: {t['code_lines']}  |  注释行: {t['comment_lines']}  |  空行: {t['blank_lines']}",
-                    "",
-                    "=== 按语言统计 ===",
-                ]
-                for row in loc_res["languages"]:
-                    lines.append(
-                        f"- {row['language']:<18} 文件:{row['files']:>4}  "
-                        f"代码:{row['code_lines']:>7}  注释:{row['comment_lines']:>6}  空行:{row['blank_lines']:>5}"
-                    )
-                lines.append("")
-                lines.append("=== 最大文件 Top 10 ===")
-                for f in loc_res["largest_files"]:
-                    lines.append(f"- {f['path']} ({f['lines']} 行, {f['bytes']} B)")
-                stats_str = "\n".join(lines)
 
-            return tree_str, stats_str
+            return tree_str, loc_res, ""
         except Exception as exc:
-            return f"// 扫描失败: {exc}", json.dumps({"error": str(exc)}, ensure_ascii=False)
+            return f"// 扫描失败: {exc}", None, str(exc)
 
     async def _copy_text(self, value: Optional[str]) -> None:
         if value:

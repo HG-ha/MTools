@@ -10,16 +10,18 @@ from typing import Callable, Optional
 
 import flet as ft
 
+from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
+    StructuredResultPanel,
     tool_header,
     workspace_dropdown,
-    workspace_panel,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, FFmpegService
 from services.media_pro_service import MediaProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class SubtitleToolView(ft.Container):
@@ -66,7 +68,13 @@ class SubtitleToolView(ft.Container):
         self.secondary_input = workspace_text_field(label="第二字幕路径", expand=True, dense=True, visible=False)
         self.pick_sec_btn = ft.OutlinedButton("选副字幕", icon=ft.Icons.TRANSLATE, on_click=lambda e: self._page.run_task(self._pick, False), visible=False)
         self.offset_input = workspace_text_field(label="偏移秒数（正延后/负提前）", value="0.5", width=195, dense=True)
-        self.output_field = workspace_text_field(label="处理结果与预览", multiline=True, min_lines=14, read_only=True, expand=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.result_panel = StructuredResultPanel(
+            "处理结果与字幕预览",
+            empty_icon=ft.Icons.SUBTITLES_OUTLINED,
+            empty_title="选择字幕文件并开始处理",
+            expand=True,
+        )
 
         self.content = ft.Column(
             controls=[
@@ -83,10 +91,11 @@ class SubtitleToolView(ft.Container):
                     self.fmt_dropdown,
                     ft.FilledButton("开始处理", icon=ft.Icons.PLAY_ARROW, on_click=self._on_run),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                workspace_panel(self.output_field, expand=True),
+                self.output_bar,
+                self.result_panel,
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def _on_mode_change(self) -> None:
@@ -120,34 +129,45 @@ class SubtitleToolView(ft.Container):
     async def _run_async(self) -> None:
         raw_src = (self.primary_input.value or "").strip()
         if not raw_src:
-            self.output_field.value = "// 请先选择或拖入主字幕文件"
+            self.result_panel.set_message("请先选择或拖入主字幕文件", tone="info")
             self._safe_update()
             return
         src = Path(raw_src)
         if not src.is_file():
-            self.output_field.value = f"// 主字幕文件不存在: {src}"
+            self.result_panel.set_message(f"主字幕文件不存在: {src}", tone="error")
             self._safe_update()
             return
         try:
             fmt = self.fmt_dropdown.value or "srt"
             mode = self.mode_dropdown.value or "shift"
-            out = Path(self.config_service.get_output_dir()) / f"{src.stem}_{mode}.{fmt}"
+            out_dir = self.output_bar.resolve_dir(src)
+            out = get_unique_path(out_dir / f"{src.stem}_{mode}.{fmt}")
             if mode == "shift":
                 res = await asyncio.to_thread(MediaProService.shift_subtitle, src, out, float((self.offset_input.value or "0").strip() or "0"), fmt)
             elif mode == "bilingual":
                 raw_sec = (self.secondary_input.value or "").strip()
                 if not raw_sec or not Path(raw_sec).is_file():
-                    self.output_field.value = "// 双语合并模式需要选择有效的第二字幕文件"
+                    self.result_panel.set_message("双语合并模式需要选择有效的第二字幕文件", tone="info")
                     self._safe_update()
                     return
                 sec = Path(raw_sec)
                 res = await asyncio.to_thread(MediaProService.merge_bilingual_subtitles, src, sec, out, fmt)
             else:
                 res = await asyncio.to_thread(MediaProService.clean_subtitle, src, out, True, True, fmt)
+            self.output_bar.set_last_output(out)
             preview = out.read_text(encoding="utf-8", errors="replace")[:3000]
-            self.output_field.value = json.dumps(res, ensure_ascii=False, indent=2) + "\n\n--- 输出预览 ---\n" + preview
+            self.result_panel.set_dict_result(
+                res,
+                badge="处理完成",
+                output_path=out,
+                extra_sections=[
+                    ft.Text("输出内容预览", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text(preview, size=12, font_family=MONO_FONT_FAMILY, selectable=True),
+                ],
+            )
+            self.result_panel.raw_text = preview
         except Exception as exc:
-            self.output_field.value = f"// 处理失败: {exc}"
+            self.result_panel.set_message(f"处理失败: {exc}", tone="error")
         self._safe_update()
 
     def _on_back_click(self, e=None) -> None:

@@ -17,6 +17,7 @@ from components.workspace_ui import (
     status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -91,11 +92,11 @@ class ExifGpsView(ft.Container):
                 ft.dropdown.Option(key="bd09", text="BD-09 (百度)"),
             ],
         )
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, subdir="exif_calibrated", allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
-            "EXIF / GPS 处理结果",
+            "处理结果",
             empty_icon=ft.Icons.LOCATION_ON_OUTLINED,
             empty_title="选择照片或输入经纬度",
-            empty_hint="支持批量校准照片拍摄时间与版权，或直接转换 WGS84 / 高德 / 百度坐标",
             expand=True,
         )
 
@@ -136,6 +137,7 @@ class ExifGpsView(ft.Container):
                     wrap=True,
                     vertical_alignment=ft.CrossAxisAlignment.CENTER,
                 ),
+                self.output_bar,
             ],
             spacing=8,
         )
@@ -220,7 +222,7 @@ class ExifGpsView(ft.Container):
             w_lon = float(lon_raw) if lon_raw else None
             if (w_lat is None) != (w_lon is None):
                 raise ValueError("写入 GPS 时请同时填写纬度与经度")
-            out_dir = Path(self.config_service.get_output_dir()) / "exif_calibrated"
+            out_dir = self.output_bar.resolve_dir(paths[0])
             res = await asyncio.to_thread(
                 ImageCreativeService.shift_exif_datetime,
                 paths,
@@ -235,9 +237,8 @@ class ExifGpsView(ft.Container):
                 w_lon,
                 self.write_gps_crs.value or "wgs84",
             )
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([ft.Row([status_pill("EXIF 写入完成", tone="ok")]), ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.output_bar.set_last_output(out_dir)
+            self.result_panel.set_dict_result(res, badge="EXIF 写入完成", output_path=out_dir)
         except Exception as exc:
             self.result_panel.set_message(f"写入失败: {exc}", tone="error")
         self._safe_update()

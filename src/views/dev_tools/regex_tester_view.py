@@ -12,7 +12,11 @@ from constants.fonts import MONO_FONT_FAMILY
 from components.workspace_ui import (
     ResizableSplitRow,
     compact_choices,
+    empty_state_box,
+    result_list_tile,
+    status_pill,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_text_field,
@@ -114,9 +118,9 @@ class RegexTesterView(ft.Container):
                         ),
                         workspace_text_field(
                             ref=self.replace_input,
-                            label="替换模板 (可选，支持 $1 或 \\1)",
-                            hint_text="填写后右侧实时预览替换结果",
-                            width=255,
+                            label="替换模板",
+                            hint_text="可选，支持 $1 或 \\1",
+                            width=230,
                             text_size=13,
                             text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                             on_change=lambda _: self._on_test(),
@@ -187,13 +191,15 @@ class RegexTesterView(ft.Container):
             expand=True,
         )
 
-        # 匹配结果区
+        # 匹配结果区（无双层嵌套黑框，顶部内联状态徽章 + 高密度单行匹配列表）
+        self.match_badge_slot = ft.Container(visible=False)
         match_results_section = workspace_panel(
             ft.Column(
                 controls=[
                     ft.Row(
                         controls=[
                             ft.Text("匹配结果", weight=ft.FontWeight.W_600, size=13),
+                            self.match_badge_slot,
                             ft.Container(expand=True),
                             ft.OutlinedButton(
                                 content="清空",
@@ -201,37 +207,27 @@ class RegexTesterView(ft.Container):
                                 on_click=self._on_clear,
                             ),
                         ],
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    ft.Container(
-                        content=ft.Column(
-                            ref=self.match_results,
-                            controls=[
-                                ft.Container(
-                                    content=ft.Column(
-                                        controls=[
-                                            ft.Icon(ft.Icons.SEARCH, size=48, color=ft.Colors.GREY_400),
-                                            ft.Text("匹配结果将显示在这里", color=ft.Colors.GREY_500, size=14),
-                                        ],
-                                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                                        alignment=ft.MainAxisAlignment.CENTER,
-                                    ),
-                                    padding=ft.Padding.symmetric(vertical=64),
-                                    alignment=ft.Alignment.CENTER,
-                                ),
-                            ],
-                            spacing=5,
-                            scroll=ft.ScrollMode.AUTO,
-                            expand=True,
-                        ),
-                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                        border_radius=8,
-                        padding=PADDING_SMALL,
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+                    ft.Column(
+                        ref=self.match_results,
+                        controls=[
+                            empty_state_box(
+                                ft.Icons.SEARCH,
+                                "等待匹配",
+                                "输入正则与测试文本后实时显示结果",
+                            ),
+                        ],
+                        spacing=4,
+                        scroll=None,
                         expand=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                     ),
                 ],
                 spacing=6,
                 expand=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             expand=True,
         )
@@ -267,35 +263,34 @@ class RegexTesterView(ft.Container):
         except Exception:
             pass
 
+    def _set_match_badge(self, text: str = "", tone: str = "neutral") -> None:
+        if text:
+            self.match_badge_slot.content = status_pill(text, tone=tone)
+            self.match_badge_slot.visible = True
+        else:
+            self.match_badge_slot.visible = False
+
     def _on_test(self, e=None):
         """执行正则匹配测试。"""
         regex_pattern = self.regex_input.current.value
         test_text = self.test_text.current.value
-        
-        # 清空之前的结果
-        self.match_results.current.controls.clear()
-        
+        col = self.match_results.current
+        col.controls.clear()
+
         if not regex_pattern:
-            self.match_results.current.controls.append(
-                ft.Container(
-                    content=ft.Text("请输入正则表达式", color=ft.Colors.GREY_500),
-                    padding=10,
-                )
-            )
+            self._set_match_badge()
+            col.scroll = None
+            col.controls.append(empty_state_box(ft.Icons.CODE_ROUNDED, "请输入正则表达式"))
             self._safe_update()
             return
-        
+
         if not test_text:
-            self.match_results.current.controls.append(
-                ft.Container(
-                    content=ft.Text("请输入测试文本", color=ft.Colors.GREY_500),
-                    padding=10,
-                )
-            )
+            self._set_match_badge("等待测试文本", "neutral")
+            col.scroll = None
+            col.controls.append(empty_state_box(ft.Icons.SUBJECT_ROUNDED, "请在左侧输入测试文本"))
             self._safe_update()
             return
-        
-        # 构建标志
+
         flags = 0
         if self.flags_ignorecase.current.value:
             flags |= re.IGNORECASE
@@ -303,172 +298,95 @@ class RegexTesterView(ft.Container):
             flags |= re.MULTILINE
         if self.flags_dotall.current.value:
             flags |= re.DOTALL
-        
+
         try:
-            # 编译正则表达式
             pattern = re.compile(regex_pattern, flags)
-            
-            # 执行匹配
             if self.match_mode.current.value == "全部匹配":
                 matches = list(pattern.finditer(test_text))
             else:
                 match = pattern.search(test_text)
                 matches = [match] if match else []
-            
+
             if not matches:
-                self.match_results.current.controls.append(
-                    ft.Container(
-                        content=ft.Row(
-                            controls=[
-                                ft.Icon(ft.Icons.CLOSE, color=ft.Colors.RED, size=20),
-                                ft.Text("没有找到匹配", color=ft.Colors.RED),
-                            ],
-                            spacing=5,
-                        ),
-                        padding=10,
-                        bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.RED),
-                        border_radius=4,
-                    )
-                )
+                self._set_match_badge("0 项匹配", "warn")
+                col.scroll = None
+                col.controls.append(empty_state_box(ft.Icons.SEARCH_OFF_ROUNDED, "无匹配结果"))
             else:
-                # 显示匹配统计
-                self.match_results.current.controls.append(
-                    ft.Container(
-                        content=ft.Row(
-                            controls=[
-                                ft.Icon(ft.Icons.CHECK_CIRCLE, color=ft.Colors.GREEN, size=20),
-                                ft.Text(f"找到 {len(matches)} 个匹配", color=ft.Colors.GREEN, weight=ft.FontWeight.BOLD),
-                            ],
-                            spacing=5,
-                        ),
-                        padding=10,
-                        bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.GREEN),
-                        border_radius=4,
-                    )
-                )
-                
-                # 若填写了替换模板，置顶实时展示替换预览结果（同时兼容 $1 与 \1 语法）
+                self._set_match_badge(f"{len(matches)} 项匹配", "ok")
+                col.scroll = ft.ScrollMode.AUTO
+
                 repl_raw = (self.replace_input.current.value or "") if self.replace_input.current else ""
                 if repl_raw != "":
                     py_repl = re.sub(r"\$(\d+)", r"\\\1", repl_raw).replace("$0", r"\g<0>")
                     count_lim = 0 if self.match_mode.current.value == "全部匹配" else 1
                     replaced_text = pattern.sub(py_repl, test_text, count=count_lim)
-                    self.match_results.current.controls.append(
+                    col.controls.append(
                         ft.Container(
                             content=ft.Column(
                                 [
                                     ft.Row(
                                         [
-                                            ft.Icon(ft.Icons.FIND_REPLACE, size=16, color=ft.Colors.PRIMARY),
-                                            ft.Text("实时替换结果预览", size=12, weight=ft.FontWeight.W_600, expand=True),
+                                            ft.Icon(ft.Icons.FIND_REPLACE, size=15, color=ft.Colors.PRIMARY),
+                                            ft.Text("替换结果预览", size=11.5, weight=ft.FontWeight.W_600, expand=True),
                                             ft.IconButton(
-                                                icon=ft.Icons.COPY,
-                                                icon_size=15,
+                                                icon=ft.Icons.CONTENT_COPY_OUTLINED,
+                                                icon_size=14,
+                                                width=26,
+                                                height=26,
+                                                padding=0,
                                                 tooltip="复制替换后全文",
                                                 on_click=lambda _, r=replaced_text: self._page.run_task(self._copy_text, r),
                                             ),
-                                        ]
+                                        ],
+                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                                     ),
                                     ft.Text(replaced_text[:4000], size=12, font_family=MONO_FONT_FAMILY, selectable=True),
                                 ],
-                                spacing=4,
+                                spacing=3,
+                                tight=True,
                             ),
-                            padding=10,
+                            padding=ft.Padding.symmetric(horizontal=9, vertical=6),
                             bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY),
-                            border=ft.Border.all(1, ft.Colors.PRIMARY),
-                            border_radius=6,
+                            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.PRIMARY)),
+                            border_radius=7,
                         )
                     )
 
-                # 显示每个匹配
                 for i, match in enumerate(matches, 1):
-                    # 匹配项
-                    match_item = ft.Column(
-                        controls=[
-                            ft.Row(
-                                controls=[
-                                    ft.Text(f"匹配 {i}", weight=ft.FontWeight.BOLD, size=13),
-                                    ft.Container(expand=True),
-                                    ft.IconButton(
-                                        icon=ft.Icons.COPY,
-                                        icon_size=16,
-                                        tooltip="复制",
-                                        on_click=lambda _, m=match.group(0): self._page.run_task(self._copy_text, m),
-                                    ),
-                                ],
-                            ),
-                            ft.Container(
-                                content=ft.Text(
-                                    match.group(0),
-                                    selectable=True,
-                                    color=ft.Colors.BLUE,
-                                    font_family=MONO_FONT_FAMILY,
-                                ),
-                                padding=5,
-                                bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.BLUE),
-                                border_radius=4,
-                            ),
-                            ft.Text(
-                                f"位置: {match.start()} - {match.end()}",
-                                size=11,
-                                color=ft.Colors.GREY,
-                            ),
-                        ],
-                        spacing=3,
-                    )
-                    
-                    # 如果有分组，显示分组
-                    if match.groups():
-                        groups_info = []
-                        for j, group in enumerate(match.groups(), 1):
-                            if group is not None:
-                                groups_info.append(
-                                    ft.Text(
-                                        f"  组 {j}: {group}",
-                                        size=12,
-                                        color=ft.Colors.PURPLE,
-                                        font_family=MONO_FONT_FAMILY,
-                                    )
-                                )
-                        if groups_info:
-                            match_item.controls.append(
-                                ft.Column(controls=groups_info, spacing=2)
-                            )
-                    
-                    self.match_results.current.controls.append(
-                        ft.Container(
-                            content=match_item,
-                            padding=10,
-                            border=ft.Border.all(1, ft.Colors.OUTLINE),
-                            border_radius=4,
+                    grp_parts = [f"${j}={g}" for j, g in enumerate(match.groups(), 1) if g is not None]
+                    sub_txt = "  ".join(grp_parts)
+                    col.controls.append(
+                        result_list_tile(
+                            match.group(0),
+                            index=i,
+                            subtitle=sub_txt,
+                            meta=f"[{match.start()}..{match.end()}]",
+                            copy_value=match.group(0),
                         )
                     )
-            
+
             self._safe_update()
-            
+
         except re.error as e:
-            self.match_results.current.controls.append(
+            self._set_match_badge("语法错误", "error")
+            col.scroll = None
+            col.controls.append(
                 ft.Container(
-                    content=ft.Column(
-                        controls=[
-                            ft.Row(
-                                controls=[
-                                    ft.Icon(ft.Icons.ERROR, color=ft.Colors.RED, size=20),
-                                    ft.Text("正则表达式错误", color=ft.Colors.RED, weight=ft.FontWeight.BOLD),
-                                ],
-                                spacing=5,
-                            ),
-                            ft.Text(str(e), size=12, color=ft.Colors.RED),
+                    content=ft.Row(
+                        [
+                            ft.Icon(ft.Icons.ERROR_OUTLINE, color=ft.Colors.ERROR, size=18),
+                            ft.Text(f"正则语法错误: {e}", size=12.5, color=ft.Colors.ERROR, expand=True, selectable=True),
                         ],
-                        spacing=5,
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     padding=10,
-                    bgcolor=ft.Colors.with_opacity(0.1, ft.Colors.RED),
-                    border_radius=4,
+                    bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR),
+                    border_radius=7,
                 )
             )
             self._safe_update()
-    
+
     def _apply_preset(self, pattern_str: str) -> None:
         if self.regex_input.current:
             self.regex_input.current.value = pattern_str
@@ -480,22 +398,12 @@ class RegexTesterView(ft.Container):
         if self.replace_input.current:
             self.replace_input.current.value = ""
         self.test_text.current.value = ""
-        self.match_results.current.controls.clear()
-        self.match_results.current.controls.append(
-            ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Icon(ft.Icons.SEARCH, size=48, color=ft.Colors.GREY_400),
-                        ft.Text("匹配结果将显示在这里", color=ft.Colors.GREY_500, size=14),
-                    ],
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                ),
-                expand=True,
-                alignment=ft.Alignment.CENTER,
-            )
-        )
-        self.update()
+        self._set_match_badge()
+        self.match_results.current.scroll = None
+        self.match_results.current.controls = [
+            empty_state_box(ft.Icons.SEARCH, "等待匹配", "输入正则与测试文本后实时显示结果"),
+        ]
+        self._safe_update()
     
     async def _copy_text(self, text: str):
         """复制文本到剪贴板。"""
@@ -541,28 +449,28 @@ class RegexTesterView(ft.Container):
 - 组 2: 4567
         """
         
-        dialog = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("使用说明"),
-            content=ft.Container(
-                content=ft.Column(
-                    controls=[
-                        ft.Markdown(
-                            help_text,
-                            selectable=True,
-                            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                        ),
-                    ],
-                    scroll=ft.ScrollMode.AUTO,
-                ),
-                width=550,
-                height=450,
+        dialog = workspace_dialog(
+            self._page,
+            title="正则表达式说明",
+            icon=ft.Icons.HELP_OUTLINE,
+            width=520,
+            height=400,
+            content=ft.Column(
+                controls=[
+                    ft.Markdown(
+                        help_text,
+                        selectable=True,
+                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
+                    ),
+                ],
+                scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledButton("关闭", on_click=lambda _: self._page.pop_dialog()),
             ],
         )
-        
+
         self._page.show_dialog(dialog)
     
     def _show_snack(self, message: str, error: bool = False):

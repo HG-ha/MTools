@@ -15,6 +15,7 @@ from components.workspace_ui import (
     segmented_tabs,
     status_pill,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_menu_item,
     workspace_panel,
@@ -457,33 +458,38 @@ class RemoteDialogsTunnelsMixin:
             except Exception as ex:
                 self._snack(f"保存失败：{ex}", error=True)
 
-        dlg = ft.AlertDialog(
-            title=ft.Text("编辑远程主机" if is_edit else "新建远程主机"),
-            content=ft.Container(
-                width=520,
-                content=ft.Column(
-                    controls=[
-                        ft.Row([proto_dd, name_tf, group_tf], spacing=8),
-                        ft.Row([host_tf, port_tf], spacing=8),
-                        auth_row,
-                        ssh_box,
-                        ftp_box,
-                        ipmi_box,
-                        serial_box,
-                        via_ssh_dd,
-                        rdp_box,
-                        notes_tf,
-                    ],
-                    spacing=10,
-                    tight=True,
-                    scroll=ft.ScrollMode.AUTO,
-                ),
+        dlg_box: list[ft.AlertDialog] = []
+        dlg = workspace_dialog(
+            self._page,
+            title="编辑远程主机" if is_edit else "新建远程主机",
+            icon=ft.Icons.DNS_OUTLINED,
+            width=540,
+            height=460,
+            on_close=lambda: self._pop_modal_dialog(dlg_box[0]) if dlg_box else None,
+            content=ft.Column(
+                controls=[
+                    ft.Row([proto_dd, name_tf, group_tf], spacing=8),
+                    ft.Row([host_tf, port_tf], spacing=8),
+                    auth_row,
+                    ssh_box,
+                    ftp_box,
+                    ipmi_box,
+                    serial_box,
+                    via_ssh_dd,
+                    rdp_box,
+                    notes_tf,
+                ],
+                spacing=10,
+                tight=True,
+                scroll=ft.ScrollMode.AUTO,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._pop_modal_dialog(dlg)),
                 ft.FilledButton("保存", icon=ft.Icons.SAVE, on_click=_save),
             ],
         )
+        dlg_box.append(dlg)
         self._show_modal_dialog(dlg)
 
     def _refresh_tunnels(self, update: bool = True) -> None:
@@ -618,15 +624,23 @@ class RemoteDialogsTunnelsMixin:
             except Exception as ex:
                 self._snack(f"保存失败：{ex}", error=True)
 
-        dlg = ft.AlertDialog(
-            title=ft.Text("新建 SSH 隧道"),
-            content=ft.Container(
-                width=460,
-                content=ft.Column([name_tf, ft.Row([ssh_dd, mode_dd], spacing=8), ft.Row([bind_tf, lport_tf], spacing=8), remote_row], spacing=10, tight=True),
+        tdlg_box: list[ft.AlertDialog] = []
+        dlg = workspace_dialog(
+            self._page,
+            title="新建 SSH 隧道",
+            icon=ft.Icons.SWAP_HORIZ_ROUNDED,
+            width=480,
+            on_close=lambda: self._pop_modal_dialog(tdlg_box[0]) if tdlg_box else None,
+            content=ft.Column(
+                [name_tf, ft.Row([ssh_dd, mode_dd], spacing=8), ft.Row([bind_tf, lport_tf], spacing=8), remote_row],
+                spacing=10,
+                tight=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._pop_modal_dialog(dlg)),
                 ft.FilledButton("保存", icon=ft.Icons.SAVE, on_click=_save),
             ],
         )
+        tdlg_box.append(dlg)
         self._show_modal_dialog(dlg)

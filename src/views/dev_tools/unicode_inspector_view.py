@@ -11,6 +11,8 @@ import flet as ft
 from components.workspace_ui import (
     ResizableSplitColumn,
     ResizableSplitRow,
+    StructuredResultPanel,
+    result_list_tile,
     tool_header,
     workspace_panel,
     workspace_text_field,
@@ -65,12 +67,11 @@ class UnicodeInspectorView(ft.Container):
             read_only=True,
             expand=True,
         )
-        self.detail_output = workspace_text_field(
-            label="逐字符码点与字节明细",
-            multiline=True,
-            min_lines=12,
-            read_only=True,
-            expand=True,
+        self.detail_panel = StructuredResultPanel(
+            "逐字符码点与字节明细",
+            empty_icon=ft.Icons.TRANSLATE_ROUNDED,
+            empty_title="粘贴文本后展示逐字符 Unicode 明细",
+            expand=2,
         )
         self.nfkc_cb = ft.Checkbox(label="同时执行全角→半角规范化 (NFKC)", value=False, on_change=lambda e: self._inspect())
         self.summary_text = ft.Text("", size=13, weight=ft.FontWeight.W_500)
@@ -99,7 +100,7 @@ class UnicodeInspectorView(ft.Container):
                         page=self._page,
                         initial_ratio=0.5,
                     ),
-                    workspace_panel(self.detail_output, expand=2),
+                    self.detail_panel,
                     page=self._page,
                     initial_ratio=0.38,
                     min_ratio=0.20,
@@ -116,22 +117,39 @@ class UnicodeInspectorView(ft.Container):
         if not raw:
             self.summary_text.value = ""
             self.cleaned_field.value = ""
-            self.detail_output.value = ""
+            self.detail_panel.set_empty()
             self._safe_update()
             return
         info = DevOpsService.inspect_unicode(raw)
         clean = DevOpsService.clean_invisible_chars(raw, normalize_width=bool(self.nfkc_cb.value))
         self.summary_text.value = (
             f"字符数: {info['length']}  |  UTF-8 字节: {info['utf8_bytes']}  |  "
-            f"检测到隐形/控制字符: {info['invisible_count']} 个（已移除 {clean['removed_count']} 个）"
+            f"隐形/控制字符: {info['invisible_count']} 个（已移除 {clean['removed_count']} 个）"
         )
         self.cleaned_field.value = clean["cleaned"]
-        lines = [
-            f"[{c['index']:>3}] {c['codepoint']:<8} {'[隐形!]' if c['invisible'] else '       '} "
-            f"{c['char']:<8} {c['category']:<4} UTF8={c['utf8_hex']:<14} {c['name']}"
-            for c in info["chars"]
-        ]
-        self.detail_output.value = "\n".join(lines) if lines else json.dumps(info, ensure_ascii=False, indent=2)
+        tiles: list[ft.Control] = []
+        lines: list[str] = []
+        for c in info["chars"][:300]:
+            inv = bool(c.get("invisible"))
+            line_s = f"[{c['index']}] {c['codepoint']} {c['char']} {c['category']} UTF8={c['utf8_hex']} {c['name']}"
+            lines.append(line_s)
+            tiles.append(
+                result_list_tile(
+                    f"{c['char']}   {c['codepoint']}",
+                    index=int(c["index"]) + 1,
+                    subtitle=str(c.get("name") or ""),
+                    meta=f"UTF-8: {c['utf8_hex']} · {c['category']}",
+                    badge="隐形字符" if inv else "",
+                    badge_tone="error" if inv else "neutral",
+                    copy_value=str(c["codepoint"]),
+                )
+            )
+        self.detail_panel.set_sections(
+            [ft.Column(tiles, spacing=3, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+            raw_text="\n".join(lines),
+            badge=f"检出 {info['invisible_count']} 处隐形字符" if info["invisible_count"] else f"共 {info['length']} 字符",
+            badge_tone="warn" if info["invisible_count"] else "ok",
+        )
         self._safe_update()
 
     async def _on_copy(self, e=None) -> None:

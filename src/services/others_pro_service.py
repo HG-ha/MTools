@@ -14,12 +14,17 @@ import re
 import secrets
 import shutil
 import statistics
+import subprocess
+import sys
 import tarfile
+import tempfile
 import uuid
 import zipfile
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+
+import chardet
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -134,11 +139,113 @@ class SnippetVault:
 class OthersProService:
     """压缩包、目录同步、磁盘占用、AES-GCM 保险箱、PII 脱敏、单位换算与安全公式求值。"""
 
-    # ==================== 1. 压缩包工具箱（预览/打包/解压/ZIP 中文乱码修复） ====================
+    # ==================== 1. 压缩包工具箱（预览/打包/解压/ZIP 中文乱码自动修复/7z 支持） ====================
+
+    _7Z_MAGIC = b"7z\xbc\xaf'\x1c"
+    _CANDIDATE_ZIP_ENCODINGS = ("utf-8", "gb18030", "big5", "shift_jis", "euc_kr")
+
+    @classmethod
+    def _is_7z_file(cls, path: Path) -> bool:
+        if path.suffix.lower() == ".7z":
+            return True
+        try:
+            with path.open("rb") as f:
+                return f.read(6) == cls._7Z_MAGIC
+        except Exception:
+            return False
 
     @staticmethod
-    def _decode_zip_filename(info: zipfile.ZipInfo, fallback_encoding: str = "gbk") -> tuple[str, bool]:
-        """检测并解码 Windows GBK 编码或 CP437 乱码的 ZIP 文件名。"""
+    def _find_7z_cli() -> Optional[str]:
+        for cmd in ("7z", "7zz", "7za"):
+            found = shutil.which(cmd)
+            if found:
+                return found
+        if sys.platform == "win32":
+            for candidate in (
+                r"C:\Program Files\7-Zip\7z.exe",
+                r"C:\Program Files (x86)\7-Zip\7z.exe",
+            ):
+                if Path(candidate).is_file():
+                    return candidate
+        return None
+
+    @staticmethod
+    def _score_decoded_filename(text: str) -> int:
+        score = 0
+        for ch in text:
+            cp = ord(ch)
+            if cp < 0x20 or ch == "\ufffd":
+                score -= 20
+            elif (
+                0x4E00 <= cp <= 0x9FFF
+                or 0x3040 <= cp <= 0x30FF
+                or 0xAC00 <= cp <= 0xD7AF
+                or 0x3000 <= cp <= 0x303F
+                or 0xFF01 <= cp <= 0xFF5E
+            ):
+                score += 4
+            elif ch.isprintable():
+                score += 1
+        return score
+
+    @classmethod
+    def detect_zip_encoding(cls, zf: zipfile.ZipFile) -> str:
+        """自动识别 ZIP 内非 UTF-8 文件名的真实源编码（无需用户理解编码术语）。"""
+        raw_chunks: list[bytes] = []
+        for info in zf.infolist()[:200]:
+            name = info.filename
+            if name.isascii():
+                continue
+            if not (info.flag_bits & 0x800) or not re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", name):
+                try:
+                    raw_chunks.append(name.encode("cp437"))
+                except Exception:
+                    continue
+        if not raw_chunks:
+            return "utf-8"
+
+        joined = b"\n".join(raw_chunks)
+        candidates: list[str] = []
+        try:
+            det = chardet.detect(joined)
+            guess = (det.get("encoding") or "").strip().lower()
+            if guess and (det.get("confidence") or 0) >= 0.55:
+                if guess in ("gb2312", "gbk", "gb18030"):
+                    guess = "gb18030"
+                candidates.append(guess)
+        except Exception:
+            pass
+        for enc in cls._CANDIDATE_ZIP_ENCODINGS:
+            if enc not in candidates:
+                candidates.append(enc)
+
+        best_enc = "gb18030"
+        best_score = -10**9
+        for enc in candidates:
+            total_score = 0
+            ok = True
+            for chunk in raw_chunks:
+                try:
+                    dec = chunk.decode(enc)
+                except Exception:
+                    ok = False
+                    break
+                total_score += cls._score_decoded_filename(dec)
+            if ok and total_score > best_score:
+                best_score = total_score
+                best_enc = enc
+        return best_enc
+
+    @classmethod
+    def _resolve_zip_encoding(cls, zf: zipfile.ZipFile, source_encoding: str = "auto") -> str:
+        enc = (source_encoding or "auto").strip().lower()
+        if enc in ("", "auto"):
+            return cls.detect_zip_encoding(zf)
+        return "gb18030" if enc == "gbk" else enc
+
+    @staticmethod
+    def _decode_zip_filename(info: zipfile.ZipInfo, fallback_encoding: str = "gb18030") -> tuple[str, bool]:
+        """检测并解码旧版非 UTF-8 编码或 CP437 乱码的 ZIP 文件名。"""
         name = info.filename
         if name.isascii():
             return name, False
@@ -149,31 +256,98 @@ class OthersProService:
                 return decoded, decoded != name
             except Exception:
                 return name, False
-        # 兼容部分旧工具已误置 UTF-8 标志但仍按 CP437 写入乱码字节的场景
-        if not re.search(r"[\u4e00-\u9fff]", name):
+        if not re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", name):
             try:
                 raw = name.encode("cp437")
                 decoded = raw.decode(fallback_encoding)
-                if decoded != name and re.search(r"[\u4e00-\u9fff]", decoded):
+                if decoded != name and re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]", decoded):
                     return decoded, True
             except Exception:
                 pass
         return name, False
 
     @classmethod
-    def list_archive(cls, archive_path: Path, source_encoding: str = "gbk") -> dict[str, Any]:
-        """免解压预览 ZIP / TAR / TAR.GZ / TAR.XZ 内部目录列表。"""
+    def _list_7z_entries(cls, archive_path: Path, password: str = "") -> list[dict[str, Any]]:
+        seven_z = cls._find_7z_cli()
+        entries: list[dict[str, Any]] = []
+        if seven_z:
+            cmd = [seven_z, "l", "-slt", f"-p{password}", "-y", str(archive_path)]
+            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+            if res.returncode != 0:
+                err = (res.stderr or res.stdout or "").strip()
+                raise ValueError(f"读取 7z 失败: {err[:240]}")
+            blocks = res.stdout.split("\n\n")
+            for blk in blocks:
+                kv: dict[str, str] = {}
+                for ln in blk.splitlines():
+                    if " = " in ln:
+                        k, v = ln.split(" = ", 1)
+                        kv[k.strip()] = v.strip()
+                if "Path" in kv and kv.get("Path") != str(archive_path):
+                    is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
+                    sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
+                    csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
+                    entries.append({
+                        "name": kv["Path"],
+                        "raw_name": kv["Path"],
+                        "garbled": False,
+                        "size": sz,
+                        "compressed_size": csz,
+                        "is_dir": is_dir,
+                    })
+            return entries
+
+        tar_bin = shutil.which("tar")
+        if not tar_bin:
+            raise ValueError("当前系统未检测到 7z 或 libarchive tar，无法读取 .7z 文件")
+        res = subprocess.run([tar_bin, "-tvf", str(archive_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+        if res.returncode != 0:
+            err = (res.stderr or res.stdout or "").strip()
+            if "encrypted" in err.lower() or "password" in err.lower():
+                raise ValueError("该 7z 压缩包已加密，请安装 7-Zip 以支持带密码解压")
+            raise ValueError(f"读取 7z 失败: {err[:240]}")
+        for ln in res.stdout.splitlines():
+            s = ln.strip()
+            if not s:
+                continue
+            is_dir = s.startswith("d")
+            # bsdtar -tvf: perms links uid gid size Month Day Time/Year Path
+            parts = s.split(None, 8)
+            if len(parts) >= 9:
+                sz = int(parts[4]) if parts[4].isdigit() else 0
+                name = parts[8]
+            else:
+                sz = 0
+                name = parts[-1]
+            entries.append({
+                "name": name,
+                "raw_name": name,
+                "garbled": False,
+                "size": sz,
+                "compressed_size": sz,
+                "is_dir": is_dir or name.endswith("/"),
+            })
+        return entries
+
+    @classmethod
+    def list_archive(cls, archive_path: Path, source_encoding: str = "auto", password: str = "") -> dict[str, Any]:
+        """免解压预览 ZIP / 7Z / TAR / TAR.GZ / TAR.XZ 内部目录列表（自动识别文件名编码）。"""
         p = Path(archive_path).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"压缩包不存在: {p}")
 
         entries: list[dict[str, Any]] = []
         garbled_count = 0
-        if zipfile.is_zipfile(p):
+        detected_enc = "utf-8"
+        if cls._is_7z_file(p):
+            kind = "7z"
+            entries = cls._list_7z_entries(p, password=password)
+        elif zipfile.is_zipfile(p):
             kind = "zip"
             with zipfile.ZipFile(p, "r") as zf:
+                detected_enc = cls._resolve_zip_encoding(zf, source_encoding)
                 for info in zf.infolist():
-                    fixed_name, was_garbled = cls._decode_zip_filename(info, source_encoding)
+                    fixed_name, was_garbled = cls._decode_zip_filename(info, detected_enc)
                     if was_garbled:
                         garbled_count += 1
                     entries.append({
@@ -197,11 +371,12 @@ class OthersProService:
                         "is_dir": m.isdir(),
                     })
         else:
-            raise ValueError("不支持的压缩包格式（支持 .zip / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
+            raise ValueError("不支持的压缩包格式（支持 .zip / .7z / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
 
         return {
             "path": str(p),
             "kind": kind,
+            "detected_encoding": detected_enc.upper(),
             "entry_count": len(entries),
             "total_uncompressed_bytes": sum(e["size"] for e in entries),
             "garbled_count": garbled_count,
@@ -210,7 +385,7 @@ class OthersProService:
 
     @classmethod
     def pack_archive(cls, paths: list[Path], output_path: Path, fmt: str = "zip") -> dict[str, Any]:
-        """批量打包文件或目录为 ZIP 或 TAR.GZ。"""
+        """批量打包文件或目录为 ZIP、7Z 或 TAR.GZ。"""
         out = Path(output_path).expanduser().resolve()
         out.parent.mkdir(parents=True, exist_ok=True)
         resolved = [Path(p).expanduser().resolve() for p in paths]
@@ -219,7 +394,39 @@ class OthersProService:
 
         count = 0
         f = (fmt or "zip").strip().lower()
-        if f in ("tar.gz", "tgz"):
+        if f == "7z":
+            for p in resolved:
+                if p.is_dir():
+                    count += sum(1 for sub in p.rglob("*") if sub.is_file())
+                elif p.is_file():
+                    count += 1
+            if out.exists():
+                out.unlink()
+            seven_z = cls._find_7z_cli()
+            if seven_z:
+                cmd = [seven_z, "a", "-t7z", "-y", str(out), *[str(p) for p in resolved]]
+                res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                if res.returncode != 0:
+                    raise ValueError(f"打包 7z 失败: {(res.stderr or res.stdout).strip()[:240]}")
+            else:
+                tar_bin = shutil.which("tar")
+                if not tar_bin:
+                    raise ValueError("当前系统未检测到 7z 或 libarchive tar，无法创建 .7z")
+                with tempfile.TemporaryDirectory() as stage_str:
+                    stage = Path(stage_str)
+                    names: list[str] = []
+                    for p in resolved:
+                        dst = stage / p.name
+                        if p.is_dir():
+                            shutil.copytree(p, dst)
+                        elif p.is_file():
+                            shutil.copy2(p, dst)
+                        names.append(p.name)
+                    cmd = [tar_bin, "--format", "7zip", "-cf", str(out), "-C", str(stage), *names]
+                    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if res.returncode != 0:
+                        raise ValueError(f"打包 7z 失败: {(res.stderr or res.stdout).strip()[:240]}")
+        elif f in ("tar.gz", "tgz"):
             with tarfile.open(out, "w:gz") as tf:
                 for p in resolved:
                     tf.add(p, arcname=p.name)
@@ -235,7 +442,7 @@ class OthersProService:
                     elif p.is_file():
                         zf.write(p, arcname=p.name)
                         count += 1
-        return {"output_path": str(out), "packed_count": count, "size_bytes": out.stat().st_size}
+        return {"output_path": str(out), "format": f.upper(), "packed_count": count, "size_bytes": out.stat().st_size}
 
     @classmethod
     def extract_archive(
@@ -244,24 +451,67 @@ class OthersProService:
         output_dir: Path,
         pattern: str = "",
         fix_encoding: bool = True,
-        source_encoding: str = "gbk",
+        source_encoding: str = "auto",
+        password: str = "",
     ) -> dict[str, Any]:
-        """安全解压 ZIP/TAR（防护路径穿越），支持通配符过滤与自动修复 ZIP GBK 中文文件名。"""
+        """安全解压 ZIP / 7Z / TAR（防路径穿越），支持通配符过滤、常规已知密码解压与自动修复文件名乱码。"""
         p = Path(archive_path).expanduser().resolve()
         out_root = Path(output_dir).expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
         extracted: list[str] = []
+        detected_enc = "UTF-8"
 
         def _safe_target(rel: str) -> Path:
-            target = (out_root / rel).resolve()
+            clean_rel = rel.lstrip("/\\")
+            target = (out_root / clean_rel).resolve()
             if out_root != target and out_root not in target.parents:
                 raise ValueError(f"检测到非法解压路径穿越: {rel}")
             return target
 
-        if zipfile.is_zipfile(p):
+        if cls._is_7z_file(p):
+            with tempfile.TemporaryDirectory() as stage_str:
+                stage = Path(stage_str)
+                seven_z = cls._find_7z_cli()
+                if seven_z:
+                    cmd = [seven_z, "x", f"-o{stage}", f"-p{password}", "-y", str(p)]
+                    res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or "").strip()
+                        if "wrong password" in err.lower() or "data error" in err.lower():
+                            raise ValueError("解压失败：密码错误或压缩包已损坏")
+                        raise ValueError(f"解压 7z 失败: {err[:240]}")
+                else:
+                    if password:
+                        raise ValueError("当前系统未安装 7-Zip，无法解压带密码的 .7z 压缩包")
+                    tar_bin = shutil.which("tar")
+                    if not tar_bin:
+                        raise ValueError("当前系统未检测到 7z 或 libarchive tar，无法解压 .7z")
+                    res = subprocess.run([tar_bin, "-xf", str(p), "-C", str(stage)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+                    if res.returncode != 0:
+                        err = (res.stderr or res.stdout or "").strip()
+                        if "encrypted" in err.lower() or "password" in err.lower():
+                            raise ValueError("该 7z 压缩包已加密，请输入正确密码（需系统安装 7-Zip）")
+                        raise ValueError(f"解压 7z 失败: {err[:240]}")
+                for item in sorted(stage.rglob("*")):
+                    if item.is_symlink():
+                        continue
+                    rel = str(item.relative_to(stage))
+                    if pattern and not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(item.name, pattern):
+                        continue
+                    dest = _safe_target(rel)
+                    if item.is_dir():
+                        dest.mkdir(parents=True, exist_ok=True)
+                    elif item.is_file():
+                        dest.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(item), str(dest))
+                        extracted.append(str(dest))
+        elif zipfile.is_zipfile(p):
+            pwd_bytes = password.encode("utf-8") if password else None
             with zipfile.ZipFile(p, "r") as zf:
+                enc = cls._resolve_zip_encoding(zf, source_encoding)
+                detected_enc = enc.upper()
                 for info in zf.infolist():
-                    name, _ = cls._decode_zip_filename(info, source_encoding) if fix_encoding else (info.filename, False)
+                    name, _ = cls._decode_zip_filename(info, enc) if fix_encoding else (info.filename, False)
                     if pattern and not fnmatch.fnmatch(name, pattern) and not fnmatch.fnmatch(Path(name).name, pattern):
                         continue
                     dest = _safe_target(name)
@@ -269,8 +519,14 @@ class OthersProService:
                         dest.mkdir(parents=True, exist_ok=True)
                     else:
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        with zf.open(info, "r") as src_f, dest.open("wb") as dst_f:
-                            shutil.copyfileobj(src_f, dst_f)
+                        try:
+                            with zf.open(info, "r", pwd=pwd_bytes) as src_f, dest.open("wb") as dst_f:
+                                shutil.copyfileobj(src_f, dst_f)
+                        except RuntimeError as exc:
+                            msg = str(exc).lower()
+                            if "password" in msg or "encrypted" in msg:
+                                raise ValueError("该压缩包已加密或输入的解压密码不正确") from exc
+                            raise
                         extracted.append(str(dest))
         elif tarfile.is_tarfile(p):
             with tarfile.open(p, "r:*") as tf:
@@ -288,21 +544,27 @@ class OthersProService:
                                 shutil.copyfileobj(src_f, dst_f)
                             extracted.append(str(dest))
         else:
-            raise ValueError("不支持的压缩包格式")
-        return {"output_dir": str(out_root), "count": len(extracted), "extracted": extracted[:200]}
+            raise ValueError("不支持的压缩包格式（支持 .zip / .7z / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
+        return {
+            "output_dir": str(out_root),
+            "detected_encoding": detected_enc,
+            "count": len(extracted),
+            "extracted": extracted[:200],
+        }
 
     @classmethod
-    def fix_zip_encoding(cls, src_zip: Path, dst_zip: Path, source_encoding: str = "gbk") -> dict[str, Any]:
-        """将旧版 Windows GBK 编码 ZIP 重写为标准 UTF-8 ZIP 解决乱码。"""
+    def fix_zip_encoding(cls, src_zip: Path, dst_zip: Path, source_encoding: str = "auto") -> dict[str, Any]:
+        """自动检测并将旧版乱码编码 ZIP 重写为标准 UTF-8 ZIP。"""
         src = Path(src_zip).expanduser().resolve()
         dst = Path(dst_zip).expanduser().resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
         fixed = 0
         total = 0
         with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            enc = cls._resolve_zip_encoding(zin, source_encoding)
             for info in zin.infolist():
                 total += 1
-                new_name, changed = cls._decode_zip_filename(info, source_encoding)
+                new_name, changed = cls._decode_zip_filename(info, enc)
                 if changed:
                     fixed += 1
                 new_info = zipfile.ZipInfo(new_name, date_time=info.date_time)
@@ -310,7 +572,7 @@ class OthersProService:
                 new_info.external_attr = info.external_attr
                 new_info.flag_bits |= 0x800  # UTF-8 flag
                 zout.writestr(new_info, zin.read(info.filename))
-        return {"output_path": str(dst), "total_entries": total, "fixed_entries": fixed}
+        return {"output_path": str(dst), "detected_encoding": enc.upper(), "total_entries": total, "fixed_entries": fixed}
 
     # ==================== 2. 目录对比与单向增量同步 ====================
 

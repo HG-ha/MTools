@@ -661,16 +661,25 @@ def test_unified_workspace_controls_switch_textfield_dropdown() -> None:
         workspace_text_field,
     )
 
-    # 1. WorkspaceSwitch 紧凑尺寸（34×19 轨道）及与 ft.Switch 完全兼容的交互 API
+    # 1. WorkspaceSwitch 紧凑尺寸（34×20 轨道 + 1px 恒定内缩边框 + 14×14 垂直水平同心圆点）及与 ft.Switch 完全兼容的交互 API
     changed: list[bool] = []
     sw = workspace_switch(label="启用加速", value=False, on_change=lambda e: changed.append(bool(e.control.value)))
     assert isinstance(sw, WorkspaceSwitch)
-    assert sw._track.width == 34 and sw._track.height == 19
+    assert sw._track.width == 34 and sw._track.height == 20
+    # 校验关闭态 1px 边框内盒 (32×18) 下圆球严格垂直居中（上下留白均为 2px，不贴底边）
+    assert sw._track.border is not None and sw._track.border.top.width == 1
+    inner_h = sw._track.height - 2 * int(sw._track.border.top.width)
+    inner_w = sw._track.width - 2 * int(sw._track.border.left.width)
+    assert sw._thumb.top == (inner_h - sw._thumb.height) / 2 == 2
+    assert sw._thumb.left == 2
     assert sw.value is False and sw.label == "启用加速"
     sw.label = "新标签"
     assert sw.label == "新标签" and sw._label_ctrl.value == "新标签"
     sw._handle_click()
     assert sw.value is True and changed == [True]
+    # 开启态同样保持 1px 同色边框，确保切换动画期间内盒原点零跳变且右侧留白同为 2px
+    assert sw._track.border is not None and sw._track.border.top.width == 1
+    assert inner_w - (sw._thumb.left + sw._thumb.width) == 2
     sw.disabled = True
     sw._handle_click()
     assert sw.value is True and changed == [True]

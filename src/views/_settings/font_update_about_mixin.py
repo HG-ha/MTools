@@ -128,7 +128,7 @@ class SettingsFontUpdateAboutMixin:
         )
         
         # 预览文本
-        from components.app_theme import resolve_effective_font_family
+        from components.app_theme import apply_page_themes, resolve_effective_font_family
         base_preview_size = 16
         preview_size = int(base_preview_size * current_scale)
         self.font_preview_text = ft.Text(
@@ -721,17 +721,13 @@ class SettingsFontUpdateAboutMixin:
             self.current_font_text.value = font_display
             self.current_font_text.update()
             
-            from components.app_theme import resolve_effective_font_family
+            from components.app_theme import apply_page_themes, resolve_effective_font_family
             eff_font = resolve_effective_font_family(font_key)
             # 更新预览文本字体
             self.font_preview_text.font_family = eff_font
             self.font_preview_text.update()
             
-            # 尝试更新页面字体（部分生效）
-            if self._page.theme:
-                self._page.theme.font_family = eff_font
-            if self._page.dark_theme:
-                self._page.dark_theme.font_family = eff_font
+            apply_page_themes(self._page, self.config_service, font_family=font_key)
             self._page.update()
             
             # 关闭对话框
@@ -826,11 +822,7 @@ class SettingsFontUpdateAboutMixin:
             self.font_preview_text.font_family = selected_font
             self.font_preview_text.update()
             
-            # 尝试更新页面字体（部分生效）
-            if self._page.theme:
-                self._page.theme.font_family = selected_font
-            if self._page.dark_theme:
-                self._page.dark_theme.font_family = selected_font
+            apply_page_themes(self._page, self.config_service, font_family=selected_font)
             self._page.update()
             
             self._show_snackbar("字体已更新，重启应用后完全生效", ft.Colors.GREEN)

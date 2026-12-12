@@ -9,11 +9,19 @@ from typing import Callable, Optional
 
 import flet as ft
 
-from components.workspace_ui import ResizableSplitRow, WorkspacePreviewPanel, tool_header, workspace_panel, workspace_text_field
+from components.workspace_ui import (
+    ResizableSplitRow,
+    StructuredResultPanel,
+    WorkspacePreviewPanel,
+    result_list_tile,
+    tool_header,
+    workspace_output_dir_bar,
+    workspace_text_field,
+)
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_pro_service import ImageProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class ImagePaletteView(ft.Container):
@@ -36,16 +44,21 @@ class ImagePaletteView(ft.Container):
         self._build_ui()
 
     def _build_ui(self) -> None:
-        header = tool_header("主色提取", "K-Means 智能提取图片主色，一键生成色卡海报图与 CSS 变量", self._on_back_click)
-        self.img_input = workspace_text_field(label="图片路径（支持拖入）", expand=True, dense=True)
+        header = tool_header("主色提取", "", self._on_back_click)
+        self._last_css = ""
+        self.img_input = workspace_text_field(label="图片路径", hint_text="选择或拖入图片", expand=True, dense=True)
         self.count_input = workspace_text_field(label="提取色数 (2-12)", value="6", width=130, dense=True)
-        self.swatches_row = ft.Row(spacing=8, wrap=True)
-        self.css_output = workspace_text_field(label="CSS 变量与色值列表", multiline=True, min_lines=10, read_only=True, expand=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
+        self.palette_panel = StructuredResultPanel(
+            "主色调列表",
+            empty_icon=ft.Icons.COLOR_LENS_OUTLINED,
+            empty_title="选择图片提取主色调",
+            expand=1,
+        )
         self.poster_panel = WorkspacePreviewPanel(
             "色卡海报预览",
             empty_icon=ft.Icons.PALETTE_OUTLINED,
             empty_title="暂无色卡海报",
-            empty_hint="选择图片并点击「提取主色并生成色卡」后在此预览",
             expand=1,
         )
 
@@ -58,19 +71,19 @@ class ImagePaletteView(ft.Container):
                 ], spacing=PADDING_SMALL, vertical_alignment=ft.CrossAxisAlignment.CENTER),
                 ft.Row([
                     self.count_input,
-                    ft.FilledButton("提取主色并生成色卡", icon=ft.Icons.PALETTE, on_click=self._on_extract),
-                    ft.OutlinedButton("复制 CSS", icon=ft.Icons.COPY, on_click=self._on_copy),
+                    ft.FilledButton("提取主色", icon=ft.Icons.PALETTE, on_click=self._on_extract),
+                    ft.OutlinedButton("复制 CSS 变量", icon=ft.Icons.COPY, on_click=self._on_copy),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
-                self.swatches_row,
+                self.output_bar,
                 ResizableSplitRow(
-                    workspace_panel(self.css_output, expand=1),
+                    self.palette_panel,
                     self.poster_panel,
                     page=self._page,
                     initial_ratio=0.48,
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def add_files(self, files: list[Path]) -> None:
@@ -91,40 +104,58 @@ class ImagePaletteView(ft.Container):
     async def _extract_async(self) -> None:
         raw_img = (self.img_input.value or "").strip()
         if not raw_img:
-            self.css_output.value = "/* 请先选择或拖入图片文件 */"
+            self.palette_panel.set_message("请先选择或拖入图片文件", tone="info")
             self._safe_update()
             return
         try:
             src = Path(raw_img)
             if not src.is_file():
-                self.css_output.value = f"/* 图片文件不存在: {src} */"
+                self.palette_panel.set_message(f"图片文件不存在: {src}", tone="error")
                 self._safe_update()
                 return
-            out = Path(self.config_service.get_output_dir()) / f"{src.stem}_palette.png"
+            out_dir = self.output_bar.resolve_dir(src)
+            out = get_unique_path(out_dir / f"{src.stem}_palette.png")
             n = int((self.count_input.value or "6").strip())
             res = await asyncio.to_thread(ImageProService.extract_palette, src, n, out)
-            self.swatches_row.controls.clear()
-            for c in res["colors"]:
-                self.swatches_row.controls.append(
-                    ft.Container(
-                        width=105,
-                        height=54,
-                        bgcolor=c["hex"],
-                        border_radius=8,
-                        padding=6,
-                        content=ft.Text(f"{c['hex']}\n{c['percent']}%", size=11, color=ft.Colors.WHITE, weight=ft.FontWeight.BOLD),
+            self.output_bar.set_last_output(out)
+            self._last_css = res.get("css_variables") or ""
+            tiles: list[ft.Control] = []
+            for idx, c in enumerate(res["colors"], 1):
+                rgb = c.get("rgb") or []
+                rgb_str = f"rgb({rgb[0]}, {rgb[1]}, {rgb[2]})" if len(rgb) >= 3 else ""
+                swatch = ft.Container(
+                    width=22,
+                    height=22,
+                    bgcolor=c["hex"],
+                    border_radius=5,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                )
+                tiles.append(
+                    result_list_tile(
+                        c["hex"],
+                        leading=swatch,
+                        subtitle=rgb_str,
+                        meta=f"--palette-{idx}",
+                        badge=f"{c['percent']}%",
+                        badge_tone="info",
+                        copy_value=c["hex"],
                     )
                 )
-            self.css_output.value = f"/* 色卡已保存: {res['poster_path']} */\n\n{res['css_variables']}"
+            self.palette_panel.set_sections(
+                [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text=self._last_css,
+                badge=f"{len(res['colors'])} 种主色",
+                output_path=out,
+            )
             self.poster_panel.set_image(res["poster_path"], meta=f"{len(res['colors'])} 色")
         except Exception as exc:
-            self.css_output.value = f"/* 提取失败: {exc} */"
+            self.palette_panel.set_message(f"提取失败: {exc}", tone="error")
         self._safe_update()
 
     async def _on_copy(self, e=None) -> None:
-        if self.css_output.value:
-            await ft.Clipboard().set(self.css_output.value)
-            self._page.show_dialog(ft.SnackBar(ft.Text("CSS 变量已复制"), duration=2000))
+        if self._last_css:
+            await ft.Clipboard().set(self._last_css)
+            self._page.show_dialog(ft.SnackBar(ft.Text("CSS 变量已复制"), duration=1800))
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:

@@ -9,12 +9,14 @@ from typing import Callable, List, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
     ResizableSplitRow,
     empty_state_box,
     segmented_tabs,
     status_pill,
     tool_header,
+    workspace_dialog,
     workspace_dropdown,
     workspace_panel,
     workspace_switch,
@@ -226,7 +228,8 @@ class NotepadView(ft.Container):
             selectable=True,
             extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
         )
-        self.preview_container = ft.Container(
+        self.preview_container = SurfaceContainer(
+            surface_role="card",
             content=ft.Column(
                 controls=[self.markdown_preview],
                 scroll=ft.ScrollMode.AUTO,
@@ -331,8 +334,11 @@ class NotepadView(ft.Container):
                 ]
                 snippet = " ".join(preview_lines)[:72] if preview_lines else "空白便签..."
 
+                card_cls = ft.Container if is_sel else SurfaceContainer
+                card_kw = {} if is_sel else {"surface_role": "card"}
                 cards.append(
-                    ft.Container(
+                    card_cls(
+                        **card_kw,
                         on_click=lambda _, target_id=nid: self._select_note(target_id),
                         ink=True,
                         padding=ft.Padding.symmetric(horizontal=10, vertical=8),
@@ -639,41 +645,35 @@ class NotepadView(ft.Container):
             self._snack(f"记事本全局快捷键已更新为 {self._hotkey_display()}")
             self._safe_update()
 
-        dlg = ft.AlertDialog(
-            title=ft.Text("自定义随手记事本全局快捷键", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=420,
-                content=ft.Column(
-                    controls=[
-                        en_sw,
-                        ft.Row(
-                            controls=[
-                                ft.Row([cb_ctrl], tight=True),
-                                ft.Row([cb_alt], tight=True),
-                                ft.Row([cb_shift], tight=True),
-                                key_dd,
-                            ],
-                            spacing=8,
-                            run_spacing=8,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        preview_txt,
-                        ft.Text(
-                            "无需辅助功能权限，在浏览器、IDE、聊天软件等任意前台窗口均可直接呼出悬浮便签。",
-                            size=11.5,
-                            color=ft.Colors.ON_SURFACE_VARIANT,
-                        ),
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._page,
+            title="记事本全局快捷键",
+            icon=ft.Icons.KEYBOARD_ALT_OUTLINED,
+            width=430,
+            content=ft.Column(
+                controls=[
+                    en_sw,
+                    ft.Row(
+                        controls=[
+                            ft.Row([cb_ctrl], tight=True),
+                            ft.Row([cb_alt], tight=True),
+                            ft.Row([cb_shift], tight=True),
+                            key_dd,
+                        ],
+                        spacing=8,
+                        run_spacing=8,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    preview_txt,
+                ],
+                spacing=10,
+                tight=True,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                ft.FilledButton("保存并生效", on_click=_save),
+                ft.FilledButton("保存并生效", icon=ft.Icons.CHECK, on_click=_save),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._page.show_dialog(dlg)
 

@@ -220,20 +220,11 @@ class WebSocketClientView(ft.Container):
         )
         
         # 连接按钮
-        connect_button = ft.Button(
+        connect_button = ft.FilledButton(
             ref=self.connect_button,
             content="连接",
             icon=ft.Icons.LINK,
             on_click=self._on_connect_click,
-            style=ft.ButtonStyle(
-                color={ft.ControlState.DEFAULT: ft.Colors.WHITE},
-                bgcolor={
-                    ft.ControlState.DEFAULT: ft.Colors.GREEN,
-                    ft.ControlState.HOVERED: ft.Colors.GREEN_700,
-                },
-                shape=ft.RoundedRectangleBorder(radius=4),
-                padding=ft.Padding.symmetric(horizontal=20), # 使用水平 padding，垂直方向自适应
-            ),
         )
         
         # 状态显示
@@ -369,16 +360,12 @@ class WebSocketClientView(ft.Container):
         )
         
         # 发送按钮
-        send_button = ft.Button(
+        send_button = ft.FilledButton(
             ref=self.send_button,
             content="发送消息",
             icon=ft.Icons.SEND,
             on_click=self._on_send_click,
             disabled=True,
-            height=50,
-            style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=8),
-            ),
         )
         
         return workspace_panel(
@@ -418,19 +405,20 @@ class WebSocketClientView(ft.Container):
                 ft.Container(
                     content=ft.Column(
                         controls=[
-                            ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=48, color=ft.Colors.GREY_400),
-                            ft.Text("消息历史将显示在这里", color=ft.Colors.GREY_500, size=14),
+                            ft.Icon(ft.Icons.CHAT_BUBBLE_OUTLINE, size=32, color=ft.Colors.PRIMARY),
+                            ft.Text("暂无消息记录", color=ft.Colors.ON_SURFACE_VARIANT, size=13),
                         ],
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         alignment=ft.MainAxisAlignment.CENTER,
                     ),
-                    padding=ft.Padding.symmetric(vertical=64),
+                    padding=ft.Padding.symmetric(vertical=48),
                     alignment=ft.Alignment.CENTER,
                 ),
             ],
             spacing=5,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         return workspace_panel(
@@ -445,17 +433,11 @@ class WebSocketClientView(ft.Container):
                             clear_button,
                         ],
                     ),
-                    ft.Container(
-                        content=message_history,
-                        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                        border_radius=8,
-                        padding=PADDING_SMALL,
-                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-                        expand=True,
-                    ),
+                    message_history,
                 ],
                 spacing=6,
                 expand=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             expand=True,
         )

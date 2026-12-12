@@ -10,7 +10,13 @@ from typing import Callable, Optional
 
 import flet as ft
 
-from components.workspace_ui import tool_header, workspace_panel, workspace_text_field
+from components.workspace_ui import (
+    StructuredResultPanel,
+    metric_card,
+    result_list_tile,
+    tool_header,
+    workspace_text_field,
+)
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.others_advanced_service import OthersAdvancedService
@@ -48,8 +54,13 @@ class FulltextSearchView(ft.Container):
         self.regex_cb = ft.Checkbox(label="正则", value=False)
         self.case_cb = ft.Checkbox(label="区分大小写", value=False)
         self.docs_cb = ft.Checkbox(label="含 PDF/DOCX", value=True)
-        self.summary_text = ft.Text("请输入关键字并点击「全文检索」", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
-        self.output_field = workspace_text_field(label="检索命中清单 / 替换报告", multiline=True, read_only=True, expand=True)
+        self.summary_text = ft.Text("输入关键字并点击「全文检索」", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.result_panel = StructuredResultPanel(
+            "检索命中清单",
+            empty_icon=ft.Icons.MANAGE_SEARCH_ROUNDED,
+            empty_title="选择目录并输入关键字开始检索",
+            expand=True,
+        )
 
         row_dir = ft.Row(
             controls=[
@@ -83,7 +94,7 @@ class FulltextSearchView(ft.Container):
                 row_dir,
                 row_opts,
                 self.summary_text,
-                workspace_panel(self.output_field, expand=True),
+                self.result_panel,
             ],
             expand=True,
             spacing=8,
@@ -126,13 +137,39 @@ class FulltextSearchView(ft.Container):
             )
             self.summary_text.value = (
                 f"已扫描 {res['files_scanned']} 个文件  |  命中 {res['matched_file_count']} 个文件 / {res['match_count']} 处"
-                + (" (已截断前 300 条)" if res["truncated"] else "")
+                + (" (前 300 条)" if res["truncated"] else "")
             )
-            lines = [f"{m['file']}:{m['location']}  |  {m['snippet']}" for m in res["matches"]]
-            self.output_field.value = "\n".join(lines) or "(未找到匹配项)"
+            matches = res.get("matches") or []
+            root_path = Path(raw_dir).expanduser().resolve()
+            if not matches:
+                self.result_panel.set_message("未找到匹配内容", tone="info")
+            else:
+                tiles: list[ft.Control] = []
+                lines: list[str] = []
+                for idx, m in enumerate(matches, 1):
+                    f_rel = str(m.get("file", ""))
+                    loc = str(m.get("location", ""))
+                    snip = str(m.get("snippet", ""))
+                    full_p = root_path / f_rel
+                    line_txt = f"{f_rel}:{loc}  |  {snip}"
+                    lines.append(line_txt)
+                    tiles.append(
+                        result_list_tile(
+                            snip or "(空行)",
+                            index=idx,
+                            subtitle=f"{f_rel} · {loc}",
+                            copy_value=snip or line_txt,
+                            reveal_path=full_p if full_p.exists() else None,
+                        )
+                    )
+                self.result_panel.set_sections(
+                    [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                    raw_text="\n".join(lines),
+                    badge=f"命中 {res['match_count']} 处",
+                )
         except Exception as exc:
             self.summary_text.value = f"检索失败: {exc}"
-            self.output_field.value = f"// 错误: {exc}"
+            self.result_panel.set_message(f"检索失败: {exc}", tone="error")
         self._safe_update()
 
     def _on_replace(self, dry_run: bool) -> None:
@@ -159,9 +196,46 @@ class FulltextSearchView(ft.Container):
             )
             tag = "预览 (未写盘)" if dry_run else "已写入磁盘"
             self.summary_text.value = f"批量替换 [{tag}]：影响 {res['changed_files']} 个文件，共 {res['total_replacements']} 处"
-            self.output_field.value = json.dumps(res, ensure_ascii=False, indent=2)
+            kpis = ft.Row(
+                [
+                    metric_card("扫描文件", str(res.get("files_scanned", "-")), min_width=105),
+                    metric_card("影响文件", str(res.get("changed_files", 0)), accent_color=ft.Colors.PRIMARY, min_width=105),
+                    metric_card("替换总处数", str(res.get("total_replacements", 0)), min_width=110),
+                ],
+                spacing=8,
+                wrap=True,
+            )
+            details = res.get("details") or res.get("files") or []
+            root_path = Path(raw_dir).expanduser().resolve()
+            tiles = []
+            for idx, item in enumerate(details[:200], 1):
+                if isinstance(item, dict):
+                    f_rel = str(item.get("file") or item.get("path") or "")
+                    cnt = item.get("replacements", item.get("count", ""))
+                    fp = root_path / f_rel
+                    tiles.append(
+                        result_list_tile(
+                            f_rel,
+                            index=idx,
+                            badge=f"{cnt} 处" if cnt != "" else tag,
+                            badge_tone="info" if dry_run else "ok",
+                            copy_value=f_rel,
+                            reveal_path=fp if fp.exists() else None,
+                        )
+                    )
+                else:
+                    tiles.append(result_list_tile(str(item), index=idx, copy_value=str(item)))
+            sections: list[ft.Control] = [kpis]
+            if tiles:
+                sections.append(ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH))
+            self.result_panel.set_sections(
+                sections,
+                raw_text=json.dumps(res, ensure_ascii=False, indent=2),
+                badge=tag,
+                badge_tone="info" if dry_run else "ok",
+            )
         except Exception as exc:
-            self.output_field.value = f"// 替换失败: {exc}"
+            self.result_panel.set_message(f"替换失败: {exc}", tone="error")
         self._safe_update()
 
     def _on_back_click(self, e=None) -> None:

@@ -205,7 +205,8 @@ def test_muscle_memory_dev_and_snippet_ux_upgrades() -> None:
     rx_view.test_text.current.value = "contact dev@mtools.io now"
     rx_view.replace_input.current.value = "[$1 at $2]"
     rx_view._on_test()
-    repl_card = rx_view.match_results.current.controls[1]
+    assert "1 项匹配" in rx_view.match_badge_slot.content.content.value
+    repl_card = rx_view.match_results.current.controls[0]
     assert "[dev at mtools.io]" in repl_card.content.controls[1].value
 
     # 6. SnippetVault {{var}} extraction & rendering

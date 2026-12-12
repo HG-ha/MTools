@@ -14,16 +14,16 @@ from components.workspace_ui import (
     ResizableSplitRow,
     StructuredResultPanel,
     WorkspacePreviewPanel,
-    kv_row,
     metric_card,
     tool_header,
     workspace_dropdown,
+    workspace_output_dir_bar,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
 from services.image_pro_service import ImageProService
-from utils.file_utils import pick_files
+from utils.file_utils import get_unique_path, pick_files
 
 
 class ImageDiffView(ft.Container):
@@ -61,18 +61,17 @@ class ImageDiffView(ft.Container):
             ],
         )
         self.thresh_input = workspace_text_field(label="敏感阈值 (0-255)", value="15", width=130, dense=True)
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.result_panel = StructuredResultPanel(
-            "对比指标与输出",
+            "对比指标",
             empty_icon=ft.Icons.COMPARE,
             empty_title="选择两张图片开始对比",
-            empty_hint="将计算 PSNR、相似度、差异像素占比，并在右侧生成高亮/热力对比图",
             expand=1,
         )
         self.preview_panel = WorkspacePreviewPanel(
             "差异预览图",
             empty_icon=ft.Icons.IMAGE_SEARCH,
             empty_title="暂无差异预览",
-            empty_hint="点击「开始对比」后将在此渲染差异高亮图",
             expand=1,
         )
 
@@ -90,6 +89,7 @@ class ImageDiffView(ft.Container):
                     self.thresh_input,
                     ft.FilledButton("开始对比", icon=ft.Icons.COMPARE, on_click=self._on_compare),
                 ], spacing=PADDING_SMALL, run_spacing=PADDING_SMALL, wrap=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                self.output_bar,
                 ResizableSplitRow(
                     self.result_panel,
                     self.preview_panel,
@@ -98,7 +98,7 @@ class ImageDiffView(ft.Container):
                 ),
             ],
             expand=True,
-            spacing=10,
+            spacing=8,
         )
 
     def add_files(self, files: list[Path]) -> None:
@@ -137,7 +137,8 @@ class ImageDiffView(ft.Container):
                 self.result_panel.set_message("图片路径不存在或不是有效文件，请检查输入", tone="error")
                 self._safe_update()
                 return
-            out = Path(self.config_service.get_output_dir()) / f"diff_{pa.stem}_vs_{pb.stem}.png"
+            out_dir = self.output_bar.resolve_dir(pa)
+            out = get_unique_path(out_dir / f"diff_{pa.stem}_vs_{pb.stem}.png")
             res = await asyncio.to_thread(
                 ImageProService.compare_images,
                 pa,
@@ -146,22 +147,21 @@ class ImageDiffView(ft.Container):
                 self.mode_dropdown.value or "highlight",
                 int((self.thresh_input.value or "15").strip() or "15"),
             )
+            self.output_bar.set_last_output(out)
             sim = res.get("similarity_percent", res.get("similarity", "-"))
             psnr = res.get("psnr", "-")
             diff_pct = res.get("diff_percent", res.get("changed_percent", "-"))
-            raw_json = json.dumps(res, ensure_ascii=False, indent=2)
             cards = ft.Row(
                 [
-                    metric_card("相似度", f"{sim}%" if isinstance(sim, (int, float)) else str(sim), accent_color=ft.Colors.PRIMARY, min_width=125),
-                    metric_card("PSNR", f"{psnr} dB" if isinstance(psnr, (int, float)) else str(psnr), min_width=125),
-                    metric_card("变化占比", f"{diff_pct}%" if isinstance(diff_pct, (int, float)) else str(diff_pct), min_width=125),
+                    metric_card("相似度", f"{sim}%" if isinstance(sim, (int, float)) else str(sim), accent_color=ft.Colors.PRIMARY, min_width=115),
+                    metric_card("PSNR", f"{psnr} dB" if isinstance(psnr, (int, float)) else str(psnr), min_width=115),
+                    metric_card("变化占比", f"{diff_pct}%" if isinstance(diff_pct, (int, float)) else str(diff_pct), min_width=115),
                 ],
                 spacing=8,
                 run_spacing=8,
                 wrap=True,
             )
-            rows = [kv_row(str(k), str(v)) for k, v in res.items()]
-            self.result_panel.set_sections([cards, ft.Column(rows, spacing=0)], raw_text=raw_json)
+            self.result_panel.set_dict_result(res, badge="对比完成", output_path=out, extra_sections=[cards])
             self.preview_panel.set_image(str(out), meta=out.name)
         except Exception as exc:
             self.result_panel.set_message(f"对比失败: {exc}", tone="error")

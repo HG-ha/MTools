@@ -341,9 +341,11 @@ class ExcelToolView(ft.Container):
             allow_multiple=False,
         )
         if picked:
-            p = Path(picked[0]["path"])
-            self.xlsx_path_tf.value = str(p)
-            await self._open_workbook_async(p)
+            raw_p = picked[0]["path"] if isinstance(picked[0], dict) else getattr(picked[0], "path", None)
+            if raw_p:
+                p = Path(raw_p)
+                self.xlsx_path_tf.value = str(p)
+                await self._open_workbook_async(p)
 
     async def _open_workbook_async(self, path: Path) -> None:
         try:
@@ -458,10 +460,12 @@ class ExcelToolView(ft.Container):
             allow_multiple=False,
         )
         if picked:
-            p = Path(picked[0]["path"])
-            self.tabular_input.value = p.read_text(encoding="utf-8-sig", errors="replace")
-            self.target_sheet_tf.value = p.stem[:28] or "Sheet1"
-            self._safe_update()
+            raw_p = picked[0]["path"] if isinstance(picked[0], dict) else getattr(picked[0], "path", None)
+            if raw_p:
+                p = Path(raw_p)
+                self.tabular_input.value = p.read_text(encoding="utf-8-sig", errors="replace")
+                self.target_sheet_tf.value = p.stem[:28] or "Sheet1"
+                self._safe_update()
 
     async def _on_save_xlsx(self, e=None) -> None:
         raw = (self.tabular_input.value or "").strip()
@@ -499,7 +503,10 @@ class ExcelToolView(ft.Container):
         if picked:
             existing = {p.resolve() for p in self._batch_files}
             for it in picked:
-                p = Path(it["path"]).resolve()
+                raw_p = it["path"] if isinstance(it, dict) else getattr(it, "path", None)
+                if not raw_p:
+                    continue
+                p = Path(raw_p).resolve()
                 if p not in existing:
                     self._batch_files.append(p)
                     existing.add(p)

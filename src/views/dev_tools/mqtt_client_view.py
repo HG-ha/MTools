@@ -11,6 +11,7 @@ import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 
 from components.workspace_ui import (
+    workspace_dialog,
     workspace_switch,
     ResizableSplitColumn,
     ResizableSplitRow,
@@ -114,7 +115,7 @@ class MqttClientView(ft.Container):
         # ── Broker 连接配置栏 ──
         self.scheme_dd = workspace_dropdown(
             label="协议",
-            width=118,
+            width=114,
             value="mqtt",
             options=[
                 ft.dropdown.Option("mqtt", "mqtt://"),
@@ -124,29 +125,31 @@ class MqttClientView(ft.Container):
         )
         self.host_input = workspace_text_field(
             label="Broker 主机",
-            hint_text="如 127.0.0.1 或 broker.emqx.io（按回车连接）",
+            hint_text="127.0.0.1 或 broker.emqx.io",
             expand=True,
             on_submit=self._on_toggle_connect,
         )
         self.port_input = workspace_text_field(
             label="端口",
             value="1883",
-            width=82,
+            width=86,
             on_submit=self._on_toggle_connect,
         )
         self.user_input = workspace_text_field(
-            label="用户名 (可选)",
-            width=120,
+            label="用户名",
+            hint_text="可选",
+            width=126,
             on_submit=self._on_toggle_connect,
         )
         self.pwd_input = workspace_text_field(
-            label="密码 (可选)",
+            label="密码",
+            hint_text="可选",
             password=True,
             can_reveal_password=True,
-            width=125,
+            width=136,
             on_submit=self._on_toggle_connect,
         )
-        self.connect_btn = ft.Button(
+        self.connect_btn = ft.FilledButton(
             content="连接",
             icon=ft.Icons.POWER_SETTINGS_NEW,
             on_click=self._on_toggle_connect,
@@ -167,16 +170,16 @@ class MqttClientView(ft.Container):
 
         # ── 左上栏：主题订阅管理 ──
         self.sub_topic_input = workspace_text_field(
-            hint_text="订阅 Topic (如 sensors/+/temp 或 #)",
+            hint_text="订阅 Topic（如 sensors/+/temp）",
             expand=True,
             on_submit=self._on_subscribe_click,
         )
         self.sub_qos_dd = workspace_dropdown(
-            width=86,
+            width=96,
             value="0",
-            options=[ft.dropdown.Option("0", "Q0"), ft.dropdown.Option("1", "Q1")],
+            options=[ft.dropdown.Option("0", "QoS 0"), ft.dropdown.Option("1", "QoS 1")],
         )
-        self.sub_btn = ft.Button(
+        self.sub_btn = ft.FilledTonalButton(
             content="订阅",
             icon=ft.Icons.ADD,
             on_click=self._on_subscribe_click,
@@ -186,7 +189,7 @@ class MqttClientView(ft.Container):
                 empty_state_box(
                     ft.Icons.RSS_FEED,
                     "暂无订阅主题",
-                    "连接 Broker 后输入 Topic（如 test/#）即可实时接收推送",
+                    "连接后输入 Topic 即可订阅",
                     expand=True,
                 )
             ],
@@ -215,29 +218,29 @@ class MqttClientView(ft.Container):
 
         # ── 左下栏：消息发布与定时循环模拟器 ──
         self.pub_topic_input = workspace_text_field(
-            hint_text="发布 Topic (如 sensors/rack01/temp)",
+            hint_text="发布 Topic（如 sensors/rack01/temp）",
             expand=True,
             on_submit=self._on_publish_click,
         )
         self.pub_qos_dd = workspace_dropdown(
-            width=86,
+            width=96,
             value="0",
-            options=[ft.dropdown.Option("0", "Q0"), ft.dropdown.Option("1", "Q1")],
+            options=[ft.dropdown.Option("0", "QoS 0"), ft.dropdown.Option("1", "QoS 1")],
         )
-        self.retain_switch = workspace_switch(value=False, scale=0.8)
+        self.retain_switch = workspace_switch(label="Retain", value=False)
         self.periodic_switch = workspace_switch(
+            label="连发 (2s)",
             value=False,
-            scale=0.8,
             on_change=lambda _: setattr(self, "_periodic_pub", bool(self.periodic_switch.value)),
         )
         self.pub_payload_input = workspace_text_field(
-            label="消息载荷 Payload (支持 JSON / 文本)",
+            label="消息载荷 Payload",
             hint_text='{"temp": 24.6, "status": "online"}',
             multiline=True,
             expand=True,
             text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY, size=12),
         )
-        self.pub_btn = ft.Button(
+        self.pub_btn = ft.FilledButton(
             content="发布",
             icon=ft.Icons.SEND,
             on_click=self._on_publish_click,
@@ -253,17 +256,17 @@ class MqttClientView(ft.Container):
                     ),
                     ft.Row(
                         [
-                            ft.Row([self.retain_switch, ft.Text("Retain", size=11)], spacing=2, tight=True),
-                            ft.Row([self.periodic_switch, ft.Text("连发(2s)", size=11)], spacing=2, tight=True),
+                            self.retain_switch,
+                            self.periodic_switch,
                             ft.Container(expand=True),
                             ft.IconButton(
                                 icon=ft.Icons.AUTO_FIX_HIGH,
                                 icon_size=16,
-                                tooltip="格式化 JSON 载荷",
+                                tooltip="格式化 JSON",
                                 on_click=self._format_pub_json,
                             ),
                         ],
-                        spacing=4,
+                        spacing=10,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     self.pub_payload_input,
@@ -409,13 +412,15 @@ class MqttClientView(ft.Container):
             self._safe_update()
 
         self._page.show_dialog(
-            ft.AlertDialog(
-                modal=True,
-                title=ft.Text("保存 MQTT Broker 档案"),
-                content=ft.Container(content=name_tf, width=340),
+            workspace_dialog(
+                self._page,
+                title="保存 Broker 档案",
+                icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+                width=380,
+                content=name_tf,
                 actions=[
-                    ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                    ft.Button("保存", on_click=_save),
+                    ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                    ft.FilledButton("保存", on_click=_save),
                 ],
             )
         )

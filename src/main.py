@@ -29,7 +29,7 @@ from constants import (
 from services import ConfigService
 from utils import logger
 from utils.window_geometry import configure_window, save_window_state
-from components.app_theme import build_app_theme
+from components.app_theme import apply_page_themes, build_app_theme
 
 # 标记进程内 Dart <-> Python 桥接会话是否已成功握手（用于识别 <= v0.2.20 旧更新器泄漏失效端口导致的空白窗）
 _FLET_BRIDGE_SESSION_READY = threading.Event()
@@ -111,10 +111,9 @@ def main(page: ft.Page) -> None:
     elif isinstance(saved_font, str) and saved_font.startswith("CustomFont_"):
         saved_font = "System"
 
-    # 强调色保留用户选择，深浅主题的表面层次保持中性。
+    # 强调色保留用户选择，深浅主题的表面层次保持中性，并同步组件背景不透明度。
     page.theme_animation_style = ft.AnimationStyle.no_animation()
-    page.theme = build_app_theme(saved_theme_color, saved_font)
-    page.dark_theme = build_app_theme(saved_theme_color, saved_font, dark=True)
+    apply_page_themes(page, config_service, accent=saved_theme_color, font_family=saved_font)
 
     # 应用用户设置的主题模式
     if saved_theme_mode == "light":

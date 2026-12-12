@@ -11,11 +11,12 @@ from typing import Callable, Optional
 import flet as ft
 
 from components.workspace_ui import (
-    ResizableSplitRow,
     FileWorkspaceColumn,
+    ResizableSplitRow,
+    StructuredResultPanel,
+    result_list_tile,
     tool_header,
     workspace_panel,
-    workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService, ImageService
@@ -90,11 +91,10 @@ class QRCodeDecodeView(ft.Container):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
-        self.result_field = workspace_text_field(
-            label="识别结果",
-            multiline=True,
-            min_lines=14,
-            read_only=True,
+        self.result_panel = StructuredResultPanel(
+            "二维码识别结果",
+            empty_icon=ft.Icons.QR_CODE_SCANNER,
+            empty_title="选择图片并点击「开始识别」",
             expand=True,
         )
         self.decode_button = ft.FilledButton(
@@ -103,19 +103,16 @@ class QRCodeDecodeView(ft.Container):
             on_click=self._on_decode_click,
             disabled=True,
         )
-        self.copy_btn = ft.OutlinedButton("复制全部结果", icon=ft.Icons.COPY, on_click=self._on_copy_result)
+        self.copy_btn = ft.OutlinedButton("复制全部", icon=ft.Icons.COPY, on_click=self._on_copy_result)
 
-        right_panel = workspace_panel(
-            ft.Column(
-                controls=[
-                    self.result_field,
-                    ft.Row([self.copy_btn, ft.Container(expand=True), self.decode_button], spacing=8),
-                ],
-                expand=True,
-                spacing=10,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            ),
-            width=440,
+        right_panel = ft.Column(
+            controls=[
+                self.result_panel,
+                ft.Row([self.copy_btn, ft.Container(expand=True), self.decode_button], spacing=8),
+            ],
+            expand=True,
+            spacing=8,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
         self.content = ft.Column(
@@ -159,7 +156,7 @@ class QRCodeDecodeView(ft.Container):
 
     def _on_clear_files(self, e=None) -> None:
         self.selected_files.clear()
-        self.result_field.value = ""
+        self.result_panel.set_empty()
         self._refresh_file_list()
         self._safe_update()
 
@@ -203,6 +200,8 @@ class QRCodeDecodeView(ft.Container):
         self._safe_update()
         try:
             lines: list[str] = []
+            tiles: list[ft.Control] = []
+            total_codes = 0
             self.results.clear()
             for p in self.selected_files:
                 items = await asyncio.to_thread(self.extra_service.decode_qrcodes, p)
@@ -210,20 +209,47 @@ class QRCodeDecodeView(ft.Container):
                 self.results.append({"file": p.name, "codes": texts})
                 if texts:
                     lines.append(f"[{p.name}] ({len(texts)} 个)\n" + "\n".join(texts))
+                    for txt in texts:
+                        total_codes += 1
+                        is_url = txt.strip().lower().startswith(("http://", "https://"))
+                        tiles.append(
+                            result_list_tile(
+                                txt,
+                                index=total_codes,
+                                subtitle=p.name,
+                                badge="URL" if is_url else "文本",
+                                badge_tone="info" if is_url else "ok",
+                                copy_value=txt,
+                            )
+                        )
                 else:
                     lines.append(f"[{p.name}] 未检测到二维码")
-            self.result_field.value = "\n\n".join(lines)
+                    tiles.append(
+                        result_list_tile(
+                            p.name,
+                            subtitle="未检测到二维码",
+                            badge="无结果",
+                            badge_tone="warn",
+                            mono=False,
+                        )
+                    )
+            self.result_panel.set_sections(
+                [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text="\n\n".join(lines),
+                badge=f"识别出 {total_codes} 个二维码",
+                badge_tone="ok" if total_codes > 0 else "warn",
+            )
             self._show_snackbar("识别完成", ft.Colors.GREEN)
         except Exception as exc:
             logger.error(f"二维码识别失败: {exc}")
-            self._show_snackbar(f"识别失败: {exc}", ft.Colors.ERROR)
+            self.result_panel.set_message(f"识别失败: {exc}", tone="error")
         finally:
             self.decode_button.disabled = not self.selected_files
             self._safe_update()
 
     async def _on_copy_result(self, e=None) -> None:
-        if self.result_field.value:
-            await ft.Clipboard().set(self.result_field.value)
+        if self.result_panel.raw_text:
+            await ft.Clipboard().set(self.result_panel.raw_text)
             self._show_snackbar("已复制到剪贴板", ft.Colors.GREEN)
 
     def _show_snackbar(self, message: str, color: str = None) -> None:
@@ -247,3 +273,7 @@ class QRCodeDecodeView(ft.Container):
         self.results.clear()
         self.on_back = None
         self.content = None
+
+    @property
+    def result_field(self) -> StructuredResultPanel:
+        return self.result_panel

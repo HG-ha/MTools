@@ -7,14 +7,17 @@ from typing import Callable, Optional
 
 import flet as ft
 
+from components.surface import SurfaceContainer
 from components.workspace_ui import (
-    workspace_switch,
     ResizableSplitRow,
+    StructuredResultPanel,
     empty_state_box,
+    result_list_tile,
     status_pill,
     tool_header,
     workspace_dropdown,
     workspace_panel,
+    workspace_switch,
     workspace_text_field,
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
@@ -77,8 +80,13 @@ class FolderWatcherView(ft.Container):
         self.stop_btn = ft.OutlinedButton("停止监控", icon=ft.Icons.STOP_ROUNDED, disabled=True, on_click=self._on_stop)
         self.status_text = ft.Text("状态：未启动", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
 
-        self.rules_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, expand=True)
-        self.log_output = workspace_text_field(label="实时监控与自动执行日志", multiline=True, read_only=True, expand=True)
+        self.rules_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, expand=True, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
+        self.log_panel = StructuredResultPanel(
+            "自动执行记录",
+            empty_icon=ft.Icons.HISTORY_ROUNDED,
+            empty_title="暂无触发记录",
+            expand=1,
+        )
 
         row_dirs = ft.Row(
             controls=[
@@ -108,7 +116,8 @@ class FolderWatcherView(ft.Container):
             wrap=True,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
-        preview_banner = ft.Container(
+        preview_banner = SurfaceContainer(
+            surface_role="card",
             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=7,
@@ -145,7 +154,7 @@ class FolderWatcherView(ft.Container):
                 row_ctrl,
                 ResizableSplitRow(
                     workspace_panel(self.rules_col, expand=1),
-                    workspace_panel(self.log_output, expand=1),
+                    self.log_panel,
                     page=self._page,
                     initial_ratio=0.50,
                 ),
@@ -236,7 +245,7 @@ class FolderWatcherView(ft.Container):
     def _on_clear_logs(self, e=None) -> None:
         if hasattr(self.service, "_logs") and hasattr(self.service._logs, "clear"):
             self.service._logs.clear()
-        self.log_output.value = ""
+        self.log_panel.set_empty()
         self._safe_update()
 
     def _on_stop(self, e=None) -> None:
@@ -260,10 +269,12 @@ class FolderWatcherView(ft.Container):
             steps_summary = describe_workflow_steps(steps) if steps else "未找到关联预设步骤"
             exts_txt = ", ".join(r.get("extensions") or []) or "全部扩展名"
             self.rules_col.controls.append(
-                ft.Container(
+                SurfaceContainer(
+                    surface_role="card",
                     padding=10,
                     border_radius=8,
-                    border=ft.Border.all(1, ft.Colors.with_opacity(0.14, ft.Colors.ON_SURFACE)),
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                     content=ft.Row(
                         controls=[
                             workspace_switch(
@@ -320,7 +331,25 @@ class FolderWatcherView(ft.Container):
         self._refresh_rules()
 
     def _refresh_logs(self) -> None:
-        self.log_output.value = "\n".join(self.service.get_logs())
+        logs = list(self.service.get_logs() or [])
+        if not logs:
+            self.log_panel.set_empty()
+        else:
+            tiles = [
+                result_list_tile(
+                    str(entry),
+                    index=idx,
+                    badge="失败" if any(k in str(entry) for k in ("失败", "错误", "Error", "异常")) else "",
+                    badge_tone="error",
+                    copy_value=str(entry),
+                )
+                for idx, entry in enumerate(reversed(logs[-150:]), 1)
+            ]
+            self.log_panel.set_sections(
+                [ft.Column(tiles, spacing=4, horizontal_alignment=ft.CrossAxisAlignment.STRETCH)],
+                raw_text="\n".join(str(x) for x in logs),
+                badge=f"{len(logs)} 条事件",
+            )
         self._safe_update()
 
     def get_keepalive_status(self) -> dict:

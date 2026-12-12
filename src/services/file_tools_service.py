@@ -49,52 +49,120 @@ class FileToolsService:
         step: int = 1,
         pad_width: int = 3,
         date_mode: str = "none",
+        ext_mode: str = "keep",
+        custom_ext: str = "",
+        per_folder_numbering: bool = False,
+        treat_as_folders: Optional[bool] = None,
     ) -> list[dict[str, Any]]:
-        """生成批量重命名预览计划，并提前检测目标文件名冲突。"""
+        """生成批量重命名预览计划（支持文件/文件夹单位、后缀名保留/统一修改、按文件夹独立编号与冲突检测）。"""
         plan: list[dict[str, Any]] = []
         target_counts: dict[str, int] = {}
+        folder_counters: dict[str, int] = {}
 
         for idx, raw_p in enumerate(files):
             src = Path(raw_p)
-            stem = src.stem
-            ext = src.suffix
+            is_dir = bool(treat_as_folders) if treat_as_folders is not None else src.is_dir()
+            orig_ext = "" if is_dir else src.suffix
             error = ""
 
-            if find_text:
-                if use_regex:
-                    try:
-                        stem = re.sub(find_text, replace_text, stem)
-                    except re.error as exc:
-                        error = f"正则错误: {exc}"
-                else:
-                    stem = stem.replace(find_text, replace_text)
+            if is_dir:
+                work_stem = src.name
+                out_ext = ""
+            elif ext_mode == "include":
+                full_name = src.name
+                if find_text:
+                    if use_regex:
+                        try:
+                            full_name = re.sub(find_text, replace_text, full_name)
+                        except re.error as exc:
+                            error = f"正则错误: {exc}"
+                    else:
+                        full_name = full_name.replace(find_text, replace_text)
+                if case_mode == "lower":
+                    full_name = full_name.lower()
+                elif case_mode == "upper":
+                    full_name = full_name.upper()
+                elif case_mode == "title":
+                    full_name = full_name.title()
+                tmp_p = Path(full_name) if full_name else Path(src.name)
+                work_stem = tmp_p.stem if tmp_p.suffix else full_name
+                out_ext = tmp_p.suffix
+            else:
+                work_stem = src.stem
+                if find_text:
+                    if use_regex:
+                        try:
+                            work_stem = re.sub(find_text, replace_text, work_stem)
+                        except re.error as exc:
+                            error = f"正则错误: {exc}"
+                    else:
+                        work_stem = work_stem.replace(find_text, replace_text)
 
-            if case_mode == "lower":
-                stem = stem.lower()
-            elif case_mode == "upper":
-                stem = stem.upper()
-            elif case_mode == "title":
-                stem = stem.title()
+                if case_mode == "lower":
+                    work_stem = work_stem.lower()
+                elif case_mode == "upper":
+                    work_stem = work_stem.upper()
+                elif case_mode == "title":
+                    work_stem = work_stem.title()
+
+                if ext_mode == "lower_ext":
+                    out_ext = orig_ext.lower()
+                elif ext_mode == "upper_ext":
+                    out_ext = orig_ext.upper()
+                elif ext_mode == "custom":
+                    ce = (custom_ext or "").strip()
+                    if not ce:
+                        out_ext = ""
+                    else:
+                        out_ext = ce if ce.startswith(".") else f".{ce}"
+                else:  # "keep" 默认严格保留原后缀名
+                    out_ext = orig_ext
+
+            if is_dir:
+                if find_text:
+                    if use_regex:
+                        try:
+                            work_stem = re.sub(find_text, replace_text, work_stem)
+                        except re.error as exc:
+                            error = f"正则错误: {exc}"
+                    else:
+                        work_stem = work_stem.replace(find_text, replace_text)
+                if case_mode == "lower":
+                    work_stem = work_stem.lower()
+                elif case_mode == "upper":
+                    work_stem = work_stem.upper()
+                elif case_mode == "title":
+                    work_stem = work_stem.title()
 
             if date_mode in ("mtime", "exif") and src.exists():
-                date_tag = _get_file_date_str(src, date_mode)
-                stem = f"{date_tag}_{stem}" if stem else date_tag
+                date_tag = _get_file_date_str(src, "mtime" if is_dir else date_mode)
+                work_stem = f"{date_tag}_{work_stem}" if work_stem else date_tag
 
             if numbering:
-                seq = start_index + idx * step
-                stem = f"{stem}_{seq:0{max(1, pad_width)}d}" if stem else f"{seq:0{max(1, pad_width)}d}"
+                if per_folder_numbering:
+                    parent_key = str(src.parent.resolve())
+                    local_idx = folder_counters.get(parent_key, 0)
+                    folder_counters[parent_key] = local_idx + 1
+                    seq = start_index + local_idx * step
+                else:
+                    seq = start_index + idx * step
+                work_stem = f"{work_stem}_{seq:0{max(1, pad_width)}d}" if work_stem else f"{seq:0{max(1, pad_width)}d}"
 
-            new_stem = f"{prefix}{stem}{suffix}"
-            if not new_stem:
-                error = error or "新文件名为空"
-                new_stem = src.stem
+            new_stem = f"{prefix}{work_stem}{suffix}"
+            if not new_stem and not out_ext:
+                error = error or "新名称为空"
+                new_stem = src.name if is_dir else src.stem
+                out_ext = orig_ext
 
-            dst = src.with_name(f"{new_stem}{ext}")
+            dst = src.with_name(f"{new_stem}{out_ext}")
             key = str(dst.resolve())
             target_counts[key] = target_counts.get(key, 0) + 1
             plan.append({
                 "src": src,
                 "dst": dst,
+                "is_dir": is_dir,
+                "orig_ext": orig_ext,
+                "new_ext": out_ext,
                 "changed": src != dst,
                 "conflict": False,
                 "error": error,
@@ -113,54 +181,213 @@ class FileToolsService:
 
     @staticmethod
     def execute_batch_rename(plan: list[dict[str, Any]]) -> dict[str, Any]:
-        """两阶段原子化执行重命名，安全处理循环交换命名（A↔B）并返回可撤销历史。"""
+        """两阶段原子化执行重命名（支持文件与嵌套文件夹，安全处理 A↔B 互换命名）并返回完整映射记录与撤销历史。"""
         candidates = [item for item in plan if item.get("changed") and not item.get("error")]
         if any(item.get("conflict") for item in candidates):
-            raise ValueError("存在目标文件名冲突，请先调整命名规则")
+            raise ValueError("存在目标名称冲突，请先调整命名规则")
         if not candidates:
-            return {"renamed": [], "count": 0}
+            records = [
+                {
+                    "src": Path(item["src"]),
+                    "dst": Path(item["dst"]),
+                    "is_dir": bool(item.get("is_dir", Path(item["src"]).is_dir())),
+                    "status": "未变更",
+                }
+                for item in plan
+            ]
+            return {"renamed": [], "count": 0, "records": records}
 
-        staged: list[tuple[Path, Path, Path]] = []
+        # 按父目录深度自底向上分层执行两阶段原子重命名：
+        # 既保证同级目录内 A↔B 互换不冲突，又保证子目录先于父目录完成改名
+        by_parent: dict[str, list[dict[str, Any]]] = {}
         for item in candidates:
-            src: Path = Path(item["src"])
-            dst: Path = Path(item["dst"])
-            if not src.exists():
-                raise FileNotFoundError(f"源文件不存在: {src}")
-            tmp = src.with_name(f".__mtools_tmp_{uuid.uuid4().hex}{src.suffix}")
-            src.rename(tmp)
-            staged.append((src, tmp, dst))
+            pkey = str(Path(item["src"]).parent.resolve())
+            by_parent.setdefault(pkey, []).append(item)
 
+        sorted_parents = sorted(by_parent.keys(), key=lambda k: len(Path(k).parts), reverse=True)
         history: list[tuple[Path, Path]] = []
+        renamed_map: dict[str, Path] = {}
+
         try:
-            for orig_src, tmp, dst in staged:
-                tmp.rename(dst)
-                history.append((orig_src, dst))
+            for pkey in sorted_parents:
+                group = by_parent[pkey]
+                staged: list[tuple[Path, Path, Path]] = []
+                try:
+                    for item in group:
+                        src = Path(item["src"])
+                        dst = Path(item["dst"])
+                        if not src.exists():
+                            raise FileNotFoundError(f"源路径不存在: {src}")
+                        tmp_suffix = "" if item.get("is_dir") else src.suffix
+                        tmp = src.with_name(f".__mtools_tmp_{uuid.uuid4().hex}{tmp_suffix}")
+                        src.rename(tmp)
+                        staged.append((src, tmp, dst))
+                    for orig_src, tmp, dst in staged:
+                        tmp.rename(dst)
+                        history.append((orig_src, dst))
+                        renamed_map[str(orig_src)] = dst
+                except Exception:
+                    for orig_src, tmp, _dst in reversed(staged):
+                        if tmp.exists() and not orig_src.exists():
+                            try:
+                                tmp.rename(orig_src)
+                            except Exception:
+                                pass
+                    raise
         except Exception:
-            # 回滚未完成项
-            for _, tmp, _ in staged:
-                if tmp.exists():
-                    pass
+            if history:
+                FileToolsService.undo_batch_rename(history)
             raise
 
-        return {"renamed": history, "count": len(history)}
+        # 若父文件夹自身也已被重命名，计算各条目在磁盘上的最终真实完整路径以便 Excel 导出准确展示
+        dir_rewrites = sorted(
+            [(Path(s), Path(d)) for s, d in history if d.is_dir()],
+            key=lambda pair: len(pair[0].parts),
+        )
+
+        def _resolve_effective_dst(raw_dst: Path) -> Path:
+            cur = raw_dst
+            for old_dir, new_dir in dir_rewrites:
+                if cur != old_dir:
+                    try:
+                        rel = cur.relative_to(old_dir)
+                        cur = new_dir / rel
+                    except ValueError:
+                        pass
+            return cur
+
+        records: list[dict[str, Any]] = []
+        for item in plan:
+            src_p = Path(item["src"])
+            raw_dst = renamed_map.get(str(src_p), Path(item["dst"]))
+            final_dst = _resolve_effective_dst(raw_dst)
+            records.append({
+                "src": src_p,
+                "dst": final_dst,
+                "is_dir": bool(item.get("is_dir", final_dst.is_dir())),
+                "orig_ext": item.get("orig_ext", "" if item.get("is_dir") else src_p.suffix),
+                "new_ext": item.get("new_ext", "" if item.get("is_dir") else final_dst.suffix),
+                "status": "已重命名" if str(src_p) in renamed_map else "未变更",
+            })
+
+        return {"renamed": history, "count": len(history), "records": records}
 
     @staticmethod
     def undo_batch_rename(history: list[tuple[Path, Path]]) -> dict[str, Any]:
-        """撤销最近一次批量重命名。"""
+        """撤销最近一次批量重命名（按目录层级自顶向下逆序恢复，兼容同级互换与嵌套文件夹）。"""
         if not history:
             return {"restored": 0}
-        staged: list[tuple[Path, Path]] = []
-        for orig_src, cur_dst in history:
-            cur = Path(cur_dst)
-            if cur.exists():
-                tmp = cur.with_name(f".__mtools_undo_{uuid.uuid4().hex}{cur.suffix}")
-                cur.rename(tmp)
-                staged.append((tmp, Path(orig_src)))
+
+        by_parent: dict[str, list[tuple[Path, Path]]] = {}
+        parent_order: list[str] = []
+        for orig_src, cur_dst in reversed(history):
+            pkey = str(Path(cur_dst).parent)
+            if pkey not in by_parent:
+                by_parent[pkey] = []
+                parent_order.append(pkey)
+            by_parent[pkey].append((Path(orig_src), Path(cur_dst)))
+
         restored = 0
-        for tmp, orig_src in staged:
-            tmp.rename(orig_src)
-            restored += 1
+        for pkey in parent_order:
+            staged: list[tuple[Path, Path]] = []
+            for orig_src, cur in by_parent[pkey]:
+                if cur.exists():
+                    tmp_suffix = "" if cur.is_dir() else cur.suffix
+                    tmp = cur.with_name(f".__mtools_undo_{uuid.uuid4().hex}{tmp_suffix}")
+                    cur.rename(tmp)
+                    staged.append((tmp, orig_src))
+            for tmp, orig_src in staged:
+                tmp.rename(orig_src)
+                restored += 1
         return {"restored": restored}
+
+    @staticmethod
+    def export_rename_mapping_to_excel(
+        items: list[dict[str, Any]],
+        output_path: Path,
+    ) -> dict[str, Any]:
+        """将批量重命名结果（或预览计划）的原名 ↔ 新名对应关系导出为格式化 Excel (.xlsx)。"""
+        from openpyxl import Workbook
+        from openpyxl.styles import Alignment, Font, PatternFill
+        from openpyxl.utils import get_column_letter
+
+        if not items:
+            raise ValueError("当前没有可导出的重命名记录")
+
+        out = Path(output_path).expanduser().resolve()
+        if out.suffix.lower() != ".xlsx":
+            out = out.with_suffix(".xlsx")
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        wb = Workbook()
+        ws = wb.active
+        ws.title = "重命名对应关系"
+
+        headers = [
+            "序号",
+            "类型",
+            "状态",
+            "所属文件夹",
+            "原名称",
+            "重命名后名称",
+            "原后缀名",
+            "新后缀名",
+            "原完整路径",
+            "新完整路径",
+        ]
+        ws.append(headers)
+
+        header_fill = PatternFill(fill_type="solid", fgColor="1E3A5F")
+        header_font = Font(bold=True, color="FFFFFF", size=11)
+        for col_idx in range(1, len(headers) + 1):
+            cell = ws.cell(row=1, column=col_idx)
+            cell.fill = header_fill
+            cell.font = header_font
+            cell.alignment = Alignment(vertical="center", horizontal="left")
+        ws.row_dimensions[1].height = 24
+        ws.freeze_panes = "A2"
+
+        col_widths = [len(h) * 2 + 4 for h in headers]
+        for idx, item in enumerate(items, 1):
+            src = Path(item["src"])
+            dst = Path(item["dst"])
+            is_dir = bool(item.get("is_dir", False))
+            if "status" in item:
+                status = str(item["status"])
+            elif item.get("error"):
+                status = f"错误: {item['error']}"
+            elif item.get("conflict"):
+                status = "冲突"
+            elif item.get("changed", src != dst):
+                status = "待重命名"
+            else:
+                status = "未变更"
+
+            orig_ext = item.get("orig_ext", "" if is_dir else src.suffix)
+            new_ext = item.get("new_ext", "" if is_dir else dst.suffix)
+            row_vals = [
+                idx,
+                "文件夹" if is_dir else "文件",
+                status,
+                str(src.parent),
+                src.name,
+                dst.name,
+                orig_ext,
+                new_ext,
+                str(src),
+                str(dst),
+            ]
+            ws.append(row_vals)
+            for c_i, val in enumerate(row_vals):
+                s_len = min(72, sum(2 if ord(ch) > 127 else 1 for ch in str(val)) + 3)
+                if s_len > col_widths[c_i]:
+                    col_widths[c_i] = s_len
+
+        for col_idx, width in enumerate(col_widths, 1):
+            ws.column_dimensions[get_column_letter(col_idx)].width = max(8, width)
+
+        wb.save(out)
+        return {"output_path": str(out), "row_count": len(items)}
 
     @staticmethod
     def compute_file_hashes(
