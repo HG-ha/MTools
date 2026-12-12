@@ -3,10 +3,12 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
 import flet as ft
+import pytest
 from PIL import Image
 
 from components.app_theme import resolve_effective_font_family
@@ -872,3 +874,66 @@ def test_create_onnx_session_accepts_every_kwarg_used_by_callers_and_use_gpu_fal
          patch.object(onnx_helper, "create_session_options", return_value=object()):
         onnx_helper.create_onnx_session(model, cfg, use_gpu=False)
     assert seen["providers"] == ["CPUExecutionProvider"]
+
+
+def test_move_dir_resilient_falls_back_to_copy_when_windows_rename_denied(tmp_path: Path) -> None:
+    """回归：Windows 上刚解压的扩展目录被杀毒/索引占用时 rename 抛 [WinError 5]，应退避重试并回退复制。"""
+    from services import extension_store as es
+
+    src = tmp_path / "stage" / "llama_cpp"
+    (src / "bin").mkdir(parents=True)
+    (src / "bin" / "llama-server.exe").write_bytes(b"EXE")
+    dst = tmp_path / "tools" / "llama_cpp"
+    dst.parent.mkdir()
+
+    real_replace = Path.replace
+    calls = {"n": 0}
+
+    def _deny(self, target):
+        if self == src:
+            calls["n"] += 1
+            raise PermissionError(5, "拒绝访问")
+        return real_replace(self, target)
+
+    with patch.object(Path, "replace", _deny), patch.object(es.time, "sleep", lambda *_: None):
+        es._move_dir_resilient(src, dst, attempts=3)
+    assert calls["n"] == 3
+    assert (dst / "bin" / "llama-server.exe").read_bytes() == b"EXE"
+    assert not src.exists()
+
+    # 暂时性占用：第 2 次重试成功
+    src2 = tmp_path / "stage2" / "sd_cpp"
+    src2.mkdir(parents=True)
+    (src2 / "a.txt").write_text("1")
+    dst2 = tmp_path / "tools" / "sd_cpp"
+    n2 = {"n": 0}
+
+    def _flaky(self, target):
+        if self == src2:
+            n2["n"] += 1
+            if n2["n"] < 2:
+                raise PermissionError(5, "拒绝访问")
+        return real_replace(self, target)
+
+    with patch.object(Path, "replace", _flaky), patch.object(es.time, "sleep", lambda *_: None):
+        es._move_dir_resilient(src2, dst2)
+    assert (dst2 / "a.txt").read_text() == "1" and n2["n"] == 2
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="使用 shell 脚本模拟 cjpeg 参数行为")
+def test_extension_version_probe_uses_single_dash_for_cjpeg(tmp_path: Path) -> None:
+    """回归：cjpeg 只认 -version，传 --version 会被当成未知参数、打印用法并以退出码 1 结束，
+    导致 MozJPEG 下载完成后提示「无法运行 cjpeg.exe（退出码 1）」。"""
+    from services.extension_store import ExtensionStore
+
+    fake = tmp_path / "cjpeg"
+    fake.write_text(
+        "#!/bin/sh\n"
+        "if [ \"$1\" = \"-version\" ]; then echo 'mozjpeg version 4.0.3 (build 1)' >&2; exit 0; fi\n"
+        "echo 'usage: cjpeg [switches] [inputfile]' >&2; exit 1\n",
+        encoding="utf-8",
+    )
+    fake.chmod(0o755)
+    assert ExtensionStore._version(str(fake), "mozjpeg").startswith("mozjpeg version 4.0.3")
+    with pytest.raises(RuntimeError):
+        ExtensionStore._version(str(fake), "pngquant")

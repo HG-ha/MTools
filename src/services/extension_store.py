@@ -96,6 +96,35 @@ class _StagedFFmpeg(FFmpegService):
         return self.config_service.get_data_dir() / 'tools' / 'ffmpeg'
 
 
+def _move_dir_resilient(src: Path, dst: Path, *, attempts: int = 8) -> None:
+    """跨平台稳健的目录移动。
+
+    Windows 上刚解压/刚运行过 --version 的目录常被杀毒软件、索引服务或残留句柄短暂占用，
+    直接 rename 会抛出 [WinError 5] 拒绝访问。先退避重试 rename；仍失败则复制后再清理源目录
+    （复制只需读权限，不受句柄占用影响）。
+    """
+    last_exc: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            src.replace(dst)
+            return
+        except OSError as exc:
+            last_exc = exc
+            if not src.exists():
+                raise
+            time.sleep(min(2.0, 0.15 * (2 ** i)))
+    try:
+        if dst.exists():
+            shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(src, dst)
+    except Exception:
+        shutil.rmtree(dst, ignore_errors=True)
+        if last_exc is not None:
+            raise last_exc
+        raise
+    shutil.rmtree(src, ignore_errors=True)
+
+
 def _cfg_get(config: Any, key: str, default: Any = None) -> Any:
     getter = getattr(config, 'get_config_value', None)
     if callable(getter):
@@ -326,7 +355,13 @@ class ExtensionStore:
         else:
             env['PATH'] = f"{bin_dir};{env.get('PATH', '')}".rstrip(';')
 
-        flags_to_try = (['--version', '--help'] if key == 'sd_cpp' else ['-version' if key == 'ffmpeg' else '--version'])
+        # 各工具的版本探测参数不同：cjpeg 只认单横线 -version（传 --version 会被当作未知参数，打印用法并以退出码 1 结束）
+        if key == 'sd_cpp':
+            flags_to_try = ['--version', '--help']
+        elif key in ('ffmpeg', 'mozjpeg'):
+            flags_to_try = ['-version']
+        else:
+            flags_to_try = ['--version']
         last_err = ''
         for flag in flags_to_try:
             result = subprocess.run(
@@ -665,7 +700,7 @@ class ExtensionStore:
                     raise InterruptedError('已取消')
                 job.state = 'downloading'
                 self.root.mkdir(parents=True, exist_ok=True)
-                with tempfile.TemporaryDirectory(prefix='.install-', dir=self.root) as tmp:
+                with tempfile.TemporaryDirectory(prefix='.install-', dir=self.root, ignore_cleanup_errors=True) as tmp:
                     def progress(value, message):
                         if job.cancel.is_set():
                             raise InterruptedError('已取消')
@@ -691,12 +726,12 @@ class ExtensionStore:
                         )
                         backup = Path(tmp) / 'previous'
                         if destination.exists():
-                            destination.replace(backup)
+                            _move_dir_resilient(destination, backup)
                         try:
-                            candidate.replace(destination)
+                            _move_dir_resilient(candidate, destination)
                         except Exception:
                             if backup.exists():
-                                backup.replace(destination)
+                                _move_dir_resilient(backup, destination)
                             raise
                         if had_valid_prev and backup.is_dir():
                             try:
@@ -704,7 +739,7 @@ class ExtensionStore:
                                 rb_target.parent.mkdir(parents=True, exist_ok=True)
                                 if rb_target.exists():
                                     shutil.rmtree(rb_target, ignore_errors=True)
-                                backup.replace(rb_target)
+                                _move_dir_resilient(backup, rb_target)
                             except Exception:
                                 pass
                         job.state, job.progress, job.message = 'complete', 1, '安装完成'
