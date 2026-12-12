@@ -504,32 +504,7 @@ jobs:
       - name: Download zlibwapi.dll (Windows cuda_full)
         if: matrix.cuda_variant == 'cuda_full' && runner.os == 'Windows'
         shell: bash
-        run: |
-          CAPI_DIR=$(python -c "
-          from pathlib import Path
-          for sp in Path('build/windows').rglob('site-packages'):
-              capi = sp / 'onnxruntime' / 'capi'
-              if capi.is_dir():
-                  print(capi); break
-          ")
-          if [ -z "$CAPI_DIR" ]; then echo "onnxruntime/capi not found, skip"; exit 0; fi
-          if [ -f "$CAPI_DIR/zlibwapi.dll" ]; then echo "zlibwapi.dll exists, skip"; exit 0; fi
-
-          echo "Downloading zlibwapi.dll..."
-          curl -L --retry 3 --retry-delay 5 -o zlib.zip "http://www.winimage.com/zLibDll/zlib123dllx64.zip" || \
-          curl -L --retry 3 --retry-delay 5 -o zlib.zip "https://github.com/nicoboss/zlibwapi.dll/raw/main/zlibwapi_x64/zlibwapi.dll"
-
-          if file zlib.zip | grep -q "Zip archive"; then
-            unzip -o zlib.zip "dll_x64/zlibwapi.dll" -d zlib_temp
-            cp zlib_temp/dll_x64/zlibwapi.dll "$CAPI_DIR/zlibwapi.dll"
-            echo "Copied zlibwapi.dll from zip"
-          elif file zlib.zip | grep -q "PE32+"; then
-            cp zlib.zip "$CAPI_DIR/zlibwapi.dll"
-            echo "Copied zlibwapi.dll (direct download)"
-          else
-            echo "WARNING: Failed to download zlibwapi.dll, CUDA cudnn may not work"
-          fi
-          rm -rf zlib.zip zlib_temp
+        run: python scripts/fetch_zlibwapi.py build/windows
 
       # cuda_full 版本（Linux）：复制 CUDA .so 到 onnxruntime/capi/ 并删除 nvidia/
       - name: Copy CUDA libs and remove nvidia dir (Linux cuda_full)
