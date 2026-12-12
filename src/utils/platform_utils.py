@@ -3,6 +3,7 @@
 
 import sys
 import subprocess
+from pathlib import Path
 from typing import Tuple, List, Dict, Optional
 
 
@@ -602,6 +603,13 @@ _RELAUNCH_STRIP_ENV_KEYS = {
     "REQUESTS_CA_BUNDLE",
     "SSL_CERT_FILE",
     "__PYVENV_LAUNCHER__",
+    "LD_LIBRARY_PATH",
+    "DYLD_LIBRARY_PATH",
+    "DYLD_FALLBACK_LIBRARY_PATH",
+    "__AUTHORIZATION",
+    "_BASH_IMPLICIT_DASH_PEE",
+    "ORT_DISABLE_LOGGING",
+    "ORT_LOG_LEVEL",
 }
 
 
@@ -740,6 +748,152 @@ def _request_admin_restart_macos() -> bool:
         )
 
         os._exit(0)
+        return True
+    except Exception:
+        return False
+
+
+def resolve_macos_app_bundle_path() -> Optional[Path]:
+    """在 macOS 打包环境下解析当前 .app bundle 根目录；源码开发态返回 None。"""
+    if sys.platform != "darwin":
+        return None
+    import os
+
+    try:
+        from Foundation import NSBundle
+
+        bundle = NSBundle.mainBundle().bundlePath()
+        if bundle and str(bundle).endswith(".app"):
+            bp = Path(str(bundle))
+            if bp.is_dir():
+                return bp
+    except Exception:
+        pass
+
+    probe_paths = [Path(sys.executable)]
+    assets_env = os.environ.get("FLET_ASSETS_DIR")
+    if assets_env:
+        probe_paths.append(Path(assets_env))
+
+    for probe in probe_paths:
+        try:
+            for parent in probe.resolve().parents:
+                if parent.suffix == ".app" and (parent / "Contents" / "Info.plist").is_file():
+                    return parent
+        except Exception:
+            continue
+    return None
+
+
+def refresh_macos_launch_services_icon_async() -> None:
+    """在 macOS 打包版后台静默刷新当前 .app 的 LaunchServices 注册，防止升级后 Dock/Finder 残留旧图标缓存。"""
+    if sys.platform != "darwin":
+        return
+    bundle_path = resolve_macos_app_bundle_path()
+    if bundle_path is None:
+        return
+    lsregister = Path(
+        "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+    )
+    if not lsregister.is_file():
+        return
+
+    import threading
+
+    def _worker() -> None:
+        try:
+            subprocess.run(
+                [str(lsregister), "-f", str(bundle_path)],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="MToolsMacIconRefresh", daemon=True).start()
+
+
+def relaunch_clean_app_once(*, exit_current: bool = True) -> bool:
+    """当检测到旧版（<= v0.2.20）更新脚本泄漏了失效的 FLET_DART_BRIDGE_PORT 导致首屏握手超时时，
+    自动清洗运行时环境变量并重拉起一次全新主进程，实现跨旧版升级无感自愈。
+
+    通过 ``MTOOLS_BRIDGE_RECOVERED=1`` 单次熔断标记确保绝不会发生递归重启循环。
+    """
+    import os
+
+    if os.environ.get("MTOOLS_BRIDGE_RECOVERED") == "1":
+        return False
+    if not os.environ.get("FLET_DART_BRIDGE_PORT"):
+        return False
+
+    is_packaged = bool(
+        getattr(sys, "frozen", False)
+        or os.environ.get("FLET_ASSETS_DIR")
+        or os.environ.get("FLET_APP_CONSOLE")
+        or os.environ.get("SERIOUS_PYTHON_SITE_PACKAGES")
+        or os.environ.get("FLET_PLATFORM")
+    )
+    if not is_packaged:
+        return False
+
+    clean_env = build_clean_relaunch_env()
+    clean_env["MTOOLS_BRIDGE_RECOVERED"] = "1"
+
+    try:
+        if sys.platform == "darwin":
+            bundle_path = resolve_macos_app_bundle_path()
+            if bundle_path is None or not bundle_path.is_dir():
+                return False
+            subprocess.Popen(
+                ["/usr/bin/open", "-n", str(bundle_path)],
+                cwd=str(Path.home()),
+                env=clean_env,
+                start_new_session=True,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        elif sys.platform == "win32":
+            exe_path = get_real_executable_path()
+            if not exe_path.is_file():
+                return False
+            flags = 0
+            if hasattr(subprocess, "CREATE_NEW_PROCESS_GROUP"):
+                flags |= subprocess.CREATE_NEW_PROCESS_GROUP
+            if hasattr(subprocess, "DETACHED_PROCESS"):
+                flags |= subprocess.DETACHED_PROCESS
+            popen_kwargs: Dict[str, object] = {
+                "cwd": str(exe_path.parent),
+                "env": clean_env,
+                "close_fds": True,
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.DEVNULL,
+                "stderr": subprocess.DEVNULL,
+            }
+            if flags:
+                popen_kwargs["creationflags"] = flags
+            subprocess.Popen([str(exe_path)], **popen_kwargs)
+        else:
+            exe_path = get_real_executable_path()
+            if not exe_path.is_file():
+                return False
+            subprocess.Popen(
+                [str(exe_path)],
+                cwd=str(exe_path.parent),
+                env=clean_env,
+                start_new_session=True,
+                close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+
+        if exit_current:
+            os._exit(0)
         return True
     except Exception:
         return False

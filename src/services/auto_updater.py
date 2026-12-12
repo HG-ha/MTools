@@ -671,7 +671,8 @@ $stripPrefixes = @('FLET_', 'SERIOUS_PYTHON_', '_MEI', 'PYINSTALLER_', 'NUITKA_'
 $stripExact = @(
     'PYTHONHOME', 'PYTHONPATH', 'PYTHONEXECUTABLE', 'PYTHONINSPECT',
     'PYTHONNOUSERSITE', 'PYTHONUTF8', 'PYTHONDONTWRITEBYTECODE',
-    'VIRTUAL_ENV', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', '__PYVENV_LAUNCHER__'
+    'VIRTUAL_ENV', 'REQUESTS_CA_BUNDLE', 'SSL_CERT_FILE', '__PYVENV_LAUNCHER__',
+    'ORT_DISABLE_LOGGING', 'ORT_LOG_LEVEL'
 )
 Get-ChildItem Env: -ErrorAction SilentlyContinue | ForEach-Object {{
     $nameUpper = $_.Name.ToUpperInvariant()
@@ -995,7 +996,7 @@ exit /b 0
         return """for _var in $(env | awk -F= '/^(FLET_|SERIOUS_PYTHON_|_MEI|PYINSTALLER_|NUITKA_)/ {print $1}'); do
     unset "$_var" 2>/dev/null || true
 done
-unset PYTHONHOME PYTHONPATH PYTHONEXECUTABLE PYTHONINSPECT PYTHONNOUSERSITE PYTHONUTF8 PYTHONDONTWRITEBYTECODE VIRTUAL_ENV REQUESTS_CA_BUNDLE SSL_CERT_FILE __PYVENV_LAUNCHER__ 2>/dev/null || true"""
+unset PYTHONHOME PYTHONPATH PYTHONEXECUTABLE PYTHONINSPECT PYTHONNOUSERSITE PYTHONUTF8 PYTHONDONTWRITEBYTECODE VIRTUAL_ENV REQUESTS_CA_BUNDLE SSL_CERT_FILE __PYVENV_LAUNCHER__ LD_LIBRARY_PATH DYLD_LIBRARY_PATH DYLD_FALLBACK_LIBRARY_PATH __AUTHORIZATION _BASH_IMPLICIT_DASH_PEE ORT_DISABLE_LOGGING ORT_LOG_LEVEL 2>/dev/null || true"""
 
     @classmethod
     def _build_macos_update_script(
@@ -1066,6 +1067,8 @@ xattr -cr "$STAGING_APP" 2>/dev/null || true
 
 rm -rf "$TARGET_APP" || {{ echo "删除旧版本失败"; rm -rf "$STAGING_APP" 2>/dev/null || true; exit 1; }}
 mv "$STAGING_APP" "$TARGET_APP" || {{ echo "启用新版本失败"; exit 1; }}
+touch "$TARGET_APP" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" 2>/dev/null || true
 
 # [3/5] 清理更新解压目录
 rm -rf "$EXTRACT_ROOT" 2>/dev/null || true
@@ -1185,6 +1188,8 @@ fi
 
 rm -rf "$TARGET_APP" || {{ echo "移除旧应用失败"; rm -rf "$STAGING_APP" 2>/dev/null || true; exit 1; }}
 mv "$STAGING_APP" "$TARGET_APP" || {{ echo "原子启用新应用失败"; exit 1; }}
+touch "$TARGET_APP" 2>/dev/null || true
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$TARGET_APP" 2>/dev/null || true
 
 # [4/5] 清理临时目录并唤醒新版本
 rm -rf "$EXTRACT_ROOT" 2>/dev/null || true

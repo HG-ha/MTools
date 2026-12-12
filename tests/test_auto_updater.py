@@ -1151,3 +1151,140 @@ def test_runtime_dependencies_are_pinned_for_reproducible_builds():
         and "platform_machine == 'x86_64'" not in d  # Intel Mac 构建已停用
     ]
     assert loose == [], f"存在未固定版本的运行时依赖: {loose}"
+
+
+def test_stale_flet_dart_bridge_port_self_healing_relaunch(tmp_path: Path, monkeypatch):
+    """验证 <= v0.2.20 旧更新器泄漏失效 FLET_DART_BRIDGE_PORT 时的跨平台单次自愈重拉起与防循环熔断。"""
+    from utils import platform_utils
+
+    fake_mac_app = tmp_path / "MTools.app"
+    (fake_mac_app / "Contents").mkdir(parents=True)
+    (fake_mac_app / "Contents" / "Info.plist").write_text("<plist/>", encoding="utf-8")
+
+    fake_win_exe = tmp_path / "win" / "MTools.exe"
+    fake_win_exe.parent.mkdir(parents=True)
+    fake_win_exe.write_bytes(b"MZ")
+
+    # 1) 未打包开发态或无 FLET_DART_BRIDGE_PORT 时严禁触发
+    monkeypatch.delenv("MTOOLS_BRIDGE_RECOVERED", raising=False)
+    monkeypatch.delenv("FLET_DART_BRIDGE_PORT", raising=False)
+    monkeypatch.delenv("FLET_ASSETS_DIR", raising=False)
+    monkeypatch.delenv("FLET_PLATFORM", raising=False)
+    assert platform_utils.relaunch_clean_app_once(exit_current=False) is False
+
+    monkeypatch.setenv("FLET_DART_BRIDGE_PORT", "3248109371937691")
+    assert platform_utils.relaunch_clean_app_once(exit_current=False) is False
+
+    # 2) 模拟旧版 v0.2.20 污染环境（含 FLET_*、LD_LIBRARY_PATH、__AUTHORIZATION 等）
+    monkeypatch.setenv("FLET_ASSETS_DIR", str(fake_mac_app / "Contents" / "Resources" / "app" / "assets"))
+    monkeypatch.setenv("FLET_DART_BRIDGE_EXIT_PORT", "4647815038361919")
+    monkeypatch.setenv("LD_LIBRARY_PATH", "/old/cv2/lib")
+    monkeypatch.setenv("DYLD_LIBRARY_PATH", "/old/dyld")
+    monkeypatch.setenv("__AUTHORIZATION", "auth 5")
+    monkeypatch.setenv("_BASH_IMPLICIT_DASH_PEE", "-p")
+    monkeypatch.setenv("ORT_DISABLE_LOGGING", "1")
+    monkeypatch.setenv("USER", "yiming")
+
+    captured = []
+
+    def _fake_popen(cmd, **kwargs):
+        captured.append((cmd, kwargs))
+        return SimpleNamespace(pid=4242)
+
+    monkeypatch.setattr(platform_utils.subprocess, "Popen", _fake_popen)
+
+    # macOS 分支
+    monkeypatch.setattr(platform_utils.sys, "platform", "darwin")
+    monkeypatch.setattr(platform_utils, "resolve_macos_app_bundle_path", lambda: fake_mac_app)
+    assert platform_utils.relaunch_clean_app_once(exit_current=False) is True
+    assert captured[-1][0] == ["/usr/bin/open", "-n", str(fake_mac_app)]
+    spawned_env = captured[-1][1]["env"]
+    assert spawned_env.get("MTOOLS_BRIDGE_RECOVERED") == "1"
+    assert spawned_env.get("USER") == "yiming"
+    for forbidden in (
+        "FLET_DART_BRIDGE_PORT",
+        "FLET_DART_BRIDGE_EXIT_PORT",
+        "FLET_ASSETS_DIR",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "__AUTHORIZATION",
+        "_BASH_IMPLICIT_DASH_PEE",
+        "ORT_DISABLE_LOGGING",
+    ):
+        assert forbidden not in spawned_env, f"{forbidden} 未被剥离"
+
+    # Windows 分支
+    monkeypatch.setattr(platform_utils.sys, "platform", "win32")
+    monkeypatch.setattr(platform_utils, "get_real_executable_path", lambda: fake_win_exe)
+    assert platform_utils.relaunch_clean_app_once(exit_current=False) is True
+    assert captured[-1][0] == [str(fake_win_exe)]
+    assert captured[-1][1]["env"].get("MTOOLS_BRIDGE_RECOVERED") == "1"
+
+    # 3) MTOOLS_BRIDGE_RECOVERED=1 熔断标记已存在时严禁二次触发，杜绝死循环
+    monkeypatch.setenv("MTOOLS_BRIDGE_RECOVERED", "1")
+    prev_count = len(captured)
+    assert platform_utils.relaunch_clean_app_once(exit_current=False) is False
+    assert len(captured) == prev_count
+
+
+def test_macos_icon_inputs_only_affect_darwin_fingerprint(tmp_path: Path):
+    """验证修改 macOS AppIcon.icon 仅更新 Darwin 基座指纹，不误伤 Windows/Linux 增量包命中。"""
+    from utils.patch_builder import compute_runtime_fingerprint
+
+    proj = _make_mini_project(tmp_path, version="0.2.22")
+    icon_dir = proj / "scripts" / "macos_icon" / "AppIcon.icon" / "Assets"
+    icon_dir.mkdir(parents=True, exist_ok=True)
+    (proj / "scripts" / "compile_macos_icon.py").write_text("# v1\n", encoding="utf-8")
+    (icon_dir.parent / "icon.json").write_text('{"fill": "v1"}\n', encoding="utf-8")
+    (icon_dir / "glyph.svg").write_text("<svg/>\n", encoding="utf-8")
+
+    fp_mac_1 = compute_runtime_fingerprint(proj, "Darwin_arm64", python_mm="3.12")
+    fp_win_1 = compute_runtime_fingerprint(proj, "Windows_amd64", python_mm="3.12")
+    fp_lin_1 = compute_runtime_fingerprint(proj, "Linux_amd64", python_mm="3.12")
+
+    (icon_dir.parent / "icon.json").write_text('{"fill": "v2-dark"}\n', encoding="utf-8")
+    assert compute_runtime_fingerprint(proj, "Darwin_arm64", python_mm="3.12") != fp_mac_1
+    assert compute_runtime_fingerprint(proj, "Windows_amd64", python_mm="3.12") == fp_win_1
+    assert compute_runtime_fingerprint(proj, "Linux_amd64", python_mm="3.12") == fp_lin_1
+
+
+def test_compile_macos_liquid_icon_generates_dark_aqua_appearance(tmp_path: Path):
+    """在具备 Xcode 26+ actool 的 macOS 主机上实测编译多外观 AppIcon.icon，校验 NSAppearanceNameDarkAqua。"""
+    if sys.platform != "darwin":
+        pytest.skip("macOS actool test only")
+
+    import importlib.util
+    import plistlib
+    import subprocess
+
+    spec = importlib.util.spec_from_file_location(
+        "_compile_macos_icon", PROJECT_ROOT / "scripts" / "compile_macos_icon.py"
+    )
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    app_dir = tmp_path / "MTools.app" / "Contents"
+    (app_dir / "Resources").mkdir(parents=True)
+    (app_dir / "Info.plist").write_bytes(
+        plistlib.dumps({"CFBundleIdentifier": "com.hgha.mtools.pytest", "CFBundleName": "MTools"})
+    )
+
+    ok = mod.compile_macos_liquid_icon(tmp_path / "MTools.app", strict=False)
+    if not ok:
+        pytest.skip("当前 macOS 主机 Xcode actool 版本低于 26")
+
+    car = app_dir / "Resources" / "Assets.car"
+    icns = app_dir / "Resources" / "AppIcon.icns"
+    assert car.is_file() and car.stat().st_size > 1024
+    assert icns.is_file() and icns.stat().st_size > 1024
+
+    info = subprocess.check_output(
+        ["xcrun", "--sdk", "macosx", "assetutil", "--info", str(car)], text=True
+    )
+    assert "NSAppearanceNameDarkAqua" in info
+    assert "NSAppearanceNameAqua" in info
+
+    merged_plist = plistlib.loads((app_dir / "Info.plist").read_bytes())
+    assert merged_plist.get("CFBundleIconFile") == "AppIcon"
+    assert merged_plist.get("CFBundleIconName") == "AppIcon"

@@ -142,6 +142,13 @@ _NATIVE_BUILD_INPUTS = (
     "scripts/fetch_zlibwapi.py",
 )
 
+# 仅影响 macOS .app 外层资源（Assets.car / AppIcon.icns 多外观图标）的构建输入
+_MACOS_NATIVE_BUILD_INPUTS = (
+    "scripts/compile_macos_icon.py",
+    "scripts/macos_icon/AppIcon.icon/icon.json",
+    "scripts/macos_icon/AppIcon.icon/Assets/glyph.svg",
+)
+
 
 def _canonical_dist_name(name: str) -> str:
     """PEP 503 规范化发行包名（onnxruntime-directml / onnxruntime_directml → onnxruntime_directml）。"""
@@ -210,6 +217,9 @@ def compute_runtime_fingerprint(
     tool_flet = (raw_toml.get("tool") or {}).get("flet") or {}
 
     icon_file = project_root / "src" / "assets" / "icon.png"
+    build_inputs = list(_NATIVE_BUILD_INPUTS)
+    if platform_name.startswith("Darwin"):
+        build_inputs.extend(_MACOS_NATIVE_BUILD_INPUTS)
 
     payload = {
         "schema": FINGERPRINT_SCHEMA,
@@ -228,7 +238,7 @@ def compute_runtime_fingerprint(
                 if rel.endswith(".yml")
                 else _sha256_text_normalized(project_root / rel)
             )
-            for rel in _NATIVE_BUILD_INPUTS
+            for rel in build_inputs
         },
         "icon_sha256": sha256_file(icon_file) if icon_file.is_file() else "",
         "extensions": _hash_extensions_tree(project_root),

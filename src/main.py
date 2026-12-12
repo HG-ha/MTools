@@ -31,6 +31,9 @@ from utils import logger
 from utils.window_geometry import configure_window, save_window_state
 from components.app_theme import build_app_theme
 
+# 标记进程内 Dart <-> Python 桥接会话是否已成功握手（用于识别 <= v0.2.20 旧更新器泄漏失效端口导致的空白窗）
+_FLET_BRIDGE_SESSION_READY = threading.Event()
+
 
 def main(page: ft.Page) -> None:
     """应用主入口函数。
@@ -40,6 +43,8 @@ def main(page: ft.Page) -> None:
     Args:
         page: Flet页面对象
     """
+    _FLET_BRIDGE_SESSION_READY.set()
+
     # 加载配置
     config_service = ConfigService()
 
@@ -671,7 +676,26 @@ if __name__ == "__main__":
                     break
 
         from utils.lifecycle import reap_orphan_macos_flet_clients
+        from utils.platform_utils import (
+            refresh_macos_launch_services_icon_async,
+            relaunch_clean_app_once,
+        )
         reap_orphan_macos_flet_clients()
+        refresh_macos_launch_services_icon_async()
+
+        # 旧版（<= v0.2.20）更新脚本在拉起新版时未清洗 FLET_DART_BRIDGE_PORT，
+        # 会使新版 Python 绑定到已退出的旧进程端口而出现空白黑窗。
+        # 正常进程内 dart_bridge 握手在 <50ms 完成；若 2.8s 仍未进入 main(page)，则自动剥离污染变量重拉起一次。
+        if os.environ.get("FLET_DART_BRIDGE_PORT") and os.environ.get("MTOOLS_BRIDGE_RECOVERED") != "1":
+            def _stale_bridge_watchdog() -> None:
+                if not _FLET_BRIDGE_SESSION_READY.wait(timeout=2.8):
+                    relaunch_clean_app_once(exit_current=True)
+
+            threading.Thread(
+                target=_stale_bridge_watchdog,
+                name="MToolsStaleBridgeWatchdog",
+                daemon=True,
+            ).start()
 
         ft.run(main, assets_dir=str(assets_path))
     except Exception as _exc:

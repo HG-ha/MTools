@@ -1,0 +1,43 @@
+{
+  "fill": {
+    "linear-gradient": [
+      "srgb:0.32549,0.42745,0.99608,1.00000",
+      "srgb:0.43922,0.75686,0.87451,1.00000"
+    ]
+  },
+  "groups": [
+    {
+      "name": "MToolsBrandGroup",
+      "shadow": {
+        "kind": "neutral",
+        "opacity": 0.22
+      },
+      "layers": [
+        {
+          "name": "MToolsGlyph",
+          "image-name": "glyph.svg",
+          "fill": {
+            "solid": "srgb:1.00000,1.00000,1.00000,1.00000"
+          },
+          "fill-specializations": [
+            {
+              "appearance": "dark",
+              "value": {
+                "linear-gradient": [
+                  "srgb:0.35294,0.49412,1.00000,1.00000",
+                  "srgb:0.45882,0.82353,0.94510,1.00000"
+                ]
+              }
+            }
+          ],
+          "glass": true
+        }
+      ]
+    }
+  ],
+  "supported-platforms": {
+    "squares": [
+      "macOS"
+    ]
+  }
+}

@@ -649,8 +649,27 @@ def run_flet_build(args: list[str]) -> int:
     if rc == 0:
         _bundle_vcrt_extra_dlls()
         _restore_opencv_loader_sources()
+        _compile_macos_liquid_icons()
         _seal_macos_bundles()
     return rc
+
+
+def _compile_macos_liquid_icons() -> None:
+    """在 macOS 构建完成后注入多外观（Light / Dark / Tintable）Liquid Glass 图标。"""
+    if sys.platform != "darwin":
+        return
+    icon_script = PROJECT_ROOT / "scripts" / "compile_macos_icon.py"
+    if not icon_script.is_file():
+        return
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_compile_macos_icon", icon_script)
+    if spec is None or spec.loader is None:
+        return
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    strict = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+    mod.compile_macos_liquid_icon(PROJECT_ROOT / "build" / "macos", strict=strict)
 
 
 def _seal_macos_bundles() -> None:
