@@ -193,9 +193,7 @@ def show_update_dialog(
     full_asset_size = int(getattr(update_info, "full_asset_size", 0) or 0)
 
     known_size = int(getattr(update_info, "asset_size", 0) or 0)
-    if is_incremental and known_size > 0:
-        size_label_str = f"⚡ 增量包 {format_package_size(known_size)}"
-    elif known_size > 0:
+    if known_size > 0:
         size_label_str = f"包大小 {format_package_size(known_size)}"
     else:
         size_label_str = "包大小 待探测"
@@ -210,15 +208,6 @@ def show_update_dialog(
     ]
     if download_url:
         meta_pills.append(size_pill_holder)
-    saved_pill_holder = ft.Container(
-        visible=bool(is_incremental and full_asset_size > known_size > 0),
-        content=status_pill(
-            f"免下完整包 {format_package_size(full_asset_size)}",
-            tone="neutral",
-        ) if (is_incremental and full_asset_size > 0) else None,
-    )
-    if is_incremental and full_asset_size > 0:
-        meta_pills.append(saved_pill_holder)
 
     # 三阶段指示器
     def _build_stage_item(label: str) -> tuple[ft.Icon, ft.Text, ft.Row]:
@@ -501,9 +490,8 @@ def show_update_dialog(
                     last_speed_bytes = downloaded
 
                 if eff_total > 0 and cur_known <= 0:
-                    prefix = "⚡ 增量包" if active_mode_incremental[0] else "包大小"
                     size_pill_holder.content = status_pill(
-                        f"{prefix} {format_package_size(eff_total)}", tone="ok"
+                        f"包大小 {format_package_size(eff_total)}", tone="ok"
                     )
 
                 if eff_total > 0:
@@ -570,7 +558,6 @@ def show_update_dialog(
                     if is_incremental and full_download_url and full_download_url != download_url:
                         logger.warning(f"增量更新包不可用 ({patch_exc})，自动回退下载完整编译包")
                         active_mode_incremental[0] = False
-                        saved_pill_holder.visible = False
                         if full_asset_size > 0:
                             size_pill_holder.content = status_pill(
                                 f"包大小 {format_package_size(full_asset_size)}", tone="ok"
@@ -578,7 +565,7 @@ def show_update_dialog(
                         _reset_telemetry(full_asset_size)
                         _set_stage(1)
                         progress_bar.value = 0
-                        progress_left_text.value = "增量包校验异常，已自动切换为完整包下载…"
+                        progress_left_text.value = "正在切换备用通道下载更新包…"
                         progress_right_text.value = ""
                         _safe_update()
                         extract_dir = await _download_and_extract(

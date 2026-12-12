@@ -356,10 +356,8 @@ class SettingsFontUpdateAboutMixin:
             self.update_status_row.bgcolor = ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY)
             pkg_size = int(getattr(update_info, "asset_size", 0) or 0)
             if pkg_size > 0:
-                is_inc = bool(getattr(update_info, "is_incremental", False))
-                pill_prefix = "⚡ 增量包" if is_inc else "包大小"
                 self.update_size_pill_holder.content = status_pill(
-                    f"{pill_prefix} {format_package_size(pkg_size)}", tone="ok"
+                    f"包大小 {format_package_size(pkg_size)}", tone="ok"
                 )
                 self.update_size_pill_holder.visible = True
             self.update_download_button.visible = True

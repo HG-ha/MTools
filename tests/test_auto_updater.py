@@ -1288,3 +1288,64 @@ def test_compile_macos_liquid_icon_generates_dark_aqua_appearance(tmp_path: Path
     merged_plist = plistlib.loads((app_dir / "Info.plist").read_bytes())
     assert merged_plist.get("CFBundleIconFile") == "AppIcon"
     assert merged_plist.get("CFBundleIconName") == "AppIcon"
+
+
+def test_update_ui_never_exposes_incremental_jargon_to_user():
+    """验证更新弹窗与设置页在命中增量更新时，仅对用户展示简洁的『包大小 X.X MB』，绝不露出『增量包/免下完整包』等技术术语。"""
+    import flet as ft
+    from components.update_dialog import show_update_dialog
+    from services.update_service import UpdateInfo, UpdateStatus
+
+    class DummyPage:
+        width = 1070
+        height = 700
+
+        def show_dialog(self, dlg):
+            self.last_dialog = dlg
+
+        def pop_dialog(self):
+            pass
+
+        def update(self):
+            pass
+
+    page = DummyPage()
+    inc_info = UpdateInfo(
+        status=UpdateStatus.UPDATE_AVAILABLE,
+        current_version="0.2.22",
+        latest_version="0.2.23",
+        release_notes="修复若干细节问题",
+        download_url="https://example.com/MTools_Patch_Darwin_arm64.mpatch",
+        asset_name="MTools_Patch_Darwin_arm64.mpatch",
+        asset_size=5_615_085,
+        is_incremental=True,
+        full_download_url="https://example.com/MTools_Darwin_arm64.tar.gz",
+        full_asset_name="MTools_Darwin_arm64.tar.gz",
+        full_asset_size=206_781_517,
+    )
+
+    dlg = show_update_dialog(page, inc_info)
+    assert dlg is not None
+
+    texts: list[str] = []
+
+    def _collect(ctrl):
+        if ctrl is None:
+            return
+        if isinstance(ctrl, ft.Text) and ctrl.value:
+            texts.append(str(ctrl.value))
+        for attr in ("content", "title"):
+            child = getattr(ctrl, attr, None)
+            if child is not None:
+                _collect(child)
+        for seq_attr in ("controls", "actions"):
+            seq = getattr(ctrl, seq_attr, None)
+            if isinstance(seq, (list, tuple)):
+                for item in seq:
+                    _collect(item)
+
+    _collect(dlg)
+    joined = " | ".join(texts)
+    assert "包大小 5.4 MB" in joined
+    assert "增量" not in joined
+    assert "免下完整包" not in joined
