@@ -6,14 +6,20 @@
 
 import platform
 import re
+import sys
 from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import Any, Callable, Dict, Optional, Tuple
 from enum import Enum
 
 import httpx
 
 from constants import APP_VERSION, GITHUB_API_URL, GITHUB_RELEASES_URL, DOWNLOAD_URL_CHINA
 from utils import get_proxied_url
+from utils.patch_builder import (
+    UPDATE_MANIFEST_FILENAME,
+    get_local_runtime_base,
+    make_patch_asset_name,
+)
 
 # GitHub Release 资产扩展名（Linux CUDA FULL 使用 .tar.xz 以压过 2GiB 上限）
 _RELEASE_ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tar.xz")
@@ -41,6 +47,46 @@ class UpdateInfo:
     download_url: Optional[str] = None
     release_url: Optional[str] = None
     error_message: Optional[str] = None
+    asset_name: Optional[str] = None
+    asset_size: int = 0
+    published_at: Optional[str] = None
+    platform_label: Optional[str] = None
+    raw_download_url: Optional[str] = None
+    is_incremental: bool = False
+    patch_sha256: Optional[str] = None
+    full_download_url: Optional[str] = None
+    raw_full_download_url: Optional[str] = None
+    full_asset_name: Optional[str] = None
+    full_asset_size: int = 0
+
+
+def format_package_size(size_bytes: int) -> str:
+    """将字节数格式化为易读的安装包大小文本（如 186.4 MB / 1.38 GB）。"""
+    if not size_bytes or size_bytes <= 0:
+        return ""
+    units = ("B", "KB", "MB", "GB", "TB")
+    val = float(size_bytes)
+    idx = 0
+    while val >= 1024.0 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    if idx >= 3:
+        return f"{val:.2f} {units[idx]}"
+    if idx == 2:
+        return f"{val:.1f} {units[idx]}"
+    if idx == 1:
+        return f"{val:.0f} {units[idx]}"
+    return f"{int(val)} B"
+
+
+def format_release_date(raw_iso: Optional[str]) -> Optional[str]:
+    """将 GitHub ISO-8601 发布时间（如 2026-12-12T12:30:00Z）格式化为本地友好的 YYYY-MM-DD。"""
+    if not raw_iso or not isinstance(raw_iso, str):
+        return None
+    text = raw_iso.strip()
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return text or None
 
 
 class UpdateService:
@@ -272,6 +318,82 @@ class UpdateService:
             return f"{base_name}_CUDA_FULL"
         else:
             return base_name
+
+    @staticmethod
+    def get_friendly_platform_label(platform_name: Optional[str] = None) -> str:
+        """生成面向用户展示的友好平台与加速变体标签。"""
+        pname = platform_name or UpdateService.get_platform_name()
+        if pname.startswith("Windows_"):
+            os_part = "Windows"
+        elif pname.startswith("Darwin_"):
+            os_part = "macOS"
+        elif pname.startswith("Linux_"):
+            os_part = "Linux"
+        else:
+            os_part = platform.system()
+
+        arch_part = "ARM64" if "arm64" in pname.lower() else ("x64" if "amd64" in pname.lower() else "x86")
+        if os_part == "macOS" and arch_part == "ARM64":
+            base_label = "macOS · Apple Silicon"
+        else:
+            base_label = f"{os_part} {arch_part}"
+
+        if pname.endswith("_CUDA_FULL"):
+            return f"{base_label} · CUDA Full"
+        if pname.endswith("_CUDA"):
+            return f"{base_label} · CUDA"
+        return base_label
+
+    @classmethod
+    def _match_release_asset(cls, assets: list, platform_name: str) -> Tuple[Optional[str], Optional[str], int]:
+        """按平台与 CUDA 变体匹配最佳 Release 资产，返回 (browser_download_url, asset_name, asset_size)。
+
+        必须精确匹配变体后缀：``Windows_amd64`` 是 ``MTools_Windows_amd64_CUDA.zip`` 的子串，
+        若用包含关系匹配，标准版用户可能被“更新”成体积数倍的 CUDA 版（取决于资产排列顺序）。
+        """
+        def _exact(variant: str):
+            pat = re.compile(r"(?:^|_)" + re.escape(variant) + r"\.(?:zip|tar\.gz|tar\.xz)$")
+            for asset in assets:
+                asset_name = asset.get("name", "")
+                if pat.search(asset_name):
+                    return (
+                        asset.get("browser_download_url"),
+                        asset_name,
+                        int(asset.get("size") or 0),
+                    )
+            return None
+
+        # 1) 精确匹配
+        hit = _exact(platform_name)
+        if hit:
+            return hit
+
+        # 2) 变体降级匹配：CUDA_FULL -> CUDA -> 标准版
+        fallback_variants = []
+        if "_CUDA_FULL" in platform_name:
+            base = platform_name.replace("_CUDA_FULL", "")
+            fallback_variants = [f"{base}_CUDA", base]
+        elif "_CUDA" in platform_name:
+            base = platform_name.replace("_CUDA", "")
+            fallback_variants = [base]
+
+        for variant in fallback_variants:
+            hit = _exact(variant)
+            if hit:
+                return hit
+
+        # 3) 系统模糊兜底
+        system_lower = platform.system().lower()
+        for asset in assets:
+            asset_name = asset.get("name", "")
+            if system_lower in asset_name.lower() and _is_release_archive(asset_name):
+                return (
+                    asset.get("browser_download_url"),
+                    asset_name,
+                    int(asset.get("size") or 0),
+                )
+
+        return None, None, 0
     
     @staticmethod
     def parse_version(version_str: str) -> Tuple[int, ...]:
@@ -353,141 +475,253 @@ class UpdateService:
             return 1
         return 0
     
-    def check_update(self) -> UpdateInfo:
-        """检查更新。
-        
-        Returns:
-            UpdateInfo: 更新信息对象
-        """
+    @staticmethod
+    def _find_incremental_assets(assets: list, platform_name: str) -> Tuple[Optional[dict], Optional[dict]]:
+        """在 Release 资产列表中查找 MTools_update_manifest.json 与当前平台精确对应的 .mpatch 增量包。"""
+        expected_patch = make_patch_asset_name(platform_name)
+        manifest_asset = None
+        patch_asset = None
+        for asset in assets:
+            name = asset.get("name", "")
+            if name == UPDATE_MANIFEST_FILENAME:
+                manifest_asset = asset
+            elif name == expected_patch:
+                patch_asset = asset
+        return manifest_asset, patch_asset
+
+    @staticmethod
+    def _verify_incremental_eligibility(
+        *,
+        platform_name: str,
+        local_base: Optional[Dict[str, Any]],
+        manifest_data: Optional[Dict[str, Any]],
+        patch_asset_name: str,
+    ) -> Optional[Dict[str, Any]]:
+        """严格校验本地 runtime_base.json 与远端 manifest 的基座指纹、平台变体与 Python 主次版本是否完全一致。"""
+        if not local_base or not isinstance(manifest_data, dict):
+            return None
+        platforms = manifest_data.get("platforms")
+        if not isinstance(platforms, dict):
+            return None
+        remote_entry = platforms.get(platform_name)
+        if not isinstance(remote_entry, dict):
+            return None
+
+        current_py = f"{sys.version_info.major}.{sys.version_info.minor}"
+        local_fp = str(local_base.get("runtime_fingerprint") or "").strip()
+        remote_fp = str(remote_entry.get("runtime_fingerprint") or "").strip()
+
+        if not local_fp or local_fp != remote_fp:
+            return None
+        if local_base.get("platform_name") != platform_name:
+            return None
+        if local_base.get("python_version") != current_py or remote_entry.get("python_version") != current_py:
+            return None
+        if remote_entry.get("patch_asset") != patch_asset_name:
+            return None
+        return remote_entry
+
+    def _finalize_release_info(
+        self,
+        data: Dict[str, Any],
+        fetch_manifest_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
+    ) -> UpdateInfo:
+        """从 GitHub Release JSON 构建完整 UpdateInfo（自动识别可否走 ~5MB 增量更新并保留完整包回退信息）。"""
+        latest_version = data.get("tag_name", "").lstrip("vV")
+        release_notes = data.get("body", "")
+        release_url = data.get("html_url", GITHUB_RELEASES_URL)
+        published_at = format_release_date(data.get("published_at"))
+
+        assets = data.get("assets", [])
+        platform_name = self.get_platform_name()
+        platform_label = self.get_friendly_platform_label(platform_name)
+        raw_full_url, full_asset_name, full_asset_size = self._match_release_asset(assets, platform_name)
+
+        comparison = self.compare_versions(self.current_version, latest_version)
+        proxied_full_url = get_proxied_url(raw_full_url) if raw_full_url else None
+        if raw_full_url and self.is_china_network():
+            release_url = DOWNLOAD_URL_CHINA
+
+        if comparison >= 0:
+            return UpdateInfo(
+                status=UpdateStatus.UP_TO_DATE,
+                current_version=self.current_version,
+                latest_version=latest_version,
+                release_url=release_url,
+                published_at=published_at,
+                platform_label=platform_label,
+            )
+
+        # 默认走完整包；仅当本地存在 runtime_base.json 且与远端 manifest 指纹精确一致时升级为增量包
+        chosen_url = proxied_full_url
+        chosen_raw_url = raw_full_url
+        chosen_name = full_asset_name
+        chosen_size = full_asset_size
+        is_incremental = False
+        patch_sha256: Optional[str] = None
+
+        local_base = get_local_runtime_base()
+        if local_base and fetch_manifest_fn is not None:
+            manifest_asset, patch_asset = self._find_incremental_assets(assets, platform_name)
+            manifest_raw_url = (manifest_asset or {}).get("browser_download_url")
+            raw_patch_url = (patch_asset or {}).get("browser_download_url")
+            patch_name = (patch_asset or {}).get("name") or ""
+            if manifest_raw_url and raw_patch_url and patch_name:
+                manifest_data = fetch_manifest_fn(manifest_raw_url)
+                matched_entry = self._verify_incremental_eligibility(
+                    platform_name=platform_name,
+                    local_base=local_base,
+                    manifest_data=manifest_data,
+                    patch_asset_name=patch_name,
+                )
+                if matched_entry is not None:
+                    is_incremental = True
+                    chosen_raw_url = raw_patch_url
+                    chosen_url = get_proxied_url(raw_patch_url)
+                    chosen_name = patch_name
+                    chosen_size = int(patch_asset.get("size") or matched_entry.get("patch_size") or 0)
+                    patch_sha256 = str(matched_entry.get("patch_sha256") or "") or None
+
+        return UpdateInfo(
+            status=UpdateStatus.UPDATE_AVAILABLE,
+            current_version=self.current_version,
+            latest_version=latest_version,
+            release_notes=release_notes,
+            download_url=chosen_url,
+            release_url=release_url,
+            asset_name=chosen_name,
+            asset_size=chosen_size,
+            published_at=published_at,
+            platform_label=platform_label,
+            raw_download_url=chosen_raw_url,
+            is_incremental=is_incremental,
+            patch_sha256=patch_sha256,
+            full_download_url=proxied_full_url,
+            raw_full_download_url=raw_full_url,
+            full_asset_name=full_asset_name,
+            full_asset_size=full_asset_size,
+        )
+
+    def _build_api_candidates(self, raw_url: str) -> list[tuple[str, Optional[str]]]:
+        """构建检查更新 / 拉取更新清单时的 (URL, 本地代理) 候选序列（联动本机 GitHub 加速隧道与多镜像回退）。"""
+        cands: list[tuple[str, Optional[str]]] = []
         try:
-            # 发送请求获取最新 Release 信息
-            with httpx.Client(timeout=self.REQUEST_TIMEOUT, follow_redirects=True) as client:
-                response = client.get(
-                    GITHUB_API_URL,
-                    headers={
-                        "Accept": "application/vnd.github.v3+json",
-                        "User-Agent": f"MTools/{self.current_version}"
-                    }
-                )
-                
-                if response.status_code == 404:
-                    # 没有发布任何 Release
-                    return UpdateInfo(
-                        status=UpdateStatus.UP_TO_DATE,
-                        current_version=self.current_version,
-                        latest_version=self.current_version,
-                        release_url=GITHUB_RELEASES_URL,
-                    )
-                
-                response.raise_for_status()
-                data = response.json()
-            
-            # 解析版本信息
-            latest_version = data.get("tag_name", "").lstrip('vV')
-            release_notes = data.get("body", "")
-            release_url = data.get("html_url", GITHUB_RELEASES_URL)
-            
-            # 查找当前平台的下载链接
-            download_url = None
-            assets = data.get("assets", [])
-            platform_name = self.get_platform_name()  # 例如 "Windows_amd64_CUDA_FULL"
-            
-            # 调试信息：输出检测到的平台名称
-            import sys
-            from utils import logger
-            is_frozen = getattr(sys, 'frozen', False)
-            if not is_frozen:  # 只在开发环境显示
-                logger.debug(f"当前平台名称: {platform_name}")
-                logger.debug(f"可用的资源文件:")
-                for asset in assets:
-                    logger.debug(f"  - {asset.get('name', '')}")
-            
-            # 首先尝试精确匹配（包含 CUDA 变体）
-            for asset in assets:
-                asset_name = asset.get("name", "")
-                # 精确匹配当前平台的文件
-                # 例如：MTools_Windows_amd64_CUDA_FULL.zip
-                if platform_name in asset_name and _is_release_archive(asset_name):
-                    download_url = asset.get("browser_download_url")
-                    if not is_frozen:
-                        logger.debug(f"精确匹配成功: {asset_name}")
-                    break
-            
-            # 备选：如果没找到精确匹配，尝试降级匹配
-            # CUDA_FULL -> CUDA -> 标准版
-            if not download_url:
-                fallback_variants = []
-                
-                if '_CUDA_FULL' in platform_name:
-                    # CUDA_FULL 版本可以降级到 CUDA 或标准版
-                    base = platform_name.replace('_CUDA_FULL', '')
-                    fallback_variants = [
-                        f"{base}_CUDA",  # 降级到 CUDA 版
-                        base,            # 降级到标准版
-                    ]
-                elif '_CUDA' in platform_name:
-                    # CUDA 版本可以降级到标准版（但不能升级到 CUDA_FULL）
-                    base = platform_name.replace('_CUDA', '')
-                    fallback_variants = [base]
-                
-                if not is_frozen and fallback_variants:
-                    logger.debug(f"精确匹配失败，尝试降级匹配: {fallback_variants}")
-                
-                # 尝试降级版本
-                for variant in fallback_variants:
-                    for asset in assets:
-                        asset_name = asset.get("name", "")
-                        if variant in asset_name and _is_release_archive(asset_name):
-                            download_url = asset.get("browser_download_url")
-                            if not is_frozen:
-                                logger.debug(f"降级匹配成功: {asset_name} (匹配变体: {variant})")
-                            break
-                    if download_url:
+            from services.github_accel_service import LocalGithubAccelProxy
+            lp = LocalGithubAccelProxy.instance().proxy_url
+            if lp:
+                cands.append((raw_url, lp))
+        except Exception:
+            pass
+
+        mirror_urls: list[tuple[str, Optional[str]]] = []
+        proxied = get_proxied_url(raw_url)
+        if proxied and proxied != raw_url:
+            mirror_urls.append((proxied, None))
+        try:
+            from services.github_accel_service import DEFAULT_MIRRORS
+            for m in DEFAULT_MIRRORS:
+                if not m.get("supports_api", True):
+                    continue
+                base = str(m.get("base") or "").rstrip("/")
+                if base:
+                    mu = f"{base}/{raw_url}"
+                    if (mu, None) not in mirror_urls:
+                        mirror_urls.append((mu, None))
+        except Exception:
+            pass
+
+        if self._is_china_network is True or (proxied and proxied != raw_url):
+            cands.extend(mirror_urls)
+            cands.append((raw_url, None))
+        else:
+            cands.append((raw_url, None))
+            cands.extend(mirror_urls)
+        return cands
+
+    def _fetch_manifest_sync(self, raw_url: str) -> Optional[Dict[str, Any]]:
+        for url, proxy_url in self._build_api_candidates(raw_url):
+            try:
+                kw: Dict[str, Any] = {"timeout": 3.5, "follow_redirects": True}
+                if proxy_url:
+                    kw["proxy"] = proxy_url
+                with httpx.Client(**kw) as client:
+                    r = client.get(url, headers={"User-Agent": "MTools-UpdateService"})
+                    r.raise_for_status()
+                    parsed = r.json()
+                    if isinstance(parsed, dict):
+                        return parsed
+            except Exception:
+                continue
+        return None
+
+    async def _fetch_manifest_async(self, raw_url: str) -> Optional[Dict[str, Any]]:
+        for url, proxy_url in self._build_api_candidates(raw_url):
+            try:
+                kw: Dict[str, Any] = {"timeout": 3.5, "follow_redirects": True}
+                if proxy_url:
+                    kw["proxy"] = proxy_url
+                async with httpx.AsyncClient(**kw) as client:
+                    r = await client.get(url, headers={"User-Agent": "MTools-UpdateService"})
+                    r.raise_for_status()
+                    parsed = r.json()
+                    if isinstance(parsed, dict):
+                        return parsed
+            except Exception:
+                continue
+        return None
+
+    def check_update(self) -> UpdateInfo:
+        """检查更新（支持本机 GitHub 加速隧道与多节点 API 镜像自动回退）。"""
+        last_exc: Optional[Exception] = None
+        data: Optional[Dict[str, Any]] = None
+        headers = {
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": f"MTools/{self.current_version}",
+        }
+        for url, proxy_url in self._build_api_candidates(GITHUB_API_URL):
+            try:
+                kw: Dict[str, Any] = {"timeout": self.REQUEST_TIMEOUT, "follow_redirects": True}
+                if proxy_url:
+                    kw["proxy"] = proxy_url
+                with httpx.Client(**kw) as client:
+                    response = client.get(url, headers=headers)
+                    if response.status_code == 404:
+                        return UpdateInfo(
+                            status=UpdateStatus.UP_TO_DATE,
+                            current_version=self.current_version,
+                            latest_version=self.current_version,
+                            release_url=GITHUB_RELEASES_URL,
+                        )
+                    response.raise_for_status()
+                    parsed = response.json()
+                    if isinstance(parsed, dict) and "tag_name" in parsed:
+                        data = parsed
                         break
-            
-            # 最后的备选：模糊匹配系统类型
-            if not download_url:
-                system = platform.system().lower()
-                for asset in assets:
-                    asset_name = asset.get("name", "").lower()
-                    if system in asset_name and _is_release_archive(asset_name):
-                        download_url = asset.get("browser_download_url")
-                        break
-            
-            # 比较版本
-            comparison = self.compare_versions(self.current_version, latest_version)
-            
-            # 根据网络环境选择下载源
-            # 优先级：国内镜像 > GitHub 代理 > GitHub 直连
-            if download_url:
-                if self.is_china_network():
-                    # 优先使用国内镜像，将 release_url 指向国内镜像页面
-                    # 用户可以从那里手动下载或使用自动更新
-                    release_url = DOWNLOAD_URL_CHINA
-                    # 同时提供 GitHub 代理链接作为备选
-                    download_url = get_proxied_url(download_url)
-                else:
-                    # 国际网络环境，仍然通过 get_proxied_url 以支持 IP 地理位置检测
-                    download_url = get_proxied_url(download_url)
-            
-            if comparison < 0:
-                # 有新版本
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        if data is None:
+            if isinstance(last_exc, httpx.TimeoutException):
                 return UpdateInfo(
-                    status=UpdateStatus.UPDATE_AVAILABLE,
+                    status=UpdateStatus.ERROR,
                     current_version=self.current_version,
-                    latest_version=latest_version,
-                    release_notes=release_notes,
-                    download_url=download_url,
-                    release_url=release_url,
+                    error_message="检查更新超时，请检查网络连接",
                 )
-            else:
-                # 已是最新版本
+            if isinstance(last_exc, httpx.HTTPStatusError):
                 return UpdateInfo(
-                    status=UpdateStatus.UP_TO_DATE,
+                    status=UpdateStatus.ERROR,
                     current_version=self.current_version,
-                    latest_version=latest_version,
-                    release_url=release_url,
+                    error_message=f"服务器返回错误: {last_exc.response.status_code}",
                 )
+            return UpdateInfo(
+                status=UpdateStatus.ERROR,
+                current_version=self.current_version,
+                error_message=f"检查更新失败: {str(last_exc) if last_exc else '无法连接更新服务器'}",
+            )
+
+        try:
+            return self._finalize_release_info(data, self._fetch_manifest_sync)
         
         except httpx.TimeoutException:
             return UpdateInfo(
@@ -509,108 +743,73 @@ class UpdateService:
             )
     
     async def check_update_async(self) -> UpdateInfo:
-        """异步检查更新。
-        
-        Returns:
-            UpdateInfo: 更新信息对象
-        """
+        """异步检查更新（支持本机 GitHub 加速隧道与多节点 API 镜像自动回退）。"""
+        last_exc: Optional[Exception] = None
+        data: Optional[Dict[str, Any]] = None
+        headers = {
+            "Accept": "application/vnd.github.v3+json",
+            "User-Agent": f"MTools/{self.current_version}",
+        }
+        for url, proxy_url in self._build_api_candidates(GITHUB_API_URL):
+            try:
+                kw: Dict[str, Any] = {"timeout": self.REQUEST_TIMEOUT, "follow_redirects": True}
+                if proxy_url:
+                    kw["proxy"] = proxy_url
+                async with httpx.AsyncClient(**kw) as client:
+                    response = await client.get(url, headers=headers)
+                    if response.status_code == 404:
+                        return UpdateInfo(
+                            status=UpdateStatus.UP_TO_DATE,
+                            current_version=self.current_version,
+                            latest_version=self.current_version,
+                            release_url=GITHUB_RELEASES_URL,
+                        )
+                    response.raise_for_status()
+                    parsed = response.json()
+                    if isinstance(parsed, dict) and "tag_name" in parsed:
+                        data = parsed
+                        break
+            except Exception as exc:
+                last_exc = exc
+                continue
+
+        if data is None:
+            if isinstance(last_exc, httpx.TimeoutException):
+                return UpdateInfo(
+                    status=UpdateStatus.ERROR,
+                    current_version=self.current_version,
+                    error_message="检查更新超时，请检查网络连接",
+                )
+            if isinstance(last_exc, httpx.HTTPStatusError):
+                return UpdateInfo(
+                    status=UpdateStatus.ERROR,
+                    current_version=self.current_version,
+                    error_message=f"服务器返回错误: {last_exc.response.status_code}",
+                )
+            return UpdateInfo(
+                status=UpdateStatus.ERROR,
+                current_version=self.current_version,
+                error_message=f"检查更新失败: {str(last_exc) if last_exc else '无法连接更新服务器'}",
+            )
+
         try:
-            async with httpx.AsyncClient(timeout=self.REQUEST_TIMEOUT, follow_redirects=True) as client:
-                response = await client.get(
-                    GITHUB_API_URL,
-                    headers={
-                        "Accept": "application/vnd.github.v3+json",
-                        "User-Agent": f"MTools/{self.current_version}"
-                    }
+            manifest_cache: Optional[Dict[str, Any]] = None
+            local_base = get_local_runtime_base()
+            if local_base:
+                platform_name = self.get_platform_name()
+                manifest_asset, patch_asset = self._find_incremental_assets(
+                    data.get("assets", []), platform_name
                 )
-                
-                if response.status_code == 404:
-                    return UpdateInfo(
-                        status=UpdateStatus.UP_TO_DATE,
-                        current_version=self.current_version,
-                        latest_version=self.current_version,
-                        release_url=GITHUB_RELEASES_URL,
-                    )
-                
-                response.raise_for_status()
-                data = response.json()
-            
-            latest_version = data.get("tag_name", "").lstrip('vV')
-            release_notes = data.get("body", "")
-            release_url = data.get("html_url", GITHUB_RELEASES_URL)
-            
-            # 查找当前平台的下载链接
-            download_url = None
-            assets = data.get("assets", [])
-            platform_name = self.get_platform_name()
-            
-            # 首先尝试精确匹配（包含 CUDA 变体）
-            for asset in assets:
-                asset_name = asset.get("name", "")
-                if platform_name in asset_name and _is_release_archive(asset_name):
-                    download_url = asset.get("browser_download_url")
-                    break
-            
-            # 备选：如果没找到精确匹配，尝试降级匹配
-            if not download_url:
-                fallback_variants = []
-                
-                if '_CUDA_FULL' in platform_name:
-                    base = platform_name.replace('_CUDA_FULL', '')
-                    fallback_variants = [f"{base}_CUDA", base]
-                elif '_CUDA' in platform_name:
-                    base = platform_name.replace('_CUDA', '')
-                    fallback_variants = [base]
-                
-                for variant in fallback_variants:
-                    for asset in assets:
-                        asset_name = asset.get("name", "")
-                        if variant in asset_name and _is_release_archive(asset_name):
-                            download_url = asset.get("browser_download_url")
-                            break
-                    if download_url:
-                        break
-            
-            # 最后的备选：模糊匹配系统类型
-            if not download_url:
-                system = platform.system().lower()
-                for asset in assets:
-                    asset_name = asset.get("name", "").lower()
-                    if system in asset_name and _is_release_archive(asset_name):
-                        download_url = asset.get("browser_download_url")
-                        break
-            
-            comparison = self.compare_versions(self.current_version, latest_version)
-            
-            # 根据网络环境选择下载源
-            # 优先级：国内镜像 > GitHub 代理 > GitHub 直连
-            if download_url:
-                if self.is_china_network():
-                    # 优先使用国内镜像，将 release_url 指向国内镜像页面
-                    # 用户可以从那里手动下载或使用自动更新
-                    release_url = DOWNLOAD_URL_CHINA
-                    # 同时提供 GitHub 代理链接作为备选
-                    download_url = get_proxied_url(download_url)
-                else:
-                    # 国际网络环境，仍然通过 get_proxied_url 以支持 IP 地理位置检测
-                    download_url = get_proxied_url(download_url)
-            
-            if comparison < 0:
-                return UpdateInfo(
-                    status=UpdateStatus.UPDATE_AVAILABLE,
-                    current_version=self.current_version,
-                    latest_version=latest_version,
-                    release_notes=release_notes,
-                    download_url=download_url,
-                    release_url=release_url,
-                )
-            else:
-                return UpdateInfo(
-                    status=UpdateStatus.UP_TO_DATE,
-                    current_version=self.current_version,
-                    latest_version=latest_version,
-                    release_url=release_url,
-                )
+                raw_m_url = (manifest_asset or {}).get("browser_download_url")
+                if raw_m_url and patch_asset and self.compare_versions(
+                    self.current_version, data.get("tag_name", "").lstrip("vV")
+                ) < 0:
+                    manifest_cache = await self._fetch_manifest_async(raw_m_url)
+
+            return self._finalize_release_info(
+                data,
+                (lambda _u: manifest_cache) if manifest_cache is not None else None,
+            )
         
         except httpx.TimeoutException:
             return UpdateInfo(

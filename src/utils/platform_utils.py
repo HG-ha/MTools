@@ -531,6 +531,15 @@ def get_real_executable_path():
         except Exception:
             pass
 
+    # 方式 2b: Linux /proc/self/exe（仅当指向非裸 python 解释器时采用）
+    if sys.platform.startswith("linux"):
+        try:
+            proc_exe = Path("/proc/self/exe").resolve()
+            if proc_exe.exists() and not proc_exe.name.lower().startswith("python"):
+                return proc_exe
+        except Exception:
+            pass
+
     # 方式 3: serious_python 环境变量兜底
     sp = os.environ.get("SERIOUS_PYTHON_SITE_PACKAGES")
     if sp:
@@ -573,10 +582,56 @@ def is_admin() -> bool:
         return False
 
 
+_RELAUNCH_STRIP_ENV_PREFIXES = (
+    "FLET_",
+    "SERIOUS_PYTHON_",
+    "_MEI",
+    "PYINSTALLER_",
+    "NUITKA_",
+)
+
+_RELAUNCH_STRIP_ENV_KEYS = {
+    "PYTHONHOME",
+    "PYTHONPATH",
+    "PYTHONEXECUTABLE",
+    "PYTHONINSPECT",
+    "PYTHONNOUSERSITE",
+    "PYTHONUTF8",
+    "PYTHONDONTWRITEBYTECODE",
+    "VIRTUAL_ENV",
+    "REQUESTS_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "__PYVENV_LAUNCHER__",
+}
+
+
+def build_clean_relaunch_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str, str]:
+    """构建供子进程/更新脚本拉起新版 MTools 使用的干净环境变量字典。
+
+    关键原因：Flet 1.0.5 生产运行时（main.dart / native_runtime.dart）使用
+    ``putIfAbsent("FLET_DART_BRIDGE_PORT", ...)`` 等方式注入进程内 FFI 通信端口与资源目录。
+    若自动更新或提权重启的子进程继承了旧进程的 ``FLET_DART_BRIDGE_PORT``、
+    ``FLET_DART_BRIDGE_EXIT_PORT``、``SERIOUS_PYTHON_*``、``PYTHONHOME`` 等变量，
+    新启动的主程序会复用已失效的旧进程端口导致界面永远无法唤醒。
+    """
+    import os
+
+    src = os.environ if base_env is None else base_env
+    cleaned: Dict[str, str] = {}
+    for k, v in src.items():
+        ku = k.upper()
+        if ku in _RELAUNCH_STRIP_ENV_KEYS:
+            continue
+        if any(ku.startswith(prefix) for prefix in _RELAUNCH_STRIP_ENV_PREFIXES):
+            continue
+        cleaned[k] = v
+    return cleaned
+
+
 def request_admin_restart() -> bool:
     """请求以管理员身份重新启动程序。
 
-    Windows: 通过 UAC 提权重启。
+    Windows: 通过 UAC 提权重启（启动前临时剥离 FLET_*/SERIOUS_PYTHON_* 环境变量，防止新进程继承失效端口）。
     macOS: 通过 osascript 以管理员权限重新打开 .app。
 
     Returns:
@@ -586,11 +641,11 @@ def request_admin_restart() -> bool:
         return _request_admin_restart_macos()
     if sys.platform != "win32":
         return False
-    
+
+    import os
+    removed_env: Dict[str, str] = {}
     try:
         import ctypes
-        import os
-        from pathlib import Path
 
         # 在 flet build 环境下 sys.executable 指向嵌入的 python.exe，不是
         # 用户看到的 MTools.exe。必须拿到真实的主程序 exe，UAC 重启才会
@@ -614,8 +669,14 @@ def request_admin_restart() -> bool:
             # 开发环境：保留原有行为
             params = ' '.join(sys.argv) if getattr(sys, 'argv', None) else ''
 
-        # 工作目录指向 exe 所在目录，避免 cwd 继承到奇怪路径
+        # 工作目录指向 exe 所在目录，避免 cwd 继承到 FLET_APP_STORAGE_DATA
         working_dir = str(exe_path.parent) if exe_path.parent.exists() else None
+
+        # ShellExecuteW 会继承当前进程环境块，必须在调用前剥离 FLET_*/SERIOUS_PYTHON_* 等运行时变量
+        clean_keys = set(build_clean_relaunch_env(dict(os.environ)).keys())
+        for k in list(os.environ.keys()):
+            if k not in clean_keys:
+                removed_env[k] = os.environ.pop(k)
 
         # 使用 ShellExecuteW 请求提权运行
         # 参数: hwnd, operation, file, params, directory, show
@@ -630,18 +691,22 @@ def request_admin_restart() -> bool:
 
         # ShellExecuteW 返回值 > 32 表示成功
         if ret > 32:
-            # 成功启动新进程，退出当前进程
             os._exit(0)
             return True
-        else:
-            return False
+
+        # 用户取消 UAC 或启动失败：恢复原进程环境变量
+        os.environ.update(removed_env)
+        return False
 
     except Exception:
+        if removed_env:
+            os.environ.update(removed_env)
         return False
 
 
 def _request_admin_restart_macos() -> bool:
     """macOS: 通过 osascript 以管理员权限重新打开 .app bundle。"""
+    import os
     import subprocess
     from pathlib import Path
 
@@ -664,13 +729,16 @@ def _request_admin_restart_macos() -> bool:
         if not app_path:
             return False
 
-        subprocess.Popen([
-            'osascript', '-e',
-            f'do shell script "open \\"{app_path}\\"" '
-            f'with administrator privileges',
-        ], start_new_session=True)
+        subprocess.Popen(
+            [
+                'osascript', '-e',
+                f'do shell script "/usr/bin/open -n \\"{app_path}\\"" '
+                f'with administrator privileges',
+            ],
+            start_new_session=True,
+            env=build_clean_relaunch_env(),
+        )
 
-        import os
         os._exit(0)
         return True
     except Exception:

@@ -1,6 +1,6 @@
 [project]
 name = "MTools"
-version = "0.2.20"
+version = "0.2.21"
 description = "Multi-functional desktop application with media processing, encoding conversion, and more"
 readme = "README.md"
 license = {text = "MIT"}
@@ -19,8 +19,8 @@ dependencies = [
   "numpy==1.26.4",
   # ONNX Runtime - Windows 用 DirectML (GPU), 其他平台用 CPU
   # CUDA 构建时由 prepare_cuda_variant.py 替换为 onnxruntime-gpu
-  "onnxruntime-directml>=1.23.0 ; sys_platform == 'win32'",
-  "onnxruntime>=1.26.0 ; sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
+  "onnxruntime-directml==1.24.4 ; sys_platform == 'win32'",
+  "onnxruntime==1.32.0 ; sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')",
   "onnxruntime>=1.22.0,<1.24.0 ; sys_platform == 'darwin' and platform_machine == 'x86_64'",
   "websockets==13.1", # Flet 1.0.5 的 Web 组件需要 >=13
   "qrcode[pil]==7.4.2",
@@ -37,22 +37,25 @@ dependencies = [
   "tomli-w==1.1.0",
   "pystray==0.19.5",
   "psutil==6.1.1", # 系统和进程工具（用于自动更新）
-  "pywin32>=311 ; sys_platform == 'win32'", # Windows 专用
-  "wmi>=1.5.1 ; sys_platform == 'win32'",
+  "pywin32==312 ; sys_platform == 'win32'", # Windows 专用
+  "wmi==1.5.1 ; sys_platform == 'win32'",
   "pyobjc-framework-Cocoa==12.1 ; sys_platform == 'darwin'", # macOS 屏幕区域选择
   "pyobjc-framework-Quartz==12.1 ; sys_platform == 'darwin'",
-  "pynput>=1.7.7 ; sys_platform == 'darwin'", # macOS 全局热键
+  "pynput==1.8.2 ; sys_platform == 'darwin'", # macOS 全局热键
   "flet-dropzone==0.4.0", # 原生拖放支持（需要 flet build）
-  "cryptography>=44.0.0", # 配置加密存储（flet.security 依赖）
+  "cryptography==51.0.1", # 配置加密存储（flet.security 依赖）
   "flet-gpt-markdown",
-  "mcp>=2.3.0,<3",
-  "pypdf>=5.0.0,<7",
-  "mammoth>=1.8.0,<2",
-  "edge-tts>=7.0.0",
-  "pymysql>=1.1.1,<2",
-  "pg8000>=1.31.0,<2",
-  "redis>=5.0.0,<6",
-  "openpyxl>=3.1.5,<4",
+  # 以下依赖固定为 v0.2.20 发布包实际运行的版本：
+  # 范围约束会让每次 CI 构建解析出不同版本，既不可复现，也会使增量热更新的基座指纹频繁失效。
+  # 升级依赖请显式修改版本号（对应版本会自动走完整包更新）。
+  "mcp==2.3.0",
+  "pypdf==6.21.4",
+  "mammoth==1.13.1",
+  "edge-tts==7.4.2",
+  "pymysql==1.2.4",
+  "pg8000==1.31.8",
+  "redis==5.3.1",
+  "openpyxl==3.1.5",
 ]
 
 [tool.uv.sources]

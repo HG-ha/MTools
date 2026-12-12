@@ -522,7 +522,11 @@ class GgufInstalledMixin:
                             changed = True
 
                         cur_gmeta = item.get("gguf_meta") if isinstance(item.get("gguf_meta"), dict) else {}
-                        if cur_gmeta.get("diffusion_layout") == "vae" or "tensor_family" not in cur_gmeta:
+                        if (
+                            cur_gmeta.get("diffusion_layout") == "vae"
+                            or "tensor_family" not in cur_gmeta
+                            or "qwen_image_v21" not in cur_gmeta
+                        ):
                             refreshed_m = inspect_gguf_file(mp) if mp.is_file() else {}
                             if refreshed_m.get("valid_gguf"):
                                 item["gguf_meta"] = {**cur_gmeta, **refreshed_m}
@@ -534,6 +538,7 @@ class GgufInstalledMixin:
                             mp.name,
                             architecture=str(cur_gmeta.get("architecture") or ""),
                             tensor_family=str(cur_gmeta.get("tensor_family") or ""),
+                            qwen_image_v21=bool(cur_gmeta.get("qwen_image_v21")),
                         )
                         if ext_c:
                             shared_dir = self.models_root / "_shared_aux"

@@ -183,3 +183,76 @@ class ExtensionStoreTests(unittest.TestCase):
         # 删除扩展时连同回退备份一并清理干净
         self.store.delete('llama_cpp')
         self.assertFalse(self.store.rollback_dir('llama_cpp').exists())
+
+    def test_llama_cpp_github_accel_mirror_priority_local_proxy_and_magic_validation(self):
+        from services.github_accel_service import DEFAULT_MIRRORS, LocalGithubAccelProxy
+
+        self.assertTrue(len(DEFAULT_MIRRORS) >= 4)
+        raw_api = 'https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=12'
+        raw_dl = 'https://github.com/ggml-org/llama.cpp/releases/download/b8100/llama-b8100-bin-win-vulkan-x64.zip'
+
+        # 1) 国内网络 + 开启了本机 GitHub 加速隧道：本机隧道排第一，随后是公开加速镜像，官方直连排最后
+        fake_proxy = SimpleNamespace(proxy_url='http://127.0.0.1:18443')
+        with (
+            patch.object(LocalGithubAccelProxy, 'instance', return_value=fake_proxy),
+            patch('utils.network_utils.check_needs_proxy', return_value=True),
+        ):
+            api_cands = ExtensionStore._build_github_candidates(raw_api, for_api=True)
+            dl_cands = ExtensionStore._build_github_candidates(raw_dl, for_api=False)
+
+        self.assertEqual(api_cands[0], ('本机GitHub加速', raw_api, 'http://127.0.0.1:18443'))
+        self.assertTrue(api_cands[1][1].startswith('https://gh-proxy.org/'))
+        # ghfast.top 不支持 api.github.com（403），必须在 API 候选中被过滤，在资产下载候选中保留
+        self.assertFalse(any('ghfast.top' in u for _, u, _ in api_cands))
+        self.assertTrue(any('ghfast.top' in u for _, u, _ in dl_cands))
+        self.assertEqual(dl_cands[-1], ('官方直连', raw_dl, None))
+
+        # 2) 下载容错：若第一个镜像返回 HTTP 200 的 HTML 错误页，魔数校验应自动拦截并切换到下一个返回真 ZIP 的镜像
+        html_fake = b'<!DOCTYPE html><html>Rate limited</html>' + b' ' * 512
+        real_zip = b'PK\x03\x04' + b'\x00' * 600
+
+        class FakeStream:
+            def __init__(self, payload: bytes):
+                self.headers = {'content-length': str(len(payload))}
+                self._payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            def iter_bytes(self, chunk_size=65536):
+                yield self._payload
+
+        class FakeClient:
+            def __init__(self, **kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def stream(self, method, url):
+                if url.startswith('https://gh-proxy.org/'):
+                    return FakeStream(html_fake)
+                return FakeStream(real_zip)
+
+        self.store.root.mkdir(parents=True, exist_ok=True)
+        dest_zip = self.store.root / 'llama-test.zip'
+        msgs = []
+        with (
+            patch.object(LocalGithubAccelProxy, 'instance', return_value=SimpleNamespace(proxy_url='')),
+            patch('utils.network_utils.check_needs_proxy', return_value=True),
+            patch('services.extension_store.httpx.Client', FakeClient),
+        ):
+            self.store._download_with_fallback(raw_dl, dest_zip, lambda r, m: msgs.append(m), 'b8100')
+
+        self.assertTrue(dest_zip.is_file())
+        self.assertEqual(dest_zip.read_bytes(), real_zip)
+        self.assertTrue(any('EdgeOne' in m or 'gh-proxy' in m for m in msgs))

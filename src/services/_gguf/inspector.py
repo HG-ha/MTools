@@ -319,7 +319,12 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         or (any(t.startswith("cap_embedder.") for t in tnames) and any("noise_refiner" in t for t in tnames))
     ):
         t_family = "z_image"
-    elif arch in ("qwen_image", "qwen_image_layered") or any(t.startswith(("qwen_image.", "boogu.")) for t in tnames):
+    elif (
+        arch in ("qwen_image", "qwen_image_layered")
+        or any(t.startswith(("qwen_image.", "boogu.")) for t in tnames)
+        # Qwen-Image 2.1：门控 MLP（img_mlp.gate_up），leejet 转换的 GGUF 头部没有 general.architecture
+        or any("transformer_blocks." in t and t.endswith(".img_mlp.gate_up.weight") for t in tnames)
+    ):
         t_family = "qwen_image"
     elif any(t.startswith(("video_patch_proj.", "model.diffusion_model.video_patch_proj.")) for t in tnames) and any(
         t.startswith(("audio_patch_proj.", "model.diffusion_model.audio_patch_proj.")) for t in tnames
@@ -333,6 +338,11 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
     ):
         t_family = "flux_edit"
     out["tensor_family"] = t_family
+    # Qwen-Image 2.1 与 1.0 使用不同的文本编码器（Qwen3-VL-8B / Qwen2.5-VL-7B）和 VAE，需要区分
+    out["qwen_image_v21"] = bool(
+        t_family == "qwen_image"
+        and any("transformer_blocks." in t and t.endswith(".img_mlp.gate_up.weight") for t in tnames)
+    )
 
     out["has_ref_image_tensors"] = bool(
         t_family in ("qwen_image", "flux_edit")

@@ -4652,3 +4652,112 @@ def test_minimax_h3_audio_vae_vs_video_vae_disambiguation_and_h3_image_companion
     assert cmd_ran[cmd_ran.index("--steps") + 1] == "6"
     assert cmd_ran[cmd_ran.index("--cfg-scale") + 1] == "1.00"
     assert "--sigmas" in cmd_ran and cmd_ran[cmd_ran.index("--sigmas") + 1] == "minimax-h3-image"
+
+
+def test_qwen_image_21_and_10_companions_detection_and_turbo_cli(tmp_path: Path) -> None:
+    """回归：Qwen-Image-2.1-Turbo 生图报 "a checkpoint or text encoder path is required"——
+    未配对文本编码器与 VAE。2.1 需 Qwen3-VL-8B + qwen_image_2.1 VAE，1.0 需 Qwen2.5-VL-7B + qwen_image VAE；
+    2.1 Turbo 需挂载 --sigmas qwen-image-2.1-turbo 且 CFG 1.0。"""
+    import io
+    from unittest.mock import patch
+    from PIL import Image
+
+    from services.gguf_model_service import (
+        GgufModelService,
+        inspect_gguf_file,
+        resolve_external_diffusion_companions,
+    )
+    from services.local_ai_engine_service import LocalAiEngineService
+
+    GgufModelService._instance = None
+    LocalAiEngineService._instance = None
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService.instance(cfg)
+
+    # 1. leejet 转换的 2.1 GGUF 头部没有 general.architecture，靠门控 MLP 张量识别
+    leejet_21 = tmp_path / "renamed_model.gguf"
+    leejet_21.write_bytes(_build_synthetic_gguf_bytes(
+        [],
+        [("img_in.weight", (64, 3072)), ("transformer_blocks.0.img_mlp.gate_up.weight", (3072, 16384))],
+    ))
+    m21 = inspect_gguf_file(leejet_21)
+    assert m21["tensor_family"] == "qwen_image" and m21["qwen_image_v21"] is True
+
+    q10 = tmp_path / "Qwen_Image-Q2_K.gguf"
+    q10.write_bytes(_build_synthetic_gguf_bytes(
+        [("general.architecture", "qwen_image")],
+        [("img_in.weight", (64, 3072)), ("transformer_blocks.0.img_mlp.net.0.proj.weight", (3072, 12288))],
+    ))
+    m10 = inspect_gguf_file(q10)
+    assert m10["tensor_family"] == "qwen_image" and m10["qwen_image_v21"] is False
+
+    # 2. 配套组件：按名称或张量签名区分 2.1 / 1.0
+    c21 = resolve_external_diffusion_companions("unsloth/Qwen-Image-2.1-Turbo-GGUF", "qwen-image-2.1-turbo-Q4_K_M.gguf")
+    assert c21["te"]["path"] == "Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    assert c21["vae"]["path"] == "vae/qwen_image_2.1_vae_bf16.safetensors"
+    assert c21["te_kind"] == "llm"
+    c21_sig = resolve_external_diffusion_companions("local/x", "renamed_model.gguf", tensor_family="qwen_image", qwen_image_v21=True)
+    assert c21_sig["te"]["path"] == "Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    c10 = resolve_external_diffusion_companions("QuantStack/Qwen-Image-GGUF", "Qwen_Image-Q4_K_M.gguf")
+    assert c10["te"]["path"] == "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf"
+    assert c10["vae"]["path"] == "split_files/vae/qwen_image_vae.safetensors"
+
+    # 3. 2.1 Turbo 生图命令：--llm 文本编码器 + --vae + 固定 sigma 计划 + CFG 1.0
+    turbo = tmp_path / "qwen-image-2.1-turbo-Q4_K_M.gguf"
+    turbo.write_bytes(_build_synthetic_gguf_bytes(
+        [("general.architecture", "qwen_image")],
+        [("model.diffusion_model.img_in.weight", (64, 3072)),
+         ("model.diffusion_model.transformer_blocks.0.img_mlp.gate_up.weight", (3072, 16384))],
+    ))
+    f_vae = tmp_path / "qwen_image_2.1_vae_bf16.safetensors"
+    f_te = tmp_path / "Qwen3VL-8B-Instruct-Q4_K_M.gguf"
+    for fp in (f_vae, f_te):
+        fp.write_bytes(b"W" * 2048)
+    fake_sd = tmp_path / "sd-cli"
+    fake_sd.write_bytes(b"#!/bin/sh\n")
+    captured: list[list[str]] = []
+
+    class _FakeProc:
+        def __init__(self, cmd, **_kw):
+            captured.append(list(cmd))
+            out = Path(cmd[cmd.index("-o") + 1])
+            out.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (768, 768), (10, 20, 30)).save(out)
+            self.stdin = None
+            self.stderr = None
+            self.stdout = io.BytesIO(b"8/8\n")
+            self.returncode = 0
+            self.pid = 4321
+
+        def poll(self):
+            return 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            pass
+
+        def kill(self):
+            pass
+
+    rec = {
+        "id": "unsloth/Qwen-Image-2.1-Turbo-GGUF:Q4_K_M",
+        "repo_id": "unsloth/Qwen-Image-2.1-Turbo-GGUF",
+        "title": "Qwen-Image-2.1-Turbo",
+        "capability": "image_gen",
+        "model_path": str(turbo),
+        "vae_path": str(f_vae),
+        "te_path": str(f_te),
+        "te_kind": "llm",
+        "size_bytes": 2048,
+    }
+    with patch.object(eng, "_resolve_engine_binary", return_value=fake_sd), \
+         patch("subprocess.Popen", side_effect=_FakeProc):
+        res = eng.generate_image(rec, "glass icon", width=768, height=768, steps=4)
+    assert Path(res["image_path"]).is_file()
+    cmd = captured[-1]
+    assert cmd[cmd.index("--llm") + 1] == str(f_te)
+    assert cmd[cmd.index("--vae") + 1] == str(f_vae)
+    assert cmd[cmd.index("--sigmas") + 1] == "qwen-image-2.1-turbo"
+    assert cmd[cmd.index("--cfg-scale") + 1] == "1.00"

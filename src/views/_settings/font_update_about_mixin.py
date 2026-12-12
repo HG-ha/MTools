@@ -7,7 +7,8 @@ from pathlib import Path
 import webbrowser
 from utils import logger
 import flet as ft
-from components.workspace_ui import workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
+from components.update_dialog import show_update_dialog
+from components.workspace_ui import status_pill, workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
 from constants import (
     APP_VERSION,
     BUILD_CUDA_VARIANT,
@@ -18,7 +19,7 @@ from constants import (
     PRIMARY_COLOR,
 )
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
-from services.auto_updater import AutoUpdater
+from services.update_service import format_package_size
 from constants import APP_DESCRIPTION, OFFICIAL_QQ_GROUP
 from ._compat import pick_files, get_system_fonts
 
@@ -150,117 +151,172 @@ class SettingsFontUpdateAboutMixin:
         ], spacing=4))
 
     def _build_about_section(self) -> ft.Container:
-        """构建关于部分。
-        
-        Returns:
-            关于部分容器
-        """
-        # 更新状态显示组件
-        self.update_status_text: ft.Text = ft.Text(
-            "",
-            size=13,
-            color=ft.Colors.ON_SURFACE_VARIANT,
-            visible=False,
-        )
-        
+        """构建「关于与更新」设置卡片（紧凑对齐、无空白跳动、展示包体积与平台标签）。"""
         self.update_status_icon: ft.Icon = ft.Icon(
             ft.Icons.INFO_OUTLINE,
-            size=16,
+            size=15,
             color=ft.Colors.ON_SURFACE_VARIANT,
-            visible=False,
         )
-        
-        # 更新按钮（当有新版本时显示）
-        self.update_download_button: ft.TextButton = ft.TextButton(
-            "查看更新",
-            icon=ft.Icons.SYSTEM_UPDATE,
+        self.update_status_text: ft.Text = ft.Text(
+            "",
+            size=12,
+            weight=ft.FontWeight.W_500,
+            color=ft.Colors.ON_SURFACE_VARIANT,
+        )
+        self.update_size_pill_holder: ft.Container = ft.Container(visible=False)
+        self.update_download_button: ft.FilledButton = ft.FilledButton(
+            content="立即更新",
+            icon=ft.Icons.UPGRADE_ROUNDED,
             visible=False,
             on_click=self._on_open_download_page,
-            tooltip="查看更新详情并选择更新方式",
+            tooltip="查看更新说明、包大小并一键升级",
         )
-        
-        # 更新状态行
-        self.update_status_row: ft.Row = ft.Row(
-            controls=[
-                self.update_status_icon,
-                self.update_status_text,
-                self.update_download_button,
-            ],
-            spacing=PADDING_SMALL,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+
+        # 状态提示条默认隐藏，避免未检测时留出多余空行或引发高度跳变
+        self.update_status_row: ft.Container = ft.Container(
+            visible=False,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            border_radius=BORDER_RADIUS_MEDIUM,
+            bgcolor=ft.Colors.with_opacity(0.05, ft.Colors.ON_SURFACE),
+            content=ft.Row(
+                controls=[
+                    self.update_status_icon,
+                    self.update_status_text,
+                    self.update_size_pill_holder,
+                    self.update_download_button,
+                ],
+                spacing=8,
+                run_spacing=4,
+                wrap=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
         )
-        
-        # 检查更新按钮
+
         self.check_update_button: ft.OutlinedButton = ft.OutlinedButton(
             content="检查更新",
-            icon=ft.Icons.REFRESH,
+            icon=ft.Icons.REFRESH_ROUNDED,
             on_click=self._on_check_update,
-            tooltip="检查是否有新版本",
+            tooltip="检查 GitHub / 国内镜像是否有新版本",
         )
-        
-        # 检查更新进度指示器
         self.update_progress: ft.ProgressRing = ft.ProgressRing(
-            width=16,
-            height=16,
+            width=14,
+            height=14,
             stroke_width=2,
             visible=False,
         )
-        
-        # 启动时自动检测更新开关
+
         auto_check_update = self.config_service.get_config_value("auto_check_update", True)
         self.auto_check_update_switch = workspace_switch(
             label="启动时自动检测更新",
             value=auto_check_update,
             on_change=self._on_auto_check_update_change,
         )
-        
-        return ft.Container(ft.Column([
-            ft.Row([
-                ft.Text("MTools", size=20, weight=ft.FontWeight.W_600),
-                ft.Text(get_full_version_string(), size=14, color=ft.Colors.ON_SURFACE_VARIANT),
-                self.check_update_button, self.update_progress,
-            ], spacing=10, wrap=True),
-            self.update_status_row,
-            self.auto_check_update_switch,
-            ft.Text(APP_DESCRIPTION, size=14),
-            ft.Row([
-                ft.Text("作者  一铭", size=13),
-                ft.Text(f"QQ 交流群  {OFFICIAL_QQ_GROUP}", size=13, selectable=True),
-            ], spacing=16, wrap=True),
-            ft.Row([
-                ft.TextButton("国内下载页", icon=ft.Icons.LINK,
-                              on_click=lambda e: webbrowser.open("https://openlist.wer.plus/MTools")),
-                ft.TextButton("GitHub", icon=ft.Icons.LINK,
-                              on_click=lambda e: webbrowser.open("https://github.com/HG-ha/MTools")),
-            ], spacing=8, wrap=True),
-        ], spacing=6))
+
+        platform_label = UpdateService.get_friendly_platform_label()
+        variant_tone = "ok" if "CUDA" in platform_label else "neutral"
+
+        card = ft.Container(
+            padding=ft.Padding.symmetric(horizontal=14, vertical=12),
+            border_radius=BORDER_RADIUS_MEDIUM,
+            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            content=ft.Column(
+                controls=[
+                    ft.Row(
+                        controls=[
+                            ft.Row(
+                                controls=[
+                                    ft.Text("MTools", size=15, weight=ft.FontWeight.W_600),
+                                    status_pill(f"v{APP_VERSION}", tone="info"),
+                                    status_pill(platform_label, tone=variant_tone),
+                                ],
+                                spacing=8,
+                                wrap=True,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                            ft.Row(
+                                controls=[
+                                    self.update_progress,
+                                    self.check_update_button,
+                                ],
+                                spacing=8,
+                                tight=True,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                        ],
+                        alignment=ft.MainAxisAlignment.SPACE_BETWEEN,
+                        wrap=True,
+                        run_spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    self.update_status_row,
+                    ft.Row(
+                        controls=[
+                            self.auto_check_update_switch,
+                            ft.Text(
+                                f"作者：一铭  ·  QQ 交流群：{OFFICIAL_QQ_GROUP}",
+                                size=12,
+                                color=ft.Colors.ON_SURFACE_VARIANT,
+                                selectable=True,
+                            ),
+                            ft.Row(
+                                controls=[
+                                    ft.TextButton(
+                                        "国内下载页",
+                                        icon=ft.Icons.ROCKET_LAUNCH_OUTLINED,
+                                        on_click=lambda _: webbrowser.open("https://openlist.wer.plus/MTools"),
+                                    ),
+                                    ft.TextButton(
+                                        "GitHub 仓库",
+                                        icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                                        on_click=lambda _: webbrowser.open("https://github.com/HG-ha/MTools"),
+                                    ),
+                                ],
+                                spacing=2,
+                                tight=True,
+                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ),
+                        ],
+                        spacing=14,
+                        run_spacing=4,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    ft.Text(APP_DESCRIPTION, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                ],
+                spacing=8,
+                tight=True,
+            ),
+        )
+
+        return ft.Container(
+            ft.Column(
+                controls=[
+                    ft.Text("关于与更新", size=16, weight=ft.FontWeight.W_600),
+                    card,
+                ],
+                spacing=8,
+            )
+        )
 
     def _on_check_update(self, e: ft.ControlEvent) -> None:
-        """检查更新按钮点击事件。
-        
-        Args:
-            e: 控件事件对象
-        """
-        # 显示进度指示器
+        """检查更新按钮点击事件。"""
         self.update_progress.visible = True
         self.check_update_button.disabled = True
-        self.update_status_text.visible = False
-        self.update_status_icon.visible = False
+        self.check_update_button.content = "检查中…"
+        self.update_status_row.visible = False
         self.update_download_button.visible = False
-        
-        # 更新 UI
+        self.update_size_pill_holder.visible = False
+
         page = getattr(self, '_saved_page', self._page)
         if page:
             page.update()
-        
-        # 在异步任务中检查更新
+
         async def check_update_task():
             import asyncio
             try:
                 update_service = UpdateService()
                 update_info = await asyncio.to_thread(update_service.check_update)
-                
-                # 在主线程中更新UI
                 self._update_check_result(update_info)
             except Exception as ex:
                 logger.error(f"检查更新出错: {ex}")
@@ -269,294 +325,80 @@ class SettingsFontUpdateAboutMixin:
                     current_version=APP_VERSION,
                     error_message=f"检查更新出错: {str(ex)}",
                 ))
-        
-        page = getattr(self, '_saved_page', self._page)
+
         if page:
             page.run_task(check_update_task)
 
     def _update_check_result(self, update_info: UpdateInfo) -> None:
-        """更新检查结果到UI。
-        
-        Args:
-            update_info: 更新信息对象
-        """
-        # 保存更新信息用于下载
+        """更新检查结果到设置页状态栏。"""
         self._latest_update_info = update_info
-        
-        # 隐藏进度指示器
+
         self.update_progress.visible = False
         self.check_update_button.disabled = False
-        
-        # 根据状态更新UI
+        self.check_update_button.content = "检查更新"
+        self.update_size_pill_holder.visible = False
+
         if update_info.status == UpdateStatus.UP_TO_DATE:
-            self.update_status_icon.name = ft.Icons.CHECK_CIRCLE_OUTLINE
+            self.update_status_icon.name = ft.Icons.CHECK_CIRCLE_ROUNDED
             self.update_status_icon.color = ft.Colors.GREEN
-            self.update_status_text.value = "已是最新版本"
+            self.update_status_text.value = f"当前已是最新版本 (v{APP_VERSION})"
             self.update_status_text.color = ft.Colors.GREEN
+            self.update_status_row.bgcolor = ft.Colors.with_opacity(0.08, ft.Colors.GREEN)
             self.update_download_button.visible = False
-            
+
         elif update_info.status == UpdateStatus.UPDATE_AVAILABLE:
-            self.update_status_icon.name = ft.Icons.NEW_RELEASES
-            self.update_status_icon.color = ft.Colors.ORANGE
-            self.update_status_text.value = f"发现新版本: {update_info.latest_version}"
-            self.update_status_text.color = ft.Colors.ORANGE
+            ver_str = (update_info.latest_version or "").lstrip("vV")
+            pub_suffix = f"（发布于 {update_info.published_at}）" if getattr(update_info, "published_at", None) else ""
+            self.update_status_icon.name = ft.Icons.NEW_RELEASES_ROUNDED
+            self.update_status_icon.color = ft.Colors.PRIMARY
+            self.update_status_text.value = f"发现新版本 v{ver_str}{pub_suffix}"
+            self.update_status_text.color = ft.Colors.PRIMARY
+            self.update_status_row.bgcolor = ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY)
+            pkg_size = int(getattr(update_info, "asset_size", 0) or 0)
+            if pkg_size > 0:
+                is_inc = bool(getattr(update_info, "is_incremental", False))
+                pill_prefix = "⚡ 增量包" if is_inc else "包大小"
+                self.update_size_pill_holder.content = status_pill(
+                    f"{pill_prefix} {format_package_size(pkg_size)}", tone="ok"
+                )
+                self.update_size_pill_holder.visible = True
             self.update_download_button.visible = True
-            
+
         elif update_info.status == UpdateStatus.ERROR:
-            self.update_status_icon.name = ft.Icons.ERROR_OUTLINE
-            self.update_status_icon.color = ft.Colors.RED
+            self.update_status_icon.name = ft.Icons.ERROR_OUTLINE_ROUNDED
+            self.update_status_icon.color = ft.Colors.ERROR
             self.update_status_text.value = update_info.error_message or "检查更新失败"
-            self.update_status_text.color = ft.Colors.RED
+            self.update_status_text.color = ft.Colors.ERROR
+            self.update_status_row.bgcolor = ft.Colors.with_opacity(0.08, ft.Colors.ERROR)
             self.update_download_button.visible = False
-        
-        self.update_status_icon.visible = True
-        self.update_status_text.visible = True
-        
-        # 使用保存的页面引用更新 UI
+
+        self.update_status_row.visible = True
+
         page = getattr(self, '_saved_page', self._page)
         if page:
             page.update()
 
     def _on_open_download_page(self, e: ft.ControlEvent) -> None:
-        """打开下载页面或开始自动更新。
-        
-        Args:
-            e: 控件事件对象
-        """
+        """打开统一的更新弹窗或回退打开下载页。"""
         if not hasattr(self, '_latest_update_info') or not self._latest_update_info:
             return
-        
         update_info = self._latest_update_info
-        
-        # 如果有下载链接，显示对话框让用户选择
         if update_info.download_url:
             self._show_update_dialog(update_info)
         else:
-            # 没有下载链接，打开浏览器
-            import webbrowser
             url = update_info.release_url or "https://github.com/HG-ha/MTools/releases"
             webbrowser.open(url)
 
     def _show_update_dialog(self, update_info: UpdateInfo) -> None:
-        """显示更新对话框。
-        
-        Args:
-            update_info: 更新信息
-        """
-        # 完整保留更新说明，支持自由滚动浏览
-        release_notes = (update_info.release_notes or "").strip() or "暂无更新说明"
-        
-        # 创建进度条
-        progress_bar = ft.ProgressBar(value=0, visible=False)
-        progress_text = ft.Text("", size=12, visible=False)
-        
-        # 创建按钮
-        auto_update_btn = ft.Button(
-            content="自动更新",
-            icon=ft.Icons.SYSTEM_UPDATE,
-            on_click=lambda _: self._start_auto_update(
-                update_info, 
-                dialog, 
-                auto_update_btn, 
-                manual_btn, 
-                progress_bar, 
-                progress_text
-            ),
-        )
-        
-        manual_btn = ft.OutlinedButton(
-            content="手动下载",
-            icon=ft.Icons.OPEN_IN_BROWSER,
-            on_click=lambda _: self._open_release_page(update_info, dialog),
-        )
-        
-        cancel_btn = ft.TextButton(
-            content="取消",
-            on_click=lambda _: self._close_dialog(dialog),
-        )
-        
-        # 创建对话框（单层 ListView 避免外层与内层嵌套滚动冲突）
-        dialog = ft.AlertDialog(
-            title=ft.Text(f"发现新版本 {update_info.latest_version}"),
-            content=ft.Container(
-                width=540,
-                content=ft.Column(
-                    controls=[
-                        ft.Text("更新说明:", weight=ft.FontWeight.BOLD, size=14),
-                        ft.Container(
-                            content=ft.ListView(
-                                controls=[
-                                    ft.Markdown(
-                                        value=release_notes,
-                                        selectable=True,
-                                        extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                                        on_tap_link=lambda e: webbrowser.open(e.data),
-                                    ),
-                                ],
-                                padding=ft.Padding.all(12),
-                                spacing=4,
-                            ),
-                            bgcolor=ft.Colors.with_opacity(0.03, ft.Colors.ON_SURFACE),
-                            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                            border_radius=BORDER_RADIUS_MEDIUM,
-                            width=540,
-                            height=360,
-                        ),
-                        ft.Container(height=PADDING_SMALL),
-                        progress_bar,
-                        progress_text,
-                    ],
-                    tight=True,
-                    spacing=6,
-                ),
-            ),
-            actions=[
-                auto_update_btn,
-                manual_btn,
-                cancel_btn,
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        
-        page = getattr(self, '_saved_page', self._page)
+        """显示统一的软件更新弹窗。"""
+        page = getattr(self, '_saved_page', getattr(self, '_page', None))
         if page:
-            page.show_dialog(dialog)
-
-    def _start_auto_update(
-        self, 
-        update_info: UpdateInfo,
-        dialog: ft.AlertDialog,
-        auto_btn: ft.Button,
-        manual_btn: ft.OutlinedButton,
-        progress_bar: ft.ProgressBar,
-        progress_text: ft.Text
-    ) -> None:
-        """开始自动更新。
-        
-        Args:
-            update_info: 更新信息
-            dialog: 对话框
-            auto_btn: 自动更新按钮
-            manual_btn: 手动下载按钮
-            progress_bar: 进度条
-            progress_text: 进度文本
-        """
-        # 禁用按钮
-        auto_btn.disabled = True
-        manual_btn.disabled = True
-        
-        # 显示进度条
-        progress_bar.visible = True
-        progress_text.visible = True
-        progress_text.value = "正在下载更新..."
-        
-        page = getattr(self, '_saved_page', self._page)
-        if page:
-            page.update()
-        
-        # 在异步任务中下载和安装更新
-        async def update_task():
-            try:
-                import asyncio
-                updater = AutoUpdater()
-                
-                # 定义进度回调（从 download_update 的异步上下文中调用，安全更新UI）
-                def progress_callback(downloaded: int, total: int):
-                    if total > 0:
-                        progress = downloaded / total
-                        async def _update_dl_progress():
-                            progress_bar.value = progress
-                            downloaded_mb = downloaded / 1024 / 1024
-                            total_mb = total / 1024 / 1024
-                            progress_text.value = f"下载中: {downloaded_mb:.1f}MB / {total_mb:.1f}MB ({progress*100:.0f}%)"
-                            if page:
-                                page.update()
-                        try:
-                            if page:
-                                page.run_task(_update_dl_progress)
-                        except Exception:
-                            pass
-                
-                # 下载更新
-                download_path = await updater.download_update(update_info.download_url, progress_callback)
-                
-                # 解压
-                progress_text.value = "正在解压更新..."
-                progress_bar.value = None  # 不确定进度
-                if page:
-                    page.update()
-                
-                extract_dir = await asyncio.to_thread(updater.extract_update, download_path)
-                
-                # 应用更新
-                progress_text.value = "正在应用更新，应用即将重启..."
-                if page:
-                    page.update()
-                
-                await asyncio.sleep(1)  # 让用户看到提示
-                
-                # 定义优雅退出回调
-                def exit_callback():
-                    """使用标题栏的关闭方法优雅退出"""
-                    try:
-                        # 获取主视图
-                        from views.main_view import MainView
-                        main_view = getattr(page, 'main_view', None)
-                        if main_view and hasattr(main_view, 'title_bar'):
-                            # 使用标题栏的关闭方法（force=True 强制退出，不最小化到托盘）
-                            main_view.title_bar._close_window(None, force=True)
-                        else:
-                            # 后备：直接关闭窗口
-                            page.window.close()
-                    except Exception as e:
-                        logger.warning(f"优雅退出失败: {e}")
-                        # 如果失败，让 apply_update 使用强制退出
-                        raise
-                
-                # 应用更新会退出应用
-                await asyncio.to_thread(updater.apply_update, extract_dir, exit_callback)
-                
-            except Exception as ex:
-                logger.error(f"自动更新失败: {ex}")
-                
-                # 恢复按钮状态
-                auto_btn.disabled = False
-                manual_btn.disabled = False
-                progress_bar.visible = False
-                progress_text.visible = False
-                
-                # 显示错误信息
-                progress_text.value = f"更新失败: {str(ex)}"
-                progress_text.color = ft.Colors.RED
-                progress_text.visible = True
-                
-                if page:
-                    page.update()
-        
-        if page:
-            page.run_task(update_task)
-
-    def _open_release_page(self, update_info: UpdateInfo, dialog: ft.AlertDialog) -> None:
-        """打开 Release 页面。
-        
-        Args:
-            update_info: 更新信息
-            dialog: 对话框
-        """
-        import webbrowser
-        url = update_info.release_url or "https://github.com/HG-ha/MTools/releases"
-        webbrowser.open(url)
-        self._close_dialog(dialog)
-
-    def _close_dialog(self, dialog: ft.AlertDialog) -> None:
-        """关闭对话框。
-        
-        Args:
-            dialog: 要关闭的对话框
-        """
-        page = getattr(self, '_saved_page', self._page)
-        if page:
-            page.pop_dialog()
+            show_update_dialog(
+                page,
+                update_info,
+                getattr(self, "config_service", None),
+                allow_skip=False,
+            )
 
     def _on_auto_check_update_change(self, e: ft.ControlEvent) -> None:
         """自动检测更新开关状态变化事件。

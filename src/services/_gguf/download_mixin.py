@@ -617,6 +617,7 @@ class GgufDownloadMixin:
             not meta.get("diffusion_layout")
             or meta.get("diffusion_layout") == "vae"
             or "tensor_family" not in meta
+            or "qwen_image_v21" not in meta
         ):
             inspected = inspect_gguf_file(Path(model_path_str))
             meta.update(inspected)
@@ -665,6 +666,7 @@ class GgufDownloadMixin:
             Path(model_path_str).name,
             architecture=str(meta.get("architecture") or ""),
             tensor_family=str(meta.get("tensor_family") or ""),
+            qwen_image_v21=bool(meta.get("qwen_image_v21")),
         )
         if not ext_comp:
             return rec

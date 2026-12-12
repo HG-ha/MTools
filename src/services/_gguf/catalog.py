@@ -417,6 +417,7 @@ def resolve_external_diffusion_companions(
     *,
     architecture: str = "",
     tensor_family: str = "",
+    qwen_image_v21: bool = False,
 ) -> dict[str, Any]:
     """当独立扩散模型仓库（如 MiniMax-H3、MiniMax-H3-Image、unsloth/flux-3-image-klein-GGUF、unsloth/Z-Image-Turbo-GGUF 等）
     仅存放量化 DiT 权重而未随仓打包文本编码器与 VAE 时，自动匹配公开免鉴权的官方配套组件（跨模型共享缓存至 _shared_aux/）。
@@ -509,6 +510,66 @@ def resolve_external_diffusion_companions(
                 "path": "mmh3-4b-ClipProj-v3.1.safetensors",
                 "size": 26256128,
                 "source": "huggingface",
+                "shared": True,
+            },
+        }
+    # 0c. Qwen-Image 系列（stable-diffusion.cpp 要求 --vae + --llm，缺文本编码器会报
+    #     "a checkpoint or text encoder path is required"）
+    #     - 2.1 / 2.1 Turbo：Qwen3-VL-8B-Instruct 文本编码器 + 专属 qwen_image_2.1 VAE（与 1.0 的 VAE 不通用）
+    #     - 1.0 / Edit：Qwen2.5-VL-7B-Instruct 文本编码器 + qwen_image VAE
+    is_qwen_img = (
+        tf_low == "qwen_image"
+        or arch_low == "qwen_image"
+        or any(k in low for k in ("qwen-image", "qwen_image", "qwenimage"))
+    ) and "layered" not in low and arch_low != "qwen_image_layered"
+    if is_qwen_img:
+        is_v21 = bool(qwen_image_v21) or bool(re.search(r"qwen[-_ ]?image[-_ ]?2[._-]?1", low))
+        if is_v21:
+            return {
+                "vae": {
+                    "repo_id": "Comfy-Org/Qwen-Image-2.1",
+                    "path": "vae/qwen_image_2.1_vae_bf16.safetensors",
+                    "size": 675509688,
+                    "source": "modelscope",
+                    "shared": True,
+                },
+                "te": {
+                    "repo_id": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+                    "path": "Qwen3VL-8B-Instruct-Q4_K_M.gguf",
+                    "size": 5027784800,
+                    "source": "modelscope",
+                    "shared": True,
+                },
+                "te_kind": "llm",
+                "llm_vision": {
+                    "repo_id": "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+                    "path": "mmproj-Qwen3VL-8B-Instruct-F16.gguf",
+                    "size": 1159029824,
+                    "source": "modelscope",
+                    "shared": True,
+                },
+            }
+        return {
+            "vae": {
+                "repo_id": "Comfy-Org/Qwen-Image_ComfyUI",
+                "path": "split_files/vae/qwen_image_vae.safetensors",
+                "size": 253806246,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te": {
+                "repo_id": "ggml-org/Qwen2.5-VL-7B-Instruct-GGUF",
+                "path": "Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
+                "size": 4683072032,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "llm",
+            "llm_vision": {
+                "repo_id": "ggml-org/Qwen2.5-VL-7B-Instruct-GGUF",
+                "path": "mmproj-Qwen2.5-VL-7B-Instruct-f16.gguf",
+                "size": 1354162912,
+                "source": "modelscope",
                 "shared": True,
             },
         }

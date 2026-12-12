@@ -453,36 +453,108 @@ class ExtensionStore:
 
     # ── 官方 GitHub Release 版本自动检测与加速下载 ──
 
-    def _fetch_github_releases(self, repo: str, *, per_page: int = 12, timeout: float = 8.0) -> list[dict[str, Any]]:
-        api_url = f'https://api.github.com/repos/{repo}/releases?per_page={max(1, int(per_page))}'
-        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'MTools-Desktop'}
+    @staticmethod
+    def _build_github_candidates(
+        raw_url: str,
+        *,
+        for_api: bool = False,
+    ) -> list[tuple[str, str, str | None]]:
+        """构建按网络环境智能排序的 (候选名称, 请求URL, 本地代理地址或None) 列表。
+
+        优先级规则：
+        1. 若用户已开启软件内置「GitHub 加速」本地隧道（LocalGithubAccelProxy），最优先走本机免证书净网隧道；
+        2. 中国大陆网络环境（check_needs_proxy() == True）：优先走高可用加速镜像（避免直连 github.com 卡在几 KB/s 不超时），最后官方直连兜底；
+        3. 海外直连畅通环境：优先官方直连，镜像兜底。
+        """
+        is_github = any(h in (raw_url or '').lower() for h in ('github.com', 'githubusercontent.com'))
+        if not is_github:
+            return [('官方直连', raw_url, None)]
+
+        candidates: list[tuple[str, str, str | None]] = []
+
+        local_proxy: str | None = None
         try:
-            with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
-                resp = client.get(api_url)
-                resp.raise_for_status()
-                data = resp.json()
-                if isinstance(data, list) and data:
-                    return data
+            from services.github_accel_service import LocalGithubAccelProxy
+            lp = LocalGithubAccelProxy.instance().proxy_url
+            if lp:
+                local_proxy = lp
         except Exception:
             pass
 
-        # 国内直连受阻时自动启用内置 GitHub 加速镜像回退
+        if local_proxy:
+            candidates.append(('本机GitHub加速', raw_url, local_proxy))
+
+        mirror_entries: list[tuple[str, str, str | None]] = []
         try:
             from services.github_accel_service import DEFAULT_MIRRORS
-            for m in DEFAULT_MIRRORS[:3]:
-                mirror_base = str(m['base']).rstrip('/')
-                cand_url = f'{mirror_base}/{api_url}'
-                try:
-                    with httpx.Client(follow_redirects=True, timeout=timeout, headers=headers) as client:
-                        resp = client.get(cand_url)
-                        if resp.status_code == 200:
-                            data = resp.json()
-                            if isinstance(data, list) and data:
-                                return data
-                except Exception:
+            for m in DEFAULT_MIRRORS:
+                if for_api and not m.get('supports_api', True):
                     continue
+                base = str(m.get('base') or '').rstrip('/')
+                if base:
+                    mirror_entries.append((str(m.get('name') or '加速镜像'), f'{base}/{raw_url}', None))
         except Exception:
             pass
+
+        prefer_mirror = False
+        try:
+            from utils.network_utils import check_needs_proxy
+            prefer_mirror = bool(check_needs_proxy())
+        except Exception:
+            prefer_mirror = False
+
+        direct_entry = ('官方直连', raw_url, None)
+        if prefer_mirror:
+            candidates.extend(mirror_entries)
+            candidates.append(direct_entry)
+        else:
+            candidates.append(direct_entry)
+            candidates.extend(mirror_entries)
+
+        return candidates
+
+    @staticmethod
+    def _verify_archive_magic(path: Path) -> bool:
+        """校验下载的压缩包头部魔数，防止镜像节点返回 HTTP 200 的 HTML 报错页被误判为成功。"""
+        if not path.is_file() or path.stat().st_size < 16:
+            return False
+        name_lower = path.name.lower()
+        try:
+            with path.open('rb') as fh:
+                head = fh.read(6)
+        except OSError:
+            return False
+        if name_lower.endswith('.zip'):
+            return head[:2] == b'PK'
+        if name_lower.endswith(('.tar.gz', '.tgz')):
+            return head[:2] == b'\x1f\x8b'
+        if name_lower.endswith('.tar.xz'):
+            return head[:6] == b'\xfd7zXZ\x00'
+        return True
+
+    def _fetch_github_releases(self, repo: str, *, per_page: int = 12, timeout: float = 7.0) -> list[dict[str, Any]]:
+        api_url = f'https://api.github.com/repos/{repo}/releases?per_page={max(1, int(per_page))}'
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'MTools-Desktop'}
+        candidates = self._build_github_candidates(api_url, for_api=True)
+
+        for _src_name, cand_url, proxy_url in candidates:
+            try:
+                client_kwargs: dict[str, Any] = {
+                    'follow_redirects': True,
+                    'timeout': timeout,
+                    'headers': headers,
+                }
+                if proxy_url:
+                    client_kwargs['proxy'] = proxy_url
+                with httpx.Client(**client_kwargs) as client:
+                    resp = client.get(cand_url)
+                    if resp.status_code == 200:
+                        data = resp.json()
+                        if isinstance(data, list) and data:
+                            return data
+            except Exception:
+                continue
+
         raise RuntimeError(f'无法连接 GitHub 获取 {repo} 最新版本，请检查网络或开启 GitHub 加速')
 
     def list_available_ai_releases(self, key: str, *, backend: str | None = None, limit: int = 12) -> list[dict[str, Any]]:
@@ -593,37 +665,55 @@ class ExtensionStore:
                 job.cancel.set()
 
     def _download_with_fallback(self, url: str, dest: Path, progress: Callable[[float, str], None], label: str) -> None:
-        urls = [url]
-        try:
-            from services.github_accel_service import DEFAULT_MIRRORS
-            for m in DEFAULT_MIRRORS[:3]:
-                urls.append(f"{str(m['base']).rstrip('/')}/{url}")
-        except Exception:
-            pass
+        candidates = self._build_github_candidates(url, for_api=False)
+        req_timeout = httpx.Timeout(connect=8.0, read=25.0, write=15.0, pool=8.0)
 
         last_exc: Exception | None = None
-        for idx, cand in enumerate(urls):
+        for src_tag, cand, proxy_url in candidates:
             try:
+                dest.unlink(missing_ok=True)
                 headers = {'User-Agent': 'MTools-Desktop'}
-                with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                client_kwargs: dict[str, Any] = {
+                    'follow_redirects': True,
+                    'timeout': req_timeout,
+                    'headers': headers,
+                }
+                if proxy_url:
+                    client_kwargs['proxy'] = proxy_url
+                with httpx.Client(**client_kwargs) as client:
                     with client.stream('GET', cand) as resp:
                         resp.raise_for_status()
                         total = 0 if resp.headers.get('content-encoding') else int(resp.headers.get('content-length') or 0)
                         received = 0
+                        t_last = time.monotonic()
+                        b_last = 0
+                        ema_bps = 0.0
                         with dest.open('wb') as fh:
                             for chunk in resp.iter_bytes(65536):
                                 fh.write(chunk)
                                 received += len(chunk)
+                                now = time.monotonic()
+                                dt = now - t_last
+                                if dt >= 0.25:
+                                    inst = (received - b_last) / dt
+                                    ema_bps = inst if ema_bps <= 0 else (0.35 * inst + 0.65 * ema_bps)
+                                    t_last, b_last = now, received
                                 ratio = (min(received / total, 0.92) if total else 0.45)
                                 mb_txt = f'{received / 1048576:.1f} MB' + (f' / {total / 1048576:.1f} MB' if total else '')
-                                src_tag = '加速镜像' if idx > 0 else '官方直连'
-                                progress(ratio, f'{label} ({src_tag}) · {mb_txt}')
+                                spd_txt = f' · {ema_bps / 1048576:.1f} MB/s' if ema_bps >= 104857.6 else (
+                                    f' · {ema_bps / 1024:.0f} KB/s' if ema_bps > 1024 else ''
+                                )
+                                progress(ratio, f'{label} ({src_tag}) · {mb_txt}{spd_txt}')
                         if received == 0 or (total and received != total):
                             raise RuntimeError('下载字节数不完整')
+                        if not self._verify_archive_magic(dest):
+                            raise RuntimeError(f'{src_tag} 返回了非预期的文件内容（非有效压缩包）')
                         return
             except InterruptedError:
+                dest.unlink(missing_ok=True)
                 raise
             except Exception as exc:
+                dest.unlink(missing_ok=True)
                 last_exc = exc
                 continue
         raise RuntimeError(f'下载失败: {last_exc}')

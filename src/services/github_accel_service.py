@@ -66,6 +66,15 @@ _DOH_JSON_ENDPOINTS: list[tuple[str, str]] = [
     ("Google", "https://8.8.8.8/resolve"),
 ]
 
+# 内置高可用公开 GitHub 加速镜像列表（supports_api 标记该节点是否支持代理 api.github.com）
+DEFAULT_MIRRORS: list[dict[str, Any]] = [
+    {"name": "gh-proxy 主站", "base": "https://gh-proxy.org", "supports_api": True},
+    {"name": "gh-proxy EdgeOne", "base": "https://edgeone.gh-proxy.org", "supports_api": True},
+    {"name": "gh-proxy HK", "base": "https://hk.gh-proxy.org", "supports_api": True},
+    {"name": "ghfast 镜像", "base": "https://ghfast.top", "supports_api": False},
+    {"name": "gh-proxy 备用", "base": "https://gh-proxy.com", "supports_api": True},
+]
+
 
 def _is_valid_public_ipv4(ip_str: str) -> bool:
     try:

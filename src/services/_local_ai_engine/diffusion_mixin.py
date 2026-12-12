@@ -125,6 +125,10 @@ class DiffusionRuntimeMixin:
             t_family == "minimax_h3_image"
             or any(k in low_name for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image", "p-h3-image", "p_h3_image"))
         )
+        is_qwen_image_v21 = t_family == "qwen_image" and (
+            bool(meta.get("qwen_image_v21")) or bool(re.search(r"qwen[-_ ]?image[-_ ]?2[._-]?1", low_name))
+        )
+        is_qwen_image_v21_turbo = is_qwen_image_v21 and "turbo" in low_name
         vae_path = str(model_record.get("vae_path") or "").strip()
         te_path = str(model_record.get("te_path") or "").strip()
         te_kind = str(model_record.get("te_kind") or "llm").strip()
@@ -159,6 +163,9 @@ class DiffusionRuntimeMixin:
         if cfg_scale is None or float(cfg_scale) <= 0:
             if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name or is_h3_image:
                 eff_cfg = 1.0
+            elif is_qwen_image_v21:
+                # Qwen-Image 2.1 官方推荐 CFG 6.0（Turbo 已在上方按蒸馏模型取 1.0）
+                eff_cfg = 6.0
             elif (
                 arch in ("sd3", "qwen_image", "z_image", "lumina2", "auraflow")
                 or t_family in ("z_image", "qwen_image")
@@ -258,6 +265,9 @@ class DiffusionRuntimeMixin:
                     c.extend(["--sampling-method", "euler_a"])
                 if is_h3_image and eff_steps == 6 and not any(k in low_name for k in ("p-h3-image", "p_h3_image")):
                     c.extend(["--sigmas", "minimax-h3-image"])
+                if is_qwen_image_v21_turbo:
+                    # Qwen-Image 2.1 Turbo 使用固定 8 步 sigma 计划（由 sigma 个数决定实际步数）
+                    c.extend(["--sigmas", "qwen-image-2.1-turbo"])
                 if flag == "--diffusion-model":
                     if vae_path and Path(vae_path).is_file():
                         c.extend(["--vae", vae_path])

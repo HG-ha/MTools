@@ -54,6 +54,7 @@ tests/*
 !tests/test_zero_dep_dev_expansion.py
 !tests/test_local_ai_studio.py
 !tests/test_win32_popup_hotkeys.py
+!tests/test_auto_updater.py
 .pytest_cache/
 .DS_Store
 

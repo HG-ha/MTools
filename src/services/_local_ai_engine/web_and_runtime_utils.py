@@ -269,6 +269,7 @@ def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
         "supports_thinking_kwarg": bool(main_meta.get("supports_thinking_kwarg", False)),
         "diffusion_layout": str(main_meta.get("diffusion_layout") or (cached or {}).get("diffusion_layout") or ""),
         "tensor_family": str(main_meta.get("tensor_family") or (cached or {}).get("tensor_family") or ""),
+        "qwen_image_v21": bool(main_meta.get("qwen_image_v21", (cached or {}).get("qwen_image_v21", False))),
         "has_guidance_embed": bool(main_meta.get("has_guidance_embed", (cached or {}).get("has_guidance_embed", False))),
         "languages": list(mm_meta.get("languages") or main_meta.get("languages") or []),
         "embedded_voices": list(mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or []),

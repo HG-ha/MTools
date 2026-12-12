@@ -637,6 +637,15 @@ jobs:
           echo "name=${ARTIFACT_NAME}" >> $GITHUB_OUTPUT
           echo "Artifact name: ${ARTIFACT_NAME}"
 
+      - name: Stamp runtime base and build incremental patch (.mpatch)
+        shell: bash
+        run: |
+          python scripts/build_incremental_patch.py stamp \
+            --build-dir "build/${{ matrix.flet_platform }}" \
+            --artifact-name "${{ steps.artifact.outputs.name }}" \
+            --version "${{ steps.version.outputs.version }}" \
+            --out-dir .
+
       - name: Package artifact (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -685,7 +694,10 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ${{ steps.artifact.outputs.name }}
-          path: ${{ steps.artifact.outputs.name }}${{ matrix.artifact_ext }}
+          path: |
+            ${{ steps.artifact.outputs.name }}${{ matrix.artifact_ext }}
+            MTools_Patch_*.mpatch
+            ${{ steps.artifact.outputs.name }}.manifest_entry.json
           if-no-files-found: error
           retention-days: 7
 
@@ -727,6 +739,14 @@ jobs:
         with:
           path: artifacts
 
+      - name: Generate incremental update manifest
+        run: |
+          PY_BIN="$(command -v python3 || command -v python)"
+          "$PY_BIN" scripts/build_incremental_patch.py aggregate \
+            --artifacts-dir artifacts \
+            --version "${{ steps.version.outputs.version }}" \
+            --out artifacts/MTools_update_manifest.json
+
       - name: List artifacts
         run: |
           echo "Downloaded artifacts:"
@@ -740,7 +760,7 @@ jobs:
               echo "::error::$(basename "$f") exceeds GitHub Release 2GiB limit ($SIZE bytes)"
               exit 1
             fi
-          done < <(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.xz' \) -print0)
+          done < <(find artifacts -type f \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.tar.xz' -o -name '*.mpatch' \) -print0)
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
@@ -758,5 +778,7 @@ jobs:
             artifacts/**/*.zip
             artifacts/**/*.tar.gz
             artifacts/**/*.tar.xz
+            artifacts/**/*.mpatch
+            artifacts/MTools_update_manifest.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
