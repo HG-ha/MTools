@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import uuid
 import zipfile
 from datetime import datetime
@@ -266,52 +267,93 @@ class OthersProService:
                 pass
         return name, False
 
+    _ARCHIVE_STREAM_CHUNK = 1024 * 1024  # 1 MB 流式读写块，确保超大压缩包恒定低内存
+    _ARCHIVE_PREVIEW_LIMIT = 500
+    _ARCHIVE_EXTRACTED_LIST_LIMIT = 200
+
     @classmethod
-    def _list_7z_entries(cls, archive_path: Path, password: str = "") -> list[dict[str, Any]]:
+    def _staging_parent_for(cls, target_dir: Path) -> Path:
+        """优先在与目标目录同一磁盘分区下创建临时工作目录（使移动操作退化为 O(1) 原子重命名），回退至软件设置的 temp 目录。"""
+        cand = target_dir.parent if target_dir.parent.is_dir() else target_dir
+        if cand.is_dir() and os.access(cand, os.W_OK):
+            return cand
+        try:
+            from services.config_service import ConfigService
+            return ConfigService().get_temp_dir()
+        except Exception:
+            return Path(tempfile.gettempdir())
+
+    @classmethod
+    def _iter_7z_entries(cls, archive_path: Path, password: str = ""):
+        """按行流式解析 7z / bsdtar 目录输出，避免百万条目压缩包一次性撑满内存。"""
         seven_z = cls._find_7z_cli()
-        entries: list[dict[str, Any]] = []
         if seven_z:
             cmd = [seven_z, "l", "-slt", f"-p{password}", "-y", str(archive_path)]
-            res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
-            if res.returncode != 0:
-                err = (res.stderr or res.stdout or "").strip()
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+            kv: dict[str, str] = {}
+            assert proc.stdout is not None
+            for raw_ln in proc.stdout:
+                ln = raw_ln.rstrip("\r\n")
+                if not ln.strip():
+                    if "Path" in kv and kv.get("Path") != str(archive_path):
+                        is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
+                        sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
+                        csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
+                        yield {
+                            "name": kv["Path"],
+                            "raw_name": kv["Path"],
+                            "garbled": False,
+                            "size": sz,
+                            "compressed_size": csz,
+                            "is_dir": is_dir,
+                        }
+                    kv.clear()
+                elif " = " in ln:
+                    k, v = ln.split(" = ", 1)
+                    kv[k.strip()] = v.strip()
+            if "Path" in kv and kv.get("Path") != str(archive_path):
+                is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
+                sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
+                csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
+                yield {
+                    "name": kv["Path"],
+                    "raw_name": kv["Path"],
+                    "garbled": False,
+                    "size": sz,
+                    "compressed_size": csz,
+                    "is_dir": is_dir,
+                }
+            stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
+            ret = proc.wait()
+            if ret != 0:
+                err = (stderr_txt or "").strip()
                 raise ValueError(f"读取 7z 失败: {err[:240]}")
-            blocks = res.stdout.split("\n\n")
-            for blk in blocks:
-                kv: dict[str, str] = {}
-                for ln in blk.splitlines():
-                    if " = " in ln:
-                        k, v = ln.split(" = ", 1)
-                        kv[k.strip()] = v.strip()
-                if "Path" in kv and kv.get("Path") != str(archive_path):
-                    is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
-                    sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
-                    csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
-                    entries.append({
-                        "name": kv["Path"],
-                        "raw_name": kv["Path"],
-                        "garbled": False,
-                        "size": sz,
-                        "compressed_size": csz,
-                        "is_dir": is_dir,
-                    })
-            return entries
+            return
 
         tar_bin = shutil.which("tar")
         if not tar_bin:
             raise ValueError("当前系统未检测到 7z 或 libarchive tar，无法读取 .7z 文件")
-        res = subprocess.run([tar_bin, "-tvf", str(archive_path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
-        if res.returncode != 0:
-            err = (res.stderr or res.stdout or "").strip()
-            if "encrypted" in err.lower() or "password" in err.lower():
-                raise ValueError("该 7z 压缩包已加密，请安装 7-Zip 以支持带密码解压")
-            raise ValueError(f"读取 7z 失败: {err[:240]}")
-        for ln in res.stdout.splitlines():
-            s = ln.strip()
+        proc = subprocess.Popen(
+            [tar_bin, "-tvf", str(archive_path)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+        assert proc.stdout is not None
+        for raw_ln in proc.stdout:
+            s = raw_ln.strip()
             if not s:
                 continue
             is_dir = s.startswith("d")
-            # bsdtar -tvf: perms links uid gid size Month Day Time/Year Path
             parts = s.split(None, 8)
             if len(parts) >= 9:
                 sz = int(parts[4]) if parts[4].isdigit() else 0
@@ -319,57 +361,79 @@ class OthersProService:
             else:
                 sz = 0
                 name = parts[-1]
-            entries.append({
+            yield {
                 "name": name,
                 "raw_name": name,
                 "garbled": False,
                 "size": sz,
                 "compressed_size": sz,
                 "is_dir": is_dir or name.endswith("/"),
-            })
-        return entries
+            }
+        stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
+        ret = proc.wait()
+        if ret != 0:
+            err = (stderr_txt or "").strip()
+            if "encrypted" in err.lower() or "password" in err.lower():
+                raise ValueError("该 7z 压缩包已加密，请安装 7-Zip 以支持带密码解压")
+            raise ValueError(f"读取 7z 失败: {err[:240]}")
+
+    @classmethod
+    def _list_7z_entries(cls, archive_path: Path, password: str = "") -> list[dict[str, Any]]:
+        return list(cls._iter_7z_entries(archive_path, password=password))
 
     @classmethod
     def list_archive(cls, archive_path: Path, source_encoding: str = "auto", password: str = "") -> dict[str, Any]:
-        """免解压预览 ZIP / 7Z / TAR / TAR.GZ / TAR.XZ 内部目录列表（自动识别文件名编码）。"""
+        """免解压预览 ZIP / 7Z / TAR / TAR.GZ / TAR.XZ 内部目录列表（流式统计，恒定低内存）。"""
         p = Path(archive_path).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"压缩包不存在: {p}")
 
         entries: list[dict[str, Any]] = []
+        entry_count = 0
+        total_uncompressed_bytes = 0
         garbled_count = 0
         detected_enc = "utf-8"
         if cls._is_7z_file(p):
             kind = "7z"
-            entries = cls._list_7z_entries(p, password=password)
+            for item in cls._iter_7z_entries(p, password=password):
+                entry_count += 1
+                total_uncompressed_bytes += int(item.get("size") or 0)
+                if len(entries) < cls._ARCHIVE_PREVIEW_LIMIT:
+                    entries.append(item)
         elif zipfile.is_zipfile(p):
             kind = "zip"
             with zipfile.ZipFile(p, "r") as zf:
                 detected_enc = cls._resolve_zip_encoding(zf, source_encoding)
                 for info in zf.infolist():
+                    entry_count += 1
+                    total_uncompressed_bytes += int(info.file_size or 0)
                     fixed_name, was_garbled = cls._decode_zip_filename(info, detected_enc)
                     if was_garbled:
                         garbled_count += 1
-                    entries.append({
-                        "name": fixed_name,
-                        "raw_name": info.filename,
-                        "garbled": was_garbled,
-                        "size": info.file_size,
-                        "compressed_size": info.compress_size,
-                        "is_dir": info.is_dir(),
-                    })
+                    if len(entries) < cls._ARCHIVE_PREVIEW_LIMIT:
+                        entries.append({
+                            "name": fixed_name,
+                            "raw_name": info.filename,
+                            "garbled": was_garbled,
+                            "size": info.file_size,
+                            "compressed_size": info.compress_size,
+                            "is_dir": info.is_dir(),
+                        })
         elif tarfile.is_tarfile(p):
             kind = "tar"
             with tarfile.open(p, "r:*") as tf:
-                for m in tf.getmembers():
-                    entries.append({
-                        "name": m.name,
-                        "raw_name": m.name,
-                        "garbled": False,
-                        "size": m.size,
-                        "compressed_size": m.size,
-                        "is_dir": m.isdir(),
-                    })
+                for m in tf:
+                    entry_count += 1
+                    total_uncompressed_bytes += int(m.size or 0)
+                    if len(entries) < cls._ARCHIVE_PREVIEW_LIMIT:
+                        entries.append({
+                            "name": m.name,
+                            "raw_name": m.name,
+                            "garbled": False,
+                            "size": m.size,
+                            "compressed_size": m.size,
+                            "is_dir": m.isdir(),
+                        })
         else:
             raise ValueError("不支持的压缩包格式（支持 .zip / .7z / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
 
@@ -377,10 +441,10 @@ class OthersProService:
             "path": str(p),
             "kind": kind,
             "detected_encoding": detected_enc.upper(),
-            "entry_count": len(entries),
-            "total_uncompressed_bytes": sum(e["size"] for e in entries),
+            "entry_count": entry_count,
+            "total_uncompressed_bytes": total_uncompressed_bytes,
             "garbled_count": garbled_count,
-            "entries": entries[:500],
+            "entries": entries,
         }
 
     @classmethod
@@ -412,17 +476,33 @@ class OthersProService:
                 tar_bin = shutil.which("tar")
                 if not tar_bin:
                     raise ValueError("当前系统未检测到 7z 或 libarchive tar，无法创建 .7z")
-                with tempfile.TemporaryDirectory() as stage_str:
+                stage_parent = cls._staging_parent_for(out)
+                with tempfile.TemporaryDirectory(prefix=".mt_pack7z_", dir=str(stage_parent)) as stage_str:
                     stage = Path(stage_str)
                     names: list[str] = []
+                    used_symlinks = False
                     for p in resolved:
                         dst = stage / p.name
-                        if p.is_dir():
-                            shutil.copytree(p, dst)
-                        elif p.is_file():
-                            shutil.copy2(p, dst)
+                        try:
+                            dst.symlink_to(p, target_is_directory=p.is_dir())
+                            used_symlinks = True
+                        except OSError:
+                            if p.is_dir():
+                                shutil.copytree(p, dst)
+                            elif p.is_file():
+                                shutil.copy2(p, dst)
                         names.append(p.name)
-                    cmd = [tar_bin, "--format", "7zip", "-cf", str(out), "-C", str(stage), *names]
+                    cmd = [
+                        tar_bin,
+                        *(["-L"] if used_symlinks else []),
+                        "--format",
+                        "7zip",
+                        "-cf",
+                        str(out),
+                        "-C",
+                        str(stage),
+                        *names,
+                    ]
                     res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
                     if res.returncode != 0:
                         raise ValueError(f"打包 7z 失败: {(res.stderr or res.stdout).strip()[:240]}")
@@ -454,12 +534,45 @@ class OthersProService:
         source_encoding: str = "auto",
         password: str = "",
     ) -> dict[str, Any]:
-        """安全解压 ZIP / 7Z / TAR（防路径穿越），支持通配符过滤、常规已知密码解压与自动修复文件名乱码。"""
+        """安全流式解压 ZIP / 7Z / TAR（防路径穿越、防压缩炸弹撑满磁盘、1MB 恒定内存块读写）。"""
         p = Path(archive_path).expanduser().resolve()
         out_root = Path(output_dir).expanduser().resolve()
         out_root.mkdir(parents=True, exist_ok=True)
         extracted: list[str] = []
+        extracted_count = 0
+        written_bytes = 0
         detected_enc = "UTF-8"
+
+        try:
+            disk_free = int(shutil.disk_usage(out_root).free)
+            max_safe_bytes = max(64 * 1024 * 1024, disk_free - 64 * 1024 * 1024)
+        except OSError:
+            max_safe_bytes = 0
+
+        def _check_budget(extra: int) -> None:
+            nonlocal written_bytes
+            written_bytes += max(0, int(extra))
+            if max_safe_bytes > 0 and written_bytes > max_safe_bytes:
+                raise ValueError("解压中止：解压后数据量超过目标磁盘可用剩余空间（疑似超大归档或压缩炸弹）")
+
+        def _stream_to_dest(src_f, dest_path: Path) -> None:
+            try:
+                with dest_path.open("wb") as dst_f:
+                    while True:
+                        buf = src_f.read(cls._ARCHIVE_STREAM_CHUNK)
+                        if not buf:
+                            break
+                        _check_budget(len(buf))
+                        dst_f.write(buf)
+            except Exception:
+                dest_path.unlink(missing_ok=True)
+                raise
+
+        def _record_extracted(dest_path: Path) -> None:
+            nonlocal extracted_count
+            extracted_count += 1
+            if len(extracted) < cls._ARCHIVE_EXTRACTED_LIST_LIMIT:
+                extracted.append(str(dest_path))
 
         def _safe_target(rel: str) -> Path:
             clean_rel = rel.lstrip("/\\")
@@ -469,7 +582,8 @@ class OthersProService:
             return target
 
         if cls._is_7z_file(p):
-            with tempfile.TemporaryDirectory() as stage_str:
+            stage_parent = cls._staging_parent_for(out_root)
+            with tempfile.TemporaryDirectory(prefix=".mt_ext7z_", dir=str(stage_parent)) as stage_str:
                 stage = Path(stage_str)
                 seven_z = cls._find_7z_cli()
                 if seven_z:
@@ -492,19 +606,29 @@ class OthersProService:
                         if "encrypted" in err.lower() or "password" in err.lower():
                             raise ValueError("该 7z 压缩包已加密，请输入正确密码（需系统安装 7-Zip）")
                         raise ValueError(f"解压 7z 失败: {err[:240]}")
-                for item in sorted(stage.rglob("*")):
-                    if item.is_symlink():
-                        continue
-                    rel = str(item.relative_to(stage))
-                    if pattern and not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(item.name, pattern):
-                        continue
-                    dest = _safe_target(rel)
-                    if item.is_dir():
-                        dest.mkdir(parents=True, exist_ok=True)
-                    elif item.is_file():
+                for cur_root, dirnames, filenames in os.walk(stage):
+                    cur_p = Path(cur_root)
+                    dirnames.sort()
+                    filenames.sort()
+                    for dn in dirnames:
+                        dp = cur_p / dn
+                        if dp.is_symlink():
+                            continue
+                        rel = str(dp.relative_to(stage))
+                        if pattern and not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(dn, pattern):
+                            continue
+                        _safe_target(rel).mkdir(parents=True, exist_ok=True)
+                    for fn in filenames:
+                        fp = cur_p / fn
+                        if fp.is_symlink():
+                            continue
+                        rel = str(fp.relative_to(stage))
+                        if pattern and not fnmatch.fnmatch(rel, pattern) and not fnmatch.fnmatch(fn, pattern):
+                            continue
+                        dest = _safe_target(rel)
                         dest.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.move(str(item), str(dest))
-                        extracted.append(str(dest))
+                        shutil.move(str(fp), str(dest))
+                        _record_extracted(dest)
         elif zipfile.is_zipfile(p):
             pwd_bytes = password.encode("utf-8") if password else None
             with zipfile.ZipFile(p, "r") as zf:
@@ -518,60 +642,81 @@ class OthersProService:
                     if info.is_dir():
                         dest.mkdir(parents=True, exist_ok=True)
                     else:
+                        if max_safe_bytes > 0 and (written_bytes + int(info.file_size or 0)) > max_safe_bytes:
+                            raise ValueError("解压中止：压缩包声明体积超出目标磁盘剩余可用空间")
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         try:
-                            with zf.open(info, "r", pwd=pwd_bytes) as src_f, dest.open("wb") as dst_f:
-                                shutil.copyfileobj(src_f, dst_f)
+                            with zf.open(info, "r", pwd=pwd_bytes) as src_f:
+                                _stream_to_dest(src_f, dest)
                         except RuntimeError as exc:
                             msg = str(exc).lower()
                             if "password" in msg or "encrypted" in msg:
                                 raise ValueError("该压缩包已加密或输入的解压密码不正确") from exc
                             raise
-                        extracted.append(str(dest))
+                        _record_extracted(dest)
         elif tarfile.is_tarfile(p):
             with tarfile.open(p, "r:*") as tf:
-                for m in tf.getmembers():
+                for m in tf:
                     if pattern and not fnmatch.fnmatch(m.name, pattern) and not fnmatch.fnmatch(Path(m.name).name, pattern):
                         continue
                     dest = _safe_target(m.name)
                     if m.isdir():
                         dest.mkdir(parents=True, exist_ok=True)
                     elif m.isfile():
+                        if max_safe_bytes > 0 and (written_bytes + int(m.size or 0)) > max_safe_bytes:
+                            raise ValueError("解压中止：压缩包声明体积超出目标磁盘剩余可用空间")
                         dest.parent.mkdir(parents=True, exist_ok=True)
                         src_f = tf.extractfile(m)
                         if src_f is not None:
-                            with src_f, dest.open("wb") as dst_f:
-                                shutil.copyfileobj(src_f, dst_f)
-                            extracted.append(str(dest))
+                            with src_f:
+                                _stream_to_dest(src_f, dest)
+                            _record_extracted(dest)
         else:
             raise ValueError("不支持的压缩包格式（支持 .zip / .7z / .tar / .tar.gz / .tgz / .tar.bz2 / .tar.xz）")
         return {
             "output_dir": str(out_root),
             "detected_encoding": detected_enc,
-            "count": len(extracted),
-            "extracted": extracted[:200],
+            "count": extracted_count,
+            "extracted": extracted,
         }
 
     @classmethod
     def fix_zip_encoding(cls, src_zip: Path, dst_zip: Path, source_encoding: str = "auto") -> dict[str, Any]:
-        """自动检测并将旧版乱码编码 ZIP 重写为标准 UTF-8 ZIP。"""
+        """自动检测并将旧版乱码编码 ZIP 按 1MB 分块流式重写为标准 UTF-8 ZIP（超大归档零内存溢出）。"""
         src = Path(src_zip).expanduser().resolve()
         dst = Path(dst_zip).expanduser().resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
+        in_place = src == dst
+        write_target = (
+            dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+            if in_place
+            else dst
+        )
         fixed = 0
         total = 0
-        with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            enc = cls._resolve_zip_encoding(zin, source_encoding)
-            for info in zin.infolist():
-                total += 1
-                new_name, changed = cls._decode_zip_filename(info, enc)
-                if changed:
-                    fixed += 1
-                new_info = zipfile.ZipInfo(new_name, date_time=info.date_time)
-                new_info.compress_type = zipfile.ZIP_DEFLATED
-                new_info.external_attr = info.external_attr
-                new_info.flag_bits |= 0x800  # UTF-8 flag
-                zout.writestr(new_info, zin.read(info.filename))
+        try:
+            with zipfile.ZipFile(src, "r") as zin, zipfile.ZipFile(write_target, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                enc = cls._resolve_zip_encoding(zin, source_encoding)
+                for info in zin.infolist():
+                    total += 1
+                    new_name, changed = cls._decode_zip_filename(info, enc)
+                    if changed:
+                        fixed += 1
+                    new_info = zipfile.ZipInfo(new_name, date_time=info.date_time)
+                    new_info.compress_type = zipfile.ZIP_DEFLATED if not info.is_dir() else zipfile.ZIP_STORED
+                    new_info.external_attr = info.external_attr
+                    new_info.flag_bits |= 0x800  # UTF-8 flag
+                    if info.is_dir():
+                        zout.writestr(new_info, b"")
+                    else:
+                        with zin.open(info, "r") as src_f, zout.open(new_info, "w") as dst_f:
+                            shutil.copyfileobj(src_f, dst_f, length=cls._ARCHIVE_STREAM_CHUNK)
+            if in_place:
+                os.replace(write_target, dst)
+        except Exception:
+            if in_place and write_target.exists():
+                write_target.unlink(missing_ok=True)
+            raise
         return {"output_path": str(dst), "detected_encoding": enc.upper(), "total_entries": total, "fixed_entries": fixed}
 
     # ==================== 2. 目录对比与单向增量同步 ====================
@@ -736,6 +881,8 @@ class OthersProService:
     # ==================== 4. 文件口令加密保险箱（AES-256-GCM） ====================
 
     _VAULT_MAGIC = b"MTENC1"
+    _VAULT_STREAM_MAGIC = b"MTENC2"
+    _VAULT_CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB 分块认证加密，支持任意超大文件恒定低内存加解密
 
     @classmethod
     def _derive_vault_key(cls, password: str, salt: bytes) -> bytes:
@@ -746,43 +893,130 @@ class OthersProService:
 
     @classmethod
     def encrypt_file(cls, input_path: Path, output_path: Path, password: str) -> dict[str, Any]:
-        """使用 PBKDF2-SHA256 + AES-256-GCM 认证加密文件（防篡改）。"""
+        """使用 PBKDF2-SHA256 + AES-256-GCM 认证加密文件（>16MB 自动启用 MTENC2 4MB 分块流式加密，杜绝大文件内存溢出）。"""
+        import struct
+
         src = Path(input_path).expanduser().resolve()
         dst = Path(output_path).expanduser().resolve()
         if not src.is_file():
             raise FileNotFoundError(f"输入文件不存在: {src}")
         dst.parent.mkdir(parents=True, exist_ok=True)
+        orig_size = src.stat().st_size
 
         salt = secrets.token_bytes(16)
-        nonce = secrets.token_bytes(12)
         key = cls._derive_vault_key(password, salt)
         aesgcm = AESGCM(key)
-        plaintext = src.read_bytes()
-        ciphertext = aesgcm.encrypt(nonce, plaintext, cls._VAULT_MAGIC)
-        dst.write_bytes(cls._VAULT_MAGIC + salt + nonce + ciphertext)
-        return {"output_path": str(dst), "original_bytes": len(plaintext), "encrypted_bytes": dst.stat().st_size}
+
+        if orig_size <= 16 * 1024 * 1024:
+            nonce = secrets.token_bytes(12)
+            plaintext = src.read_bytes()
+            ciphertext = aesgcm.encrypt(nonce, plaintext, cls._VAULT_MAGIC)
+            dst.write_bytes(cls._VAULT_MAGIC + salt + nonce + ciphertext)
+            return {"output_path": str(dst), "original_bytes": len(plaintext), "encrypted_bytes": dst.stat().st_size}
+
+        nonce_prefix = secrets.token_bytes(8)
+        tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        try:
+            with src.open("rb") as fin, tmp_dst.open("wb") as fout:
+                fout.write(cls._VAULT_STREAM_MAGIC + salt + nonce_prefix)
+                chunk_idx = 0
+                remaining = orig_size
+                while True:
+                    chunk = fin.read(cls._VAULT_CHUNK_SIZE)
+                    if not chunk and chunk_idx > 0:
+                        break
+                    remaining -= len(chunk)
+                    is_final = 1 if remaining <= 0 or len(chunk) < cls._VAULT_CHUNK_SIZE else 0
+                    nonce = nonce_prefix + struct.pack(">I", chunk_idx)
+                    aad = cls._VAULT_STREAM_MAGIC + struct.pack(">IB", chunk_idx, is_final)
+                    ct = aesgcm.encrypt(nonce, chunk, aad)
+                    fout.write(struct.pack(">IB", len(ct), is_final))
+                    fout.write(ct)
+                    chunk_idx += 1
+                    if is_final:
+                        break
+            os.replace(tmp_dst, dst)
+        except Exception:
+            tmp_dst.unlink(missing_ok=True)
+            raise
+        return {"output_path": str(dst), "original_bytes": orig_size, "encrypted_bytes": dst.stat().st_size}
 
     @classmethod
     def decrypt_file(cls, input_path: Path, output_path: Path, password: str) -> dict[str, Any]:
-        """解密由 encrypt_file 生成的 .mtenc 文件并校验完整性标签。"""
+        """解密由 encrypt_file 生成的 .mtenc 文件（同时兼容 MTENC1 单块与 MTENC2 流式分块格式）。"""
+        import struct
+
         src = Path(input_path).expanduser().resolve()
         dst = Path(output_path).expanduser().resolve()
         if not src.is_file():
             raise FileNotFoundError(f"加密文件不存在: {src}")
-        blob = src.read_bytes()
-        if len(blob) < 6 + 16 + 12 + 16 or blob[:6] != cls._VAULT_MAGIC:
+
+        with src.open("rb") as fin:
+            header_magic = fin.read(6)
+
+        if header_magic == cls._VAULT_MAGIC:
+            blob = src.read_bytes()
+            if len(blob) < 6 + 16 + 12 + 16:
+                raise ValueError("文件头不匹配，非有效的 MTools AES-GCM 加密文件")
+            salt = blob[6:22]
+            nonce = blob[22:34]
+            ciphertext = blob[34:]
+            key = cls._derive_vault_key(password, salt)
+            try:
+                plaintext = AESGCM(key).decrypt(nonce, ciphertext, cls._VAULT_MAGIC)
+            except Exception as exc:
+                raise ValueError("口令错误或加密文件已损坏/被篡改") from exc
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(plaintext)
+            return {"output_path": str(dst), "decrypted_bytes": len(plaintext)}
+
+        if header_magic != cls._VAULT_STREAM_MAGIC:
             raise ValueError("文件头不匹配，非有效的 MTools AES-GCM 加密文件")
-        salt = blob[6:22]
-        nonce = blob[22:34]
-        ciphertext = blob[34:]
-        key = cls._derive_vault_key(password, salt)
-        try:
-            plaintext = AESGCM(key).decrypt(nonce, ciphertext, cls._VAULT_MAGIC)
-        except Exception as exc:
-            raise ValueError("口令错误或加密文件已损坏/被篡改") from exc
+
         dst.parent.mkdir(parents=True, exist_ok=True)
-        dst.write_bytes(plaintext)
-        return {"output_path": str(dst), "decrypted_bytes": len(plaintext)}
+        tmp_dst = dst.with_name(f".{dst.name}.tmp.{os.getpid()}.{threading.get_ident()}")
+        dec_bytes = 0
+        try:
+            with src.open("rb") as fin, tmp_dst.open("wb") as fout:
+                hdr = fin.read(6 + 16 + 8)
+                if len(hdr) < 30:
+                    raise ValueError("加密文件头损坏")
+                salt = hdr[6:22]
+                nonce_prefix = hdr[22:30]
+                key = cls._derive_vault_key(password, salt)
+                aesgcm = AESGCM(key)
+                chunk_idx = 0
+                saw_final = False
+                while True:
+                    frame_hdr = fin.read(5)
+                    if not frame_hdr:
+                        break
+                    if len(frame_hdr) < 5 or saw_final:
+                        raise ValueError("加密文件分块结构损坏或被截断")
+                    ct_len, is_final = struct.unpack(">IB", frame_hdr)
+                    if ct_len < 16 or ct_len > cls._VAULT_CHUNK_SIZE + 64:
+                        raise ValueError("加密文件分块长度异常")
+                    ct = fin.read(ct_len)
+                    if len(ct) != ct_len:
+                        raise ValueError("加密文件数据不完整")
+                    nonce = nonce_prefix + struct.pack(">I", chunk_idx)
+                    aad = cls._VAULT_STREAM_MAGIC + struct.pack(">IB", chunk_idx, is_final)
+                    try:
+                        pt = aesgcm.decrypt(nonce, ct, aad)
+                    except Exception as exc:
+                        raise ValueError("口令错误或加密文件已损坏/被篡改") from exc
+                    fout.write(pt)
+                    dec_bytes += len(pt)
+                    chunk_idx += 1
+                    if is_final == 1:
+                        saw_final = True
+                if not saw_final:
+                    raise ValueError("加密文件缺少结束认证块（文件可能被截断）")
+            os.replace(tmp_dst, dst)
+        except Exception:
+            tmp_dst.unlink(missing_ok=True)
+            raise
+        return {"output_path": str(dst), "decrypted_bytes": dec_bytes}
 
     # ==================== 5. 敏感信息一键脱敏（PII Redactor） ====================
 

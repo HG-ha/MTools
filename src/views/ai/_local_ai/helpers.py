@@ -285,4 +285,11 @@ def _fmt_size(num_bytes: int) -> str:
     gb = num_bytes / (1024 ** 3)
     if gb >= 0.1:
         return f"{gb:.2f} GB"
-    return f"{max(1, int(round(num_bytes / (1024 ** 2))))} MB"
+    mb = num_bytes / (1024 ** 2)
+    if mb >= 10:
+        return f"{int(round(mb))} MB"
+    if mb >= 1:
+        return f"{mb:.1f} MB"
+    if num_bytes >= 1024:
+        return f"{num_bytes / 1024.0:.1f} KB"
+    return f"{num_bytes} B"

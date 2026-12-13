@@ -13,7 +13,10 @@ import math
 import os
 import platform
 import re
+import shutil
+import tempfile
 import threading
+import time
 from pathlib import Path
 from typing import Any, Dict, Optional
 
@@ -44,6 +47,7 @@ class ConfigService:
     _CACHE_LOCK = threading.RLock()
     _FERNET_CACHE: Dict[tuple[str, bytes], Fernet] = {}
     _DEFAULT_SALT_CACHE: Dict[str, bytes] = {}
+    _PROCESS_TEMP_BOUND: bool = False
     
     def __init__(self) -> None:
         """初始化配置服务。"""
@@ -361,7 +365,10 @@ class ConfigService:
                 if key in self.config:
                     imported[key] = self.config[key]
             self.config = imported
-            return self.save_config()
+            ok = self.save_config()
+            if ok and self._PROCESS_TEMP_BOUND:
+                self.activate_process_temp_dir()
+            return ok
         except Exception:
             return False
 
@@ -401,7 +408,10 @@ class ConfigService:
             
             self.config["data_dir"] = str(data_dir)
             self.config["use_custom_dir"] = is_custom
-            return self.save_config()
+            ok = self.save_config()
+            if ok and self._PROCESS_TEMP_BOUND:
+                self.activate_process_temp_dir()
+            return ok
         except Exception:
             return False
     
@@ -592,6 +602,92 @@ class ConfigService:
         temp_dir: Path = self.get_data_dir() / "temp"
         temp_dir.mkdir(parents=True, exist_ok=True)
         return temp_dir
+
+    def activate_process_temp_dir(self) -> Path:
+        """将当前 Python 进程标准库 tempfile 默认目录绑定到设置中的 {data_dir}/temp。
+
+        绑定后，所有工具与第三方库调用 tempfile.mkstemp / mkdtemp / NamedTemporaryFile /
+        TemporaryDirectory / gettempdir 产生的中间缓存均统一落入用户设置的数据目录下，
+        不再散落到系统盘 C:\\Temp 或 /var/folders。
+        类 Unix 系统下若自定义目录字节长度超过 68 字节，自动通过 /tmp 短软链桥接，规避 macOS 104 字节 AF_UNIX sun_path 限制。
+        """
+        temp_dir = self.get_temp_dir().resolve()
+        bind_str = str(temp_dir)
+        if os.name != "nt" and len(bind_str.encode("utf-8")) > 68:
+            try:
+                uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
+                short_link = Path("/tmp") / f"mtools_tmp_{uid}"
+                tmp_link = Path("/tmp") / f".mtools_tmp_{uid}.{os.getpid()}"
+                tmp_link.unlink(missing_ok=True)
+                tmp_link.symlink_to(temp_dir, target_is_directory=True)
+                os.replace(tmp_link, short_link)
+                if short_link.is_dir() and short_link.resolve() == temp_dir:
+                    bind_str = str(short_link)
+            except OSError:
+                pass
+        tempfile.tempdir = bind_str
+        ConfigService._PROCESS_TEMP_BOUND = True
+        return temp_dir
+
+    def cleanup_temp_dir(self, *, max_age_seconds: float = 0.0) -> Dict[str, int]:
+        """自动清理 {data_dir}/temp 下的中间临时缓存文件与子目录。
+
+        Args:
+            max_age_seconds: 仅清理最后修改时间早于该秒数的条目；<= 0 时清理全部临时项（用于软件正常退出时自动释放）。
+        """
+        temp_dir = self.get_temp_dir()
+        now = time.time()
+        removed_count = 0
+        freed_bytes = 0
+
+        def _tree_stats(root: Path) -> tuple[int, float]:
+            total_sz = 0
+            newest_mtime = 0.0
+            try:
+                newest_mtime = root.stat().st_mtime
+            except OSError:
+                pass
+            for dirpath, _, filenames in os.walk(root):
+                for fn in filenames:
+                    fp = Path(dirpath) / fn
+                    try:
+                        if not fp.is_symlink():
+                            st = fp.stat()
+                            total_sz += st.st_size
+                            if st.st_mtime > newest_mtime:
+                                newest_mtime = st.st_mtime
+                    except OSError:
+                        pass
+            return total_sz, newest_mtime
+
+        try:
+            children = list(temp_dir.iterdir())
+        except OSError:
+            return {"removed_count": 0, "freed_bytes": 0}
+
+        for child in children:
+            if child.name == ".DS_Store":
+                continue
+            try:
+                if child.is_dir() and not child.is_symlink():
+                    sz, mtime = _tree_stats(child)
+                    if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
+                        continue
+                    shutil.rmtree(child, ignore_errors=True)
+                else:
+                    st = child.stat()
+                    sz, mtime = st.st_size, st.st_mtime
+                    if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
+                        continue
+                    child.unlink(missing_ok=True)
+                if not child.exists():
+                    removed_count += 1
+                    freed_bytes += sz
+            except OSError:
+                continue
+
+        temp_dir.mkdir(parents=True, exist_ok=True)
+        return {"removed_count": removed_count, "freed_bytes": freed_bytes}
     
     def get_output_dir(self) -> Path:
         """获取输出文件目录。

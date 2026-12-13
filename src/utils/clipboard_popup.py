@@ -1232,6 +1232,8 @@ def _show_win32_popup(
         from utils.win32_popup_utils import (
             PAINTSTRUCT,
             WNDPROC_TYPE,
+            Win32ModernCanvas,
+            apply_dark_control_theme,
             apply_win11_dark_rounded_window,
             bind_win32_popup_apis,
             compute_win32_popup_rect,
@@ -1322,15 +1324,15 @@ def _show_win32_popup(
 
     pad_x = S(12)
     top_h = S(44)
-    search_y = S(48)
-    search_h = S(28)
-    tabs_y = S(83)
-    tabs_h = S(23)
-    list_top = S(112)
-    footer_h = S(24)
+    search_y = S(47)
+    search_h = S(30)
+    tabs_y = S(84)
+    tabs_h = S(25)
+    list_top = S(116)
+    footer_h = S(26)
     list_h = win_h - list_top - footer_h
     row_h = S(58)
-    thumb_max_w, thumb_max_h = S(54), S(40)
+    thumb_max_w, thumb_max_h = S(52), S(38)
 
     _top_layout = compute_clipboard_topbar_layout(float(win_w), scale=sc, pad_x=float(pad_x))
 
@@ -1352,6 +1354,7 @@ def _show_win32_popup(
         "filtered": filter_popup_items(all_items_copy, "", "all"),
         "selected": 0 if all_items_copy else -1,
         "hover": -1,
+        "hover_ctrl": "",
         "scroll": 0,
         "toggled_pins": [],
         "deleted_ids": [],
@@ -1364,19 +1367,23 @@ def _show_win32_popup(
         "thumb_cache": {},
     }
 
-    bg_brush = gdi32.CreateSolidBrush(rgb(24, 27, 34))
+    BG_RGB = (22, 25, 32)
+    EDIT_BG_RGB = (31, 36, 46)
+    bg_brush = gdi32.CreateSolidBrush(rgb(*BG_RGB))
     grip_brush = gdi32.CreateSolidBrush(rgb(86, 94, 112))
     border_brush = gdi32.CreateSolidBrush(rgb(54, 60, 74))
-    edit_bg_brush = gdi32.CreateSolidBrush(rgb(34, 38, 48))
-    card_brush = gdi32.CreateSolidBrush(rgb(31, 35, 44))
-    hov_brush = gdi32.CreateSolidBrush(rgb(40, 45, 57))
-    sel_brush = gdi32.CreateSolidBrush(rgb(40, 72, 128))
-    sel_border_brush = gdi32.CreateSolidBrush(rgb(88, 148, 240))
-    tab_act_brush = gdi32.CreateSolidBrush(rgb(44, 80, 142))
-    tab_idle_brush = gdi32.CreateSolidBrush(rgb(33, 37, 47))
-    act_btn_brush = gdi32.CreateSolidBrush(rgb(50, 56, 70))
+    edit_bg_brush = gdi32.CreateSolidBrush(rgb(*EDIT_BG_RGB))
+    card_brush = gdi32.CreateSolidBrush(rgb(30, 35, 45))
+    hov_brush = gdi32.CreateSolidBrush(rgb(38, 44, 56))
+    sel_brush = gdi32.CreateSolidBrush(rgb(33, 56, 96))
+    sel_border_brush = gdi32.CreateSolidBrush(rgb(78, 140, 238))
+    tab_act_brush = gdi32.CreateSolidBrush(rgb(44, 82, 146))
+    tab_idle_brush = gdi32.CreateSolidBrush(rgb(31, 36, 46))
+    act_btn_brush = gdi32.CreateSolidBrush(rgb(46, 54, 68))
 
-    font_main = gdi32.CreateFontW(-S(13), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+    font_main = gdi32.CreateFontW(-S(13), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI Variable Text")
+    if not font_main:
+        font_main = gdi32.CreateFontW(-S(13), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
     font_meta = gdi32.CreateFontW(-S(11), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
     font_tab = gdi32.CreateFontW(-S(11), 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
 
@@ -1454,7 +1461,7 @@ def _show_win32_popup(
             return 0
         if msg == WM_CTLCOLOREDIT:
             gdi32.SetTextColor(wparam, rgb(242, 245, 250))
-            gdi32.SetBkColor(wparam, rgb(34, 38, 48))
+            gdi32.SetBkColor(wparam, rgb(*EDIT_BG_RGB))
             return edit_bg_brush
         if msg == WM_COMMAND:
             code = (wparam >> 16) & 0xFFFF
@@ -1468,14 +1475,33 @@ def _show_win32_popup(
             user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == WM_MOUSEMOVE:
+            mx = ctypes.c_short(lparam & 0xFFFF).value
             my = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            nh_ctrl = ""
+            if _in_box(mx, my, ap_btn_box):
+                nh_ctrl = "ap"
+            elif _in_box(mx, my, pin_btn_box):
+                nh_ctrl = "pin"
+            elif _in_box(mx, my, open_btn_box):
+                nh_ctrl = "open"
+            elif tabs_y <= my <= tabs_y + tabs_h:
+                tx = pad_x + S(3)
+                tab_w = S(48)
+                tab_step = S(50)
+                for k, _lbl in _FILTER_TABS:
+                    if tx <= mx <= tx + tab_w:
+                        nh_ctrl = f"tab:{k}"
+                        break
+                    tx += tab_step
+
             if list_top <= my < win_h - footer_h:
                 idx = (my - list_top + state["scroll"]) // row_h
                 nh = idx if 0 <= idx < len(state["filtered"]) else -1
             else:
                 nh = -1
-            if nh != state["hover"]:
+            if nh != state["hover"] or nh_ctrl != state["hover_ctrl"]:
                 state["hover"] = nh
+                state["hover_ctrl"] = nh_ctrl
                 user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == WM_LBUTTONDOWN:
@@ -1493,16 +1519,21 @@ def _show_win32_popup(
             if _in_box(mx, my, open_btn_box):
                 close_with(hwnd, "open_full")
                 return 0
+            # 点击搜索框左侧图标区也聚焦输入框
+            if search_y <= my <= search_y + search_h and pad_x <= mx <= win_w - pad_x:
+                if state["edit_hwnd"]:
+                    user32.SetFocus(state["edit_hwnd"])
+                return 0
             # 按住顶栏或底栏空白处自由拖动整个浮窗
             if my <= top_h or my >= win_h - footer_h:
                 user32.ReleaseCapture()
                 user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
                 return 0
-            # 筛选标签条
+            # 筛选分段胶囊条
             if tabs_y <= my <= tabs_y + tabs_h:
-                tx = pad_x
-                tab_w = S(46)
-                tab_step = S(52)
+                tx = pad_x + S(3)
+                tab_w = S(48)
+                tab_step = S(50)
                 for k, _lbl in _FILTER_TABS:
                     if tx <= mx <= tx + tab_w:
                         state["tab"] = k
@@ -1547,47 +1578,151 @@ def _show_win32_popup(
             hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, win_w, win_h)
             old_bmp = gdi32.SelectObject(hdc, hbmp)
 
-            full_rc = wintypes.RECT(0, 0, win_w, win_h)
-            user32.FillRect(hdc, ctypes.byref(full_rc), bg_brush)
+            # 1. 使用 2x 超采样抗锯齿画布一次性绘制圆角卡片、搜索栏、分段标签、圆角胶囊与纤细滚动条
+            cv_bg = Win32ModernCanvas(win_w, win_h, BG_RGB, ss=2)
+
+            # (a) 先绘制列表区可见圆角卡片，随后用顶栏/底栏遮罩做精确视口裁切
+            if state["filtered"]:
+                for idx, it in enumerate(state["filtered"]):
+                    y = list_top + idx * row_h - state["scroll"]
+                    if y + row_h <= list_top or y >= win_h - footer_h:
+                        continue
+                    is_sel = idx == state["selected"]
+                    is_hov = idx == state["hover"]
+                    c_box = (S(10), y + S(2), win_w - S(10), y + row_h - S(3))
+                    if is_sel:
+                        cv_bg.round_rect(c_box, radius=S(9), fill=(31, 52, 88), outline=(74, 136, 232), width=1.0)
+                        cv_bg.round_rect(
+                            (S(13), y + S(15), S(16), y + row_h - S(16)),
+                            radius=S(1.5),
+                            fill=(96, 165, 250),
+                        )
+                    elif is_hov:
+                        cv_bg.round_rect(c_box, radius=S(9), fill=(35, 41, 53), outline=(56, 65, 82), width=1.0)
+                    else:
+                        cv_bg.round_rect(c_box, radius=S(9), fill=(28, 33, 43), outline=(41, 47, 60), width=1.0)
+
+                    if it.get("kind") == "image":
+                        cv_bg.round_rect(
+                            (S(38), y + S(9), S(38) + thumb_max_w, y + S(9) + thumb_max_h),
+                            radius=S(6),
+                            fill=(20, 23, 30),
+                            outline=(48, 56, 70),
+                            width=1.0,
+                        )
+                    if is_sel or is_hov:
+                        act_fill = (44, 66, 104) if is_sel else (45, 52, 66)
+                        act_bdr = (68, 108, 174) if is_sel else (60, 69, 86)
+                        cv_bg.round_rect((win_w - S(64), y + S(17), win_w - S(42), y + S(39)), radius=S(6), fill=act_fill, outline=act_bdr)
+                        cv_bg.round_rect((win_w - S(37), y + S(17), win_w - S(15), y + S(39)), radius=S(6), fill=act_fill, outline=act_bdr)
+
+            # (b) 顶栏与底栏视口遮罩（确保半滚出列表顶/底边界的卡片被干净裁切）
+            cv_bg.round_rect((0, 0, win_w, list_top), radius=0, fill=BG_RGB)
+            cv_bg.round_rect((0, win_h - footer_h, win_w, win_h), radius=0, fill=BG_RGB)
+            cv_bg.hline(pad_x, win_w - pad_x, win_h - footer_h, (38, 44, 56), width=1.0)
+
+            if state["filtered"]:
+                cv_bg.scrollbar(
+                    win_w - S(3),
+                    list_top + S(3),
+                    win_h - footer_h - S(3),
+                    state["scroll"],
+                    list_h,
+                    len(state["filtered"]) * row_h,
+                    bar_width=max(3.0, 3.5 * sc),
+                    thumb_color=(82, 94, 118),
+                )
+
+            # (c) 顶栏抓手、圆角操作胶囊、一体化单层搜索框与分段筛选标签栏
+            cv_bg.round_rect(grip_box, radius=S(2), fill=(76, 86, 106))
+
+            for key_id, box, is_on in (
+                ("ap", ap_btn_box, state["auto_paste"]),
+                ("pin", pin_btn_box, state["pin_window"]),
+                ("open", open_btn_box, False),
+            ):
+                is_h = state["hover_ctrl"] == key_id
+                if is_on:
+                    fill_c = (38, 70, 122) if is_h else (33, 60, 106)
+                    bdr_c = (82, 146, 242)
+                else:
+                    fill_c = (40, 46, 58) if is_h else (31, 36, 46)
+                    bdr_c = (64, 73, 92) if is_h else (48, 55, 70)
+                cv_bg.round_rect(box, radius=S(7), fill=fill_c, outline=bdr_c, width=1.0)
+
+            edit_focused = bool(state["edit_hwnd"] and user32.GetFocus() == state["edit_hwnd"])
+            cv_bg.round_rect(
+                (pad_x, search_y, win_w - pad_x, search_y + search_h),
+                radius=S(8),
+                fill=EDIT_BG_RGB,
+                outline=(74, 134, 228) if edit_focused else (52, 60, 76),
+                width=1.0,
+            )
+            cv_bg.search_icon(
+                pad_x + S(13),
+                search_y + search_h * 0.5,
+                S(5.2),
+                color=(138, 168, 220) if edit_focused else (126, 138, 160),
+                width=max(1.2, 1.35 * sc),
+            )
+
+            tab_w = S(48)
+            tab_step = S(50)
+            seg_total_w = S(3) * 2 + tab_step * (len(_FILTER_TABS) - 1) + tab_w
+            cv_bg.round_rect(
+                (pad_x, tabs_y, pad_x + seg_total_w, tabs_y + tabs_h),
+                radius=S(8),
+                fill=(28, 32, 41),
+                outline=(45, 52, 66),
+                width=1.0,
+            )
+            tx = pad_x + S(3)
+            for k, _lbl in _FILTER_TABS:
+                is_act = k == state["tab"]
+                is_th = state["hover_ctrl"] == f"tab:{k}"
+                if is_act:
+                    cv_bg.round_rect(
+                        (tx, tabs_y + S(2), tx + tab_w, tabs_y + tabs_h - S(2)),
+                        radius=S(6),
+                        fill=(44, 82, 146),
+                        outline=(78, 138, 234),
+                        width=1.0,
+                    )
+                elif is_th:
+                    cv_bg.round_rect(
+                        (tx, tabs_y + S(2), tx + tab_w, tabs_y + tabs_h - S(2)),
+                        radius=S(6),
+                        fill=(36, 42, 54),
+                    )
+                tx += tab_step
+
+            draw_bgra_dib(gdi32, hdc, 0, 0, win_w, win_h, win_w, win_h, cv_bg.to_bgra_bytes())
             gdi32.SetBkMode(hdc, TRANSPARENT)
 
-            # 顶部独立抓手带 + 下方标题与快捷开关（零重叠）
-            grip_rc = wintypes.RECT(*grip_box)
-            user32.FillRect(hdc, ctypes.byref(grip_rc), grip_brush)
-
+            # 2. 原生 ClearType 文字与缩略图绘制
             gdi32.SelectObject(hdc, font_tab)
-            gdi32.SetTextColor(hdc, rgb(228, 234, 245))
+            gdi32.SetTextColor(hdc, rgb(232, 238, 248))
             hdr_rc = wintypes.RECT(*title_box)
             user32.DrawTextW(hdc, title, -1, ctypes.byref(hdr_rc), DT_LEFT | DT_VCENTER | DT_SINGLELINE)
 
             for box, lbl, is_on in (
-                (ap_btn_box, "自动粘贴" if state["auto_paste"] else "仅复制", state["auto_paste"]),
+                (ap_btn_box, "● 自动粘贴" if state["auto_paste"] else "仅复制", state["auto_paste"]),
                 (pin_btn_box, "已置顶" if state["pin_window"] else "置顶", state["pin_window"]),
                 (open_btn_box, "主窗 ↗", False),
             ):
                 brc = wintypes.RECT(*box)
-                user32.FillRect(hdc, ctypes.byref(brc), tab_act_brush if is_on else tab_idle_brush)
                 gdi32.SetTextColor(
                     hdc,
-                    rgb(225, 238, 255) if is_on else (rgb(142, 190, 255) if box == open_btn_box else rgb(166, 176, 194)),
+                    rgb(228, 240, 255) if is_on else (rgb(148, 196, 255) if box == open_btn_box else rgb(176, 186, 204)),
                 )
                 user32.DrawTextW(hdc, lbl, -1, ctypes.byref(brc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
 
-            # 搜索框外框描边
-            ed_border = wintypes.RECT(pad_x - 1, search_y - 1, win_w - pad_x + 1, search_y + search_h + 1)
-            user32.FrameRect(hdc, ctypes.byref(ed_border), border_brush)
-
-            # 筛选胶囊条
-            tx = pad_x
-            tab_w = S(46)
-            tab_step = S(52)
+            # 分段筛选标签文字
+            tx = pad_x + S(3)
             for k, lbl in _FILTER_TABS:
                 is_act = k == state["tab"]
                 trc = wintypes.RECT(tx, tabs_y, tx + tab_w, tabs_y + tabs_h)
-                user32.FillRect(hdc, ctypes.byref(trc), tab_act_brush if is_act else tab_idle_brush)
-                if is_act:
-                    user32.FrameRect(hdc, ctypes.byref(trc), sel_border_brush)
-                gdi32.SetTextColor(hdc, rgb(225, 238, 255) if is_act else rgb(156, 166, 184))
+                gdi32.SetTextColor(hdc, rgb(236, 244, 255) if is_act else rgb(156, 166, 184))
                 user32.DrawTextW(hdc, lbl, -1, ctypes.byref(trc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
                 tx += tab_step
 
@@ -1596,7 +1731,9 @@ def _show_win32_popup(
             cnt_rc = wintypes.RECT(win_w - pad_x - S(88), tabs_y, win_w - pad_x, tabs_y + tabs_h)
             user32.DrawTextW(hdc, f"共 {len(state['filtered'])} 项", -1, ctypes.byref(cnt_rc), DT_RIGHT | DT_VCENTER | DT_SINGLELINE)
 
-            # 列表区绘制
+            # 列表区文字与缩略图（严格裁剪在列表视口内）
+            saved_dc = gdi32.SaveDC(hdc)
+            gdi32.IntersectClipRect(hdc, 0, list_top, win_w, win_h - footer_h)
             if not state["filtered"]:
                 gdi32.SelectObject(hdc, font_main)
                 gdi32.SetTextColor(hdc, rgb(136, 145, 162))
@@ -1615,70 +1752,58 @@ def _show_win32_popup(
                         continue
                     is_sel = idx == state["selected"]
                     is_hov = idx == state["hover"]
-                    item_rc = wintypes.RECT(S(8), y + S(2), win_w - S(8), y + row_h - S(2))
-                    user32.FillRect(hdc, ctypes.byref(item_rc), sel_brush if is_sel else (hov_brush if is_hov else card_brush))
-                    if is_sel:
-                        user32.FrameRect(hdc, ctypes.byref(item_rc), sel_border_brush)
 
                     is_pin = bool(it.get("pinned"))
                     badge = "★" if is_pin else (str(idx + 1) if idx < 9 else "·")
                     gdi32.SelectObject(hdc, font_meta)
-                    gdi32.SetTextColor(hdc, rgb(255, 202, 75) if is_pin else rgb(134, 145, 165))
-                    b_rc = wintypes.RECT(S(12), y + S(18), S(32), y + S(40))
+                    gdi32.SetTextColor(hdc, rgb(255, 204, 78) if is_pin else (rgb(168, 198, 245) if is_sel else rgb(132, 143, 163)))
+                    b_rc = wintypes.RECT(S(16), y + S(17), S(35), y + S(39))
                     user32.DrawTextW(hdc, badge, -1, ctypes.byref(b_rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
 
-                    text_left = S(38)
+                    text_left = S(40)
                     if it.get("kind") == "image":
-                        th_box = wintypes.RECT(S(38), y + S(9), S(38) + thumb_max_w, y + S(9) + thumb_max_h)
-                        user32.FillRect(hdc, ctypes.byref(th_box), bg_brush)
                         dib_info = get_thumb(it)
                         if dib_info is not None:
                             tw, th, bgra_bytes = dib_info
                             dx = S(38) + (thumb_max_w - tw) // 2
                             dy = y + S(9) + (thumb_max_h - th) // 2
                             draw_bgra_dib(gdi32, hdc, dx, dy, tw, th, tw, th, bgra_bytes)
-                        user32.FrameRect(hdc, ctypes.byref(th_box), border_brush)
-                        text_left = S(102)
+                        text_left = S(100)
 
-                    right_limit = win_w - (S(70) if (is_sel or is_hov) else S(16))
+                    right_limit = win_w - (S(70) if (is_sel or is_hov) else S(18))
                     main_txt, sub_txt = _format_item_lines(it)
 
                     gdi32.SelectObject(hdc, font_main)
-                    gdi32.SetTextColor(hdc, rgb(242, 245, 250))
-                    m_rc = wintypes.RECT(text_left, y + S(10), max(text_left + 20, right_limit), y + S(30))
+                    gdi32.SetTextColor(hdc, rgb(244, 247, 252))
+                    m_rc = wintypes.RECT(text_left, y + S(9), max(text_left + 20, right_limit), y + S(29))
                     user32.DrawTextW(
                         hdc, main_txt, -1, ctypes.byref(m_rc),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     )
 
                     gdi32.SelectObject(hdc, font_meta)
-                    gdi32.SetTextColor(hdc, rgb(142, 152, 170))
-                    s_rc = wintypes.RECT(text_left, y + S(31), max(text_left + 20, right_limit), y + S(48))
+                    gdi32.SetTextColor(hdc, rgb(164, 182, 212) if is_sel else rgb(138, 148, 166))
+                    s_rc = wintypes.RECT(text_left, y + S(30), max(text_left + 20, right_limit), y + S(47))
                     user32.DrawTextW(
                         hdc, sub_txt, -1, ctypes.byref(s_rc),
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
                     )
 
                     if is_sel or is_hov:
-                        pin_rc = wintypes.RECT(win_w - S(64), y + S(18), win_w - S(42), y + S(40))
-                        del_rc = wintypes.RECT(win_w - S(36), y + S(18), win_w - S(14), y + S(40))
-                        user32.FillRect(hdc, ctypes.byref(pin_rc), act_btn_brush)
-                        user32.FillRect(hdc, ctypes.byref(del_rc), act_btn_brush)
-                        gdi32.SetTextColor(hdc, rgb(255, 202, 75) if is_pin else rgb(208, 216, 230))
+                        pin_rc = wintypes.RECT(win_w - S(64), y + S(17), win_w - S(42), y + S(39))
+                        del_rc = wintypes.RECT(win_w - S(37), y + S(17), win_w - S(15), y + S(39))
+                        gdi32.SetTextColor(hdc, rgb(255, 204, 78) if is_pin else rgb(214, 222, 236))
                         user32.DrawTextW(hdc, "★" if is_pin else "☆", -1, ctypes.byref(pin_rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
-                        gdi32.SetTextColor(hdc, rgb(235, 138, 138))
+                        gdi32.SetTextColor(hdc, rgb(242, 142, 142))
                         user32.DrawTextW(hdc, "×", -1, ctypes.byref(del_rc), DT_CENTER | DT_VCENTER | DT_SINGLELINE)
+            gdi32.RestoreDC(hdc, saved_dc)
 
-            foot_rc = wintypes.RECT(0, win_h - footer_h, win_w, win_h)
-            user32.FillRect(hdc, ctypes.byref(foot_rc), bg_brush)
             gdi32.SelectObject(hdc, font_meta)
-            gdi32.SetTextColor(hdc, rgb(128, 138, 156))
+            gdi32.SetTextColor(hdc, rgb(126, 136, 154))
             act_verb = "自动粘贴" if state["auto_paste"] else "复制到剪贴板"
             hint_txt = f"按住顶栏拖动  ·  回车/点击{act_verb}  ·  Tab 筛选  ·  Esc 关闭"
             h_rc = wintypes.RECT(pad_x, win_h - footer_h, win_w - pad_x, win_h)
             user32.DrawTextW(hdc, hint_txt, -1, ctypes.byref(h_rc), DT_LEFT | DT_VCENTER | DT_SINGLELINE)
-
-            user32.FrameRect(hdc, ctypes.byref(full_rc), border_brush)
 
             gdi32.BitBlt(hdc_screen, 0, 0, win_w, win_h, hdc, 0, 0, SRCCOPY)
             gdi32.SelectObject(hdc, old_bmp)
@@ -1739,10 +1864,10 @@ def _show_win32_popup(
             "EDIT",
             "",
             WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-            pad_x + S(6),
-            search_y + S(5),
-            win_w - (pad_x + S(6)) * 2,
-            search_h - S(8),
+            pad_x + S(26),
+            search_y + S(6),
+            win_w - pad_x * 2 - S(34),
+            search_h - S(11),
             hwnd,
             None,
             hinst,
@@ -1750,6 +1875,7 @@ def _show_win32_popup(
         )
         state["edit_hwnd"] = edit_hwnd
         if edit_hwnd:
+            apply_dark_control_theme(edit_hwnd)
             user32.SendMessageW(edit_hwnd, WM_SETFONT, font_main, 1)
             cue = f"搜索剪贴板 ({hotkey_hint})..." if hotkey_hint else "搜索剪贴板..."
             cue_buf = ctypes.create_unicode_buffer(cue)

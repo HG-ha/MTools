@@ -49,8 +49,8 @@ class SettingsHotkeyPermissionsMixin:
         """构建快捷功能设置部分。"""
         is_hotkey_supported = sys.platform in ("win32", "darwin")
         is_mac = sys.platform == "darwin"
-        _ctrl_label = "⌃ Control" if is_mac else "Ctrl"
-        _alt_label = "⌥ Option" if is_mac else "Alt"
+        _ctrl_label = "⌃ Ctrl" if is_mac else "Ctrl"
+        _alt_label = "⌥ Opt" if is_mac else "Alt"
         _shift_label = "⇧ Shift" if is_mac else "Shift"
 
         # 加载已保存的快捷键配置
@@ -174,7 +174,7 @@ class SettingsHotkeyPermissionsMixin:
                 ft.dropdown.Option("ko", "韩语"),
             ],
             on_select=lambda e: self._on_ocr_translate_lang_change(e),
-            width=140,
+            width=116,
             dense=True,
             disabled=not is_hotkey_supported or not ocr_translate_hotkey_enabled,
         )
@@ -250,11 +250,14 @@ class SettingsHotkeyPermissionsMixin:
         )
 
         def shortcut_row(switch, name, shortcut, fields):
+            for f in fields:
+                if isinstance(f, ft.Checkbox):
+                    f.visual_density = ft.VisualDensity.COMPACT
             switch.label = name
             summary = ft.Text(self._get_hotkey_display(shortcut), size=12,
                               color=ft.Colors.PRIMARY if switch.value else ft.Colors.ON_SURFACE_VARIANT)
             options = ft.Row([ft.Row([field], tight=True) for field in fields],
-                             spacing=6, run_spacing=6, wrap=True, visible=switch.value,
+                             spacing=4, run_spacing=6, wrap=True, visible=switch.value,
                              vertical_alignment=ft.CrossAxisAlignment.CENTER,
                              col={"xs": 12, "md": 8})
             row = ft.ResponsiveRow([

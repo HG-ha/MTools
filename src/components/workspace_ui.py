@@ -2267,16 +2267,93 @@ def workspace_dialog(
     )
 
 
-def segmented_tabs(
-    items: list[tuple[str, str, object]],
-    active_key: str,
-    on_change,
-) -> tuple[ft.Container, callable]:
-    """Compact pill-style segmented tab bar; returns (container, set_active_fn)."""
-    buttons: dict[str, ft.Container] = {}
+def _estimate_tab_px(label: str, has_icon: bool) -> float:
+    units = sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(label or ""))
+    return units * 6.5 + (18.0 if has_icon else 0.0) + 18.0
 
-    def _style(key: str, is_active: bool) -> None:
-        btn = buttons[key]
+
+class ResponsiveSegmentedTabs(SurfaceContainer):
+    """自适应防挤压分段标签栏：空间充足时平铺展示，窗口变窄时自动将尾部标签整项收纳进「更多 ▾」菜单，绝不出现半字裁切。"""
+
+    def __init__(
+        self,
+        items: list[tuple[str, str, object]],
+        active_key: str,
+        on_change: Callable[[str], Any],
+    ) -> None:
+        self._items: list[tuple[str, str, object]] = list(items)
+        self.active_key: str = active_key
+        self._on_change = on_change
+        self._buttons: dict[str, ft.Container] = {}
+        self._tab_widths: list[float] = [
+            _estimate_tab_px(lbl, bool(ic)) for _k, lbl, ic in self._items
+        ]
+        self._visible_count: int = len(self._items)
+        self._avail_width: Optional[float] = None
+
+        row_controls: list[ft.Control] = []
+        for key, label, icon in self._items:
+            btn = ft.Container(
+                content=ft.Row(
+                    [
+                        *([ft.Icon(icon, size=13.5)] if icon else []),
+                        ft.Text(label, size=12, no_wrap=True),
+                    ],
+                    spacing=4,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+                border_radius=6,
+                ink=True,
+                on_click=lambda _e, k=key: self._select(k),
+            )
+            self._buttons[key] = btn
+            row_controls.append(btn)
+
+        self._more_icon = ft.Icon(ft.Icons.MORE_HORIZ_ROUNDED, size=14, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._more_label = ft.Text("更多", size=12, no_wrap=True, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._more_arrow = ft.Icon(ft.Icons.ARROW_DROP_DOWN_ROUNDED, size=15, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._more_pill = ft.Container(
+            content=ft.Row(
+                [self._more_icon, self._more_label, self._more_arrow],
+                spacing=2,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            padding=ft.Padding.only(left=8, right=4, top=4, bottom=4),
+            border_radius=6,
+        )
+        self._more_menu = ft.PopupMenuButton(
+            tooltip="展开收纳的标签页",
+            padding=0,
+            visible=False,
+            content=self._more_pill,
+            items=[],
+        )
+        row_controls.append(self._more_menu)
+
+        super().__init__(
+            surface_role="panel",
+            content=ft.Row(row_controls, spacing=2, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=8,
+            padding=2,
+        )
+        self._refresh_visuals()
+
+    def _select(self, key: str) -> None:
+        self.set_active(key)
+        self._on_change(key)
+        if _try_get_page(self) is not None:
+            try:
+                self.update()
+            except Exception:
+                pass
+
+    def _style_btn(self, key: str, is_active: bool) -> None:
+        btn = self._buttons[key]
         btn.bgcolor = ft.Colors.PRIMARY_CONTAINER if is_active else ft.Colors.TRANSPARENT
         row = btn.content
         for ch in row.controls:
@@ -2286,41 +2363,164 @@ def segmented_tabs(
                 ch.color = ft.Colors.ON_PRIMARY_CONTAINER if is_active else ft.Colors.ON_SURFACE_VARIANT
                 ch.weight = ft.FontWeight.W_600 if is_active else ft.FontWeight.W_400
 
-    def set_active(key: str) -> None:
-        for k in buttons:
-            _style(k, k == key)
+    def _refresh_visuals(self) -> None:
+        for idx, (key, _lbl, _ic) in enumerate(self._items):
+            btn = self._buttons[key]
+            btn.visible = idx < self._visible_count
+            self._style_btn(key, key == self.active_key)
 
-    row_controls: list[ft.Control] = []
-    for key, label, icon in items:
-        is_act = key == active_key
-        btn = ft.Container(
+        overflow = self._items[self._visible_count :]
+        if not overflow:
+            self._more_menu.visible = False
+            self._more_menu.items = []
+            return
+
+        self._more_menu.visible = True
+        active_in_overflow = next((it for it in overflow if it[0] == self.active_key), None)
+        if active_in_overflow is not None:
+            _ak, albl, aic = active_in_overflow
+            self._more_pill.bgcolor = ft.Colors.PRIMARY_CONTAINER
+            self._more_icon.icon = aic or ft.Icons.CHECK_ROUNDED
+            self._more_icon.color = ft.Colors.ON_PRIMARY_CONTAINER
+            self._more_label.value = albl
+            self._more_label.color = ft.Colors.ON_PRIMARY_CONTAINER
+            self._more_label.weight = ft.FontWeight.W_600
+            self._more_arrow.color = ft.Colors.ON_PRIMARY_CONTAINER
+        else:
+            self._more_pill.bgcolor = ft.Colors.TRANSPARENT
+            self._more_icon.icon = ft.Icons.MORE_HORIZ_ROUNDED
+            self._more_icon.color = ft.Colors.ON_SURFACE_VARIANT
+            self._more_label.value = f"更多 ({len(overflow)})"
+            self._more_label.color = ft.Colors.ON_SURFACE_VARIANT
+            self._more_label.weight = ft.FontWeight.W_400
+            self._more_arrow.color = ft.Colors.ON_SURFACE_VARIANT
+
+        self._more_menu.items = [
+            workspace_menu_item(
+                lbl,
+                icon=(ft.Icons.RADIO_BUTTON_CHECKED_ROUNDED if k == self.active_key else (ic or ft.Icons.RADIO_BUTTON_UNCHECKED_ROUNDED)),
+                on_click=lambda _e, target_k=k: self._select(target_k),
+            )
+            for k, lbl, ic in overflow
+        ]
+
+    def set_active(self, key: str) -> None:
+        self.active_key = key
+        self._refresh_visuals()
+
+    def set_available_width(self, avail_px: float, *, do_update: bool = False) -> bool:
+        n = len(self._items)
+        if n <= 1:
+            return False
+        cap = max(120.0, float(avail_px))
+        self._avail_width = cap
+        total_all = sum(self._tab_widths) + 2.0 * max(0, n - 1) + 8.0
+        if total_all <= cap:
+            new_vis = n
+        else:
+            more_reserve = 96.0
+            budget = max(72.0, cap - more_reserve)
+            used = 6.0
+            cnt = 0
+            for w in self._tab_widths:
+                step = w + (2.0 if cnt > 0 else 0.0)
+                if cnt >= 1 and (used + step) > budget:
+                    break
+                used += step
+                cnt += 1
+            new_vis = max(1, min(n - 1, cnt))
+
+        if new_vis == self._visible_count:
+            return False
+        self._visible_count = new_vis
+        self._refresh_visuals()
+        if do_update and _try_get_page(self) is not None:
+            try:
+                self.update()
+            except Exception:
+                pass
+        return True
+
+
+class WorkspaceActionPill(SurfaceContainer):
+    """跟随自定义外观透明度的顶栏胶囊操作按钮，支持窄窗口下自动隐藏文字仅保留紧凑图标。"""
+
+    def __init__(
+        self,
+        label: str,
+        icon,
+        on_click,
+        *,
+        tooltip: str = "",
+        compact: bool = False,
+        visible: bool = True,
+        disabled: bool = False,
+        surface_role: str = "input",
+    ) -> None:
+        self._full_label = label
+        self._compact = bool(compact)
+        self._user_on_click = on_click
+        self._icon_ctrl = ft.Icon(icon, size=15, color=ft.Colors.ON_SURFACE)
+        self._text_ctrl = ft.Text(label, size=12, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE, no_wrap=True, visible=not self._compact)
+        super().__init__(
+            surface_role=surface_role,
+            height=32,
+            visible=visible,
+            disabled=disabled,
+            opacity=0.45 if disabled else 1.0,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=7,
+            padding=ft.Padding.symmetric(horizontal=8 if self._compact else 10, vertical=0),
+            ink=True,
+            tooltip=tooltip or label,
+            on_click=self._handle_click,
             content=ft.Row(
-                [
-                    *([ft.Icon(icon, size=14)] if icon else []),
-                    ft.Text(label, size=12),
-                ],
+                [self._icon_ctrl, self._text_ctrl],
                 spacing=5,
                 tight=True,
+                alignment=ft.MainAxisAlignment.CENTER,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
-            padding=ft.Padding.symmetric(horizontal=10, vertical=4),
-            border_radius=6,
-            ink=True,
-            on_click=lambda e, k=key: (set_active(k), on_change(k)),
         )
-        buttons[key] = btn
-        _style(key, is_act)
-        row_controls.append(btn)
 
-    bar = SurfaceContainer(
-        surface_role="panel",
-        content=ft.Row(row_controls, spacing=3, tight=True),
-        bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-        border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-        border_radius=8,
-        padding=2,
-    )
-    return bar, set_active
+    def _handle_click(self, e) -> None:
+        if self.disabled:
+            return
+        if callable(self._user_on_click):
+            self._user_on_click(e)
+
+    def before_update(self) -> None:
+        self.opacity = 0.45 if self.disabled else 1.0
+        super().before_update()
+
+    @property
+    def is_compact(self) -> bool:
+        return self._compact
+
+    def set_compact(self, compact: bool, *, do_update: bool = False) -> bool:
+        c = bool(compact)
+        if c == self._compact:
+            return False
+        self._compact = c
+        self._text_ctrl.visible = not c
+        self.padding = ft.Padding.symmetric(horizontal=8 if c else 10, vertical=0)
+        if do_update and _try_get_page(self) is not None:
+            try:
+                self.update()
+            except Exception:
+                pass
+        return True
+
+
+def segmented_tabs(
+    items: list[tuple[str, str, object]],
+    active_key: str,
+    on_change,
+) -> tuple[ResponsiveSegmentedTabs, callable]:
+    """Compact pill-style responsive segmented tab bar; returns (bar, set_active_fn)."""
+    bar = ResponsiveSegmentedTabs(items, active_key, on_change)
+    return bar, bar.set_active
 
 
 def pinned_action_bar(status_control: ft.Control, actions: list[ft.Control], progress_bar: ft.Control | None = None) -> ft.Column:

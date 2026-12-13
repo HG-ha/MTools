@@ -480,3 +480,268 @@ def test_database_manager_crud_visual_ddl_and_live_view(tmp_path: Path) -> None:
         view.cleanup()
 
     asyncio.run(_run_ui())
+
+
+def test_responsive_segmented_tabs_and_settings_narrow_window(tmp_path: Path) -> None:
+    from components.workspace_ui import ResponsiveSegmentedTabs, WorkspaceActionPill, segmented_tabs
+    from views.settings_view import SettingsView
+
+    picked: list[str] = []
+    tabs, set_tab = segmented_tabs(
+        [
+            ("studio", "对话创作", ft.Icons.AUTO_AWESOME_OUTLINED),
+            ("media", "媒体库", ft.Icons.PERM_MEDIA_OUTLINED),
+            ("market", "模型广场", ft.Icons.STOREFRONT_OUTLINED),
+            ("installed", "我的模型", ft.Icons.STORAGE_OUTLINED),
+            ("mcp", "MCP 工具", ft.Icons.EXTENSION_OUTLINED),
+            ("server", "服务设置", ft.Icons.TUNE_ROUNDED),
+        ],
+        "studio",
+        lambda k: picked.append(k),
+    )
+    assert isinstance(tabs, ResponsiveSegmentedTabs)
+    assert tabs._more_menu.visible is False
+
+    # 窗口收窄时尾部标签整项折叠进「更多 (N)」，绝不半字截断
+    assert tabs.set_available_width(290.0) is True
+    assert tabs._more_menu.visible is True
+    assert "更多" in tabs._more_label.value
+
+    # 选中折叠区内的标签时，折叠胶囊高亮显示当前激活标签名
+    set_tab("mcp")
+    assert tabs._more_label.value == "MCP 工具"
+
+    # 窗口拉宽后全部标签重新展开平铺
+    assert tabs.set_available_width(900.0) is True
+    assert tabs._more_menu.visible is False
+
+    page = _DummyPage()
+    cfg = _make_cfg(tmp_path)
+    sv = SettingsView(page, cfg)
+    assert isinstance(sv.ext_mgr_btn, WorkspaceActionPill)
+    assert isinstance(sv.model_mgr_btn, WorkspaceActionPill)
+    sv._apply_settings_header_width(540.0, do_update=False)
+    assert sv.ext_mgr_btn.is_compact is True
+    assert sv.model_mgr_btn.is_compact is True
+    assert sv.settings_tabs._more_menu.visible is True
+    assert sv.select_group_by_name("MCP 服务") is True
+
+
+def test_local_ai_6_tabs_media_library_mcp_workspace_and_studio_surface(tmp_path: Path) -> None:
+    from PIL import Image
+    from services.gguf_model_service import GgufModelService
+    from services.local_ai_engine_service import LocalAiEngineService
+    from views.ai.local_ai_view import LocalAiView
+
+    GgufModelService._instance = None
+    LocalAiEngineService._instance = None
+    cfg = _make_cfg(tmp_path)
+    page = _DummyPage()
+
+    # 预置生成的媒体作品（含会话元数据 + API 目录直出作品 + 需忽略的 .preview.png 缩略缓存）
+    ai_out = cfg.get_output_dir() / "ai_studio"
+    ai_out.mkdir(parents=True, exist_ok=True)
+    img_p = ai_out / "gen_cat.png"
+    Image.new("RGB", (64, 64), (90, 140, 220)).save(img_p)
+    vid_p = ai_out / "clip_01.mp4"
+    vid_p.write_bytes(b"\x00\x00\x00\x18ftypmp42")
+    (ai_out / "clip_01.preview.png").write_bytes(b"sidecar")
+    aud_p = ai_out / "voice_01.wav"
+    aud_p.write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
+    svg_p = ai_out / "badge.svg"
+    svg_p.write_text('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></svg>', encoding="utf-8")
+
+    eng = LocalAiEngineService.instance(cfg)
+    eng.save_sessions(
+        [
+            {
+                "id": "sess_media",
+                "title": "猫咪插画创作",
+                "model_id": "",
+                "messages": [
+                    {"role": "user", "content": "赛博朋克霓虹橘猫，电影级光影"},
+                    {"role": "assistant", "model": "Z-Image-Turbo", "image_path": str(img_p), "metrics": "1024×1024 · 8步"},
+                ],
+            }
+        ]
+    )
+
+    view = LocalAiView(page, cfg)
+    tab_keys = [k for k, _l, _i in view.mode_tabs._items]
+    assert tab_keys == ["studio", "media", "market", "installed", "mcp", "server"]
+
+    # 右上角收起侧栏按钮与释放内存按钮均受 SurfaceContainer(input) 自定义外观控制
+    assert isinstance(view.toggle_sidebar_btn, SurfaceContainer)
+    assert view.toggle_sidebar_btn._surface_role == "input"
+    assert isinstance(view.load_btn, SurfaceContainer)
+    assert view.load_btn._surface_role == "input"
+
+    # 切换到「媒体库」：自动索引 4 类作品并过滤掉 .preview.png 缓存文件
+    view._switch_to_mode("media")
+    assert view.media_pane.visible is True
+    assert view.toggle_sidebar_btn.visible is False
+    kinds = {it["kind"] for it in view._media_items}
+    assert kinds == {"image", "video", "audio", "svg"}
+    assert all(not it["name"].endswith(".preview.png") for it in view._media_items)
+    cat_item = next(it for it in view._media_items if it["name"] == "gen_cat.png")
+    assert "霓虹橘猫" in cat_item["prompt"]
+
+    # 分类筛选与复用提示词回到「对话创作」
+    view._on_media_cat_change("svg")
+    assert len(view._filtered_media_items()) == 1
+    view._reuse_media_in_studio(cat_item, attach_ref=False)
+    assert view._active_mode == "studio"
+    assert "霓虹橘猫" in (view.prompt_input.value or "")
+
+    # 切换到「MCP 工具」独立标签页：批量导入 JSON + SurfaceContainer 卡片 + 工具清单检视
+    view._switch_to_mode("mcp")
+    assert view.mcp_pane.visible is True
+    added = view._import_mcp_servers_json_text(
+        '{"mcpServers": {"demo-fs": {"command": "npx", "args": ["-y", "server-fs"]}}}'
+    )
+    assert added == 1
+    view._mcp_probed_tools["demo-fs"] = [
+        {"name": "read_text_file", "description": "读取文本文件", "input_schema": {"properties": {"path": {"type": "string"}}}}
+    ]
+    view._render_external_mcp_list()
+    assert len(view.ext_mcp_list_col.controls) == 1
+    assert isinstance(view.ext_mcp_list_col.controls[0], SurfaceContainer)
+    assert len(view.mcp_detail_tools_col.controls) == 1
+
+
+def test_archive_streaming_fix_zip_streaming_vault_and_temp_dir_binding(tmp_path: Path) -> None:
+    import tempfile
+
+    # 1. fix_zip_encoding 1MB 流式重写（含原地路径 src == dst 安全原子替换）
+    gbk_zip = tmp_path / "inplace_gbk.zip"
+    cn_file = "测试报告/季度汇总_01.txt"
+    payload = b"MTools-Streaming-Archive-Check\n" * 4096
+    with zipfile.ZipFile(gbk_zip, "w") as zf:
+        zi = zipfile.ZipInfo(filename=cn_file.encode("gbk").decode("cp437"))
+        zi.flag_bits &= ~0x800
+        zf.writestr(zi, payload)
+
+    fix_res = OthersProService.fix_zip_encoding(gbk_zip, gbk_zip)
+    assert fix_res["fixed_entries"] == 1
+    with zipfile.ZipFile(gbk_zip, "r") as zf_check:
+        assert zf_check.namelist() == [cn_file]
+        assert zf_check.read(cn_file) == payload
+
+    # 2. MTENC2 分块流式 AES-256-GCM 加解密与防篡改校验
+    orig_chunk_sz = OthersProService._VAULT_CHUNK_SIZE
+    try:
+        OthersProService._VAULT_CHUNK_SIZE = 512 * 1024  # 512 KB 分块验证多块流式帧
+        big_src = tmp_path / "large_video.bin"
+        # 写入 >16MB 触发 MTENC2 分块流式协议
+        big_data = (b"0123456789ABCDEF" * 65536) * 17  # 17 MB
+        big_src.write_bytes(big_data)
+        enc_out = tmp_path / "large_video.bin.mtenc"
+        dec_out = tmp_path / "large_video_restored.bin"
+
+        enc_info = OthersProService.encrypt_file(big_src, enc_out, "StrongPass!2026")
+        assert enc_out.read_bytes()[:6] == b"MTENC2"
+        assert enc_info["original_bytes"] == len(big_data)
+
+        dec_info = OthersProService.decrypt_file(enc_out, dec_out, "StrongPass!2026")
+        assert dec_info["decrypted_bytes"] == len(big_data)
+        assert dec_out.read_bytes() == big_data
+
+        # 截断末尾字节应触发完整性报错且不残留损坏输出
+        truncated = tmp_path / "truncated.mtenc"
+        truncated.write_bytes(enc_out.read_bytes()[:-10])
+        bad_out = tmp_path / "should_not_exist.bin"
+        with pytest.raises(ValueError):
+            OthersProService.decrypt_file(truncated, bad_out, "StrongPass!2026")
+        assert not bad_out.exists()
+    finally:
+        OthersProService._VAULT_CHUNK_SIZE = orig_chunk_sz
+
+    # 3. 全局临时目录绑定与按过期时间/退出全量清理
+    prev_tempdir = tempfile.tempdir
+    try:
+        cfg = _make_cfg(tmp_path)
+        bound = cfg.activate_process_temp_dir()
+        assert Path(tempfile.gettempdir()).resolve() == bound.resolve()
+
+        fresh_f = bound / "fresh.tmp"
+        stale_d = bound / "stale_job"
+        stale_d.mkdir()
+        stale_f = stale_d / "chunk.wav"
+        fresh_f.write_bytes(b"1234")
+        stale_f.write_bytes(b"567890")
+        import os, time
+        old_ts = time.time() - 7200
+        os.utime(stale_f, (old_ts, old_ts))
+        os.utime(stale_d, (old_ts, old_ts))
+
+        partial = cfg.cleanup_temp_dir(max_age_seconds=3600)
+        assert partial["removed_count"] == 1
+        assert not stale_d.exists() and fresh_f.exists()
+
+        full = cfg.cleanup_temp_dir(max_age_seconds=0)
+        assert full["removed_count"] == 1
+        assert not fresh_f.exists() and bound.is_dir()
+    finally:
+        tempfile.tempdir = prev_tempdir
+        ConfigService._PROCESS_TEMP_BOUND = False
+
+
+def test_mcp_icon_green_badge_popover_and_win32_modern_canvas(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from PIL import Image
+    from components.custom_title_bar import CustomTitleBar
+    from components.tray_menu import compose_tray_icon_image
+    from utils.win32_popup_utils import Win32ModernCanvas
+
+    # 1. 托盘/菜单栏图标右上角 MCP 运行小绿点像素级合成校验
+    base_ico = tmp_path / "icon.png"
+    Image.new("RGBA", (64, 64), (70, 110, 230, 255)).save(base_ico)
+    idle_im = compose_tray_icon_image(base_ico, mcp_running=False, size=64)
+    run_im = compose_tray_icon_image(base_ico, mcp_running=True, size=64)
+    # 右上角象限应出现鲜明翠绿色像素 (G 分量显著高于 R/B)
+    found_green_dot = False
+    for y in range(2, 24):
+        for x in range(40, 62):
+            r, g, b, a = run_im.getpixel((x, y))
+            r0, g0, b0, _ = idle_im.getpixel((x, y))
+            if a > 200 and g > 175 and g > r + 70 and (r, g, b) != (r0, g0, b0):
+                found_green_dot = True
+                break
+    assert found_green_dot is True
+
+    # 2. 系统托盘图标右上角小绿点同步与右键菜单（窗口内标题栏左上角图标保持原样不改动）
+    from unittest.mock import MagicMock
+
+    page = _DummyPage()
+    cfg = _make_cfg(tmp_path)
+    fake_mcp = SimpleNamespace(
+        is_running=True,
+        get_bound_port=lambda: 8765,
+        get_port=lambda: 8765,
+        get_endpoint_url=lambda: "http://127.0.0.1:8765/mcp",
+        get_last_error=lambda: None,
+    )
+    page._main_view_instance = SimpleNamespace(mcp_server_service=fake_mcp)
+    tb = CustomTitleBar(page, cfg)
+    assert not hasattr(tb, "app_icon_mcp_dot")
+    mock_tray = MagicMock()
+    tb.tray_icon = mock_tray
+    tb._last_mcp_running_badge = False
+    tb.sync_mcp_indicator()
+    assert tb._last_mcp_running_badge is True
+
+    fake_mcp.is_running = False
+    tb.sync_mcp_indicator()
+    assert tb._last_mcp_running_badge is False
+
+    # 3. Windows 剪贴板/便签浮窗 2x 超采样抗锯齿画布与移除亮白经典滚动条校验
+    cv = Win32ModernCanvas(240, 160, (22, 25, 32), ss=2)
+    cv.round_rect((10, 12, 230, 44), radius=8, fill=(31, 36, 46), outline=(74, 134, 228))
+    cv.search_icon(24, 28, 5.2)
+    cv.scrollbar(236, 50, 150, scroll_offset=20, viewport_span=100, total_span=320)
+    bgra = cv.to_bgra_bytes()
+    assert len(bgra) == 240 * 160 * 4
+
+    note_src = (Path(__file__).resolve().parent.parent / "src" / "utils" / "notepad_popup.py").read_text(encoding="utf-8")
+    assert "WS_CHILD | WS_VISIBLE | WS_VSCROLL" not in note_src
+

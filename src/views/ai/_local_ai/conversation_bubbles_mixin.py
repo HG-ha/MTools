@@ -21,6 +21,7 @@ from components.media_previewer import (
 )
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    workspace_dialog,
     workspace_switch,
     ResizableSplitRow,
     empty_state_box,
@@ -122,25 +123,23 @@ class LocalAiConversationBubblesMixin:
             self._clear_all_sessions(delete_artifacts=bool(del_chk.value))
             self._toast("已清空历史对话与缓存")
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("清空全部对话", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=400,
-                content=ft.Column(
-                    [
-                        ft.Text("确定清空左侧全部历史对话记录与预览缓存吗？（你上传的外部原图和原文档不会受影响）", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                        del_chk,
-                    ],
-                    spacing=8,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="清空全部对话",
+            icon=ft.Icons.DELETE_SWEEP_OUTLINED,
+            width=440,
+            content=ft.Column(
+                [
+                    ft.Text("确定清空左侧全部历史对话记录与预览缓存吗？（上传的外部原图与原文档不受影响）", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    del_chk,
+                ],
+                spacing=8,
+                tight=True,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
                 ft.FilledButton("确定清空", on_click=_do_clear),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._saved_page.show_dialog(dlg)
 
@@ -244,25 +243,23 @@ class LocalAiConversationBubblesMixin:
             self._saved_page.pop_dialog()
             self._delete_session(sid, delete_artifacts=bool(del_chk.value))
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("删除对话与生成文件", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=400,
-                content=ft.Column(
-                    [
-                        ft.Text("该对话包含本地生成的媒体作品，预览缩略图缓存将自动清理。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
-                        del_chk,
-                    ],
-                    spacing=8,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="删除对话与生成文件",
+            icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
+            width=440,
+            content=ft.Column(
+                [
+                    ft.Text("该对话包含本地生成的媒体作品，预览缩略图缓存将自动清理。", size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    del_chk,
+                ],
+                spacing=8,
+                tight=True,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
                 ft.FilledButton("确定删除", on_click=_do_del),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._saved_page.show_dialog(dlg)
 
@@ -271,23 +268,36 @@ class LocalAiConversationBubblesMixin:
         for s in self._sessions:
             sid = s["id"]
             is_cur = sid == self._current_session_id
+            msg_cnt = len(s.get("messages") or [])
             rows.append(
-                ft.Container(
+                SurfaceContainer(
+                    surface_role="card",
                     content=ft.Row(
                         controls=[
                             ft.Icon(
                                 ft.Icons.CHAT_BUBBLE_ROUNDED if is_cur else ft.Icons.CHAT_BUBBLE_OUTLINE_ROUNDED,
-                                size=13,
-                                color=ft.Colors.ON_PRIMARY_CONTAINER if is_cur else ft.Colors.ON_SURFACE_VARIANT,
+                                size=13.5,
+                                color=ft.Colors.PRIMARY if is_cur else ft.Colors.ON_SURFACE_VARIANT,
                             ),
                             ft.Text(
                                 s.get("title") or "新对话",
                                 size=12,
                                 weight=ft.FontWeight.W_600 if is_cur else ft.FontWeight.W_400,
-                                color=ft.Colors.ON_PRIMARY_CONTAINER if is_cur else ft.Colors.ON_SURFACE,
+                                color=ft.Colors.ON_SURFACE,
                                 max_lines=1,
                                 overflow=ft.TextOverflow.ELLIPSIS,
                                 expand=True,
+                            ),
+                            *(
+                                [
+                                    ft.Text(
+                                        str(msg_cnt),
+                                        size=10,
+                                        color=ft.Colors.PRIMARY if is_cur else ft.Colors.ON_SURFACE_VARIANT,
+                                    )
+                                ]
+                                if msg_cnt > 0
+                                else []
                             ),
                             ft.IconButton(
                                 icon=ft.Icons.CLOSE_ROUNDED,
@@ -302,9 +312,19 @@ class LocalAiConversationBubblesMixin:
                         spacing=6,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_cur else ft.Colors.TRANSPARENT,
-                    border_radius=7,
-                    padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                    bgcolor=(
+                        ft.Colors.with_opacity(0.16, ft.Colors.PRIMARY)
+                        if is_cur
+                        else ft.Colors.SURFACE_CONTAINER_LOW
+                    ),
+                    border=ft.Border.all(
+                        1,
+                        ft.Colors.with_opacity(0.42, ft.Colors.PRIMARY)
+                        if is_cur
+                        else ft.Colors.with_opacity(0.55, ft.Colors.OUTLINE_VARIANT),
+                    ),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=9, vertical=6),
                     ink=True,
                     on_click=lambda _, target_id=sid: self._select_session(target_id),
                 )
@@ -353,16 +373,17 @@ class LocalAiConversationBubblesMixin:
             return ft.Column(
                 controls=[
                     ft.Container(
-                        content=ft.Icon(ft.Icons.AUTO_AWESOME_ROUNDED, size=32, color=ft.Colors.PRIMARY),
-                        width=60,
-                        height=60,
-                        border_radius=30,
-                        bgcolor=ft.Colors.PRIMARY_CONTAINER,
+                        content=ft.Icon(ft.Icons.AUTO_AWESOME_ROUNDED, size=28, color=ft.Colors.PRIMARY),
+                        width=56,
+                        height=56,
+                        border_radius=16,
+                        bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
+                        border=ft.Border.all(1, ft.Colors.with_opacity(0.24, ft.Colors.PRIMARY)),
                         alignment=ft.Alignment.CENTER,
                     ),
-                    ft.Text("本地 AI 助手", size=17, weight=ft.FontWeight.W_600, text_align=ft.TextAlign.CENTER),
+                    ft.Text("本地 AI 助手", size=16.5, weight=ft.FontWeight.W_600, text_align=ft.TextAlign.CENTER),
                     ft.Text(
-                        "在你的电脑上离线私密运行 · 支持文字、图片、视频、语音多模态输入与创作",
+                        "离线私密运行 · 支持文字对话、看图识字、绘画与音视频创作",
                         size=12,
                         color=ft.Colors.ON_SURFACE_VARIANT,
                         text_align=ft.TextAlign.CENTER,
@@ -372,11 +393,13 @@ class LocalAiConversationBubblesMixin:
                             ft.FilledButton(
                                 "去模型广场挑选模型",
                                 icon=ft.Icons.STOREFRONT_OUTLINED,
+                                height=36,
                                 on_click=lambda e: self._switch_to_mode("market"),
                             ),
                             ft.OutlinedButton(
                                 "导入本地模型文件",
                                 icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                                height=36,
                                 on_click=self._on_import_local_gguf,
                             ),
                         ],
@@ -930,7 +953,8 @@ class LocalAiConversationBubblesMixin:
             body_items.append(
                 ft.Column(
                     [
-                        ft.Container(
+                        SurfaceContainer(
+                            surface_role="card",
                             content=ft.Row(
                                 [
                                     ft.Icon(ft.Icons.LANGUAGE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
@@ -941,6 +965,7 @@ class LocalAiConversationBubblesMixin:
                                 tight=True,
                             ),
                             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.OUTLINE_VARIANT)),
                             border_radius=6,
                             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                             ink=True,
@@ -970,7 +995,8 @@ class LocalAiConversationBubblesMixin:
             body_items.append(
                 ft.Column(
                     [
-                        ft.Container(
+                        SurfaceContainer(
+                            surface_role="card",
                             content=ft.Row(
                                 [
                                     ft.Icon(ft.Icons.PSYCHOLOGY_OUTLINED, size=14, color=ft.Colors.PRIMARY),
@@ -980,6 +1006,7 @@ class LocalAiConversationBubblesMixin:
                                 tight=True,
                             ),
                             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.OUTLINE_VARIANT)),
                             border_radius=6,
                             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                             ink=True,
@@ -1010,7 +1037,8 @@ class LocalAiConversationBubblesMixin:
             body_items.append(
                 ft.Column(
                     [
-                        ft.Container(
+                        SurfaceContainer(
+                            surface_role="card",
                             content=ft.Row(
                                 [
                                     ft.Icon(ft.Icons.CONSTRUCTION_ROUNDED, size=14, color=ft.Colors.PRIMARY),
@@ -1021,6 +1049,7 @@ class LocalAiConversationBubblesMixin:
                                 tight=True,
                             ),
                             bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.OUTLINE_VARIANT)),
                             border_radius=6,
                             padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                             ink=True,
@@ -1047,7 +1076,8 @@ class LocalAiConversationBubblesMixin:
             )
         if msg.get("svg_truncated") and not svg_code:
             body_items.append(
-                ft.Container(
+                SurfaceContainer(
+                    surface_role="card",
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                     border=ft.Border.all(1, ft.Colors.TERTIARY),
                     border_radius=8,
@@ -1161,7 +1191,8 @@ class LocalAiConversationBubblesMixin:
                     )
                 )
             vid_controls.append(
-                ft.Container(
+                SurfaceContainer(
+                    surface_role="card",
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                     border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                     border_radius=8,
@@ -1246,7 +1277,8 @@ class LocalAiConversationBubblesMixin:
             meta_parts.append(f"无损 {ext_up}" if ext_up in ("WAV", "FLAC") else ext_up)
             aud_meta = " · ".join(meta_parts) if meta_parts else aud_p.name
             body_items.append(
-                ft.Container(
+                SurfaceContainer(
+                    surface_role="card",
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                     border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                     border_radius=8,
@@ -1343,7 +1375,8 @@ class LocalAiConversationBubblesMixin:
                     )
                 )
                 file_cards.append(
-                    ft.Container(
+                    SurfaceContainer(
+                        surface_role="card",
                         bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
                         border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                         border_radius=8,
@@ -1383,7 +1416,8 @@ class LocalAiConversationBubblesMixin:
             preview_src: Any = svg_path if (svg_path and Path(svg_path).is_file()) else svg_code.encode("utf-8")
             svg_meta_txt = _inspect_svg_preview_meta(svg_code)
 
-            svg_src_body = ft.Container(
+            svg_src_body = SurfaceContainer(
+                surface_role="input",
                 content=ft.Text(
                     svg_code if len(svg_code) <= 12000 else (svg_code[:12000] + "\n…（源码较长，已截断预览，请点击「复制源码」或「保存 SVG」获取完整内容）"),
                     size=11,
@@ -1472,7 +1506,8 @@ class LocalAiConversationBubblesMixin:
                             controls=[
                                 status_pill("SVG 矢量图", tone="ok"),
                                 ft.Text(svg_meta_txt, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                                ft.Container(
+                                SurfaceContainer(
+                                    surface_role="card",
                                     content=ft.Row(
                                         [
                                             ft.Icon(ft.Icons.CODE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
@@ -1482,6 +1517,7 @@ class LocalAiConversationBubblesMixin:
                                         tight=True,
                                     ),
                                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                                    border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.OUTLINE_VARIANT)),
                                     border_radius=6,
                                     padding=ft.Padding.symmetric(horizontal=8, vertical=4),
                                     ink=True,

@@ -18,6 +18,7 @@ from constants import (
     PADDING_SMALL,
     PRIMARY_COLOR,
 )
+from components.workspace_ui import WorkspaceActionPill, segmented_tabs
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
 from views._settings.appearance_wallpaper_mixin import SettingsAppearanceWallpaperMixin
 from views._settings.hotkey_permissions_mixin import SettingsHotkeyPermissionsMixin
@@ -201,37 +202,87 @@ class SettingsView(
             "存储与性能": [],
             "MCP 服务": [self._build_mcp_section],
         })
+        tab_icons = {
+            "通用": ft.Icons.TUNE_ROUNDED,
+            "系统权限": ft.Icons.VERIFIED_USER_OUTLINED,
+            "外观": ft.Icons.PALETTE_OUTLINED,
+            "壁纸": ft.Icons.WALLPAPER_ROUNDED,
+            "存储与性能": ft.Icons.SPEED_ROUNDED,
+            "MCP 服务": ft.Icons.HUB_OUTLINED,
+        }
         groups = {}
+        group_names = list(group_builders.keys())
         for index, (name, builders) in enumerate(group_builders.items()):
             first = len(self._deferred_section_plan)
             groups[name] = [storage_and_performance()] if name == "存储与性能" else [section(b) for b in builders]
             for placeholder, _ in self._deferred_section_plan[first:]:
                 placeholder.data = index
         self._active_settings_tab = 0
-        pages = [
-            ft.Column(controls, key=f"settings-{name}", scroll=ft.ScrollMode.AUTO, spacing=8,
-                      horizontal_alignment=ft.CrossAxisAlignment.STRETCH)
-            for name, controls in groups.items()
+        self._settings_group_names = group_names
+        self._settings_pages = [
+            ft.Column(
+                controls,
+                key=f"settings-{name}",
+                scroll=ft.ScrollMode.AUTO,
+                spacing=8,
+                expand=True,
+                visible=(idx == 0),
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+            )
+            for idx, (name, controls) in enumerate(groups.items())
         ]
 
-        self.content = ft.Tabs(
-            length=len(groups), expand=True, on_change=self._on_settings_tab_change,
-            content=ft.Column([
-                ft.Row([
-                    ft.Text("设置", size=20, weight=ft.FontWeight.W_600),
-                    ft.TabBar(
-                        tabs=[ft.Tab(label=name, height=38) for name in groups],
-                        expand=True, tab_alignment=ft.TabAlignment.START,
-                        divider_color=ft.Colors.TRANSPARENT,
-                    ),
-                    ft.TextButton("扩展管理", icon=ft.Icons.EXTENSION_OUTLINED,
-                                  on_click=self._open_extension_manager),
-                    ft.TextButton("模型管理", icon=ft.Icons.INVENTORY_2_OUTLINED,
-                                  on_click=self._open_model_manager),
-                ], spacing=12),
+        tab_items = [(str(idx), name, tab_icons.get(name)) for idx, name in enumerate(group_names)]
+        self.settings_tabs, self._set_settings_tab = segmented_tabs(
+            tab_items,
+            "0",
+            self._on_settings_key_select,
+        )
+        self.ext_mgr_btn = WorkspaceActionPill(
+            "扩展管理",
+            ft.Icons.EXTENSION_OUTLINED,
+            self._open_extension_manager,
+            tooltip="扩展管理（FFmpeg / llama.cpp / sd.cpp 等运行组件）",
+        )
+        self.model_mgr_btn = WorkspaceActionPill(
+            "模型管理",
+            ft.Icons.INVENTORY_2_OUTLINED,
+            self._open_model_manager,
+            tooltip="模型管理（ONNX 与本地 AI 模型文件）",
+        )
+
+        header_bar = ft.Container(
+            on_size_change=self._on_settings_header_resize,
+            content=ft.Row(
+                [
+                    ft.Text("设置", size=18, weight=ft.FontWeight.W_600, no_wrap=True),
+                    self.settings_tabs,
+                    ft.Container(expand=True),
+                    self.ext_mgr_btn,
+                    self.model_mgr_btn,
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+        )
+
+        # 按当前窗口初始宽度预计算紧凑状态，避免首帧闪烁或裁切
+        init_page_w = (
+            getattr(self._page, "width", None)
+            or getattr(getattr(self._page, "window", None), "width", None)
+            or 1040
+        )
+        self._apply_settings_header_width(max(360.0, float(init_page_w) - 110.0), do_update=False)
+
+        self.content = ft.Column(
+            [
+                header_bar,
                 ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
-                ft.TabBarView(controls=pages, expand=True),
-            ], spacing=8, expand=True),
+                *self._settings_pages,
+            ],
+            spacing=8,
+            expand=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
     def _open_model_manager(self, _):
@@ -251,9 +302,54 @@ class SettingsView(
     def did_mount(self) -> None:
         self._schedule_deferred_sections_build()
 
-    def _on_settings_tab_change(self, event) -> None:
-        self._active_settings_tab = event.control.selected_index
+    def _apply_settings_header_width(self, header_w: float, *, do_update: bool = True) -> None:
+        compact_btns = header_w < 830.0
+        c1 = self.ext_mgr_btn.set_compact(compact_btns, do_update=do_update)
+        c2 = self.model_mgr_btn.set_compact(compact_btns, do_update=do_update)
+        right_btns_px = 76.0 if compact_btns else 196.0
+        title_px = 52.0
+        tabs_avail = max(140.0, header_w - title_px - right_btns_px - 24.0)
+        c3 = self.settings_tabs.set_available_width(tabs_avail, do_update=do_update)
+        if do_update and (c1 or c2 or c3):
+            self._safe_page_update()
+
+    def _on_settings_header_resize(self, e) -> None:
+        w = float(getattr(e, "width", 0) or 0)
+        if w > 120:
+            self._apply_settings_header_width(w, do_update=True)
+
+    def _on_settings_key_select(self, key: str) -> None:
+        try:
+            idx = int(key)
+        except (TypeError, ValueError):
+            idx = 0
+        self._switch_settings_tab(idx)
+
+    def select_group_by_name(self, name: str) -> bool:
+        """按分组名称切换设置页顶部分段标签（例如 'MCP 服务'、'存储与性能'）。"""
+        names = getattr(self, "_settings_group_names", None) or []
+        if name in names:
+            self._switch_settings_tab(names.index(name))
+            return True
+        return False
+
+    def _switch_settings_tab(self, index: int) -> None:
+        if not hasattr(self, "_settings_pages"):
+            self._active_settings_tab = index
+            self._schedule_deferred_sections_build()
+            return
+        idx = max(0, min(len(self._settings_pages) - 1, int(index)))
+        self._active_settings_tab = idx
+        if hasattr(self, "_set_settings_tab"):
+            self._set_settings_tab(str(idx))
+        for i, page_col in enumerate(self._settings_pages):
+            page_col.visible = (i == idx)
         self._schedule_deferred_sections_build()
+        self._safe_page_update()
+
+    def _on_settings_tab_change(self, event) -> None:
+        idx = getattr(getattr(event, "control", None), "selected_index", 0)
+        self._switch_settings_tab(int(idx or 0))
 
     def _schedule_deferred_sections_build(self) -> None:
         if self._building_sections or not self._deferred_section_plan:

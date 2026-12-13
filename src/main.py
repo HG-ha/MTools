@@ -45,8 +45,14 @@ def main(page: ft.Page) -> None:
     """
     _FLET_BRIDGE_SESSION_READY.set()
 
-    # 加载配置
+    # 加载配置并将标准库 tempfile 默认目录统一绑定至设置中的 {data_dir}/temp
     config_service = ConfigService()
+    try:
+        config_service.activate_process_temp_dir()
+        from utils.lifecycle import AppLifecycleRegistry
+        AppLifecycleRegistry.register(lambda: config_service.cleanup_temp_dir(max_age_seconds=0.0))
+    except Exception as exc:
+        logger.debug("绑定进程临时缓存目录失败: %s", exc)
 
     # 原生推理或编解码崩溃无法被 Python 的异常处理器捕获。
     # 保留文件句柄，让打包版下次出现致命信号时也能留下线程栈。
@@ -126,8 +132,19 @@ def main(page: ft.Page) -> None:
     # 设置页面布局
     page.padding = 0
     page.spacing = 0
-    
-    # 先发送保存的主题，随后再导入并构建工具界面。
+
+    # 在首次 page.update() 与导入重型视图之前立即同步恢复窗口尺寸和坐标，
+    # 避免界面先在默认位置弹出、1~2 秒后又在用户操作中途突然跳回旧位置。
+    _early_window_restored = False
+    if not page.web:
+        try:
+            _early_window_restored = configure_window(page, config_service)
+            if config_service.get_config_value("window_maximized", False) is True:
+                page.window.maximized = True
+        except Exception as exc:
+            logger.debug("首帧预恢复窗口位置失败，将延后重试: %s", exc)
+
+    # 先发送保存的主题与窗口几何位置，随后再导入并构建工具界面。
     page.window.opacity = config_service.get_config_value("window_opacity", 1.0)
     page.update()
 
@@ -213,6 +230,8 @@ def main(page: ft.Page) -> None:
         _check_macos_applications(page, config_service)
 
     _win_save_timer: list[Optional[threading.Timer]] = [None]
+    _user_interacted_window: list[bool] = [False]
+    _initial_view_settled: list[bool] = [False]
 
     def _schedule_window_state_save(immediate: bool = False) -> None:
         prev = _win_save_timer[0]
@@ -228,12 +247,22 @@ def main(page: ft.Page) -> None:
         t.start()
 
     def on_window_event(e):
+        if e.type in (
+            ft.WindowEventType.MOVED,
+            ft.WindowEventType.RESIZED,
+            ft.WindowEventType.MAXIMIZE,
+            ft.WindowEventType.UNMAXIMIZE,
+            ft.WindowEventType.ENTER_FULL_SCREEN,
+        ):
+            _user_interacted_window[0] = True
         if _is_macos:
             main_view.title_bar.handle_mac_window_event(e.type)
         elif e.type in (ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
                         ft.WindowEventType.ENTER_FULL_SCREEN, ft.WindowEventType.LEAVE_FULL_SCREEN):
             # Refresh hit testing after native maximize/fullscreen transitions.
             main_view.title_bar.update()
+        if not _initial_view_settled[0] and e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED):
+            return
         if e.type in (ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
                       ft.WindowEventType.CLOSE):
             _schedule_window_state_save(immediate=True)
@@ -247,23 +276,32 @@ def main(page: ft.Page) -> None:
             except Exception:
                 pass
 
+    if not page.web:
+        page.window.on_event = on_window_event
+
     async def open_initial_view():
         if not page.web:
-            # macOS 切换标题栏后边界会变化，等宿主就绪再恢复普通窗口和最大化状态。
-            try:
-                await page.window.wait_until_ready_to_show()
-            except Exception as exc:
-                logger.debug("等待原生窗口就绪失败，继续校正位置: %s", exc)
-            configure_window(page, config_service)
-            page.update()
-            if config_service.get_config_value("window_maximized", False) is True:
-                page.window.maximized = True
-            page.window.on_event = on_window_event
-            page.update()
+            # 仅当首帧未能读取到显示器工作区、且用户尚未主动移动/缩放窗口时，才在就绪后补做一次位置恢复。
+            if not _early_window_restored and not _user_interacted_window[0]:
+                try:
+                    await page.window.wait_until_ready_to_show()
+                except Exception as exc:
+                    logger.debug("等待原生窗口就绪失败，继续校正位置: %s", exc)
+                if not _user_interacted_window[0]:
+                    configure_window(page, config_service)
+                    if config_service.get_config_value("window_maximized", False) is True:
+                        page.window.maximized = True
+                    page.update()
+            _initial_view_settled[0] = True
         await page.push_route(initial_route)
 
         # 窗口完全就绪且可交互后，再在后台线程启动耗时服务（避免 MCP/热键阻塞首屏点击）
         def _start_background_services() -> None:
+            try:
+                # 自动回收上次异常退出可能遗留超过 6 小时的陈旧临时缓存
+                config_service.cleanup_temp_dir(max_age_seconds=6 * 3600)
+            except Exception:
+                pass
             try:
                 if config_service.get_config_value("clipboard_monitor_enabled", True):
                     clipboard_history_service.start_monitoring()
@@ -295,6 +333,9 @@ def main(page: ft.Page) -> None:
                         logger.info(msg)
                     else:
                         logger.warning("MCP 服务启动失败: %s", msg)
+                    tb = getattr(main_view, "title_bar", None)
+                    if tb is not None and hasattr(tb, "sync_mcp_indicator"):
+                        tb.sync_mcp_indicator()
             except Exception as exc:
                 logger.warning("MCP 服务启动异常: %s", exc)
 

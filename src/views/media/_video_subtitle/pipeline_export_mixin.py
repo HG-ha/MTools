@@ -307,7 +307,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     self.progress_text.value = f"[{idx + 1}/{total}] 提取音频..."
                     self._page.update()
                     
-                    temp_audio = Path(tempfile.gettempdir()) / f"temp_audio_{file_path.stem}.wav"
+                    temp_audio = self.config_service.get_temp_dir() / f"temp_audio_{file_path.stem}.wav"
                     await asyncio.to_thread(self._extract_audio, file_path, temp_audio)
                     
                     # 步骤1.5：人声分离（如果启用）
@@ -475,7 +475,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     ass_events = self._segments_to_ass_events(segments, max_chars_per_line)
                     ass_content = ass_style + ass_events
                     
-                    temp_ass = Path(tempfile.gettempdir()) / f"temp_subtitle_{file_path.stem}.ass"
+                    temp_ass = self.config_service.get_temp_dir() / f"temp_subtitle_{file_path.stem}.ass"
                     with open(temp_ass, 'w', encoding='utf-8') as f:
                         f.write(ass_content)
                     

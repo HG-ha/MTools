@@ -722,9 +722,12 @@ def _show_win32_notepad(
         from utils.win32_popup_utils import (
             PAINTSTRUCT,
             WNDPROC_TYPE,
+            Win32ModernCanvas,
+            apply_dark_control_theme,
             apply_win11_dark_rounded_window,
             bind_win32_popup_apis,
             compute_win32_popup_rect,
+            draw_bgra_dib,
             force_foreground_and_focus,
             restore_foreground_window,
             rgb,
@@ -761,10 +764,16 @@ def _show_win32_notepad(
     WM_NCLBUTTONDOWN = 0x00A1
     WM_COMMAND = 0x0111
     WM_CTLCOLOREDIT = 0x0133
+    WM_MOUSEMOVE = 0x0200
     WM_LBUTTONDOWN = 0x0201
+    WM_MOUSEWHEEL = 0x020A
     EM_SETSEL = 0x00B1
+    EM_LINESCROLL = 0x00B6
+    EM_GETLINECOUNT = 0x00BA
+    EM_GETFIRSTVISIBLELINE = 0x00CE
     EM_SETMARGINS = 0x00D3
     EN_CHANGE = 0x0300
+    EN_VSCROLL = 0x0602
     SW_SHOW = 5
     WA_INACTIVE = 0
     HTCAPTION = 2
@@ -816,6 +825,7 @@ def _show_win32_notepad(
     state: Dict[str, Any] = {
         "note_id": note["id"],
         "pinned_top": False,
+        "hover_btn": "",
         "status_msg": "自动保存",
         "suppress_change": False,
         "edit_hwnd": None,
@@ -825,11 +835,13 @@ def _show_win32_notepad(
         "closed": False,
     }
 
-    bg_brush = gdi32.CreateSolidBrush(rgb(24, 27, 34))
+    BG_RGB = (22, 25, 32)
+    EDIT_RGB = (30, 35, 45)
+    bg_brush = gdi32.CreateSolidBrush(rgb(*BG_RGB))
     border_brush = gdi32.CreateSolidBrush(rgb(54, 60, 74))
-    edit_brush = gdi32.CreateSolidBrush(rgb(32, 36, 46))
-    btn_brush = gdi32.CreateSolidBrush(rgb(38, 43, 55))
-    pin_act_brush = gdi32.CreateSolidBrush(rgb(42, 82, 146))
+    edit_brush = gdi32.CreateSolidBrush(rgb(*EDIT_RGB))
+    btn_brush = gdi32.CreateSolidBrush(rgb(36, 42, 54))
+    pin_act_brush = gdi32.CreateSolidBrush(rgb(36, 66, 116))
 
     font_ui = gdi32.CreateFontW(-S(12), 0, 0, 0, 500, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
     font_edit = gdi32.CreateFontW(-S(14), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
@@ -948,12 +960,42 @@ def _show_win32_notepad(
             return 0
         if msg == WM_CTLCOLOREDIT:
             gdi32.SetTextColor(wparam, rgb(240, 244, 250))
-            gdi32.SetBkColor(wparam, rgb(32, 36, 46))
+            gdi32.SetBkColor(wparam, rgb(*EDIT_RGB))
             return edit_brush
         if msg == WM_COMMAND:
             code = (wparam >> 16) & 0xFFFF
             if code == EN_CHANGE and not state["suppress_change"]:
                 save_now(hwnd, status="已保存")
+            elif code == EN_VSCROLL:
+                user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_MOUSEWHEEL:
+            if state["edit_hwnd"]:
+                delta = ctypes.c_short((wparam >> 16) & 0xFFFF).value
+                lines = -int(round((delta / 120.0) * 3))
+                if lines != 0:
+                    user32.SendMessageW(state["edit_hwnd"], EM_LINESCROLL, 0, lines)
+                    user32.InvalidateRect(hwnd, None, False)
+            return 0
+        if msg == WM_MOUSEMOVE:
+            mx = ctypes.c_short(lparam & 0xFFFF).value
+            my = ctypes.c_short((lparam >> 16) & 0xFFFF).value
+            nh = ""
+            for bid, brc in (
+                ("prev", prev_btn_rc),
+                ("title", title_pill_rc),
+                ("next", next_btn_rc),
+                ("new", new_btn_rc),
+                ("pin", pin_btn_rc),
+                ("copy", copy_btn_rc),
+                ("open", open_btn_rc),
+            ):
+                if _in_box(mx, my, brc):
+                    nh = bid
+                    break
+            if nh != state["hover_btn"]:
+                state["hover_btn"] = nh
+                user32.InvalidateRect(hwnd, None, False)
             return 0
         if msg == WM_LBUTTONDOWN:
             mx = ctypes.c_short(lparam & 0xFFFF).value
@@ -991,19 +1033,60 @@ def _show_win32_notepad(
             hbmp = gdi32.CreateCompatibleBitmap(hdc_screen, win_w, win_h)
             old_bmp = gdi32.SelectObject(hdc, hbmp)
 
-            full_rc = wintypes.RECT(0, 0, win_w, win_h)
-            user32.FillRect(hdc, ctypes.byref(full_rc), bg_brush)
+            # 1. 2x 超采样抗锯齿圆角画布（消除直角按钮与亮白经典滚动条）
+            cv_bg = Win32ModernCanvas(win_w, win_h, BG_RGB, ss=2)
+
+            # 顶部圆角抓手胶囊
+            cv_bg.round_rect(grip_box, radius=S(2), fill=(76, 86, 106))
+
+            # 顶栏圆角胶囊按钮
+            for bid, box, is_act in (
+                ("prev", prev_btn_rc, False),
+                ("title", title_pill_rc, False),
+                ("next", next_btn_rc, False),
+                ("new", new_btn_rc, False),
+                ("pin", pin_btn_rc, state["pinned_top"]),
+                ("copy", copy_btn_rc, False),
+                ("open", open_btn_rc, False),
+            ):
+                is_h = state["hover_btn"] == bid
+                if is_act:
+                    fill_c = (40, 74, 128) if is_h else (34, 62, 108)
+                    bdr_c = (82, 146, 242)
+                else:
+                    fill_c = (42, 49, 63) if is_h else (31, 36, 46)
+                    bdr_c = (66, 76, 96) if is_h else (48, 56, 72)
+                cv_bg.round_rect(box, radius=S(7), fill=fill_c, outline=bdr_c, width=1.0)
+
+            # 圆角编辑区卡片 + 按需显示的极简纤细暗色滚动条
+            ed_focused = bool(state["edit_hwnd"] and user32.GetFocus() == state["edit_hwnd"])
+            cv_bg.round_rect(
+                (pad, top_h, win_w - pad, win_h - foot_h),
+                radius=S(10),
+                fill=EDIT_RGB,
+                outline=(68, 124, 214) if ed_focused else (50, 58, 74),
+                width=1.0,
+            )
+            if state["edit_hwnd"]:
+                total_lines = max(1, int(user32.SendMessageW(state["edit_hwnd"], EM_GETLINECOUNT, 0, 0)))
+                first_vis = max(0, int(user32.SendMessageW(state["edit_hwnd"], EM_GETFIRSTVISIBLELINE, 0, 0)))
+                vis_lines = max(1, (win_h - top_h - foot_h - S(16)) // max(14, S(20)))
+                if total_lines > vis_lines:
+                    cv_bg.scrollbar(
+                        win_w - pad - S(4),
+                        top_h + S(8),
+                        win_h - foot_h - S(8),
+                        first_vis,
+                        vis_lines,
+                        total_lines,
+                        bar_width=max(3.0, 3.5 * sc),
+                        thumb_color=(86, 98, 122),
+                    )
+
+            draw_bgra_dib(gdi32, hdc, 0, 0, win_w, win_h, win_w, win_h, cv_bg.to_bgra_bytes())
             gdi32.SetBkMode(hdc, TRANSPARENT)
 
-            # 顶部居中圆角抓手条
-            grip_rc = wintypes.RECT(*grip_box)
-            user32.FillRect(hdc, ctypes.byref(grip_rc), border_brush)
-
-            # 编辑区背景衬底
-            ed_box = wintypes.RECT(pad, top_h, win_w - pad, win_h - foot_h)
-            user32.FillRect(hdc, ctypes.byref(ed_box), edit_brush)
-            user32.FrameRect(hdc, ctypes.byref(ed_box), border_brush)
-
+            # 2. 原生 ClearType 文字绘制
             notes = svc.list_notes()
             ids = [n["id"] for n in notes]
             cur_idx = (ids.index(state["note_id"]) + 1) if state["note_id"] in ids else 1
@@ -1012,25 +1095,27 @@ def _show_win32_notepad(
             pill_txt = f"{cur_idx}/{max(1, len(notes))} · {cur_title}"
 
             gdi32.SelectObject(hdc, font_ui)
-            for box, label, br, col in (
-                (prev_btn_rc, "‹", btn_brush, rgb(196, 206, 224)),
-                (title_pill_rc, pill_txt, btn_brush, rgb(236, 241, 250)),
-                (next_btn_rc, "›", btn_brush, rgb(196, 206, 224)),
-                (new_btn_rc, "+", btn_brush, rgb(150, 198, 255)),
+            for box, label, col in (
+                (prev_btn_rc, "‹", rgb(196, 206, 224)),
+                (title_pill_rc, pill_txt, rgb(236, 241, 250)),
+                (next_btn_rc, "›", rgb(196, 206, 224)),
+                (new_btn_rc, "+", rgb(150, 198, 255)),
                 (
                     pin_btn_rc,
                     "已置顶" if state["pinned_top"] else "置顶",
-                    pin_act_brush if state["pinned_top"] else btn_brush,
                     rgb(235, 244, 255) if state["pinned_top"] else rgb(206, 214, 228),
                 ),
-                (copy_btn_rc, "复制", btn_brush, rgb(206, 214, 228)),
-                (open_btn_rc, "展开", btn_brush, rgb(150, 198, 255)),
+                (copy_btn_rc, "复制", rgb(206, 214, 228)),
+                (open_btn_rc, "展开", rgb(150, 198, 255)),
             ):
-                brc = wintypes.RECT(*box)
-                user32.FillRect(hdc, ctypes.byref(brc), br)
                 gdi32.SetTextColor(hdc, col)
                 align = DT_LEFT if box == title_pill_rc else DT_CENTER
-                draw_rc = wintypes.RECT(box[0] + (S(6) if box == title_pill_rc else 0), box[1], box[2] - (S(4) if box == title_pill_rc else 0), box[3])
+                draw_rc = wintypes.RECT(
+                    box[0] + (S(8) if box == title_pill_rc else 0),
+                    box[1],
+                    box[2] - (S(6) if box == title_pill_rc else 0),
+                    box[3],
+                )
                 user32.DrawTextW(
                     hdc, label, -1, ctypes.byref(draw_rc),
                     align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
@@ -1040,19 +1125,17 @@ def _show_win32_notepad(
             cur_len = len(read_edit_text())
             gdi32.SelectObject(hdc, font_meta)
             gdi32.SetTextColor(hdc, rgb(132, 142, 160))
-            l_rc = wintypes.RECT(pad + S(2), win_h - foot_h, win_w // 2, win_h - S(2))
+            l_rc = wintypes.RECT(pad + S(4), win_h - foot_h, win_w // 2, win_h - S(2))
             user32.DrawTextW(
                 hdc, f"{state['status_msg']}  ·  {cur_len} 字", -1, ctypes.byref(l_rc),
                 DT_LEFT | DT_VCENTER | DT_SINGLELINE,
             )
-            r_rc = wintypes.RECT(win_w // 2, win_h - foot_h, win_w - pad - S(2), win_h - S(2))
+            r_rc = wintypes.RECT(win_w // 2, win_h - foot_h, win_w - pad - S(4), win_h - S(2))
             right_hint = "置顶中 · Esc 收起" if state["pinned_top"] else "Ctrl+N 新建 · Esc 收起"
             user32.DrawTextW(
                 hdc, right_hint, -1, ctypes.byref(r_rc),
                 DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
             )
-
-            user32.FrameRect(hdc, ctypes.byref(full_rc), border_brush)
 
             gdi32.BitBlt(hdc_screen, 0, 0, win_w, win_h, hdc, 0, 0, SRCCOPY)
             gdi32.SelectObject(hdc, old_bmp)
@@ -1104,15 +1187,17 @@ def _show_win32_notepad(
 
         apply_win11_dark_rounded_window(hwnd)
 
+        # 移除原生 WS_VSCROLL（避免空文本时也永久露出刺眼的亮白色经典 Win32 滚动条），
+        # 保留 ES_AUTOVSCROLL 原生滚轮/方向键滚动，并由外层圆角画布按需绘制纤细暗色滚动指示条。
         edit_hwnd = user32.CreateWindowExW(
             0,
             "EDIT",
             "",
-            WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
-            pad + S(6),
-            top_h + S(6),
-            win_w - (pad + S(6)) * 2,
-            win_h - top_h - foot_h - S(12),
+            WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN,
+            pad + S(9),
+            top_h + S(8),
+            win_w - (pad + S(9)) * 2 - S(4),
+            win_h - top_h - foot_h - S(16),
             hwnd,
             None,
             hinst,
@@ -1120,6 +1205,7 @@ def _show_win32_notepad(
         )
         state["edit_hwnd"] = edit_hwnd
         if edit_hwnd:
+            apply_dark_control_theme(edit_hwnd)
             user32.SendMessageW(edit_hwnd, WM_SETFONT, font_edit, 1)
             margin_px = S(4)
             user32.SendMessageW(edit_hwnd, EM_SETMARGINS, 3, (margin_px & 0xFFFF) | ((margin_px & 0xFFFF) << 16))

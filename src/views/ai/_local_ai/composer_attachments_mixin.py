@@ -22,6 +22,7 @@ from components.media_previewer import (
     wrap_preview_trigger,
 )
 from components.workspace_ui import (
+    workspace_dialog,
     workspace_switch,
     ResizableSplitRow,
     empty_state_box,
@@ -124,6 +125,9 @@ class LocalAiComposerAttachmentsMixin:
             if self.top_dl_pill_btn.visible:
                 self.top_dl_pill_btn.visible = False
                 dirty.append(self.top_dl_pill_btn)
+        if dirty and hasattr(self, "_apply_top_bar_responsive_layout"):
+            if self._apply_top_bar_responsive_layout(do_update=False):
+                dirty.append(self.mode_tabs)
         return dirty
 
     def _refresh_installed_dropdown(self, *, initial: bool = False) -> None:
@@ -645,15 +649,16 @@ class LocalAiComposerAttachmentsMixin:
                 self._toast(str(exc), error=True)
 
         tf.on_submit = _confirm
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("自定义最大输出长度 (Output Tokens)", size=15, weight=ft.FontWeight.W_600),
-            content=ft.Container(width=380, content=tf),
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="自定义最大输出长度",
+            icon=ft.Icons.SHORT_TEXT_ROUNDED,
+            width=420,
+            content=tf,
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
                 ft.FilledButton("确定", on_click=_confirm),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._saved_page.show_dialog(dlg)
 

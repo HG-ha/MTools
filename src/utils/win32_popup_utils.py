@@ -17,7 +17,7 @@ from ctypes import wintypes
 from pathlib import Path
 from typing import Any, Optional, Tuple
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 LRESULT = ctypes.c_ssize_t
 WNDPROC_TYPE = (
@@ -226,6 +226,14 @@ def bind_win32_popup_apis(user32: Any, gdi32: Any, kernel32: Any) -> None:
         wintypes.HDC, ctypes.c_int, ctypes.c_int, wintypes.DWORD,
     ]
     gdi32.BitBlt.restype = wintypes.BOOL
+    gdi32.SaveDC.argtypes = [wintypes.HDC]
+    gdi32.SaveDC.restype = ctypes.c_int
+    gdi32.RestoreDC.argtypes = [wintypes.HDC, ctypes.c_int]
+    gdi32.RestoreDC.restype = wintypes.BOOL
+    gdi32.IntersectClipRect.argtypes = [
+        wintypes.HDC, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+    ]
+    gdi32.IntersectClipRect.restype = ctypes.c_int
     gdi32.DeleteDC.argtypes = [wintypes.HDC]
     gdi32.DeleteDC.restype = wintypes.BOOL
     gdi32.SetStretchBltMode.argtypes = [wintypes.HDC, ctypes.c_int]
@@ -300,12 +308,157 @@ def apply_win11_dark_rounded_window(hwnd: Any) -> None:
 
         dark = ctypes.c_int(1)
         corner_round = ctypes.c_int(2)  # DWMWCP_ROUND
-        border_col = ctypes.c_uint(rgb(56, 62, 76))
+        border_col = ctypes.c_uint(rgb(58, 66, 82))
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(dark), ctypes.sizeof(dark))
         dwmapi.DwmSetWindowAttribute(hwnd, 33, ctypes.byref(corner_round), ctypes.sizeof(corner_round))
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border_col), ctypes.sizeof(border_col))
     except Exception:
         pass
+
+
+def apply_dark_control_theme(hwnd: Any) -> None:
+    """为 Win32 子控件启用深色 Explorer 主题（消除亮色经典边框与滚动条残影）。"""
+    if not hwnd:
+        return
+    try:
+        uxtheme = ctypes.windll.uxtheme
+        uxtheme.SetWindowTheme.argtypes = [wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR]
+        uxtheme.SetWindowTheme.restype = ctypes.c_long
+        uxtheme.SetWindowTheme(hwnd, "DarkMode_Explorer", None)
+    except Exception:
+        pass
+
+
+class Win32ModernCanvas:
+    """基于 2 倍超采样 Pillow 的抗锯齿圆角暗色画布（毫秒级生成顶向下 32 位 BGRA 缓冲供 Win32 GDI 绘制）。
+
+    彻底替代原始 GDI FillRect / FrameRect 的直角方框，带来圆角胶囊、分段标签栏、
+    Fluent 左侧高亮色条、矢量搜索放大镜与极简纤细圆角滚动条。
+    """
+
+    def __init__(self, width: int, height: int, bg_rgb: Tuple[int, int, int] = (22, 25, 32), *, ss: int = 2) -> None:
+        self.width = max(1, int(width))
+        self.height = max(1, int(height))
+        self.ss = max(1, int(ss))
+        self._img = Image.new("RGB", (self.width * self.ss, self.height * self.ss), bg_rgb)
+        self._draw = ImageDraw.Draw(self._img)
+
+    def _sbox(self, box: Tuple[float, float, float, float]) -> Tuple[int, int, int, int]:
+        s = self.ss
+        x1, y1, x2, y2 = box
+        ix1, iy1 = int(round(x1 * s)), int(round(y1 * s))
+        ix2, iy2 = max(ix1 + 1, int(round(x2 * s)) - 1), max(iy1 + 1, int(round(y2 * s)) - 1)
+        return (ix1, iy1, ix2, iy2)
+
+    def round_rect(
+        self,
+        box: Tuple[float, float, float, float],
+        radius: float = 8.0,
+        *,
+        fill: Optional[Tuple[int, int, int]] = None,
+        outline: Optional[Tuple[int, int, int]] = None,
+        width: float = 1.0,
+    ) -> None:
+        s = self.ss
+        r = max(0, int(round(radius * s)))
+        w = max(1, int(round(width * s))) if outline else 0
+        self._draw.rounded_rectangle(self._sbox(box), radius=r, fill=fill, outline=outline, width=w)
+
+    def hline(self, x1: float, x2: float, y: float, color: Tuple[int, int, int], width: float = 1.0) -> None:
+        s = self.ss
+        iy = int(round(y * s))
+        self._draw.line(
+            (int(round(x1 * s)), iy, int(round(x2 * s)), iy),
+            fill=color,
+            width=max(1, int(round(width * s))),
+        )
+
+    def circle(
+        self,
+        cx: float,
+        cy: float,
+        r: float,
+        *,
+        fill: Optional[Tuple[int, int, int]] = None,
+        outline: Optional[Tuple[int, int, int]] = None,
+        width: float = 1.0,
+    ) -> None:
+        s = self.ss
+        scx, scy, sr = cx * s, cy * s, r * s
+        w = max(1, int(round(width * s))) if outline else 0
+        self._draw.ellipse(
+            (int(round(scx - sr)), int(round(scy - sr)), int(round(scx + sr)), int(round(scy + sr))),
+            fill=fill,
+            outline=outline,
+            width=w,
+        )
+
+    def search_icon(
+        self,
+        cx: float,
+        cy: float,
+        r: float,
+        color: Tuple[int, int, int] = (132, 144, 166),
+        width: float = 1.5,
+    ) -> None:
+        s = self.ss
+        w = max(1, int(round(width * s)))
+        ring_cx = (cx - r * 0.16) * s
+        ring_cy = (cy - r * 0.16) * s
+        ring_r = r * 0.68 * s
+        self._draw.ellipse(
+            (
+                int(round(ring_cx - ring_r)),
+                int(round(ring_cy - ring_r)),
+                int(round(ring_cx + ring_r)),
+                int(round(ring_cy + ring_r)),
+            ),
+            outline=color,
+            width=w,
+        )
+        hx1 = ring_cx + ring_r * 0.68
+        hy1 = ring_cy + ring_r * 0.68
+        hx2 = (cx + r * 0.85) * s
+        hy2 = (cy + r * 0.85) * s
+        self._draw.line((int(round(hx1)), int(round(hy1)), int(round(hx2)), int(round(hy2))), fill=color, width=w)
+
+    def scrollbar(
+        self,
+        right_x: float,
+        top_y: float,
+        bottom_y: float,
+        scroll_offset: float,
+        viewport_span: float,
+        total_span: float,
+        *,
+        bar_width: float = 4.0,
+        thumb_color: Tuple[int, int, int] = (88, 100, 124),
+    ) -> None:
+        if total_span <= viewport_span or viewport_span <= 8:
+            return
+        track_h = max(12.0, bottom_y - top_y)
+        ratio = max(0.08, min(1.0, viewport_span / float(total_span)))
+        thumb_h = max(20.0, track_h * ratio)
+        max_scroll = max(1.0, float(total_span - viewport_span))
+        prog = max(0.0, min(1.0, float(scroll_offset) / max_scroll))
+        ty1 = top_y + (track_h - thumb_h) * prog
+        ty2 = ty1 + thumb_h
+        self.round_rect(
+            (right_x - bar_width, ty1, right_x, ty2),
+            radius=bar_width * 0.5,
+            fill=thumb_color,
+        )
+
+    def to_image(self) -> Image.Image:
+        if self.ss == 1:
+            return self._img
+        return self._img.resize((self.width, self.height), Image.Resampling.BILINEAR)
+
+    def to_bgra_bytes(self) -> bytes:
+        out = self.to_image()
+        r, g, b = out.split()
+        a = Image.new("L", (self.width, self.height), 255)
+        return Image.merge("RGBA", (b, g, r, a)).tobytes()
 
 
 def force_foreground_and_focus(

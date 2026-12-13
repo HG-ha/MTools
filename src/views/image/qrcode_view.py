@@ -577,31 +577,35 @@ class QRCodeGeneratorView(ft.Container):
         durations = []
 
         try:
-            for frame_idx in range(gif.n_frames):
-                gif.seek(frame_idx)
-                frame = gif.convert('RGB')
+            with tempfile.TemporaryDirectory(prefix="mt_qrgif_") as frame_dir_str:
+                frame_dir = Path(frame_dir_str)
+                for frame_idx in range(gif.n_frames):
+                    gif.seek(frame_idx)
+                    frame = gif.convert('RGB')
 
-                # 保存当前帧到临时文件
-                temp_frame = Path(tempfile.mkdtemp()) / f"frame_{frame_idx}.png"
-                frame.save(temp_frame)
+                    # 保存当前帧到临时目录（退出 with 块即自动释放）
+                    temp_frame = frame_dir / f"frame_{frame_idx}.png"
+                    frame.save(temp_frame)
 
-                # 叠加二维码
-                result = self._apply_background(qr_img, temp_frame, colorized)
+                    # 叠加二维码
+                    result = self._apply_background(qr_img, temp_frame, colorized)
 
-                # 应用调整
-                result = self._apply_adjustments(result, contrast, brightness)
+                    # 应用调整
+                    result = self._apply_adjustments(result, contrast, brightness)
 
-                frames.append(result)
+                    frames.append(result)
 
-                # 获取帧延迟
-                duration = gif.info.get('duration', 100)
-                durations.append(duration)
+                    # 获取帧延迟
+                    duration = gif.info.get('duration', 100)
+                    durations.append(duration)
 
         except EOFError:
             pass
 
-        # 保存为GIF
-        output_path = Path(tempfile.mkdtemp()) / "qrcode.gif"
+        # 保存为GIF（覆盖写入固定预览目录，避免每次生成泄漏临时文件夹）
+        preview_dir = (self.config_service.get_temp_dir() if self.config_service else Path(tempfile.gettempdir())) / "qrcode_preview"
+        preview_dir.mkdir(parents=True, exist_ok=True)
+        output_path = preview_dir / "qrcode.gif"
 
         if frames:
             frames[0].save(
@@ -659,16 +663,18 @@ class QRCodeGeneratorView(ft.Container):
                             result = self._apply_background(qr_img, bg_path, colorized)
                             result = self._apply_adjustments(result, contrast, brightness)
 
-                            # 保存
-                            temp_dir = Path(tempfile.mkdtemp())
+                            # 保存到统一的临时预览目录
+                            temp_dir = (self.config_service.get_temp_dir() if self.config_service else Path(tempfile.gettempdir())) / "qrcode_preview"
+                            temp_dir.mkdir(parents=True, exist_ok=True)
                             self.qr_image_path = temp_dir / "qrcode.png"
                             result.save(self.qr_image_path, quality=95)
                     else:
                         # 纯二维码
                         result = self._apply_adjustments(qr_img, contrast, brightness)
 
-                        # 保存
-                        temp_dir = Path(tempfile.mkdtemp())
+                        # 保存到统一的临时预览目录
+                        temp_dir = (self.config_service.get_temp_dir() if self.config_service else Path(tempfile.gettempdir())) / "qrcode_preview"
+                        temp_dir.mkdir(parents=True, exist_ok=True)
                         self.qr_image_path = temp_dir / "qrcode.png"
                         result.save(self.qr_image_path, quality=95)
 

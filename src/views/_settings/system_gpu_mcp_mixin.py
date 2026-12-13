@@ -233,6 +233,13 @@ class SettingsSystemGpuMcpMixin:
             url = self.mcp_endpoint_text.value
             self.mcp_config_field.value = self._build_mcp_cursor_config(url) if url else ""
             self.mcp_config_field.disabled = not url
+        try:
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            tb = getattr(main_view, "title_bar", None)
+            if tb is not None and hasattr(tb, "sync_mcp_indicator"):
+                tb.sync_mcp_indicator()
+        except Exception:
+            pass
 
     def _restart_mcp_service(self) -> None:
         """根据配置重启 MCP 服务。"""

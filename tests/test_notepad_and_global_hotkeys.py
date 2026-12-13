@@ -641,12 +641,11 @@ def test_macos_drag_permission_helper_layout_and_conflict_detection(monkeypatch,
         assert hasattr(card_cls, "mouseDownCanMoveWindow")
         assert len(mp.get_drag_authorization_targets()) >= 1
 
-        # 校验设置页已将「系统权限」提升为独立顶级标签页
+        # 校验设置页已将「系统权限」提升为独立顶级标签页（使用自适应防挤压分段标签栏）
         page = _mock_page()
         cfg = _IsolatedConfig(tmp_path / "cfg")
         sv = SettingsView(page, cfg)
-        tab_bar = sv.content.content.controls[0].controls[1]
-        tab_labels = [t.label for t in tab_bar.tabs]
+        tab_labels = [lbl for _k, lbl, _ic in sv.settings_tabs._items]
         assert "系统权限" in tab_labels
         sec = sv._build_macos_permissions_section()
         assert sec is not None and len(sv._mac_perm_list_col.controls) == 7

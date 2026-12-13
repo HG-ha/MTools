@@ -99,8 +99,9 @@ class CustomTitleBar(ft.Container):
         # 构建标题栏
         self._build_title_bar()
         
-        # 初始化系统托盘（如果启用）
-        if self.minimize_to_tray:
+        # 初始化系统托盘（开启收起到托盘或启用 MCP 服务时挂载托盘图标）
+        mcp_on = bool(self.config_service and self.config_service.get_config_value("mcp_enabled", False))
+        if self.minimize_to_tray or mcp_on:
             self._setup_tray_icon()
         
         # 异步加载天气数据（如果启用）
@@ -393,8 +394,8 @@ class CustomTitleBar(ft.Container):
         """构建标题栏UI（macOS / Windows 自适应布局）。"""
         is_mac = sys.platform == "darwin"
 
-        # ── 拖拽区域：应用图标 + 标题 ──
-        # ── 拖拽区域：标题（macOS 不显示图标） ──
+        # ── 拖拽区域：应用图标 + 标题（macOS 不显示左上角图标） ──
+        self._last_mcp_running_badge: Optional[bool] = None
         title_controls = []
         if not is_mac:
             title_controls.append(ft.Image(
@@ -775,38 +776,75 @@ class CustomTitleBar(ft.Container):
         except Exception:
             pass  # 忽略更新错误
     
-    def _create_tray_icon_image(self) -> Image.Image:
-        """创建托盘图标图像。
-        
-        Returns:
-            PIL Image 对象
-        """
-        # 尝试加载应用图标（pystray 需要绝对文件路径）
-        icon_path = _get_icon_abs_path()
-        
-        try:
-            if Path(icon_path).exists():
-                icon_image = Image.open(icon_path)
-                # 调整图标大小为适合托盘的尺寸
-                icon_image = icon_image.resize((64, 64), Image.Resampling.LANCZOS)
-                return icon_image
-        except Exception:
-            pass
-        
-        # 如果加载失败，创建一个简单的图标
-        width = 64
-        height = 64
-        image = Image.new('RGB', (width, height), '#667EEA')
-        dc = ImageDraw.Draw(image)
-        
-        # 绘制一个简单的字母 M
-        dc.text((width // 4, height // 4), 'M', fill='white')
-        
-        return image
-    
+    def _create_tray_icon_image(self, *, mcp_running: bool = False) -> Image.Image:
+        """创建托盘图标图像（当 MCP 运行中时自动叠加右上角高对比小绿点）。"""
+        from components.tray_menu import compose_tray_icon_image
+
+        return compose_tray_icon_image(
+            _get_icon_abs_path(),
+            mcp_running=mcp_running,
+            size=64,
+        )
+
     def _get_tray_mcp_service(self):
         main = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
         return getattr(main, "mcp_server_service", None)
+
+    def _open_mcp_settings_from_menu(self, *_args) -> None:
+        """从系统托盘/菜单栏右键菜单直达「设置 -> MCP 服务」。"""
+        self._show_window_from_tray()
+
+        async def _go_mcp_tab():
+            import asyncio
+
+            main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+            if main_view is None:
+                return
+            if hasattr(main_view, "_safe_go"):
+                main_view._safe_go("/settings")
+            else:
+                await self._page.push_route("/settings")
+            settings = getattr(main_view, "settings_view", None)
+            for _ in range(30):
+                if settings is not None:
+                    break
+                await asyncio.sleep(0.05)
+                settings = getattr(main_view, "settings_view", None)
+            if settings is not None:
+                if hasattr(settings, "select_group_by_name"):
+                    settings.select_group_by_name("MCP 服务")
+                self._page.update()
+
+        try:
+            self._page.run_task(_go_mcp_tab)
+        except Exception:
+            pass
+
+    def sync_mcp_indicator(self) -> None:
+        """同步系统托盘 / macOS 菜单栏图标的右上角 MCP 运行小绿点与右键菜单状态（不修改窗口内标题栏图标）。"""
+        svc = self._get_tray_mcp_service()
+        running = bool(svc and svc.is_running)
+        if running and self.tray_icon is None:
+            self._setup_tray_icon()
+        bp_fn = getattr(svc, "get_bound_port", None) if svc else None
+        gp_fn = getattr(svc, "get_port", None) if svc else None
+        port = ((bp_fn() if callable(bp_fn) else None) or (gp_fn() if callable(gp_fn) else None)) if running else None
+        tip = (f"{APP_TITLE} · MCP 运行中 (:{port})" if port else f"{APP_TITLE} · MCP 运行中") if running else APP_TITLE
+
+        if self.tray_icon is not None and self._last_mcp_running_badge != running:
+            self._last_mcp_running_badge = running
+            try:
+                if sys.platform == "darwin":
+                    if hasattr(self.tray_icon, "set_mcp_running"):
+                        self.tray_icon.set_mcp_running(running, tooltip=tip)
+                else:
+                    self.tray_icon.icon = self._create_tray_icon_image(mcp_running=running)
+                    self.tray_icon.title = tip
+            except Exception:
+                pass
+            self._refresh_tray_menu()
+        elif self.tray_icon is None:
+            self._last_mcp_running_badge = running
 
     def _open_clipboard_from_tray(self, icon=None, item=None) -> None:
         """从系统托盘/菜单栏呼出剪贴板历史浮窗。"""
@@ -850,9 +888,10 @@ class CustomTitleBar(ft.Container):
             logger.debug(f"刷新托盘菜单失败：{exc}")
 
     def _tray_mcp_changed(self):
+        self.sync_mcp_indicator()
         self._refresh_tray_menu()
         async def update_settings():
-            main = getattr(self._page, "_main_view", None)
+            main = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
             settings = getattr(main, "settings_view", None)
             if settings is not None:
                 settings._update_mcp_status_ui()
@@ -871,6 +910,7 @@ class CustomTitleBar(ft.Container):
     def _watch_tray_status(self, icon):
         previous = None
         while self.tray_icon is icon:
+            self.sync_mcp_indicator()
             signature = tuple((e.key, e.label, e.enabled, e.checked) if e else None for e in self._tray_entries())
             if signature != previous:
                 previous = signature
@@ -884,9 +924,18 @@ class CustomTitleBar(ft.Container):
         
         try:
             from components.tray_menu import McpTrayController
+            svc = self._get_tray_mcp_service()
+            is_mcp_on = bool(svc and svc.is_running)
+            self._last_mcp_running_badge = is_mcp_on
             self._tray_controller = McpTrayController(
-                self.config_service, self._get_tray_mcp_service, self._page.run_task,
-                self._copy_tray_mcp_endpoint, self._tray_mcp_error, self._tray_mcp_changed)
+                self.config_service,
+                self._get_tray_mcp_service,
+                self._page.run_task,
+                self._copy_tray_mcp_endpoint,
+                self._tray_mcp_error,
+                self._tray_mcp_changed,
+                open_settings=self._open_mcp_settings_from_menu,
+            )
             if sys.platform == "darwin":
                 from components.macos_tray import MacMenuBarItem
                 from utils import logger
@@ -901,14 +950,19 @@ class CustomTitleBar(ft.Container):
                     lambda: self._page.run_task(enable_close_event),
                     lambda exc: logger.error(f"菜单栏图标创建失败: {exc}"),
                     menu_provider=self._tray_entries,
+                    mcp_running=is_mcp_on,
                 )
                 threading.Thread(target=self._watch_tray_status, args=(self.tray_icon,), daemon=True).start()
                 return
 
-            # 创建托盘图标图像
-            icon_image = self._create_tray_icon_image()
-            
-            self.tray_icon = Icon(APP_TITLE, icon_image, APP_TITLE, Menu())
+            # 创建托盘图标图像（MCP 运行中时自带右上角小绿点）
+            icon_image = self._create_tray_icon_image(mcp_running=is_mcp_on)
+            init_tip = (
+                f"{APP_TITLE} · MCP 运行中 (:{svc.get_bound_port() or svc.get_port()})"
+                if is_mcp_on and svc
+                else APP_TITLE
+            )
+            self.tray_icon = Icon(APP_TITLE, icon_image, init_tip, Menu())
             self._refresh_tray_menu()
             threading.Thread(target=self._watch_tray_status, args=(self.tray_icon,), daemon=True).start()
 
@@ -1044,12 +1098,16 @@ class CustomTitleBar(ft.Container):
             # 启用托盘功能
             if self.tray_icon is None:
                 self._setup_tray_icon()
+            elif sys.platform == "darwin" and self._mac_tray_ready():
+                self._page.window.prevent_close = True
+                self._page.update()
         else:
             if sys.platform == "darwin":
                 self._page.window.prevent_close = False
                 self._page.update()
-            # 禁用托盘功能
-            if self.tray_icon:
+            # 禁用收起到托盘时，若 MCP 服务仍在运行则保留托盘状态指示，否则移除托盘图标
+            svc = self._get_tray_mcp_service()
+            if not (svc and svc.is_running) and self.tray_icon:
                 self.tray_icon.stop()
                 self.tray_icon = None
     
@@ -1073,6 +1131,14 @@ class CustomTitleBar(ft.Container):
         if getattr(self, "_closing_started", False):
             return
         self._closing_started = True
+        
+        # 退出前主动卸载托盘图标，避免 Windows 任务栏残留幽灵图标
+        try:
+            if self.tray_icon is not None:
+                self.tray_icon.stop()
+                self.tray_icon = None
+        except Exception:
+            pass
         
         # 保存窗口状态并停止后台剪贴板监听
         try:

@@ -33,9 +33,23 @@ def _work_areas(pixel_ratio: float) -> list[Rect]:
                      f.size.width, f.size.height)
                 for f in frames
             ]
-        if sys.platform == "win32" and pixel_ratio > 0:
+        if sys.platform == "win32":
             import ctypes
             import win32api
+
+            eff_ratio = pixel_ratio
+            if not (eff_ratio and eff_ratio > 0):
+                try:
+                    if hasattr(ctypes.windll.user32, "GetDpiForSystem"):
+                        ctypes.windll.user32.GetDpiForSystem.argtypes = []
+                        ctypes.windll.user32.GetDpiForSystem.restype = ctypes.c_uint
+                        dpi = int(ctypes.windll.user32.GetDpiForSystem())
+                        if dpi >= 96:
+                            eff_ratio = dpi / 96.0
+                except Exception:
+                    eff_ratio = 0.0
+            if not (eff_ratio and eff_ratio > 0):
+                return []
 
             # window_manager 用当前 Flutter 窗口的缩放比换算整个虚拟桌面的物理坐标。
             set_dpi = ctypes.windll.user32.SetThreadDpiAwarenessContext
@@ -52,8 +66,8 @@ def _work_areas(pixel_ratio: float) -> list[Rect]:
             for monitor in monitors:
                 left, top, right, bottom = monitor["Work"]
                 areas.append(Rect(
-                    left / pixel_ratio, top / pixel_ratio,
-                    (right - left) / pixel_ratio, (bottom - top) / pixel_ratio,
+                    left / eff_ratio, top / eff_ratio,
+                    (right - left) / eff_ratio, (bottom - top) / eff_ratio,
                 ))
             return areas
         if sys.platform.startswith("linux"):
@@ -111,7 +125,9 @@ def configure_window(page, config=None) -> bool:
     if page.web:
         return False
     window = page.window
-    areas = [r for r in _work_areas(page.media.device_pixel_ratio) if r.width > 0 and r.height > 0]
+    media = getattr(page, "media", None)
+    dpr = float(getattr(media, "device_pixel_ratio", 0.0) or 0.0) if media is not None else 0.0
+    areas = [r for r in _work_areas(dpr) if r.width > 0 and r.height > 0]
     if areas:
         keys = ("window_left", "window_top", "window_width", "window_height")
         values = [config.get_config_value(k) if config else None for k in keys]

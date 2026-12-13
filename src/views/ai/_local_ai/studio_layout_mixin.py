@@ -6,6 +6,7 @@ from __future__ import annotations
 import flet as ft
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    WorkspaceActionPill,
     workspace_switch,
     ResizableSplitRow,
     empty_state_box,
@@ -38,11 +39,14 @@ class LocalAiStudioLayoutMixin:
     """本地 AI 视图：顶层导航与对话工作台、模型市场、已安装管理面板 UI 构建。"""
 
     def _build_ui(self) -> None:
+        self._last_top_bar_width: float = 0.0
         self.mode_tabs, self._set_mode_tab = segmented_tabs(
             [
                 ("studio", "对话创作", ft.Icons.AUTO_AWESOME_OUTLINED),
+                ("media", "媒体库", ft.Icons.PERM_MEDIA_OUTLINED),
                 ("market", "模型广场", ft.Icons.STOREFRONT_OUTLINED),
                 ("installed", "我的模型", ft.Icons.STORAGE_OUTLINED),
+                ("mcp", "MCP 工具", ft.Icons.EXTENSION_OUTLINED),
                 ("server", "服务设置", ft.Icons.TUNE_ROUNDED),
             ],
             "studio",
@@ -50,8 +54,8 @@ class LocalAiStudioLayoutMixin:
         )
 
         self.model_dropdown = workspace_dropdown(
-            width=226,
-            height=34,
+            width=212,
+            height=32,
             text_size=12,
             content_padding=ft.Padding.only(left=10, right=4, top=2, bottom=2),
             hint_text="选择模型",
@@ -82,33 +86,44 @@ class LocalAiStudioLayoutMixin:
             ),
         )
 
-        # 仅当模型常驻内存时才显示「释放内存」按钮，平时完全隐藏不打扰用户
-        self.load_btn = ft.OutlinedButton(
+        # 仅当模型常驻内存时才显示「释放内存」按钮，跟随自定义外观且窄窗口自动折叠文字
+        self.load_btn = WorkspaceActionPill(
             "释放内存",
-            icon=ft.Icons.POWER_SETTINGS_NEW_ROUNDED,
-            height=32,
-            visible=False,
-            on_click=self._on_toggle_load_click,
+            ft.Icons.POWER_SETTINGS_NEW_ROUNDED,
+            self._on_toggle_load_click,
             tooltip="关闭后台运行中的模型并释放占用的电脑内存",
+            visible=False,
         )
 
-        self.toggle_sidebar_btn = ft.IconButton(
+        self.toggle_sidebar_icon_btn = ft.IconButton(
             icon=ft.Icons.VIEW_SIDEBAR_OUTLINED,
-            icon_size=17,
-            width=32,
-            height=32,
+            icon_size=16,
+            width=30,
+            height=30,
             padding=0,
-            tooltip="展开 / 收起历史对话列表",
+            tooltip="收起 / 展开历史对话侧栏",
             on_click=self._on_toggle_sidebar,
             style=ft.ButtonStyle(
-                shape=ft.RoundedRectangleBorder(radius=7),
-                bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-                side=ft.BorderSide(1, ft.Colors.OUTLINE_VARIANT),
+                shape=ft.RoundedRectangleBorder(radius=6),
+                bgcolor=ft.Colors.TRANSPARENT,
+                color=ft.Colors.PRIMARY,
+                padding=0,
             ),
         )
+        self.toggle_sidebar_btn = SurfaceContainer(
+            surface_role="input",
+            width=32,
+            height=32,
+            border_radius=7,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            alignment=ft.Alignment.CENTER,
+            content=self.toggle_sidebar_icon_btn,
+        )
 
-        top_bar = ft.Container(
+        self.top_bar = ft.Container(
             height=36,
+            on_size_change=self._on_top_bar_resize,
             content=ft.Row(
                 controls=[
                     self.mode_tabs,
@@ -135,19 +150,25 @@ class LocalAiStudioLayoutMixin:
         )
 
         self.studio_pane = self._build_studio_pane()
+        self.media_pane = self._build_media_pane()
         self.market_pane = self._build_market_pane()
         self.installed_pane = self._build_installed_pane()
+        self.mcp_pane = self._build_mcp_pane()
         self.server_pane = self._build_server_pane()
+        self.media_pane.visible = False
         self.market_pane.visible = False
         self.installed_pane.visible = False
+        self.mcp_pane.visible = False
         self.server_pane.visible = False
 
         self.content = ft.Column(
             controls=[
-                top_bar,
+                self.top_bar,
                 self.studio_pane,
+                self.media_pane,
                 self.market_pane,
                 self.installed_pane,
+                self.mcp_pane,
                 self.server_pane,
             ],
             spacing=8,
@@ -155,19 +176,82 @@ class LocalAiStudioLayoutMixin:
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
+    def _on_top_bar_resize(self, e) -> None:
+        try:
+            w = float(getattr(e, "width", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if w <= 0:
+            return
+        self._last_top_bar_width = w
+        self._apply_top_bar_responsive_layout(do_update=True)
+
+    def _apply_top_bar_responsive_layout(self, *, do_update: bool = False) -> bool:
+        w = float(getattr(self, "_last_top_bar_width", 0.0) or 0.0)
+        if w <= 0:
+            return False
+        narrow = w < 830.0
+        changed = self.load_btn.set_compact(narrow, do_update=do_update)
+        target_dd_w = 160 if narrow else 212
+        if self.model_dropdown.width != target_dd_w:
+            self.model_dropdown.width = target_dd_w
+            changed = True
+            if do_update:
+                self._safe_update(self.model_dropdown)
+
+        right_w = 0.0
+        if self.toggle_sidebar_btn.visible:
+            right_w += 38.0
+        if self.model_dropdown.visible:
+            right_w += float(self.model_dropdown.width or 212) + 8.0
+        if self.load_btn.visible:
+            right_w += 40.0 if self.load_btn.is_compact else 94.0
+        if self.top_dl_pill_btn.visible:
+            right_w += 164.0
+
+        avail_tabs = max(150.0, w - right_w - 14.0)
+        tabs_changed = self.mode_tabs.set_available_width(avail_tabs, do_update=do_update)
+        return changed or tabs_changed
+
     def _build_studio_pane(self) -> ft.Container:
         self.role_dropdown = workspace_dropdown(
             label="助手角色",
+            expand=True,
             value=self._role_key,
             options=[ft.dropdown.Option(k, v[0]) for k, v in ROLE_PRESETS.items()],
             on_select=self._on_role_change,
         )
 
         self.session_list_col = ft.Column(
-            spacing=4,
+            spacing=5,
             scroll=ft.ScrollMode.AUTO,
             expand=True,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+
+        clear_sessions_btn = SurfaceContainer(
+            surface_role="input",
+            width=34,
+            height=34,
+            border_radius=8,
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            alignment=ft.Alignment.CENTER,
+            content=ft.IconButton(
+                icon=ft.Icons.DELETE_SWEEP_OUTLINED,
+                icon_size=15.5,
+                width=32,
+                height=32,
+                padding=0,
+                tooltip="清空历史记录",
+                on_click=self._on_clear_all_sessions,
+                style=ft.ButtonStyle(
+                    shape=ft.RoundedRectangleBorder(radius=7),
+                    bgcolor=ft.Colors.TRANSPARENT,
+                    color=ft.Colors.ON_SURFACE_VARIANT,
+                    padding=0,
+                ),
+            ),
         )
 
         self.session_sidebar = workspace_panel(
@@ -178,31 +262,28 @@ class LocalAiStudioLayoutMixin:
                             ft.FilledTonalButton(
                                 "新建对话",
                                 icon=ft.Icons.ADD_COMMENT_OUTLINED,
+                                height=34,
+                                expand=True,
+                                style=ft.ButtonStyle(
+                                    shape=ft.RoundedRectangleBorder(radius=8),
+                                    padding=ft.Padding.symmetric(horizontal=10, vertical=0),
+                                ),
                                 on_click=self._on_new_session,
                             ),
-                            ft.Container(expand=True),
-                            ft.IconButton(
-                                icon=ft.Icons.DELETE_SWEEP_OUTLINED,
-                                icon_size=16,
-                                width=28,
-                                height=28,
-                                padding=0,
-                                tooltip="清空历史记录",
-                                on_click=self._on_clear_all_sessions,
-                            ),
+                            clear_sessions_btn,
                         ],
-                        spacing=4,
+                        spacing=6,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    self.role_dropdown,
-                    ft.Divider(height=1, color=ft.Colors.OUTLINE_VARIANT),
+                    ft.Row([self.role_dropdown], spacing=0),
+                    ft.Divider(height=1, color=ft.Colors.with_opacity(0.45, ft.Colors.OUTLINE_VARIANT)),
                     self.session_list_col,
                 ],
                 spacing=8,
                 expand=True,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
-            width=198,
+            width=212,
         )
 
         self.welcome_box = ft.Container(expand=True, alignment=ft.Alignment.CENTER)
@@ -685,16 +766,27 @@ class LocalAiStudioLayoutMixin:
             content_padding=ft.Padding.symmetric(horizontal=6, vertical=4),
         )
 
-        # 输入框底部简洁操作栏
+        # 输入框底部简洁操作栏（统一 28px 胶囊尺寸，窄窗口下可横向滑动绝不挤压发送键）
+        _attach_pill_style = ft.ButtonStyle(
+            shape=ft.RoundedRectangleBorder(radius=14),
+            padding=ft.Padding.symmetric(horizontal=9, vertical=0),
+            visual_density=ft.VisualDensity.COMPACT,
+            text_style=ft.TextStyle(size=11.5),
+            icon_size=14.5,
+        )
         self.attach_img_btn = ft.TextButton(
             "图片",
             icon=ft.Icons.IMAGE_OUTLINED,
+            height=28,
+            style=_attach_pill_style,
             on_click=self._on_pick_images,
             tooltip="添加图片进行问答或文字提取",
         )
         self.attach_audio_btn = ft.TextButton(
             "语音",
             icon=ft.Icons.GRAPHIC_EQ_ROUNDED,
+            height=28,
+            style=_attach_pill_style,
             on_click=self._on_pick_omni_audios,
             visible=False,
             tooltip="添加语音片段供全模态模型听取理解",
@@ -702,12 +794,16 @@ class LocalAiStudioLayoutMixin:
         self.attach_doc_btn = ft.TextButton(
             "文档",
             icon=ft.Icons.ATTACH_FILE_ROUNDED,
+            height=28,
+            style=_attach_pill_style,
             on_click=self._on_pick_docs,
             tooltip="添加 PDF、Word 或文本文档进行阅读总结",
         )
         self.ocr_quick_btn = ft.TextButton(
             "提取表格文字",
             icon=ft.Icons.TABLE_CHART_OUTLINED,
+            height=28,
+            style=_attach_pill_style,
             on_click=self._on_quick_vl_ocr,
             visible=False,
             tooltip="自动识别图片中的文字与表格内容",
@@ -800,17 +896,27 @@ class LocalAiStudioLayoutMixin:
         self.send_btn = ft.FilledButton(
             "发送",
             icon=ft.Icons.ARROW_UPWARD_ROUNDED,
+            height=32,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=9),
+                padding=ft.Padding.symmetric(horizontal=14, vertical=0),
+            ),
             on_click=self._on_send_click,
         )
         self.stop_btn = ft.FilledTonalButton(
             "停止",
             icon=ft.Icons.STOP_ROUNDED,
+            height=32,
             visible=False,
+            style=ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=9),
+                padding=ft.Padding.symmetric(horizontal=14, vertical=0),
+            ),
             on_click=self._on_stop_click,
         )
 
         composer_card = SurfaceContainer(
-            surface_role="panel",
+            surface_role="input",
             content=ft.Column(
                 controls=[
                     self.image_gen_bar,
@@ -820,27 +926,30 @@ class LocalAiStudioLayoutMixin:
                     self.svg_img2svg_bar,
                     self.attachments_row,
                     self.prompt_input,
+                    ft.Divider(height=1, color=ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE)),
                     ft.Row(
                         controls=[
-                            ft.Row(
-                                controls=[
-                                    self.think_chip,
-                                    self.web_search_chip,
-                                    self.max_tokens_menu,
-                                    self.attach_img_btn,
-                                    self.attach_audio_btn,
-                                    self.attach_doc_btn,
-                                    self.ocr_quick_btn,
-                                ],
-                                spacing=4,
-                                tight=True,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                            ft.Container(
+                                expand=True,
+                                content=ft.Row(
+                                    controls=[
+                                        self.think_chip,
+                                        self.web_search_chip,
+                                        self.max_tokens_menu,
+                                        self.attach_img_btn,
+                                        self.attach_audio_btn,
+                                        self.attach_doc_btn,
+                                        self.ocr_quick_btn,
+                                    ],
+                                    spacing=5,
+                                    scroll=ft.ScrollMode.AUTO,
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
                             ),
-                            ft.Container(expand=True),
                             self.send_btn,
                             self.stop_btn,
                         ],
-                        spacing=6,
+                        spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                 ],
@@ -850,8 +959,8 @@ class LocalAiStudioLayoutMixin:
             ),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=10,
-            padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+            border_radius=12,
+            padding=ft.Padding.only(left=12, right=10, top=8, bottom=8),
         )
 
         main_stage = workspace_panel(
@@ -939,27 +1048,29 @@ class LocalAiStudioLayoutMixin:
             ),
         )
 
-        filter_bar = ft.Row(
-            controls=[
-                self.market_cat_tabs,
-                self.market_search_box,
-                ft.FilledTonalButton(
-                    "搜索",
-                    height=34,
-                    icon=ft.Icons.SEARCH_ROUNDED,
-                    on_click=lambda e: self._refresh_market_feed(force=True),
-                ),
-                ft.OutlinedButton(
-                    "刷新",
-                    height=34,
-                    icon=ft.Icons.REFRESH_ROUNDED,
-                    on_click=lambda e: self._refresh_market_feed(force=True),
-                ),
-            ],
-            spacing=8,
-            run_spacing=6,
-            wrap=True,
-            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+        filter_bar = ft.Container(
+            on_size_change=self._on_market_filter_bar_resize,
+            content=ft.Row(
+                controls=[
+                    self.market_cat_tabs,
+                    ft.Container(expand=True),
+                    self.market_search_box,
+                    ft.FilledTonalButton(
+                        "搜索",
+                        height=34,
+                        icon=ft.Icons.SEARCH_ROUNDED,
+                        on_click=lambda e: self._refresh_market_feed(force=True),
+                    ),
+                    ft.OutlinedButton(
+                        "刷新",
+                        height=34,
+                        icon=ft.Icons.REFRESH_ROUNDED,
+                        on_click=lambda e: self._refresh_market_feed(force=True),
+                    ),
+                ],
+                spacing=8,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
         )
 
         hw = self.gguf_service.hardware_info()
@@ -1102,6 +1213,21 @@ class LocalAiStudioLayoutMixin:
             expand=True,
         )
 
+    def _on_market_filter_bar_resize(self, e) -> None:
+        try:
+            w = float(getattr(e, "width", 0) or 0)
+        except (TypeError, ValueError):
+            return
+        if w <= 0:
+            return
+        narrow = w < 880.0
+        target_sb_w = 186 if narrow else 248
+        if self.market_search_box.width != target_sb_w:
+            self.market_search_box.width = target_sb_w
+            self._safe_update(self.market_search_box)
+        avail_cat = max(140.0, w - float(target_sb_w) - 182.0)
+        self.market_cat_tabs.set_available_width(avail_cat, do_update=True)
+
     def _switch_to_mode(self, mode: str) -> None:
         self._set_mode_tab(mode)
         self._on_mode_change(mode)
@@ -1111,14 +1237,19 @@ class LocalAiStudioLayoutMixin:
             return
         self._active_mode = mode
         self.studio_pane.visible = mode == "studio"
+        self.media_pane.visible = mode == "media"
         self.market_pane.visible = mode == "market"
         self.installed_pane.visible = mode == "installed"
+        self.mcp_pane.visible = mode == "mcp"
         self.server_pane.visible = mode == "server"
         self.toggle_sidebar_btn.visible = mode == "studio"
         self.model_dropdown.visible = bool(self.model_dropdown.options) and (mode == "studio")
         self._refresh_top_status()
+        self._apply_top_bar_responsive_layout(do_update=False)
 
-        if mode == "market":
+        if mode == "media":
+            self._refresh_media_library()
+        elif mode == "market":
             self._render_market_repo_list()
             if not self._market_synced_once:
                 self._market_synced_once = True
@@ -1127,6 +1258,9 @@ class LocalAiStudioLayoutMixin:
                 self._inspect_repo_async(self._selected_repo)
         elif mode == "installed":
             self._render_installed_list()
+        elif mode == "mcp":
+            self._render_external_mcp_list()
+            self._render_mcp_detail_pane()
         elif mode == "server":
             self._refresh_server_pane_ui()
             if hasattr(self, "compute_policy_txt"):
@@ -1138,4 +1272,11 @@ class LocalAiStudioLayoutMixin:
 
     def _on_toggle_sidebar(self, e=None) -> None:
         self.session_sidebar.visible = not self.session_sidebar.visible
+        if hasattr(self, "toggle_sidebar_icon_btn"):
+            self.toggle_sidebar_icon_btn.style = ft.ButtonStyle(
+                shape=ft.RoundedRectangleBorder(radius=6),
+                bgcolor=ft.Colors.TRANSPARENT,
+                color=ft.Colors.PRIMARY if self.session_sidebar.visible else ft.Colors.ON_SURFACE_VARIANT,
+                padding=0,
+            )
         self._safe_update()

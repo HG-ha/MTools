@@ -11,6 +11,7 @@ from constants.fonts import MONO_FONT_FAMILY
 from components.extension_manager import show_extension_manager
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    workspace_dialog,
     workspace_switch,
     ResizableSplitRow,
     empty_state_box,
@@ -104,12 +105,6 @@ class LocalAiServerParamsMixin:
                         spacing=8,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
-                    ft.Text(
-                        "同时兼容 OpenAI (/v1/chat/completions, /v1/images/generations, /v1/videos/generations, /v1/audio/speech, /v1/audio/music) "
-                        "与 Ollama (/api/tags, /api/show, /api/chat) 双协议，支持全部自定义参数透传与按模型实时参数自省（/docs 与 /v1/models/{id}）。",
-                        size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
                     ft.Row(
                         controls=[
                             self.api_port_tf,
@@ -176,9 +171,9 @@ class LocalAiServerParamsMixin:
         )
         self.auto_model_dropdown = workspace_dropdown(
             label="启动时自动预热常驻模型",
-            width=260,
+            width=292,
             value=str(srv_cfg.get("auto_load_model_id", "")),
-            options=[ft.dropdown.Option("", "不预热（收到提问或 API 请求时按需加载）")],
+            options=[ft.dropdown.Option("", "不预热（收到提问或请求时按需加载）")],
             on_select=self._on_save_startup_policy,
         )
         self.keep_alive_dropdown = workspace_dropdown(
@@ -275,7 +270,7 @@ class LocalAiServerParamsMixin:
         mtok_is_custom = saved_mtok_str not in _max_tok_presets
         self.param_max_tokens_dropdown = workspace_dropdown(
             label="默认最大输出 (Output Tokens)",
-            width=205,
+            width=232,
             value="custom" if mtok_is_custom else saved_mtok_str,
             options=[
                 ft.dropdown.Option("1024", "1K (1024 · 简短)"),
@@ -448,80 +443,10 @@ class LocalAiServerParamsMixin:
             ),
         )
 
-        # 卡片 1.5：Agent 工具编排与外部 MCP 接入
-        cur_rounds = str(self.agent_harness.get_max_rounds())
-        if cur_rounds not in ("6", "10", "15", "25"):
-            cur_rounds = "10"
-        self.agent_max_rounds_dropdown = workspace_dropdown(
-            label="单轮最大工具步数",
-            width=170,
-            value=cur_rounds,
-            options=[
-                ft.dropdown.Option("6", "6 步 (轻量快速)"),
-                ft.dropdown.Option("10", "10 步 (推荐日常)"),
-                ft.dropdown.Option("15", "15 步 (复杂多步)"),
-                ft.dropdown.Option("25", "25 步 (深度编排)"),
-            ],
-            on_select=self._on_change_agent_max_rounds,
-        )
-        self.ext_mcp_list_col = ft.Column(
-            spacing=6,
-            tight=True,
-            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-        )
-        self._render_external_mcp_list()
-
-        agent_mcp_card = SurfaceContainer(
-            surface_role="card",
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=10,
-            padding=14,
-            content=ft.Column(
-                controls=[
-                    ft.Row(
-                        [
-                            ft.Icon(ft.Icons.CONSTRUCTION_ROUNDED, size=18, color=ft.Colors.PRIMARY),
-                            ft.Text("Agent 工具编排与外部 MCP 接入", size=15, weight=ft.FontWeight.W_600),
-                        ],
-                        spacing=8,
-                    ),
-                    ft.Text(
-                        "文本对话与视觉多模态模型已默认内置 Agent 能力，可按需自动调用 MTools 80+ 项桌面工具、会话文件沙箱与气泡内审批脚本；亦可在此接入 Cua Driver 等外部 MCP 服务。",
-                        size=11,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
-                    ft.Row(
-                        controls=[
-                            self.agent_max_rounds_dropdown,
-                            ft.FilledTonalButton(
-                                "一键接入 Cua Driver (后台桌面控制)",
-                                icon=ft.Icons.DESKTOP_MAC_OUTLINED,
-                                on_click=self._on_add_cua_driver_mcp,
-                            ),
-                            ft.OutlinedButton(
-                                "添加外部 MCP 服务",
-                                icon=ft.Icons.ADD_ROUNDED,
-                                on_click=self._on_open_add_ext_mcp_dialog,
-                            ),
-                        ],
-                        spacing=10,
-                        run_spacing=8,
-                        wrap=True,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    self.ext_mcp_list_col,
-                ],
-                spacing=10,
-                tight=True,
-                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-            ),
-        )
-
         return ft.Container(
             content=workspace_panel(
                 ft.Column(
-                    controls=[api_card, agent_mcp_card, autostart_card, params_card],
+                    controls=[api_card, autostart_card, params_card],
                     spacing=10,
                     scroll=ft.ScrollMode.AUTO,
                     expand=True,
@@ -554,7 +479,7 @@ class LocalAiServerParamsMixin:
             m for m in self.gguf_service.list_installed_models()
             if str(m.get("capability") or "chat") in ("chat", "vision", "svg")
         ]
-        opts = [ft.dropdown.Option("", "不预热（收到提问或 API 请求时按需加载）")]
+        opts = [ft.dropdown.Option("", "不预热（收到提问或请求时按需加载）")]
         for m in chat_models:
             opts.append(ft.dropdown.Option(m["id"], _friendly_model_name(str(m.get("title") or m["id"]))))
         self.auto_model_dropdown.options = opts
@@ -562,254 +487,8 @@ class LocalAiServerParamsMixin:
         self.auto_model_dropdown.value = cur_auto if any(o.key == cur_auto for o in opts) else ""
         if hasattr(self, "os_boot_status_txt"):
             self.os_boot_status_txt.value = self._format_os_boot_status()
-        self._render_external_mcp_list()
-
-    def _on_change_agent_max_rounds(self, e=None) -> None:
-        try:
-            val = int(self.agent_max_rounds_dropdown.value or "10")
-            saved = self.agent_harness.set_max_rounds(val)
-            self._toast(f"已更新 Agent 单轮最大工具步数为 {saved} 步")
-        except Exception:
-            pass
-
-    def _render_external_mcp_list(self) -> None:
-        if not hasattr(self, "ext_mcp_list_col"):
-            return
-        servers = self.agent_harness.external_mcp.list_servers()
-        if not servers:
-            self.ext_mcp_list_col.controls = [
-                ft.Text(
-                    "当前未配置外部 MCP 服务（MTools 内置 80+ 项工具已默认就绪；点击上方按钮可一键接入 Cua Driver 或自定义 MCP）。",
-                    size=11,
-                    color=ft.Colors.ON_SURFACE_VARIANT,
-                )
-            ]
-            return
-
-        rows: list[ft.Control] = []
-        for srv in servers:
-            sid = srv["id"]
-            trans = str(srv.get("transport") or "stdio")
-            endpoint_desc = (
-                f"{srv.get('command', '')} {' '.join(srv.get('args') or [])}".strip()
-                if trans == "stdio"
-                else str(srv.get("url") or "")
-            )
-            rows.append(
-                ft.Container(
-                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                    border_radius=8,
-                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
-                    content=ft.Row(
-                        controls=[
-                            workspace_switch(
-                                value=bool(srv.get("enabled", True)),
-                                on_change=lambda ev, s_id=sid: self._on_toggle_ext_mcp_enabled(s_id, bool(ev.control.value)),
-                            ),
-                            ft.Column(
-                                controls=[
-                                    ft.Row(
-                                        [
-                                            ft.Text(str(srv.get("name") or sid), size=12, weight=ft.FontWeight.W_600),
-                                            status_pill(trans.upper(), tone="info"),
-                                        ],
-                                        spacing=6,
-                                        tight=True,
-                                    ),
-                                    ft.Text(
-                                        endpoint_desc or sid,
-                                        size=11,
-                                        color=ft.Colors.ON_SURFACE_VARIANT,
-                                        max_lines=1,
-                                        overflow=ft.TextOverflow.ELLIPSIS,
-                                    ),
-                                ],
-                                spacing=2,
-                                tight=True,
-                                expand=True,
-                            ),
-                            ft.Checkbox(
-                                label="免确认动作",
-                                value=bool(srv.get("auto_approve_actions", False)),
-                                tooltip="勾选后调用此 MCP 的点击/修改类工具不再逐次弹窗确认（只读工具默认始终免确认）",
-                                on_change=lambda ev, s_id=sid: self._on_toggle_ext_mcp_auto_approve(s_id, bool(ev.control.value)),
-                            ),
-                            ft.TextButton(
-                                "测试连接",
-                                icon=ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED,
-                                on_click=lambda _, s_obj=dict(srv): self._on_test_ext_mcp(s_obj),
-                            ),
-                            ft.IconButton(
-                                icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
-                                icon_size=16,
-                                tooltip="移除此外部 MCP 服务",
-                                on_click=lambda _, s_id=sid: self._on_remove_ext_mcp(s_id),
-                            ),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                )
-            )
-        self.ext_mcp_list_col.controls = rows
-
-    def _on_toggle_ext_mcp_enabled(self, server_id: str, enabled: bool) -> None:
-        servers = self.agent_harness.external_mcp.list_servers()
-        for s in servers:
-            if s["id"] == server_id:
-                s["enabled"] = enabled
-        self.agent_harness.external_mcp.save_servers(servers)
-        self._render_external_mcp_list()
-        self._safe_update()
-
-    def _on_toggle_ext_mcp_auto_approve(self, server_id: str, auto_ok: bool) -> None:
-        servers = self.agent_harness.external_mcp.list_servers()
-        for s in servers:
-            if s["id"] == server_id:
-                s["auto_approve_actions"] = auto_ok
-        self.agent_harness.external_mcp.save_servers(servers)
-
-    def _on_remove_ext_mcp(self, server_id: str) -> None:
-        self.agent_harness.external_mcp.remove_server(server_id)
-        self._render_external_mcp_list()
-        self._toast(f"已移除外部 MCP 服务：{server_id}")
-        self._safe_update()
-
-    def _on_add_cua_driver_mcp(self, e=None) -> None:
-        bin_p = detect_cua_driver_binary()
-        preset = build_cua_driver_mcp_preset()
-        preset["enabled"] = True
-        self.agent_harness.external_mcp.upsert_server(preset)
-        self._render_external_mcp_list()
-        if bin_p:
-            self._toast(f"已接入 Cua Driver 后台桌面自动化 ({bin_p})")
-        else:
-            self._toast("已添加 Cua Driver 配置模板（未检测到 ~/.local/bin/cua-driver，请确认已安装）")
-        self._safe_update()
-
-    def _on_test_ext_mcp(self, srv: dict[str, Any]) -> None:
-        self._toast(f"正在连接 {srv.get('name') or srv['id']} 获取工具清单…")
-
-        def _probe() -> None:
-            try:
-                tools = self.agent_harness.external_mcp.list_tools(srv, force_refresh=True)
-                self._toast(f"连接成功：{srv.get('name') or srv['id']} 共提供 {len(tools)} 个 MCP 工具")
-            except Exception as exc:
-                self._toast(f"MCP 连接失败：{exc}", error=True)
-
-        threading.Thread(target=_probe, daemon=True, name="ext-mcp-probe").start()
-
-    def _on_open_add_ext_mcp_dialog(self, e=None) -> None:
-        if not self._saved_page:
-            return
-        import json as _json
-        import shlex as _shlex
-
-        name_tf = workspace_text_field(label="服务名称 / ID", hint_text="例如：filesystem 或 github")
-        trans_dd = workspace_dropdown(
-            label="传输协议",
-            width=200,
-            value="stdio",
-            options=[
-                ft.dropdown.Option("stdio", "本地命令行 (stdio)"),
-                ft.dropdown.Option("streamable_http", "HTTP Streamable (/mcp)"),
-                ft.dropdown.Option("sse", "HTTP SSE (/sse)"),
-            ],
-        )
-        cmd_or_url_tf = workspace_text_field(
-            label="启动命令 (stdio) 或服务 URL (HTTP)",
-            hint_text="例如：npx  或  http://127.0.0.1:8080/mcp",
-        )
-        args_tf = workspace_text_field(
-            label="命令参数（空格分隔，仅 stdio 使用）",
-            hint_text="例如：-y @modelcontextprotocol/server-filesystem /Users/me/Docs",
-        )
-        raw_json_tf = ft.TextField(
-            label="或直接粘贴 mcpServers JSON 配置（优先解析此项）",
-            hint_text='{"mcpServers": {"my-tool": {"command": "uvx", "args": ["mcp-server-git"]}}}',
-            multiline=True,
-            min_lines=3,
-            max_lines=5,
-            text_size=12,
-        )
-
-        def _do_add(_ev) -> None:
-            raw_j = (raw_json_tf.value or "").strip()
-            if raw_j:
-                try:
-                    parsed = _json.loads(raw_j)
-                    mp = parsed.get("mcpServers") if isinstance(parsed, dict) and isinstance(parsed.get("mcpServers"), dict) else parsed
-                    if not isinstance(mp, dict):
-                        raise ValueError("JSON 顶层需为对象")
-                    added = 0
-                    if "command" in mp or "url" in mp:
-                        mp = {(name_tf.value or "custom-mcp").strip() or "custom-mcp": mp}
-                    for k, cfg in mp.items():
-                        if not isinstance(cfg, dict):
-                            continue
-                        url_s = str(cfg.get("url") or "").strip()
-                        t_mode = str(cfg.get("transport") or ("sse" if url_s.endswith("/sse") else ("streamable_http" if url_s else "stdio")))
-                        self.agent_harness.external_mcp.upsert_server({
-                            "id": str(k),
-                            "name": str(cfg.get("name") or k),
-                            "enabled": True,
-                            "transport": t_mode,
-                            "command": str(cfg.get("command") or ""),
-                            "args": list(cfg.get("args") or []),
-                            "env": dict(cfg.get("env") or {}),
-                            "url": url_s,
-                            "headers": dict(cfg.get("headers") or {}),
-                        })
-                        added += 1
-                    self._saved_page.pop_dialog()
-                    self._render_external_mcp_list()
-                    self._toast(f"已导入 {added} 个外部 MCP 服务")
-                    self._safe_update()
-                    return
-                except Exception as exc:
-                    self._toast(f"JSON 解析失败：{exc}", error=True)
-                    return
-
-            nm = (name_tf.value or "").strip()
-            target = (cmd_or_url_tf.value or "").strip()
-            t_mode = str(trans_dd.value or "stdio")
-            if not nm or not target:
-                self._toast("请填写服务名称及启动命令/URL，或直接粘贴 JSON", error=True)
-                return
-            arg_list = _shlex.split(args_tf.value or "") if t_mode == "stdio" and (args_tf.value or "").strip() else []
-            self.agent_harness.external_mcp.upsert_server({
-                "id": nm,
-                "name": nm,
-                "enabled": True,
-                "transport": t_mode,
-                "command": target if t_mode == "stdio" else "",
-                "args": arg_list,
-                "url": "" if t_mode == "stdio" else target,
-            })
-            self._saved_page.pop_dialog()
+        if hasattr(self, "_render_external_mcp_list"):
             self._render_external_mcp_list()
-            self._toast(f"已添加外部 MCP 服务：{nm}")
-            self._safe_update()
-
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text("添加外部 MCP 服务", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=480,
-                content=ft.Column(
-                    controls=[name_tf, trans_dd, cmd_or_url_tf, args_tf, raw_json_tf],
-                    spacing=10,
-                    tight=True,
-                ),
-            ),
-            actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
-                ft.FilledButton("保存接入", on_click=_do_add),
-            ],
-            actions_alignment=ft.MainAxisAlignment.END,
-        )
-        self._saved_page.show_dialog(dlg)
 
     def _on_toggle_api_server(self, e=None) -> None:
         try:
@@ -1044,50 +723,41 @@ class LocalAiServerParamsMixin:
 
         _render_spec()
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Row(
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="开放 API 接口文档与模型参数速查",
+            icon=ft.Icons.MENU_BOOK_ROUNDED,
+            width=780,
+            height=520,
+            content=ft.Column(
                 controls=[
-                    ft.Icon(ft.Icons.MENU_BOOK_ROUNDED, size=20, color=ft.Colors.PRIMARY),
-                    ft.Text("开放 API 接口文档与模型专属参数速查", size=16, weight=ft.FontWeight.W_600),
+                    ft.Row(
+                        controls=[
+                            model_dd,
+                            ft.OutlinedButton(
+                                "浏览器打开完整 /docs",
+                                icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                                on_click=self._on_open_browser_api_docs,
+                            ),
+                        ],
+                        spacing=10,
+                        run_spacing=6,
+                        wrap=True,
+                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                    ),
+                    traits_row,
+                    notes_col,
+                    ft.Row(controls=list(tab_btns.values()), spacing=6, run_spacing=4, wrap=True),
+                    ft.Divider(height=1),
+                    body_host,
                 ],
                 spacing=8,
-                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-            ),
-            content=ft.Container(
-                width=780,
-                height=520,
-                content=ft.Column(
-                    controls=[
-                        ft.Row(
-                            controls=[
-                                model_dd,
-                                ft.OutlinedButton(
-                                    "浏览器打开完整 /docs",
-                                    icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
-                                    on_click=self._on_open_browser_api_docs,
-                                ),
-                            ],
-                            spacing=10,
-                            run_spacing=6,
-                            wrap=True,
-                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                        ),
-                        traits_row,
-                        notes_col,
-                        ft.Row(controls=list(tab_btns.values()), spacing=6, run_spacing=4, wrap=True),
-                        ft.Divider(height=1),
-                        body_host,
-                    ],
-                    spacing=8,
-                    expand=True,
-                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                ),
+                expand=True,
+                horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
                 ft.TextButton("关闭", on_click=lambda _: self._saved_page.pop_dialog()),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._saved_page.show_dialog(dlg)
 
@@ -1374,29 +1044,27 @@ class LocalAiServerParamsMixin:
             self._safe_update()
             self._toast("已恢复为全局默认参数")
 
-        dlg = ft.AlertDialog(
-            modal=True,
-            title=ft.Text(f"模型设置 · {clean_title}", size=16, weight=ft.FontWeight.W_600),
-            content=ft.Container(
-                width=460,
-                content=ft.Column(
-                    controls=[
-                        cap_dd,
-                        ft.Row([ctx_dd, custom_ctx_tf, kv_dd], spacing=10, run_spacing=8, wrap=True),
-                        ft.Row([mtok_dd, custom_mtok_tf], spacing=10, run_spacing=8, wrap=True),
-                        ctx_hint_txt,
-                        ngl_tf,
-                        extra_tf,
-                    ],
-                    spacing=10,
-                    tight=True,
-                ),
+        dlg = workspace_dialog(
+            self._saved_page,
+            title=f"模型设置 · {clean_title}",
+            icon=ft.Icons.TUNE_ROUNDED,
+            width=480,
+            content=ft.Column(
+                controls=[
+                    cap_dd,
+                    ft.Row([ctx_dd, custom_ctx_tf, kv_dd], spacing=10, run_spacing=8, wrap=True),
+                    ft.Row([mtok_dd, custom_mtok_tf], spacing=10, run_spacing=8, wrap=True),
+                    ctx_hint_txt,
+                    ngl_tf,
+                    extra_tf,
+                ],
+                spacing=10,
+                tight=True,
             ),
             actions=[
                 ft.TextButton("恢复默认", on_click=_reset),
                 ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
                 ft.FilledButton("保存", on_click=_save),
             ],
-            actions_alignment=ft.MainAxisAlignment.END,
         )
         self._saved_page.show_dialog(dlg)

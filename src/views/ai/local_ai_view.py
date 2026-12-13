@@ -61,6 +61,7 @@ from views.ai._local_ai.helpers import (
 )
 from utils.file_utils import pick_files, reveal_in_file_manager, save_file
 from views.ai._local_ai.studio_layout_mixin import LocalAiStudioLayoutMixin
+from views.ai._local_ai.media_and_mcp_mixin import LocalAiMediaAndMcpMixin
 from views.ai._local_ai.server_and_params_mixin import LocalAiServerParamsMixin
 from views.ai._local_ai.composer_attachments_mixin import LocalAiComposerAttachmentsMixin
 from views.ai._local_ai.conversation_bubbles_mixin import LocalAiConversationBubblesMixin
@@ -70,6 +71,7 @@ from views.ai._local_ai.market_installed_mixin import LocalAiMarketInstalledMixi
 
 class LocalAiView(
     LocalAiStudioLayoutMixin,
+    LocalAiMediaAndMcpMixin,
     LocalAiServerParamsMixin,
     LocalAiComposerAttachmentsMixin,
     LocalAiConversationBubblesMixin,
@@ -188,6 +190,11 @@ class LocalAiView(
         self._refresh_session_list()
         if self._active_mode == "installed":
             self._render_installed_list()
+        elif self._active_mode == "media":
+            self._refresh_media_library()
+        elif self._active_mode == "mcp":
+            self._render_external_mcp_list()
+            self._render_mcp_detail_pane()
         elif self._active_mode == "market":
             self._render_market_repo_list()
             if self._inspected_repo_data:

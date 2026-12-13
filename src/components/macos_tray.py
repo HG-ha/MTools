@@ -1,7 +1,7 @@
 """Menu bar item hosted by the existing AppKit event loop."""
 
 from AppKit import NSApplication, NSImage, NSMenu, NSMenuItem, NSObject, NSStatusBar, NSVariableStatusItemLength
-from Foundation import NSOperationQueue
+from Foundation import NSData, NSOperationQueue
 
 
 class MToolsTrayTarget(NSObject):
@@ -21,7 +21,7 @@ class MToolsTrayTarget(NSObject):
 
 
 class MacMenuBarItem:
-    def __init__(self, icon_path, restore, quit_app, on_ready, on_error, menu_provider=None):
+    def __init__(self, icon_path, restore, quit_app, on_ready, on_error, menu_provider=None, mcp_running: bool = False):
         self._item = None
         self._target = None
         self._stopped = False
@@ -29,6 +29,8 @@ class MacMenuBarItem:
         self._window = None
         self._menu = None
         self._menu_provider = menu_provider
+        self._icon_path = icon_path
+        self._mcp_running = bool(mcp_running)
 
         def install():
             if self._stopped:
@@ -47,15 +49,7 @@ class MacMenuBarItem:
                 self._quit = quit_app
                 self._rebuild_menu(menu)
                 self._item = NSStatusBar.systemStatusBar().statusItemWithLength_(NSVariableStatusItemLength)
-                button = self._item.button()
-                image = NSImage.alloc().initWithContentsOfFile_(icon_path)
-                if image:
-                    image.setSize_((18, 18))
-                    button.setImage_(image)
-                else:
-                    button.setTitle_("M")
-                button.setToolTip_("MTools")
-                button.setAccessibilityLabel_("MTools")
+                self._apply_button_icon(self._mcp_running, tooltip="MTools · MCP 运行中" if self._mcp_running else "MTools")
                 self._item.setMenu_(menu)
                 self.ready = True
                 on_ready()
@@ -64,6 +58,40 @@ class MacMenuBarItem:
                 on_error(exc)
 
         NSOperationQueue.mainQueue().addOperationWithBlock_(install)
+
+    def _apply_button_icon(self, mcp_running: bool, tooltip: str = "MTools") -> None:
+        if self._item is None:
+            return
+        button = self._item.button()
+        if button is None:
+            return
+        image = None
+        try:
+            from components.tray_menu import compose_tray_icon_png_bytes
+            png_bytes = compose_tray_icon_png_bytes(self._icon_path, mcp_running=mcp_running, size=72)
+            ns_data = NSData.dataWithBytes_length_(png_bytes, len(png_bytes))
+            if ns_data is not None:
+                image = NSImage.alloc().initWithData_(ns_data)
+        except Exception:
+            image = None
+        if image is None and self._icon_path:
+            image = NSImage.alloc().initWithContentsOfFile_(self._icon_path)
+        if image:
+            image.setSize_((18, 18))
+            button.setImage_(image)
+        else:
+            button.setTitle_("M●" if mcp_running else "M")
+        button.setToolTip_(tooltip)
+        button.setAccessibilityLabel_(tooltip)
+
+    def set_mcp_running(self, running: bool, tooltip: str = "MTools") -> None:
+        self._mcp_running = bool(running)
+
+        def _upd():
+            if not self._stopped and self._item is not None:
+                self._apply_button_icon(self._mcp_running, tooltip=tooltip)
+
+        NSOperationQueue.mainQueue().addOperationWithBlock_(_upd)
 
     def _rebuild_menu(self, menu):
         from components.tray_menu import TrayAction
