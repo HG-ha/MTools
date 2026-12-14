@@ -733,9 +733,10 @@ class WorkflowService:
         input_paths: list[Path],
         *,
         output_dir: Optional[Path] = None,
+        same_as_source: bool = False,
         progress_callback: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
-        """按顺序执行多步工具流水线，中间产物自动进临时中转目录并在完成后清理，最终产物统一落盘至 output_dir。"""
+        """按顺序执行多步工具流水线，中间产物自动进临时中转目录并在完成后清理，最终产物落盘至目标目录或各源文件原目录。"""
         if not steps:
             raise ValueError("请至少添加 1 个处理步骤")
         if not input_paths:
@@ -749,11 +750,15 @@ class WorkflowService:
         init_runtime(self.config_service)
 
         out_root = Path(output_dir) if output_dir else (self.config_service.get_output_dir() / "workflow")
-        out_root.mkdir(parents=True, exist_ok=True)
-        staging_dir = Path(tempfile.mkdtemp(prefix=".wf_stage_", dir=str(out_root)))
+        if not same_as_source:
+            out_root.mkdir(parents=True, exist_ok=True)
+        temp_parent = self.config_service.get_temp_dir() if hasattr(self.config_service, "get_temp_dir") else out_root
+        temp_parent.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(prefix="wf_stage_", dir=str(temp_parent)))
 
         current_files = [Path(p) for p in input_paths]
         orig_stems: dict[Path, str] = {Path(p): Path(p).stem for p in input_paths}
+        orig_parents: dict[Path, Path] = {Path(p): Path(p).resolve().parent for p in input_paths}
         logs: list[dict[str, Any]] = []
         total_steps = len(steps)
 
@@ -787,11 +792,14 @@ class WorkflowService:
                     call_params["input_paths"] = ",".join(str(p) for p in current_files)
                     first = current_files[0]
                     base_stem = orig_stems.get(first, first.stem)
+                    base_parent = orig_parents.get(first, out_root)
+                    eff_dir = (base_parent if same_as_source else out_root) if is_last else staging_dir
+                    eff_dir.mkdir(parents=True, exist_ok=True)
                     ext = _infer_final_extension(tool_id, call_params, first.suffix)
                     if "output_path" not in call_params:
                         suffix_tag = "_merged" if is_last else f"_s{step_idx + 1}"
                         call_params["output_path"] = str(
-                            get_unique_path(target_dir / f"{base_stem}{suffix_tag}{ext}", add_sequence=True)
+                            get_unique_path(eff_dir / f"{base_stem}{suffix_tag}{ext}", add_sequence=True)
                         )
                     resp_str = call_handler(mcp_tool, action=action, **call_params)
                     resp = json.loads(resp_str)
@@ -801,11 +809,13 @@ class WorkflowService:
                     if resp.get("output_path"):
                         out_p = Path(resp["output_path"])
                         orig_stems[out_p] = base_stem
+                        orig_parents[out_p] = base_parent
                         next_files.append(out_p)
                     elif resp.get("output_paths"):
                         for raw_op in resp["output_paths"]:
                             out_p = Path(raw_op)
                             orig_stems[out_p] = base_stem
+                            orig_parents[out_p] = base_parent
                             next_files.append(out_p)
                 else:
                     for file_idx, fpath in enumerate(current_files):
@@ -815,11 +825,14 @@ class WorkflowService:
                         call_params = dict(base_params)
                         call_params["input_path"] = str(fpath)
                         base_stem = orig_stems.get(fpath, fpath.stem)
+                        base_parent = orig_parents.get(fpath, out_root)
+                        eff_dir = (base_parent if same_as_source else out_root) if is_last else staging_dir
+                        eff_dir.mkdir(parents=True, exist_ok=True)
                         ext = _infer_final_extension(tool_id, call_params, fpath.suffix)
                         if "output_path" not in call_params:
                             suffix_tag = "_out" if is_last else f"_s{step_idx + 1}"
                             call_params["output_path"] = str(
-                                get_unique_path(target_dir / f"{base_stem}{suffix_tag}{ext}", add_sequence=True)
+                                get_unique_path(eff_dir / f"{base_stem}{suffix_tag}{ext}", add_sequence=True)
                             )
                         resp_str = call_handler(mcp_tool, action=action, **call_params)
                         resp = json.loads(resp_str)
@@ -829,24 +842,28 @@ class WorkflowService:
                         if resp.get("output_path"):
                             out_p = Path(resp["output_path"])
                             orig_stems[out_p] = base_stem
+                            orig_parents[out_p] = base_parent
                             next_files.append(out_p)
                         elif resp.get("output_paths"):
                             for raw_op in resp["output_paths"]:
                                 out_p = Path(raw_op)
                                 orig_stems[out_p] = base_stem
+                                orig_parents[out_p] = base_parent
                                 next_files.append(out_p)
                         else:
                             next_files.append(fpath)
 
                 current_files = next_files or current_files
 
-            # 确保所有最终产物均位于 out_root（若最后一步为原地修改在 staging_dir 中，则迁移到 out_root）
+            # 确保所有最终产物均位于目标目录（若最后一步为原地修改在 staging_dir 中，则迁移到目标目录）
             final_outputs: list[Path] = []
             for fp in current_files:
                 try:
                     if fp.is_file() and fp.resolve().is_relative_to(staging_dir.resolve()):
                         base_stem = orig_stems.get(fp, fp.stem)
-                        dst = get_unique_path(out_root / f"{base_stem}_out{fp.suffix}", add_sequence=True)
+                        dest_dir = orig_parents.get(fp, out_root) if same_as_source else out_root
+                        dest_dir.mkdir(parents=True, exist_ok=True)
+                        dst = get_unique_path(dest_dir / f"{base_stem}_out{fp.suffix}", add_sequence=True)
                         shutil.copy2(fp, dst)
                         final_outputs.append(dst)
                     else:

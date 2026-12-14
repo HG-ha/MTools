@@ -745,3 +745,95 @@ def test_mcp_icon_green_badge_popover_and_win32_modern_canvas(tmp_path: Path) ->
     note_src = (Path(__file__).resolve().parent.parent / "src" / "utils" / "notepad_popup.py").read_text(encoding="utf-8")
     assert "WS_CHILD | WS_VISIBLE | WS_VSCROLL" not in note_src
 
+
+def test_unified_selectable_output_options_across_all_upgraded_tools(tmp_path: Path):
+    """验证纵向 OutputOptionsPanel 与横向 OutputDirBar 的可选输出模式及各工具接入一致性。"""
+    from unittest.mock import MagicMock, patch
+    from components.workspace_ui import workspace_output_dir_bar, workspace_output_options_panel
+    from services import ConfigService, ImageService
+    from views.image.app_icon_view import AppIconGeneratorView
+    from views.image.doc_scan_view import ImageDocScanView
+    from views.image.face_blur_view import ImageFaceBlurView
+    from views.image.remove_exif_view import ImageRemoveExifView
+    from views.image.screenshot_beautify_view import ScreenshotBeautifyView
+    from views.media.audio_edit_view import AudioEditView
+    from views.media.silence_remove_view import SilenceRemoveView
+    from views.media.video_to_gif_view import VideoToGifView
+    from views.media.video_trim_merge_view import VideoTrimMergeView
+    from views.others.data_chart_view import DataChartView
+    from views.others.docx_tool_view import DocxToolView
+    from views.others.excel_tool_view import ExcelToolView
+    from views.others.pdf_tool_view import PdfToolView
+    from views.others.workflow_view import WorkflowView
+
+    with (
+        patch.object(ConfigService, "_get_config_dir", return_value=tmp_path / "cfg"),
+        patch.object(ConfigService, "_get_default_data_dir", return_value=tmp_path / "data"),
+        patch("components.model_controls.get_model_store", return_value=MagicMock(catalog={})),
+    ):
+        cfg = ConfigService()
+        from types import SimpleNamespace
+        page = SimpleNamespace(update=MagicMock(), run_task=MagicMock(), show_dialog=MagicMock(), pop_dialog=MagicMock(), overlay=[])
+        src_dir = tmp_path / "src_folder"
+        custom_dir = tmp_path / "custom_out"
+        src_dir.mkdir(parents=True, exist_ok=True)
+        sample_file = src_dir / "demo.png"
+        sample_file.write_bytes(b"x")
+
+        # 1. OutputOptionsPanel: 默认「保存到原目录」，切换「自定义输出目录」后解禁输入框并输出至自定义目录
+        panel = workspace_output_options_panel(page, cfg, allow_overwrite=True)
+        assert panel.mode == "same"
+        assert panel.path_input.disabled is True
+        assert panel.resolve_dir(sample_file) == src_dir.resolve()
+
+        panel.set_mode("overwrite")
+        assert panel.is_overwrite is True
+        assert panel.path_input.disabled is True
+
+        panel.path_input.value = str(custom_dir)
+        panel.set_mode("custom")
+        assert panel.path_input.disabled is False
+        assert panel.resolve_dir(sample_file) == custom_dir
+
+        # 2. OutputDirBar: 显式提供「保存到原目录 / 自定义输出目录」单选且兼容 same_dir_switch 代理
+        bar = workspace_output_dir_bar(page, cfg, allow_same_as_source=True)
+        assert bar.mode == "same"
+        assert bar.same_dir_switch.value is True
+        assert bar.resolve_dir(sample_file) == src_dir.resolve()
+
+        bar.same_dir_switch.value = False
+        bar.path_input.value = str(custom_dir)
+        assert bar.mode == "custom"
+        assert bar.path_input.disabled is False
+        assert bar.resolve_dir(sample_file) == custom_dir
+
+        # 3. 确认各新增与重构工具均已挂载可选输出模式组件
+        ff = MagicMock()
+        ff.get_ffmpeg_path.return_value = "ffmpeg"
+        ff.is_ffmpeg_available.return_value = (True, "ffmpeg")
+        img_svc = ImageService()
+
+        panel_views = [
+            VideoTrimMergeView(page, cfg, ff),
+            AudioEditView(page, cfg, ff),
+            SilenceRemoveView(page, cfg, ff),
+            VideoToGifView(page, cfg, ff),
+            AppIconGeneratorView(page, cfg, img_svc),
+            ImageDocScanView(page, cfg, img_svc),
+            ImageFaceBlurView(page, cfg, img_svc),
+            ScreenshotBeautifyView(page, cfg, img_svc),
+            ImageRemoveExifView(page, cfg, img_svc),
+            PdfToolView(page, cfg),
+            DocxToolView(page, cfg),
+            WorkflowView(page, cfg),
+        ]
+        for v in panel_views:
+            assert hasattr(v, "output_options"), f"{type(v).__name__} missing output_options"
+            assert v.output_options.mode == "same"
+
+        ev = ExcelToolView(page, cfg)
+        assert ev.batch_output_options.mode == "same"
+        dcv = DataChartView(page, cfg)
+        assert dcv.output_bar.mode == "same"
+
+

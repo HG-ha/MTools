@@ -16,6 +16,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -142,13 +143,12 @@ class ImageFaceBlurView(ModelToolView):
             visible=False,
         )
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(icon=ft.Icons.FOLDER_OPEN, on_click=self._on_browse_dir)
+        self.output_dir_input = self.output_options.path_input
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.progress_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.process_button = ft.FilledButton(
@@ -169,7 +169,7 @@ class ImageFaceBlurView(ModelToolView):
                     self.expand_slider,
                     self.manual_boxes_input,
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                 ],
                 spacing=8,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -314,16 +314,17 @@ class ImageFaceBlurView(ModelToolView):
         self._safe_update()
 
         try:
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
-            out_dir.mkdir(parents=True, exist_ok=True)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
             style = self.style_dropdown.value or "gaussian"
             strength = int(round(self.strength_slider.value))
             expand_ratio = float(self.expand_slider.value)
             total_faces = 0
+            last_out: Optional[Path] = None
 
             for idx, src in enumerate(self.selected_files):
+                out_dir = self.output_options.resolve_dir(src)
                 out = get_unique_path(out_dir / f"{src.stem}_blur{src.suffix}", add_sequence=add_seq)
+                last_out = out
                 self.progress_bar.value = idx / len(self.selected_files)
                 self.progress_text.value = f"处理中 ({idx + 1}/{len(self.selected_files)}): {src.name}"
                 self._safe_update()
@@ -342,6 +343,8 @@ class ImageFaceBlurView(ModelToolView):
                     )
                     total_faces += res["faces_found"]
 
+            if last_out is not None:
+                self.output_options.set_last_output(last_out)
             self.progress_bar.value = 1.0
             self.progress_text.value = f"完成：共处理 {len(self.selected_files)} 张图片，遮挡 {total_faces} 处"
             self._show_snackbar("人脸打码完成", ft.Colors.GREEN)

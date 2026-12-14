@@ -206,11 +206,11 @@ class MediaCreativeService:
         for idx, tr in enumerate(tracks):
             safe_title = re.sub(r'[\\/:*?"<>|]+', "_", tr["title"]).strip() or f"track_{idx+1:02d}"
             dst = out_dir / f"{idx+1:02d}_{safe_title}{ext}"
-            args = ["-i", str(src), "-ss", str(tr["start"])]
+            args = ["-ss", str(tr["start"])]
             if idx + 1 < len(tracks):
                 dur = max(0.2, tracks[idx + 1]["start"] - tr["start"])
                 args.extend(["-t", f"{dur:.3f}"])
-            args.extend(["-c", "copy", str(dst)])
+            args.extend(["-i", str(src), "-c", "copy", "-avoid_negative_ts", "make_zero", str(dst)])
             self._run_ffmpeg(args)
             files.append(str(dst))
         return {"mode": "timestamps", "count": len(files), "files": files, "tracks": tracks}
@@ -245,10 +245,10 @@ class MediaCreativeService:
         files = []
         for idx, st in enumerate(cut_points):
             dst = out_dir / f"{src.stem}_clip_{idx+1:03d}{ext}"
-            args = ["-i", str(src), "-ss", f"{st:.3f}"]
+            args = ["-ss", f"{st:.3f}"]
             if idx + 1 < len(cut_points):
                 args.extend(["-t", f"{cut_points[idx+1] - st:.3f}"])
-            args.extend(["-c", "copy", str(dst)])
+            args.extend(["-i", str(src), "-c", "copy", "-avoid_negative_ts", "make_zero", str(dst)])
             self._run_ffmpeg(args)
             files.append(str(dst))
         return {"mode": "silence", "cut_points": cut_points, "count": len(files), "files": files}

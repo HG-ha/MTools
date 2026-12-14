@@ -15,6 +15,7 @@ from components.workspace_ui import (
     image_picker_prompt,
     pinned_action_bar,
     tool_header,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -77,13 +78,12 @@ class AppIconGeneratorView(ft.Container):
         self.padding_slider = ft.Slider(min=0.0, max=0.25, divisions=10, value=0.05, label="{value}", on_change=self._on_slider_change)
         self.padding_label = ft.Text("内边距比例: 0.05", size=12)
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(icon=ft.Icons.FOLDER_OPEN, on_click=self._on_browse_dir)
+        self.output_dir_input = self.output_options.path_input
         self.status_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.generate_button = ft.FilledButton(
             "生成图标包",
@@ -105,7 +105,7 @@ class AppIconGeneratorView(ft.Container):
                     self.padding_label,
                     self.padding_slider,
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                 ],
                 spacing=8,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -182,7 +182,8 @@ class AppIconGeneratorView(ft.Container):
         self.status_text.value = "正在生成..."
         self._safe_update()
         try:
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir)) / self.current_file.stem
+            base_out = self.output_options.resolve_dir(self.current_file)
+            out_dir = base_out / f"{self.current_file.stem}_icons"
             outputs = await asyncio.to_thread(
                 self.extra_service.generate_app_icons,
                 self.current_file,
@@ -191,6 +192,7 @@ class AppIconGeneratorView(ft.Container):
                 corner_radius_ratio=float(self.radius_slider.value),
                 padding_ratio=float(self.padding_slider.value),
             )
+            self.output_options.set_last_output(out_dir)
             self.status_text.value = f"已生成 {len(outputs)} 个文件至: {out_dir}"
             self._show_snackbar(f"已生成 {len(outputs)} 个图标文件", ft.Colors.GREEN)
         except Exception as exc:

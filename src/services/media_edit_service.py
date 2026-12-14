@@ -358,6 +358,131 @@ class MediaEditService:
             "segment_count": len(segments),
         }
 
+    def _probe_prev_keyframe_time(self, input_path: Path, target_sec: float) -> Optional[float]:
+        """探测 target_sec 之前（含 +0.05s 容差内）最近的关键帧时间戳（秒）；无法探测时返回 None。"""
+        if target_sec <= 0.05:
+            return 0.0
+        ffprobe_fn = getattr(self.ffmpeg_service, "get_ffprobe_path", None)
+        ffprobe = ffprobe_fn() if callable(ffprobe_fn) else None
+        if not ffprobe:
+            return None
+        win_start = max(0.0, target_sec - 20.0)
+        win_end = target_sec + 0.5
+        cmd = [
+            str(ffprobe),
+            "-v",
+            "error",
+            "-print_format",
+            "json",
+            "-select_streams",
+            "v:0",
+            "-skip_frame",
+            "nokey",
+            "-read_intervals",
+            f"{win_start:.3f}%{win_end:.3f}",
+            "-show_entries",
+            "frame=best_effort_timestamp_time,pts_time,pkt_dts_time",
+            str(input_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                capture_output=True,
+                timeout=6.0,
+                creationflags=_creationflags(),
+            )
+            if proc.returncode != 0 or not getattr(proc, "stdout", None):
+                return None
+            import json as _json
+
+            payload = _json.loads(proc.stdout.decode("utf-8", errors="replace"))
+            frames = payload.get("frames")
+            if not isinstance(frames, list):
+                return None
+            cands: list[float] = []
+            for f in frames:
+                raw_ts = (
+                    f.get("best_effort_timestamp_time")
+                    if f.get("best_effort_timestamp_time") is not None
+                    else (f.get("pts_time") if f.get("pts_time") is not None else f.get("pkt_dts_time"))
+                )
+                if raw_ts is None:
+                    continue
+                try:
+                    ts = float(raw_ts)
+                except (TypeError, ValueError):
+                    continue
+                if ts <= target_sec + 0.05:
+                    cands.append(max(0.0, ts))
+            if cands:
+                return max(cands)
+            return 0.0 if win_start == 0.0 else None
+        except Exception:
+            return None
+
+    @staticmethod
+    def _video_reencode_args(
+        output_path: Path,
+        *,
+        has_video: bool = True,
+        has_audio: bool = True,
+        odd_dims: bool = False,
+    ) -> list[str]:
+        """根据目标容器扩展名生成高画质帧级精准重编码参数。"""
+        ext = output_path.suffix.lower()
+        args: list[str] = []
+        if has_video:
+            if odd_dims and ext != ".webm":
+                args.extend(["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2"])
+            if ext == ".webm":
+                args.extend(["-c:v", "libvpx-vp9", "-crf", "28", "-b:v", "0", "-deadline", "good", "-cpu-used", "4"])
+            else:
+                args.extend(["-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p"])
+                if ext in {".mp4", ".mov", ".m4v"}:
+                    args.extend(["-movflags", "+faststart"])
+        else:
+            args.append("-vn")
+
+        if has_audio:
+            if ext == ".webm":
+                args.extend(["-c:a", "libopus", "-b:a", "128k"])
+            elif ext == ".avi":
+                args.extend(["-c:a", "aac", "-b:a", "192k"])
+            else:
+                args.extend(["-c:a", "aac", "-b:a", "192k"])
+        else:
+            args.append("-an")
+        return args
+
+    def _resolve_trim_bounds(
+        self,
+        src: Path,
+        start_time: str,
+        end_time: str,
+    ) -> tuple[float, Optional[float], float, dict[str, Any]]:
+        """解析并校验截取起止时间（秒），同时返回媒体探测元数据。"""
+        if not src.is_file():
+            raise FileNotFoundError(f"媒体文件不存在: {src}")
+        try:
+            info = self.probe_media_info(src)
+        except Exception:
+            info = {"duration": 0.0, "video_streams": [{"width": 0, "height": 0}], "audio_streams": [{}]}
+
+        total_dur = float(info.get("duration") or 0.0)
+        s_raw = str(start_time or "").strip()
+        e_raw = str(end_time or "").strip()
+        start_sec = self._parse_time_seconds(s_raw, strict=True) if s_raw else 0.0
+        end_sec: Optional[float] = self._parse_time_seconds(e_raw, strict=True) if e_raw else None
+
+        if total_dur > 0 and start_sec >= total_dur - 1e-3:
+            raise ValueError(f"开始时间 ({start_sec:.2f}s) 不能大于或等于媒体总时长 ({total_dur:.2f}s)")
+        if end_sec is not None:
+            if end_sec <= start_sec + 1e-3:
+                raise ValueError(f"结束时间 ({end_sec:.2f}s) 必须大于开始时间 ({start_sec:.2f}s)")
+            if total_dur > 0 and end_sec > total_dur:
+                end_sec = total_dur
+        return start_sec, end_sec, total_dur, info
+
     def trim_video(
         self,
         input_path: Path,
@@ -365,26 +490,245 @@ class MediaEditService:
         *,
         start_time: str = "0",
         end_time: str = "",
-        lossless: bool = True,
+        lossless: bool = False,
+        cut_mode: Optional[str] = None,
     ) -> Path:
-        """截取视频片段（支持无损流拷贝或重新编码）。"""
+        """截取视频片段。
+
+        关键修复：
+        1. 严禁将 ``-ss`` 放在 ``-i`` 之前而将 ``-to`` 放在 ``-i`` 之后（输入侧 ``-ss`` 会把时间戳归零，
+           导致输出侧 ``-to`` 被当作持续时长 ``-t``，无法在指定结束时间截断）。
+           现在统一在输入侧配对 ``-ss <start> -to <end> -i <src>``（或精确输出时长 ``-t <dur>``）。
+        2. 支持三种截取精度模式（``cut_mode``）：
+           - ``"accurate"``：帧级精准重编码截取（默认，毫秒级对齐任意非关键帧起止点）；
+           - ``"smart"``：智能截取——当起点恰好位于关键帧（±0.15s，如从 0 秒起截）时走极速无损流拷贝，
+             当起点处于两个关键帧中间时自动切换高画质精准重编码，杜绝回退到上一个关键帧导致“没截掉开头”；
+           - ``"keyframe"``：强制关键帧无损流拷贝（``-c copy``，不重编码，起点按前序关键帧对齐）。
+        """
         src = Path(input_path)
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
+        start_sec, end_sec, _total_dur, info = self._resolve_trim_bounds(src, start_time, end_time)
+        v_streams = info.get("video_streams") or []
+        a_streams = info.get("audio_streams") or []
+        has_video = bool(v_streams)
+        has_audio = bool(a_streams)
+        w0 = int((v_streams[0].get("width") or 0)) if v_streams else 0
+        h0 = int((v_streams[0].get("height") or 0)) if v_streams else 0
+        odd_dims = (w0 > 0 and w0 % 2 == 1) or (h0 > 0 and h0 % 2 == 1)
+
+        eff_mode = (cut_mode or "").strip().lower()
+        if eff_mode not in {"accurate", "smart", "keyframe"}:
+            eff_mode = "smart" if lossless else "accurate"
+
+        use_stream_copy = False
+        if eff_mode == "keyframe":
+            use_stream_copy = True
+        elif eff_mode == "smart":
+            if start_sec <= 0.05:
+                use_stream_copy = True
+            else:
+                prev_kf = self._probe_prev_keyframe_time(src, start_sec)
+                if prev_kf is None:
+                    # 当运行在无 ffprobe 的纯 mock 测试环境且调用方显式传了 lossless=True 时保留 copy 行为；
+                    # 真实文件下 ffprobe 会返回实际前序关键帧秒数，若偏离超过 0.15s 则自动走精准重编码。
+                    use_stream_copy = bool(lossless and cut_mode is None)
+                elif abs(start_sec - prev_kf) <= 0.15:
+                    use_stream_copy = True
+                    start_sec = prev_kf
+
         cmd = [self._ffmpeg(), "-y"]
-        if str(start_time).strip():
-            cmd.extend(["-ss", str(start_time).strip()])
+        if start_sec > 0 or str(start_time).strip():
+            cmd.extend(["-ss", f"{start_sec:.6f}".rstrip("0").rstrip(".")])
+        if end_sec is not None:
+            cmd.extend(["-to", f"{end_sec:.6f}".rstrip("0").rstrip(".")])
         cmd.extend(["-i", str(src)])
-        if str(end_time).strip():
-            cmd.extend(["-to", str(end_time).strip()])
-        if lossless:
+
+        if use_stream_copy:
             cmd.extend(["-c", "copy", "-avoid_negative_ts", "make_zero"])
         else:
-            cmd.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-c:a", "aac"])
+            cmd.extend(
+                self._video_reencode_args(
+                    out,
+                    has_video=has_video,
+                    has_audio=has_audio,
+                    odd_dims=odd_dims,
+                )
+            )
         cmd.append(str(out))
         self._run(cmd)
         return out
+
+    def cut_out_video_segment(
+        self,
+        input_path: Path,
+        output_path: Path,
+        *,
+        start_time: str,
+        end_time: str,
+        cut_mode: str = "accurate",
+    ) -> Path:
+        """剔除视频中间指定区间 [start_time, end_time]，并将保留的头尾片段无缝拼接导出。"""
+        src = Path(input_path)
+        out = Path(output_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+
+        if not str(end_time or "").strip():
+            raise ValueError("剔除片段模式需要填写要删掉的结束时间（若只需删掉末尾，请使用「视频片段截取」保留前半段）")
+
+        start_sec, end_sec, total_dur, info = self._resolve_trim_bounds(src, start_time, end_time)
+        assert end_sec is not None
+        if total_dur <= 0:
+            raise RuntimeError("无法获取视频总时长，请检查视频文件或 FFprobe 是否可用")
+
+        keep_head = start_sec > 0.05
+        keep_tail = end_sec < total_dur - 0.05
+        if not keep_head and not keep_tail:
+            raise ValueError("剔除区间覆盖了整段视频，没有可保留的画面")
+        if not keep_head:
+            return self.trim_video(src, out, start_time=f"{end_sec:.3f}", end_time="", cut_mode=cut_mode)
+        if not keep_tail:
+            return self.trim_video(src, out, start_time="0", end_time=f"{start_sec:.3f}", cut_mode=cut_mode)
+
+        return self._concat_subranges_single_input(
+            src,
+            out,
+            [(0.0, start_sec), (end_sec, total_dur)],
+            info=info,
+        )
+
+    @classmethod
+    def parse_time_ranges(cls, ranges_text: str, total_duration: float = 0.0) -> list[tuple[float, float]]:
+        """解析多段区间文本（每行或分号分隔，如 ``00:05 - 00:15``、``20 ~ 35.5``、``01:00 - end``）。"""
+        raw = str(ranges_text or "").strip()
+        if not raw:
+            raise ValueError("请输入至少一段截取时间区间（例如：00:05 - 00:15）")
+
+        chunks = [ln.strip() for ln in re.split(r"[\r\n;；]+", raw) if ln.strip()]
+        parsed: list[tuple[float, float]] = []
+        for idx, line in enumerate(chunks, start=1):
+            m = re.match(r"^\s*([^\-~～—–>→,，]+?)\s*(?:[\-~～—–,，]+|->|→|至|到)\s*(.*?)\s*$", line)
+            if not m:
+                raise ValueError(f"第 {idx} 段区间格式无效: {line!r}（示例：00:05 - 00:15）")
+            s_tok, e_tok = m.group(1).strip(), m.group(2).strip()
+            st = cls._parse_time_seconds(s_tok, strict=True) if s_tok else 0.0
+            if not e_tok or e_tok.lower() in {"end", "eof", "结尾", "末尾"}:
+                if total_duration <= 0:
+                    raise ValueError(f"第 {idx} 段区间未指定结束时间，且无法探测视频总时长")
+                en = total_duration
+            else:
+                en = cls._parse_time_seconds(e_tok, strict=True)
+
+            if total_duration > 0:
+                if st >= total_duration - 1e-3:
+                    raise ValueError(f"第 {idx} 段开始时间 ({st:.2f}s) 已超过视频总时长 ({total_duration:.2f}s)")
+                en = min(en, total_duration)
+            if en <= st + 1e-3:
+                raise ValueError(f"第 {idx} 段结束时间 ({en:.2f}s) 必须大于开始时间 ({st:.2f}s)")
+            parsed.append((st, en))
+        return parsed
+
+    def _concat_subranges_single_input(
+        self,
+        src: Path,
+        out: Path,
+        segments: list[tuple[float, float]],
+        *,
+        info: Optional[dict[str, Any]] = None,
+    ) -> Path:
+        """单次解码对同一视频的多个时间区间执行帧级精准 trim/atrim 并无缝拼接。"""
+        media_info = info or self.probe_media_info(src)
+        v_streams = media_info.get("video_streams") or []
+        a_streams = media_info.get("audio_streams") or []
+        has_video = bool(v_streams)
+        has_audio = bool(a_streams)
+        w0 = int((v_streams[0].get("width") or 0)) if v_streams else 0
+        h0 = int((v_streams[0].get("height") or 0)) if v_streams else 0
+        odd_dims = (w0 > 0 and w0 % 2 == 1) or (h0 > 0 and h0 % 2 == 1)
+
+        filter_parts: list[str] = []
+        concat_inputs: list[str] = []
+        for idx, (st, en) in enumerate(segments):
+            if has_video:
+                even_fix = ",scale=trunc(iw/2)*2:trunc(ih/2)*2" if (odd_dims and out.suffix.lower() != ".webm") else ""
+                filter_parts.append(f"[0:v:0]trim=start={st:.4f}:end={en:.4f},setpts=PTS-STARTPTS{even_fix}[v{idx}]")
+            if has_audio:
+                filter_parts.append(f"[0:a:0]atrim=start={st:.4f}:end={en:.4f},asetpts=PTS-STARTPTS[a{idx}]")
+            if has_video and has_audio:
+                concat_inputs.append(f"[v{idx}][a{idx}]")
+            elif has_video:
+                concat_inputs.append(f"[v{idx}]")
+            else:
+                concat_inputs.append(f"[a{idx}]")
+
+        if has_video and has_audio:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=1[outv][outa]")
+            map_args = ["-map", "[outv]", "-map", "[outa]"]
+        elif has_video:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(segments)}:v=1:a=0[outv]")
+            map_args = ["-map", "[outv]"]
+        else:
+            filter_parts.append(f"{''.join(concat_inputs)}concat=n={len(segments)}:v=0:a=1[outa]")
+            map_args = ["-map", "[outa]"]
+
+        enc_args = [
+            x
+            for x in self._video_reencode_args(out, has_video=has_video, has_audio=has_audio, odd_dims=False)
+            if x not in {"-vn", "-an"}
+        ]
+        cmd = [
+            self._ffmpeg(),
+            "-y",
+            "-i",
+            str(src),
+            "-filter_complex",
+            ";".join(filter_parts),
+            *map_args,
+            *enc_args,
+            str(out),
+        ]
+        self._run(cmd)
+        return out
+
+    def extract_video_segments(
+        self,
+        input_path: Path,
+        output_target: Path,
+        *,
+        ranges_text: str,
+        merge_segments: bool = False,
+        cut_mode: str = "accurate",
+    ) -> list[Path]:
+        """从单个视频中截取多段时间区间，支持分别导出为多个独立文件或合并为一个集锦视频。"""
+        src = Path(input_path)
+        if not src.is_file():
+            raise FileNotFoundError(f"视频文件不存在: {src}")
+        info = self.probe_media_info(src)
+        total_dur = float(info.get("duration") or 0.0)
+        segments = self.parse_time_ranges(ranges_text, total_duration=total_dur)
+
+        if merge_segments:
+            out_file = Path(output_target)
+            out_file.parent.mkdir(parents=True, exist_ok=True)
+            if len(segments) == 1:
+                st, en = segments[0]
+                return [self.trim_video(src, out_file, start_time=f"{st:.3f}", end_time=f"{en:.3f}", cut_mode=cut_mode)]
+            return [self._concat_subranges_single_input(src, out_file, segments, info=info)]
+
+        out_dir = Path(output_target)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        ext = src.suffix or ".mp4"
+        outputs: list[Path] = []
+        for idx, (st, en) in enumerate(segments, start=1):
+            dst = out_dir / f"{src.stem}_clip{idx:02d}_{int(st)}s-{int(round(en))}s{ext}"
+            k = 1
+            while dst.exists():
+                dst = out_dir / f"{src.stem}_clip{idx:02d}_{int(st)}s-{int(round(en))}s_{k}{ext}"
+                k += 1
+            self.trim_video(src, dst, start_time=f"{st:.4f}", end_time=f"{en:.4f}", cut_mode=cut_mode)
+            outputs.append(dst)
+        return outputs
 
     def merge_videos(
         self,
@@ -393,41 +737,124 @@ class MediaEditService:
         *,
         lossless: bool = True,
     ) -> Path:
-        """合并多段视频（无损 concat demuxer 或重编码）。"""
+        """合并多段视频（同规格支持极速无损 concat demuxer；异构分辨率/编码/有无音轨自动归一化 filter_complex 合并）。"""
         if len(input_paths) < 2:
             raise ValueError("合并视频至少需要 2 个文件")
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
+        resolved_inputs = [Path(p).resolve() for p in input_paths]
 
-        fd, list_name = tempfile.mkstemp(suffix=".txt")
-        os.close(fd)
-        list_path = Path(list_name)
-        try:
-            lines = []
-            for p in input_paths:
-                escaped = str(Path(p).resolve()).replace("'", "'\\''")
-                lines.append(f"file '{escaped}'")
-            list_path.write_text("\n".join(lines), encoding="utf-8")
+        probed_list: list[dict[str, Any]] = []
+        can_stream_copy = bool(lossless)
+        for p in resolved_inputs:
+            if not p.is_file():
+                raise FileNotFoundError(f"待合并视频不存在: {p}")
+            try:
+                probed_list.append(self.probe_media_info(p))
+            except Exception:
+                probed_list = []
+                break
 
-            cmd = [
-                self._ffmpeg(),
-                "-y",
-                "-f",
-                "concat",
-                "-safe",
-                "0",
-                "-i",
-                str(list_path),
-            ]
-            if lossless:
-                cmd.extend(["-c", "copy"])
+        if can_stream_copy and len(probed_list) == len(resolved_inputs):
+            def _sig(inf: dict[str, Any]) -> tuple:
+                vs = inf.get("video_streams") or []
+                as_ = inf.get("audio_streams") or []
+                v0 = vs[0] if vs else {}
+                a0 = as_[0] if as_ else {}
+                return (
+                    v0.get("codec"),
+                    v0.get("width"),
+                    v0.get("height"),
+                    v0.get("pix_fmt"),
+                    bool(as_),
+                    a0.get("codec"),
+                    a0.get("sample_rate"),
+                    a0.get("channels"),
+                )
+
+            first_sig = _sig(probed_list[0])
+            if any(_sig(x) != first_sig for x in probed_list[1:]):
+                # 各段视频编码/分辨率/音轨规格不一致时，concat demuxer -c copy 会导致后半段花屏、卡死或静音，自动切换安全重编码合并
+                can_stream_copy = False
+
+        if can_stream_copy:
+            fd, list_name = tempfile.mkstemp(suffix=".txt")
+            os.close(fd)
+            list_path = Path(list_name)
+            try:
+                lines = []
+                for p in resolved_inputs:
+                    escaped = str(p).replace("'", "'\\''")
+                    lines.append(f"file '{escaped}'")
+                list_path.write_text("\n".join(lines), encoding="utf-8")
+
+                cmd = [
+                    self._ffmpeg(),
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(list_path),
+                    "-c",
+                    "copy",
+                    str(out),
+                ]
+                self._run(cmd)
+                return out
+            finally:
+                list_path.unlink(missing_ok=True)
+
+        # 重编码合并：使用 filter_complex 统一分辨率、像素格式、帧率与音频采样率（无音轨素材自动补静音轨）
+        first_vs = (probed_list[0].get("video_streams") or [{}])[0] if probed_list else {}
+        target_w = int(first_vs.get("width") or 1280)
+        target_h = int(first_vs.get("height") or 720)
+        target_w = max(2, (target_w // 2) * 2)
+        target_h = max(2, (target_h // 2) * 2)
+        any_audio = any(bool(inf.get("audio_streams")) for inf in probed_list) if probed_list else True
+
+        cmd = [self._ffmpeg(), "-y"]
+        for p in resolved_inputs:
+            cmd.extend(["-i", str(p)])
+
+        filter_parts: list[str] = []
+        concat_ins: list[str] = []
+        for idx, p in enumerate(resolved_inputs):
+            inf = probed_list[idx] if idx < len(probed_list) else {}
+            filter_parts.append(
+                f"[{idx}:v:0]scale={target_w}:{target_h}:force_original_aspect_ratio=decrease,"
+                f"pad={target_w}:{target_h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p[v{idx}]"
+            )
+            if any_audio:
+                if not probed_list or bool(inf.get("audio_streams")):
+                    filter_parts.append(
+                        f"[{idx}:a:0]aformat=sample_rates=44100:channel_layouts=stereo,asetpts=PTS-STARTPTS[a{idx}]"
+                    )
+                else:
+                    dur = max(0.1, float(inf.get("duration") or 1.0))
+                    filter_parts.append(
+                        f"anullsrc=channel_layout=stereo:sample_rate=44100,atrim=0:{dur:.4f},asetpts=PTS-STARTPTS[a{idx}]"
+                    )
+                concat_ins.append(f"[v{idx}][a{idx}]")
             else:
-                cmd.extend(["-c:v", "libx264", "-preset", "medium", "-crf", "20", "-c:a", "aac"])
-            cmd.append(str(out))
-            self._run(cmd)
-            return out
-        finally:
-            list_path.unlink(missing_ok=True)
+                concat_ins.append(f"[v{idx}]")
+
+        if any_audio:
+            filter_parts.append(f"{''.join(concat_ins)}concat=n={len(resolved_inputs)}:v=1:a=1[outv][outa]")
+            map_args = ["-map", "[outv]", "-map", "[outa]"]
+        else:
+            filter_parts.append(f"{''.join(concat_ins)}concat=n={len(resolved_inputs)}:v=1:a=0[outv]")
+            map_args = ["-map", "[outv]"]
+
+        enc_args = [
+            x
+            for x in self._video_reencode_args(out, has_video=True, has_audio=any_audio, odd_dims=False)
+            if x not in {"-vn", "-an"}
+        ]
+        cmd.extend(["-filter_complex", ";".join(filter_parts), *map_args, *enc_args, str(out)])
+        self._run(cmd)
+        return out
 
     def video_to_gif(
         self,
@@ -597,11 +1024,9 @@ class MediaEditService:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
 
-        info = self.probe_media_info(src)
-        total_dur = float(info["duration"] or 0.0)
-        start_sec = self._parse_time_seconds(start_time) if start_time.strip() else 0.0
-        end_sec = self._parse_time_seconds(end_time) if end_time.strip() else total_dur
-        clip_dur = max(0.1, end_sec - start_sec)
+        start_sec, end_sec, total_dur, _info = self._resolve_trim_bounds(src, start_time, end_time)
+        eff_end = end_sec if end_sec is not None else total_dur
+        clip_dur = max(0.1, eff_end - start_sec) if eff_end > start_sec else 0.0
 
         filters: list[str] = []
         if fade_in > 0:
@@ -610,11 +1035,11 @@ class MediaEditService:
             filters.append(f"afade=t=out:st={max(0.0, clip_dur - fade_out):.2f}:d={fade_out:.2f}")
 
         cmd = [self._ffmpeg(), "-y"]
-        if start_time.strip():
-            cmd.extend(["-ss", start_time.strip()])
+        if start_sec > 0 or str(start_time).strip():
+            cmd.extend(["-ss", f"{start_sec:.6f}".rstrip("0").rstrip(".")])
+        if end_sec is not None:
+            cmd.extend(["-to", f"{end_sec:.6f}".rstrip("0").rstrip(".")])
         cmd.extend(["-i", str(src)])
-        if end_time.strip():
-            cmd.extend(["-to", end_time.strip()])
         if filters:
             cmd.extend(["-af", ",".join(filters)])
         elif src.suffix.lower() == out.suffix.lower():
@@ -690,18 +1115,26 @@ class MediaEditService:
         return out
 
     @staticmethod
-    def _parse_time_seconds(val: str) -> float:
-        text = str(val).strip()
+    def _parse_time_seconds(val: str, *, strict: bool = False) -> float:
+        text = str(val).strip().replace("：", ":")
+        if text.lower().endswith(("s", "秒")):
+            text = text[:-1].strip()
         if not text:
             return 0.0
         parts = text.split(":")
         try:
             if len(parts) == 1:
-                return float(parts[0])
-            if len(parts) == 2:
-                return float(parts[0]) * 60 + float(parts[1])
-            if len(parts) == 3:
-                return float(parts[0]) * 3600 + float(parts[1]) * 60 + float(parts[2])
-        except ValueError:
-            pass
-        return 0.0
+                sec = float(parts[0])
+            elif len(parts) == 2:
+                sec = int(parts[0]) * 60 + float(parts[1])
+            elif len(parts) == 3:
+                sec = int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+            else:
+                raise ValueError("too many colons")
+            if sec < 0 or not np.isfinite(sec):
+                raise ValueError("negative or non-finite time")
+            return sec
+        except ValueError as exc:
+            if strict:
+                raise ValueError(f"时间格式无效: {val!r}（支持秒数如 5.5 或时分秒如 00:01:30）") from exc
+            return 0.0

@@ -15,6 +15,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -112,17 +113,12 @@ class AudioEditView(ft.Container):
         self.lufs_input = workspace_text_field(label="目标响度 (LUFS，推荐 -16)", value="-16", dense=True)
         self.gain_input = workspace_text_field(label="音量增益 (dB，如 +6 或 -3)", value="3", dense=True)
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="选择输出目录",
-            on_click=self._on_browse_dir,
-        )
+        self.output_dir_input = self.output_options.path_input
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.status_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.process_button = ft.FilledButton(
@@ -142,7 +138,7 @@ class AudioEditView(ft.Container):
                     self.lufs_input,
                     self.gain_input,
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                 ],
                 spacing=10,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -274,16 +270,18 @@ class AudioEditView(ft.Container):
 
         try:
             mode = self.mode_dropdown.value or "trim"
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
-            out_dir.mkdir(parents=True, exist_ok=True)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
+            last_out: Optional[Path] = None
 
             if mode == "concat":
                 first = self.selected_files[0]
+                out_dir = self.output_options.resolve_dir(first)
                 out = get_unique_path(out_dir / f"{first.stem}_concat{first.suffix}", add_sequence=add_seq)
                 await asyncio.to_thread(self.media_edit_service.concat_audio, self.selected_files, out)
+                last_out = out
             else:
                 for src in self.selected_files:
+                    out_dir = self.output_options.resolve_dir(src)
                     if mode == "trim":
                         out = get_unique_path(out_dir / f"{src.stem}_trim{src.suffix}", add_sequence=add_seq)
                         await asyncio.to_thread(
@@ -294,20 +292,25 @@ class AudioEditView(ft.Container):
                             fade_in=float(self.fade_in_input.value or "0"),
                             fade_out=float(self.fade_out_input.value or "0"),
                         )
+                        last_out = out
                     elif mode == "loudnorm":
                         out = get_unique_path(out_dir / f"{src.stem}_loudnorm{src.suffix}", add_sequence=add_seq)
                         await asyncio.to_thread(
                             self.media_edit_service.normalize_audio,
                             src, out, mode="loudnorm", target_lufs=float(self.lufs_input.value or "-16"),
                         )
+                        last_out = out
                     elif mode == "gain":
                         out = get_unique_path(out_dir / f"{src.stem}_gain{src.suffix}", add_sequence=add_seq)
                         await asyncio.to_thread(
                             self.media_edit_service.normalize_audio,
                             src, out, mode="gain", gain_db=float(self.gain_input.value or "0"),
                         )
+                        last_out = out
 
-            self.status_text.value = f"处理完成: {out_dir}"
+            if last_out is not None:
+                self.output_options.set_last_output(last_out)
+                self.status_text.value = f"处理完成: {last_out.parent}"
             self._show_snackbar("音频处理完成", ft.Colors.GREEN)
         except Exception as exc:
             logger.error(f"音频处理失败: {exc}")

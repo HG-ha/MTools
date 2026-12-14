@@ -9,7 +9,7 @@ from typing import Callable, Dict, List, Optional
 
 import flet as ft
 
-from components.workspace_ui import tool_header, workspace_panel
+from components.workspace_ui import tool_header, workspace_output_options_panel, workspace_panel
 from PIL import Image
 from PIL.ExifTags import TAGS
 
@@ -168,23 +168,24 @@ class ImageRemoveExifView(ft.Container):
         
         self.exif_info_section = exif_info_section
         
-        # 输出设置
-        self.overwrite_checkbox = ft.Checkbox(
-            label="覆盖原文件",
-            value=False,
+        # 输出设置（支持保存到原目录、覆盖原文件、自定义输出目录）
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            subdir="no_exif",
+            allow_same_as_source=True,
+            allow_overwrite=True,
+            default_mode="same",
+            same_label="保存到原目录（添加 _no_exif 后缀）",
+            overwrite_label="覆盖原文件",
+            custom_label="自定义输出目录",
         )
-        
+        self.overwrite_checkbox = ft.Checkbox(label="覆盖原文件", value=False, visible=False)
+
         output_section = ft.Container(
             content=ft.Column(
                 controls=[
-                    ft.Text("输出设置", size=16, weight=ft.FontWeight.BOLD),
-                    ft.Container(height=PADDING_SMALL),
-                    self.overwrite_checkbox,
-                    ft.Text(
-                        "提示：不覆盖原文件时，将创建新文件（文件名添加\"_no_exif\"后缀）",
-                        size=12,
-                        color=ft.Colors.ON_SURFACE_VARIANT,
-                    ),
+                    self.output_options,
                 ],
                 spacing=PADDING_SMALL,
             ),
@@ -361,19 +362,18 @@ class ImageRemoveExifView(ft.Container):
                     image_without_exif.putdata(data)
                     
                     # 确定输出路径
-                    if self.overwrite_checkbox.value:
+                    do_overwrite = bool(self.output_options.is_overwrite or self.overwrite_checkbox.value)
+                    if do_overwrite:
                         output_path = file_path
                     else:
                         ext = file_path.suffix
-                        output_path = file_path.parent / f"{file_path.stem}_no_exif{ext}"
-                    
-                    # 根据全局设置决定是否添加序号（覆盖模式除外）
-                    if not self.overwrite_checkbox.value:
+                        out_dir = self.output_options.resolve_dir(file_path)
                         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                        output_path = get_unique_path(output_path, add_sequence=add_sequence)
+                        output_path = get_unique_path(out_dir / f"{file_path.stem}_no_exif{ext}", add_sequence=add_sequence)
                     
                     # 保存（不包含EXIF）
                     image_without_exif.save(output_path)
+                    self.output_options.set_last_output(output_path)
                     success_count += 1
                 
                 except Exception as ex:

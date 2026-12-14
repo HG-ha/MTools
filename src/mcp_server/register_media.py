@@ -301,7 +301,10 @@ def _mtools_video_impl():
                     return ok({"output_path": str(out)})
                 src = resolve_input(input_path)
                 out = resolve_output(src, output_path or None)
-                edit_svc.trim_video(src, out, start_time=start_time, end_time=end_time, lossless=lossless)
+                if video_edit_mode == "cut_out":
+                    edit_svc.cut_out_video_segment(src, out, start_time=start_time, end_time=end_time)
+                else:
+                    edit_svc.trim_video(src, out, start_time=start_time, end_time=end_time, lossless=lossless)
                 return ok({"output_path": str(out)})
 
             src = resolve_input(input_path)

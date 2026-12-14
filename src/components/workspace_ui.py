@@ -2053,8 +2053,23 @@ class StructuredResultPanel(SurfaceContainer):
         )
 
 
+class _RadioSameDirProxy:
+    """保持 OutputDirBar.same_dir_switch.value 读写向后兼容的轻量代理。"""
+
+    def __init__(self, owner: Any) -> None:
+        self._owner = owner
+
+    @property
+    def value(self) -> bool:
+        return self._owner.mode == "same"
+
+    @value.setter
+    def value(self, flag: bool) -> None:
+        self._owner.set_mode("same" if flag else "custom", mark_interacted=True)
+
+
 class OutputDirBar(ft.Row):
-    """紧凑统一的桌面端输出目录设置栏（支持默认目录、选择目录、同源文件目录与一键打开目录）。"""
+    """统一的横向输出选项栏（显式提供「保存到原目录 / 自定义输出目录」单选、路径输入、浏览与打开目录）。"""
 
     def __init__(
         self,
@@ -2064,36 +2079,37 @@ class OutputDirBar(ft.Row):
         subdir: str = "",
         label: str = "输出目录",
         allow_same_as_source: bool = True,
-        default_same_as_source: bool = False,
+        default_same_as_source: bool = True,
     ) -> None:
         self._page = page
         self.config_service = config_service
-        base = Path(config_service.get_output_dir()) if (config_service and hasattr(config_service, "get_output_dir")) else (Path.cwd() / "output")
+        base = (
+            Path(config_service.get_output_dir())
+            if (config_service and hasattr(config_service, "get_output_dir"))
+            else (Path.cwd() / "output")
+        )
         self._default_dir = (base / subdir) if subdir else base
+        self._initial_path_value = str(self._default_dir)
         self._last_output: Optional[Path] = None
+        self._allow_same = bool(allow_same_as_source)
+        self._radio_interacted: bool = False
+
+        init_same = bool(allow_same_as_source and default_same_as_source)
+        self.mode_radio: Optional[ft.RadioGroup] = None
+        self.same_dir_switch: Optional[_RadioSameDirProxy] = None
 
         self.path_input = workspace_text_field(
             label=label,
-            value=str(self._default_dir),
+            value=self._initial_path_value,
             expand=True,
             dense=True,
-            disabled=default_same_as_source,
+            disabled=init_same,
         )
-        self.same_dir_switch: Optional[WorkspaceSwitch] = None
-        controls: list[ft.Control] = [self.path_input]
-        if allow_same_as_source:
-            self.same_dir_switch = workspace_switch(
-                label="同源文件目录",
-                value=default_same_as_source,
-                on_change=self._on_same_dir_toggle,
-            )
-            controls.append(self.same_dir_switch)
-
         self.browse_btn = ft.IconButton(
             icon=ft.Icons.FOLDER_OPEN_OUTLINED,
             icon_size=17,
             tooltip="选择输出目录",
-            disabled=default_same_as_source,
+            disabled=init_same,
             on_click=self._on_browse,
         )
         self.open_btn = ft.IconButton(
@@ -2102,17 +2118,57 @@ class OutputDirBar(ft.Row):
             tooltip="打开输出目录",
             on_click=self._on_open_dir,
         )
-        controls.extend([self.browse_btn, self.open_btn])
+
+        controls: list[ft.Control] = []
+        if self._allow_same:
+            self.mode_radio = ft.RadioGroup(
+                value="same" if init_same else "custom",
+                on_change=self._on_mode_change,
+                content=ft.Row(
+                    controls=[
+                        ft.Radio(value="same", label="保存到原目录"),
+                        ft.Radio(value="custom", label="自定义输出目录"),
+                    ],
+                    spacing=6,
+                    tight=True,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+            )
+            self.same_dir_switch = _RadioSameDirProxy(self)
+            controls.extend(
+                [
+                    ft.Text("输出选项:", size=12.5, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
+                    self.mode_radio,
+                ]
+            )
+
+        controls.extend([self.path_input, self.browse_btn, self.open_btn])
         super().__init__(
             controls=controls,
             spacing=6,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
-    def _on_same_dir_toggle(self, _e=None) -> None:
-        use_src = bool(self.same_dir_switch and self.same_dir_switch.value)
-        self.path_input.disabled = use_src
-        self.browse_btn.disabled = use_src
+    @property
+    def mode(self) -> str:
+        if self.mode_radio is not None:
+            return str(self.mode_radio.value or "same")
+        return "custom"
+
+    def set_mode(self, new_mode: str, *, mark_interacted: bool = True) -> None:
+        if self.mode_radio is not None:
+            self.mode_radio.value = "same" if new_mode == "same" else "custom"
+        if mark_interacted:
+            self._radio_interacted = True
+        use_same = self.mode == "same"
+        self.path_input.disabled = use_same
+        self.browse_btn.disabled = use_same
+
+    def _on_mode_change(self, _e=None) -> None:
+        self._radio_interacted = True
+        use_same = self.mode == "same"
+        self.path_input.disabled = use_same
+        self.browse_btn.disabled = use_same
         try:
             self.update()
         except Exception:
@@ -2122,13 +2178,11 @@ class OutputDirBar(ft.Row):
         if self._page is None:
             return
         from utils.file_utils import get_directory_path
+
         chosen = await get_directory_path(self._page, dialog_title="选择输出目录")
         if chosen:
             self.path_input.value = chosen
-            if self.same_dir_switch and self.same_dir_switch.value:
-                self.same_dir_switch.value = False
-                self.path_input.disabled = False
-                self.browse_btn.disabled = False
+            self.set_mode("custom", mark_interacted=True)
             try:
                 self.update()
             except Exception:
@@ -2136,19 +2190,185 @@ class OutputDirBar(ft.Row):
 
     def _on_open_dir(self, _e=None) -> None:
         from utils.file_utils import reveal_in_file_manager
+
         target = self._last_output if (self._last_output and self._last_output.exists()) else self.resolve_dir()
-        target.mkdir(parents=True, exist_ok=True) if target.suffix == "" and not target.exists() else None
+        if target.suffix == "" and not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
         reveal_in_file_manager(target)
 
     def set_last_output(self, path: str | Path | None) -> None:
         self._last_output = Path(path) if path else None
 
     def resolve_dir(self, source_path: str | Path | None = None) -> Path:
-        if self.same_dir_switch and self.same_dir_switch.value and source_path is not None:
+        raw = (self.path_input.value or "").strip()
+        programmatic_custom = (not self._radio_interacted) and bool(raw) and raw != self._initial_path_value
+        if self.mode == "same" and source_path is not None and not programmatic_custom:
             sp = Path(source_path).expanduser().resolve()
             out = sp if sp.is_dir() else sp.parent
         else:
-            raw = (self.path_input.value or "").strip()
+            out = Path(raw).expanduser() if raw else self._default_dir
+        out.mkdir(parents=True, exist_ok=True)
+        return out
+
+
+class OutputOptionsPanel(ft.Column):
+    """统一的纵向输出选项面板（适用于右侧参数栏，样式与「图片格式转换」完全一致）。"""
+
+    def __init__(
+        self,
+        page: ft.Page | None,
+        config_service: Any = None,
+        *,
+        default_dir: str | Path | None = None,
+        subdir: str = "",
+        title: str = "输出选项:",
+        label: str = "输出目录",
+        allow_same_as_source: bool = True,
+        allow_overwrite: bool = False,
+        default_mode: str = "same",
+        same_label: str = "保存到原目录",
+        overwrite_label: str = "覆盖原文件",
+        custom_label: str = "自定义输出目录",
+    ) -> None:
+        self._page = page
+        self.config_service = config_service
+        if default_dir is not None:
+            self._default_dir = Path(default_dir)
+        else:
+            base = (
+                Path(config_service.get_output_dir())
+                if (config_service and hasattr(config_service, "get_output_dir"))
+                else (Path.cwd() / "output")
+            )
+            self._default_dir = (base / subdir) if subdir else base
+
+        self._initial_path_value = str(self._default_dir)
+        self._last_output: Optional[Path] = None
+        self._radio_interacted: bool = False
+
+        valid_modes: list[str] = []
+        radio_items: list[ft.Control] = []
+        if allow_same_as_source:
+            valid_modes.append("same")
+            radio_items.append(ft.Radio(value="same", label=same_label))
+        if allow_overwrite:
+            valid_modes.append("overwrite")
+            radio_items.append(ft.Radio(value="overwrite", label=overwrite_label))
+        valid_modes.append("custom")
+        radio_items.append(ft.Radio(value="custom", label=custom_label))
+
+        init_mode = default_mode if default_mode in valid_modes else valid_modes[0]
+        is_custom = init_mode == "custom"
+
+        self.mode_radio = ft.RadioGroup(
+            value=init_mode,
+            on_change=self._on_mode_change,
+            content=ft.Column(controls=radio_items, spacing=2, tight=True),
+        )
+        self.path_input = workspace_text_field(
+            label=label,
+            value=self._initial_path_value,
+            expand=True,
+            dense=True,
+            disabled=not is_custom,
+        )
+        self.browse_btn = ft.IconButton(
+            icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+            icon_size=18,
+            tooltip="选择输出目录",
+            disabled=not is_custom,
+            on_click=self._on_browse,
+        )
+        self.open_btn = ft.IconButton(
+            icon=ft.Icons.LAUNCH_ROUNDED,
+            icon_size=17,
+            tooltip="打开输出目录",
+            on_click=self._on_open_dir,
+        )
+
+        controls: list[ft.Control] = []
+        if title:
+            controls.append(ft.Text(title, size=13, weight=ft.FontWeight.W_500))
+        if len(radio_items) > 1:
+            controls.append(self.mode_radio)
+        controls.append(
+            ft.Row(
+                controls=[self.path_input, self.browse_btn, self.open_btn],
+                spacing=2,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            )
+        )
+        super().__init__(
+            controls=controls,
+            spacing=6,
+            tight=True,
+            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+        )
+
+    @property
+    def mode(self) -> str:
+        return str(self.mode_radio.value or "custom")
+
+    @property
+    def is_overwrite(self) -> bool:
+        return self.mode == "overwrite"
+
+    @property
+    def is_same_dir(self) -> bool:
+        raw = (self.path_input.value or "").strip()
+        programmatic_custom = (not self._radio_interacted) and bool(raw) and raw != self._initial_path_value
+        return self.mode == "same" and not programmatic_custom
+
+    def set_mode(self, new_mode: str, *, mark_interacted: bool = True) -> None:
+        self.mode_radio.value = new_mode
+        if mark_interacted:
+            self._radio_interacted = True
+        is_custom = self.mode == "custom"
+        self.path_input.disabled = not is_custom
+        self.browse_btn.disabled = not is_custom
+
+    def _on_mode_change(self, _e=None) -> None:
+        self._radio_interacted = True
+        is_custom = self.mode == "custom"
+        self.path_input.disabled = not is_custom
+        self.browse_btn.disabled = not is_custom
+        try:
+            self.update()
+        except Exception:
+            pass
+
+    async def _on_browse(self, _e=None) -> None:
+        if self._page is None:
+            return
+        from utils.file_utils import get_directory_path
+
+        chosen = await get_directory_path(self._page, dialog_title="选择输出目录")
+        if chosen:
+            self.path_input.value = chosen
+            self.set_mode("custom", mark_interacted=True)
+            try:
+                self.update()
+            except Exception:
+                pass
+
+    def _on_open_dir(self, _e=None) -> None:
+        from utils.file_utils import reveal_in_file_manager
+
+        target = self._last_output if (self._last_output and self._last_output.exists()) else self.resolve_dir()
+        if target.suffix == "" and not target.exists():
+            target.mkdir(parents=True, exist_ok=True)
+        reveal_in_file_manager(target)
+
+    def set_last_output(self, path: str | Path | None) -> None:
+        self._last_output = Path(path) if path else None
+
+    def resolve_dir(self, source_path: str | Path | None = None) -> Path:
+        raw = (self.path_input.value or "").strip()
+        programmatic_custom = (not self._radio_interacted) and bool(raw) and raw != self._initial_path_value
+        if self.mode in ("same", "overwrite") and source_path is not None and not programmatic_custom:
+            sp = Path(source_path).expanduser().resolve()
+            out = sp if sp.is_dir() else sp.parent
+        else:
             out = Path(raw).expanduser() if raw else self._default_dir
         out.mkdir(parents=True, exist_ok=True)
         return out
@@ -2161,9 +2381,9 @@ def workspace_output_dir_bar(
     subdir: str = "",
     label: str = "输出目录",
     allow_same_as_source: bool = True,
-    default_same_as_source: bool = False,
+    default_same_as_source: bool = True,
 ) -> OutputDirBar:
-    """创建统一的输出目录设置栏。"""
+    """创建统一的横向输出选项栏。"""
     return OutputDirBar(
         page,
         config_service,
@@ -2171,6 +2391,38 @@ def workspace_output_dir_bar(
         label=label,
         allow_same_as_source=allow_same_as_source,
         default_same_as_source=default_same_as_source,
+    )
+
+
+def workspace_output_options_panel(
+    page: ft.Page | None,
+    config_service: Any = None,
+    *,
+    default_dir: str | Path | None = None,
+    subdir: str = "",
+    title: str = "输出选项:",
+    label: str = "输出目录",
+    allow_same_as_source: bool = True,
+    allow_overwrite: bool = False,
+    default_mode: str = "same",
+    same_label: str = "保存到原目录",
+    overwrite_label: str = "覆盖原文件",
+    custom_label: str = "自定义输出目录",
+) -> OutputOptionsPanel:
+    """创建统一的纵向输出选项面板（含「保存到原目录 / 自定义输出目录」单选与目录浏览/打开）。"""
+    return OutputOptionsPanel(
+        page,
+        config_service,
+        default_dir=default_dir,
+        subdir=subdir,
+        title=title,
+        label=label,
+        allow_same_as_source=allow_same_as_source,
+        allow_overwrite=allow_overwrite,
+        default_mode=default_mode,
+        same_label=same_label,
+        overwrite_label=overwrite_label,
+        custom_label=custom_label,
     )
 
 

@@ -15,6 +15,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -112,17 +113,12 @@ class VideoToGifView(ft.Container):
         self.grid_cols_input = workspace_text_field(label="预览墙列数", value="4", dense=True)
         self.grid_rows_input = workspace_text_field(label="预览墙行数", value="4", dense=True)
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="选择输出目录",
-            on_click=self._on_browse_dir,
-        )
+        self.output_dir_input = self.output_options.path_input
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.status_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.process_button = ft.FilledButton(
@@ -142,7 +138,7 @@ class VideoToGifView(ft.Container):
                     self.duration_input,
                     ft.Row([self.grid_cols_input, self.grid_rows_input], spacing=8),
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                 ],
                 spacing=10,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -266,13 +262,14 @@ class VideoToGifView(ft.Container):
 
         try:
             mode = self.mode_dropdown.value or "gif"
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
-            out_dir.mkdir(parents=True, exist_ok=True)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
             fps = float((self.fps_input.value or "12").strip() or "12")
             width = int((self.width_input.value or "480").strip() or "480")
+            last_target: Optional[Path] = None
 
             for src in self.selected_files:
+                out_dir = self.output_options.resolve_dir(src)
+                last_target = out_dir
                 if mode == "gif":
                     out = get_unique_path(out_dir / f"{src.stem}.gif", add_sequence=add_seq)
                     await asyncio.to_thread(
@@ -281,6 +278,7 @@ class VideoToGifView(ft.Container):
                         start_time=self.start_input.value or "",
                         duration=self.duration_input.value or "",
                     )
+                    last_target = out
                 elif mode == "webp":
                     out = get_unique_path(out_dir / f"{src.stem}.webp", add_sequence=add_seq)
                     await asyncio.to_thread(
@@ -289,9 +287,11 @@ class VideoToGifView(ft.Container):
                         start_time=self.start_input.value or "",
                         duration=self.duration_input.value or "",
                     )
+                    last_target = out
                 elif mode == "frames":
                     frame_dir = out_dir / f"{src.stem}_frames"
                     await asyncio.to_thread(self.media_edit_service.extract_frames, src, frame_dir, fps=fps)
+                    last_target = frame_dir
                 elif mode == "thumbnail_grid":
                     cols = int((self.grid_cols_input.value or "4").strip() or "4")
                     rows = int((self.grid_rows_input.value or "4").strip() or "4")
@@ -300,8 +300,11 @@ class VideoToGifView(ft.Container):
                         self.media_edit_service.create_thumbnail_grid,
                         src, out, cols=cols, rows=rows, tile_width=max(120, width),
                     )
+                    last_target = out
 
-            self.status_text.value = f"已完成，输出至: {out_dir}"
+            if last_target is not None:
+                self.output_options.set_last_output(last_target)
+                self.status_text.value = f"已完成，输出至: {last_target}"
             self._show_snackbar("处理完成", ft.Colors.GREEN)
         except Exception as exc:
             logger.error(f"视频转动图/抽帧失败: {exc}")

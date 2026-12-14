@@ -86,7 +86,8 @@ class DataChartView(ft.Container):
             multiline=True,
             expand=True,
         )
-        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=False)
+        self._loaded_source_file: Optional[Path] = None
+        self.output_bar = workspace_output_dir_bar(self._page, self.config_service, allow_same_as_source=True)
         self.stats_panel = StructuredResultPanel(
             "聚合统计明细",
             empty_icon=ft.Icons.LEADERBOARD_OUTLINED,
@@ -154,7 +155,7 @@ class DataChartView(ft.Container):
             items = agg.get("items") or []
             labels = [it["label"] for it in items]
             values = [it["value"] for it in items]
-            out_dir = self.output_bar.resolve_dir()
+            out_dir = self.output_bar.resolve_dir(self._loaded_source_file)
             out_png = get_unique_path(out_dir / f"chart_{self.chart_dropdown.value}.png")
             chart_res = OthersAdvancedService.render_chart_png(
                 labels,
@@ -198,6 +199,7 @@ class DataChartView(ft.Container):
     def add_files(self, files: list[Path]) -> None:
         valid = [Path(f) for f in files if Path(f).is_file()]
         if valid:
+            self._loaded_source_file = valid[0]
             self.data_input.value = valid[0].read_text(encoding="utf-8-sig", errors="replace")[:300_000]
             self._run()
 

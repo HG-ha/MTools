@@ -19,6 +19,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -133,17 +134,12 @@ class SilenceRemoveView(ModelToolView):
         )
         self.padding_label = ft.Text("片段前后缓冲: 0.12s", size=12)
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="选择输出目录",
-            on_click=self._on_browse_dir,
-        )
+        self.output_dir_input = self.output_options.path_input
 
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.progress_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
@@ -165,7 +161,7 @@ class SilenceRemoveView(ModelToolView):
                     self.padding_label,
                     self.padding_slider,
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                 ],
                 spacing=8,
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -304,14 +300,15 @@ class SilenceRemoveView(ModelToolView):
         self._safe_update()
 
         try:
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
-            out_dir.mkdir(parents=True, exist_ok=True)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
             total = len(self.selected_files)
             summaries: list[str] = []
+            last_out: Optional[Path] = None
 
             for idx, src in enumerate(self.selected_files):
+                out_dir = self.output_options.resolve_dir(src)
                 out = get_unique_path(out_dir / f"{src.stem}_nosilence{src.suffix}", add_sequence=add_seq)
+                last_out = out
                 self.progress_bar.value = idx / total
                 self.progress_text.value = f"处理中 ({idx + 1}/{total}): {src.name}"
                 self._safe_update()
@@ -330,6 +327,8 @@ class SilenceRemoveView(ModelToolView):
                     f"{src.name}: {res['original_duration']}s → {res['kept_duration']}s（保留 {res['segment_count']} 段）"
                 )
 
+            if last_out is not None:
+                self.output_options.set_last_output(last_out)
             self.progress_bar.value = 1.0
             self.progress_text.value = " | ".join(summaries[:2])
             self._show_snackbar("静音切除完成", ft.Colors.GREEN)

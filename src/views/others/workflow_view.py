@@ -25,6 +25,7 @@ from components.workspace_ui import (
     status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -854,12 +855,12 @@ class WorkflowView(ft.Container):
         )
         self.file_count_text = ft.Text("未选择输入文件", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
+        self.output_dir_input = self.output_options.path_input
         self.status_banner_txt = ft.Text("就绪：在右侧编排好处理步骤、左侧添加文件后点击右下角「运行流水线」", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
         self.result_files_col = ft.Column(spacing=4, tight=True)
         self.result_box = SurfaceContainer(
@@ -902,19 +903,7 @@ class WorkflowView(ft.Container):
                     border_radius=10,
                     padding=PADDING_SMALL,
                 ),
-                ft.Row(
-                    [
-                        self.output_dir_input,
-                        ft.IconButton(icon=ft.Icons.FOLDER_OPEN, tooltip="选择输出目录", on_click=self._on_browse_dir),
-                        ft.OutlinedButton(
-                            "打开输出目录",
-                            icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
-                            on_click=self._on_open_output_dir,
-                        ),
-                    ],
-                    spacing=4,
-                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                ),
+                self.output_options,
                 self.result_box,
             ],
             expand=True,
@@ -1057,7 +1046,8 @@ class WorkflowView(ft.Container):
         self._safe_update()
         try:
             steps_snapshot = copy.deepcopy(self.builder.steps)
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
+            use_same_dir = self.output_options.is_same_dir
+            out_dir = self.output_options.resolve_dir(self.selected_files[0] if self.selected_files else None)
 
             def on_prog(pct: float, msg: str) -> None:
                 self.progress_bar.value = max(0.02, min(1.0, float(pct)))
@@ -1069,10 +1059,13 @@ class WorkflowView(ft.Container):
                 steps_snapshot,
                 list(self.selected_files),
                 output_dir=out_dir,
+                same_as_source=use_same_dir,
                 progress_callback=on_prog,
             )
             self.progress_bar.value = 1.0
             out_paths = [Path(p) for p in (res.get("output_files") or [])]
+            if out_paths:
+                self.output_options.set_last_output(out_paths[0])
             self.last_output_files = out_paths
             self.status_banner_txt.value = f"处理完成：共执行 {res.get('steps_executed', len(steps_snapshot))} 个步骤，生成 {len(out_paths)} 个结果文件"
             self.status_banner_txt.color = ft.Colors.GREEN

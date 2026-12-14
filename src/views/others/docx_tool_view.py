@@ -18,6 +18,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -104,17 +105,12 @@ class DocxToolView(ft.Container):
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
         )
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="选择输出目录",
-            on_click=self._on_browse_dir,
-        )
+        self.output_dir_input = self.output_options.path_input
         self.save_file_checkbox = ft.Checkbox(label="同时保存结果文件到输出目录", value=True)
         self.progress_bar = ft.ProgressBar(value=0, visible=False)
         self.status_text = ft.Text("就绪", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
@@ -130,7 +126,7 @@ class DocxToolView(ft.Container):
                 controls=[
                     self.mode_dropdown,
                     self.save_file_checkbox,
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                     ft.Text(
                         "纯 Python 解析 OOXML（零 C 扩展，支持批量转换与隐私元数据擦除）。",
                         size=12,
@@ -220,10 +216,9 @@ class DocxToolView(ft.Container):
 
         try:
             mode = self.mode_dropdown.value or "to_markdown"
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
             save_file_flag = bool(self.save_file_checkbox.value)
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
-            preview = await asyncio.to_thread(self._run_docx_task, mode, out_dir, save_file_flag, add_seq)
+            preview = await asyncio.to_thread(self._run_docx_task, mode, save_file_flag, add_seq)
             self.preview_field.value = preview
             self.status_text.value = "处理完成"
             self._show_snackbar("DOCX 处理完成", ft.Colors.GREEN)
@@ -237,13 +232,14 @@ class DocxToolView(ft.Container):
             self._refresh_button_state()
             self._safe_update()
 
-    def _run_docx_task(self, mode: str, out_dir: Path, save_to_disk: bool, add_seq: bool) -> str:
+    def _run_docx_task(self, mode: str, save_to_disk: bool, add_seq: bool) -> str:
         import json
 
-        if save_to_disk:
-            out_dir.mkdir(parents=True, exist_ok=True)
         outputs: list[str] = []
+        last_dir: Optional[Path] = None
         for path in self.selected_files:
+            out_dir = self.output_options.resolve_dir(path) if (save_to_disk or mode in ("extract_images", "strip_metadata")) else Path(".")
+            last_dir = out_dir if out_dir != Path(".") else last_dir
             if mode == "to_markdown":
                 out = get_unique_path(out_dir / f"{path.stem}.md", add_sequence=add_seq) if save_to_disk else None
                 content = self.docx_service.to_markdown(path, out)
@@ -257,11 +253,9 @@ class DocxToolView(ft.Container):
                 content = self.docx_service.to_text(path, out)
                 outputs.append(content if len(self.selected_files) == 1 else f"=== {path.name} ===\n{content}")
             elif mode == "extract_images":
-                out_dir.mkdir(parents=True, exist_ok=True)
                 imgs = self.docx_service.extract_images(path, out_dir)
                 outputs.append(f"{path.name}: 提取 {len(imgs)} 张图片 -> {out_dir}")
             elif mode == "strip_metadata":
-                out_dir.mkdir(parents=True, exist_ok=True)
                 out = get_unique_path(out_dir / f"{path.stem}_clean.docx", add_sequence=add_seq)
                 res = self.docx_service.strip_metadata(path, out)
                 outputs.append(f"{path.name}: 已清理 {', '.join(res['cleaned_entries']) or '元数据'} -> {out}")
@@ -270,6 +264,8 @@ class DocxToolView(ft.Container):
                 outputs.append(json.dumps(info, ensure_ascii=False, indent=2))
             else:
                 raise ValueError(f"未知模式: {mode}")
+        if last_dir is not None:
+            self.output_options.set_last_output(last_dir)
         return "\n\n".join(outputs)
 
     def _show_snackbar(self, message: str, color: str = None) -> None:

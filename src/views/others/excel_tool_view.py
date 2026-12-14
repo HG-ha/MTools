@@ -21,6 +21,7 @@ from components.workspace_ui import (
     status_pill,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -234,7 +235,12 @@ class ExcelToolView(ft.Container):
             visible=False,
         )
         default_out = str(self.config_service.get_output_dir()) if self.config_service else str(Path.cwd())
-        self.out_dir_tf = workspace_text_field(label="输出目录", value=default_out, expand=True, dense=True)
+        self.batch_output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=default_out,
+        )
+        self.out_dir_tf = self.batch_output_options.path_input
         self.batch_result_panel = StructuredResultPanel(
             "执行报告",
             empty_icon=ft.Icons.ANALYTICS_OUTLINED,
@@ -250,13 +256,7 @@ class ExcelToolView(ft.Container):
                 controls=[
                     self.batch_mode_dd,
                     self.split_col_tf,
-                    ft.Row(
-                        [
-                            self.out_dir_tf,
-                            ft.IconButton(icon=ft.Icons.FOLDER_OPEN, on_click=self._on_pick_out_dir),
-                        ],
-                        spacing=4,
-                    ),
+                    self.batch_output_options,
                     self.batch_result_panel,
                 ],
                 expand=True,
@@ -557,8 +557,7 @@ class ExcelToolView(ft.Container):
         if not self._batch_files:
             return
         mode = self.batch_mode_dd.value or "append_rows"
-        out_dir = Path((self.out_dir_tf.value or "").strip() or ".")
-        out_dir.mkdir(parents=True, exist_ok=True)
+        out_dir = self.batch_output_options.resolve_dir(self._batch_files[0])
         self.run_batch_btn.disabled = True
         self.batch_status_txt.value = "正在处理..."
         self._safe_update()

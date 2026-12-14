@@ -19,6 +19,7 @@ from components.workspace_ui import (
     pinned_action_bar,
     tool_header,
     workspace_dropdown,
+    workspace_output_options_panel,
     workspace_panel,
     workspace_text_field,
 )
@@ -157,17 +158,12 @@ class PdfToolView(ft.Container):
         self.watermark_opacity_label = ft.Text("水印透明度: 0.25", size=12)
         self.watermark_opacity_slider.on_change = self._on_opacity_change
 
-        self.output_dir_input = workspace_text_field(
-            label="输出目录",
-            value=str(self._default_output_dir),
-            expand=True,
-            dense=True,
+        self.output_options = workspace_output_options_panel(
+            self._page,
+            self.config_service,
+            default_dir=self._default_output_dir,
         )
-        self.browse_dir_btn = ft.IconButton(
-            icon=ft.Icons.FOLDER_OPEN,
-            tooltip="选择输出目录",
-            on_click=self._on_browse_dir,
-        )
+        self.output_dir_input = self.output_options.path_input
 
         self.preview_text = workspace_text_field(
             label="提取结果 / 处理详情",
@@ -206,7 +202,7 @@ class PdfToolView(ft.Container):
                     self.watermark_opacity_label,
                     self.watermark_opacity_slider,
                     ft.Divider(),
-                    ft.Row([self.output_dir_input, self.browse_dir_btn], spacing=4),
+                    self.output_options,
                     self.preview_text,
                     self.copy_result_btn,
                 ],
@@ -407,11 +403,11 @@ class PdfToolView(ft.Container):
 
         try:
             mode = self.mode_dropdown.value or "merge"
-            out_dir = Path(self.output_dir_input.value or str(self._default_output_dir))
-            out_dir.mkdir(parents=True, exist_ok=True)
+            out_dir = self.output_options.resolve_dir(self.selected_files[0])
             add_seq = self.config_service.get_config_value("output_add_sequence", False)
 
             summary = await asyncio.to_thread(self._run_pdf_task, mode, out_dir, add_seq)
+            self.output_options.set_last_output(out_dir)
             self.preview_text.value = summary
             self._update_mode_controls()
             self.status_text.value = "处理完成"
