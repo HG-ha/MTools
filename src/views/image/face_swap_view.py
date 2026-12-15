@@ -337,11 +337,12 @@ class FaceSwapView(ModelToolView):
             self._active_image_swapped_url = ""
         if keep_tab != "video":
             self._close_scrub_cap()
-            self._active_video_bgr = None
-            self._active_video_path_key = ""
-            self._active_video_swapped_url = ""
-            self._active_video_base_img = None
-            self._active_video_box_controls = []
+            with self._scrub_cap_lock:
+                self._active_video_bgr = None
+                self._active_video_path_key = ""
+                self._active_video_swapped_url = ""
+                self._active_video_base_img = None
+                self._active_video_box_controls = []
 
     @property
     def is_processing(self) -> bool:
@@ -1003,6 +1004,7 @@ class FaceSwapView(ModelToolView):
             expand=True,
             dense=True,
             options=[ft.dropdown.Option("0", "默认摄像头 #0")],
+            on_select=self._on_live_device_or_res_change,
         )
         self.cam_res_dropdown = workspace_dropdown(
             label="分辨率",
@@ -1014,6 +1016,7 @@ class FaceSwapView(ModelToolView):
                 ft.dropdown.Option("1280x720", "1280×720 高清"),
                 ft.dropdown.Option("1920x1080", "1920×1080 全高清"),
             ],
+            on_select=self._on_live_device_or_res_change,
         )
         self.live_swap_switch = workspace_switch(label="实时换脸", value=True, on_change=self._on_live_param_change)
         self.live_mirror_switch = workspace_switch(label="镜像", value=True, on_change=self._on_live_param_change)
@@ -1482,6 +1485,9 @@ class FaceSwapView(ModelToolView):
                 if not getattr(self, "_user_toggled_interval", False):
                     self.detect_interval_dropdown.value = "2"
                 self._on_live_param_change()
+                if not getattr(self, "_cameras_probed_once", False):
+                    self._cameras_probed_once = True
+                    self._schedule_bg_coro(self._silent_init_camera_names())
             elif tab_key == "video" and not getattr(self, "_user_toggled_interval", False):
                 self.detect_interval_dropdown.value = "2"
                 if (self.model_dropdown.value == "inswapper_128_gfpgan") and not getattr(self, "_user_toggled_offline_enhance", False):
@@ -2757,6 +2763,8 @@ class FaceSwapView(ModelToolView):
                         target_idx = self._scrub_pending_frame
                         self._scrub_pending_frame = None
 
+            if self.active_tab != "video":
+                continue
             idx_snap = self.active_video_idx
             if not (0 <= idx_snap < len(self.target_video_files)):
                 continue
@@ -2765,11 +2773,23 @@ class FaceSwapView(ModelToolView):
             if frame is None:
                 continue
 
-            vst = self._get_or_init_video_state(path)
-            vst.current_frame_idx = max(0, min(target_idx, max(0, total - 1))) if total > 0 else target_idx
-            vst.preview_scale = sc
-            self._active_video_bgr = frame
-            self._active_video_path_key = str(path.resolve())
+            with self._scrub_cap_lock:
+                if self.active_tab != "video":
+                    if self._scrub_cap is not None:
+                        try:
+                            self._scrub_cap.release()
+                        except Exception:
+                            pass
+                        self._scrub_cap = None
+                        self._scrub_cap_key = ""
+                        self._scrub_last_pos = -999
+                    self._active_video_bgr = None
+                    continue
+                vst = self._get_or_init_video_state(path)
+                vst.current_frame_idx = max(0, min(target_idx, max(0, total - 1))) if total > 0 else target_idx
+                vst.preview_scale = sc
+                self._active_video_bgr = frame
+                self._active_video_path_key = str(path.resolve())
 
             url = encode_frame_jpeg_data_url(frame, quality=72, max_side=640)
             if not url:
@@ -4211,24 +4231,62 @@ class FaceSwapView(ModelToolView):
     # -------------------------------------------------------------------------
 
     async def _ensure_macos_camera_permission(self) -> bool:
-        from utils.macos_permissions import get_camera_status, is_macos, request_camera_permission
+        from utils.macos_permissions import (
+            bundle_declares_usage_description,
+            get_camera_status,
+            is_macos,
+            request_camera_permission,
+        )
         if not is_macos():
             return True
         st = get_camera_status()
         if st == "authorized":
             return True
+        if not bundle_declares_usage_description("NSCameraUsageDescription"):
+            self._show_toast("当前已安装的 MTools.app 外壳缺少摄像头权限声明（增量更新不会改写外层 Info.plist），请更新最新完整安装包后重试")
+            return False
         granted = await asyncio.to_thread(request_camera_permission, open_settings=True)
         if not granted:
             self._show_toast("未获得 macOS 摄像头权限，请在弹出的「系统设置 -> 隐私与安全性 -> 摄像头」中勾选授权后重试")
             return False
         return True
 
+    async def _silent_init_camera_names(self) -> None:
+        from utils.macos_permissions import is_camera_granted, is_macos
+        if is_macos() and not is_camera_granted():
+            return
+        try:
+            cams = await asyncio.to_thread(probe_available_cameras, 6, self.config_service)
+            if cams:
+                self.camera_dropdown.options = [ft.dropdown.Option(str(idx), label) for idx, label in cams]
+                valid_keys = {str(idx) for idx, _ in cams}
+                if self.camera_dropdown.value not in valid_keys:
+                    self.camera_dropdown.value = str(cams[0][0])
+                self.safe_update_controls(self.camera_dropdown)
+        except Exception:
+            pass
+
+    def _on_live_device_or_res_change(self, _e=None) -> None:
+        if not self.live_runner.is_running:
+            return
+        res_str = self.cam_res_dropdown.value or "1280x720"
+        w_str, h_str = res_str.split("x", 1)
+        cam_idx = int(self.camera_dropdown.value or "0")
+        self.live_fps_text.value = "切换中…"
+        self.progress_text.value = f"正在切换至摄像头 #{cam_idx} ({w_str}×{h_str})…"
+        self.safe_update_controls(self.live_fps_pill, self.footer_bar)
+
+        def _restart_worker() -> None:
+            self.live_runner.start(camera_index=cam_idx, width=int(w_str), height=int(h_str))
+
+        threading.Thread(target=_restart_worker, daemon=True, name="faceswap-cam-switch").start()
+
     async def _on_refresh_cameras(self, _e=None) -> None:
         if not await self._ensure_macos_camera_permission():
             return
         self.progress_text.value = "正在扫描可用摄像头设备…"
         self.safe_update_controls(self.footer_bar)
-        cams = await asyncio.to_thread(probe_available_cameras, 4)
+        cams = await asyncio.to_thread(probe_available_cameras, 6, self.config_service)
         self.camera_dropdown.options = [ft.dropdown.Option(str(idx), label) for idx, label in cams]
         valid_keys = {str(idx) for idx, _ in cams}
         if self.camera_dropdown.value not in valid_keys:

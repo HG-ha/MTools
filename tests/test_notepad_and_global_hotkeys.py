@@ -504,6 +504,7 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
     assert [p["key"] for p in perms] == [
         "screen_recording",
         "accessibility",
+        "camera",
         "microphone",
         "automation",
         "local_network",
@@ -512,6 +513,14 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
     ]
     for p in perms:
         assert p.get("tools") and p.get("detail") and p["pane"] in mp.PRIVACY_URLS
+    auto_item = next(p for p in perms if p["key"] == "automation")
+    assert auto_item["action_label"] == "请求授权"
+
+    # 1b. macOS PyObjC AVCaptureDevice Block 回调元数据注册校验（防止 TypeError: Argument 3 is a block, but no signature available）
+    if sys.platform == "darwin":
+        cls = mp._get_av_capture_device_cls()
+        assert cls is not None
+        assert mp._AV_CAPTURE_METADATA_REGISTERED is True
 
     # 2. 自动化错误码检测
     assert mp.is_automation_error("execution error: Not authorized to send Apple events to Terminal. (-1743)") is True
@@ -523,9 +532,12 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
     assert mp.is_post_event_granted() is True
     assert mp.can_auto_paste_macos() is True
     assert mp.is_screen_recording_granted() is True
+    assert mp.is_camera_granted() is True
+    assert mp.get_camera_status() == "authorized"
     assert mp.is_microphone_granted() is True
     assert mp.get_microphone_status() == "authorized"
     assert mp.get_automation_status() == "authorized"
+    assert mp.request_automation_permission() is True
     assert mp.is_full_disk_access_granted() is True
     assert mp.open_system_privacy_pane("accessibility") is False
 
@@ -539,6 +551,19 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
     assert mp.request_accessibility_permission(open_settings=True) is False
     assert calls == ["post_event", "ax_prompt", "open:accessibility"]
 
+    # 4b. request_automation_permission 在 not_determined 时主动传 ask_user=True 触发系统 TCC 弹窗
+    calls.clear()
+    auto_ask_flags: list[bool] = []
+
+    def _fake_det_auto(bid: str = "com.apple.Terminal", *, ask_user: bool = False) -> str:
+        auto_ask_flags.append(ask_user)
+        return "denied" if ask_user else "not_determined"
+
+    monkeypatch.setattr(mp, "_determine_automation_permission", _fake_det_auto)
+    assert mp.request_automation_permission(open_settings=True) is False
+    assert True in auto_ask_flags
+    assert calls == ["open:automation"]
+
     # 5. request_macos_permission 统一分发（local_network / login_items 等面板跳转）
     calls.clear()
     mp.request_macos_permission("local_network", open_settings=True)
@@ -551,6 +576,7 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
     mac_info = data["tool"]["flet"]["macos"]["info"]
     mac_ent = data["tool"]["flet"]["macos"]["entitlement"]
     for req_key in (
+        "NSCameraUsageDescription",
         "NSMicrophoneUsageDescription",
         "NSAppleEventsUsageDescription",
         "NSLocalNetworkUsageDescription",
@@ -559,6 +585,7 @@ def test_macos_permissions_module_and_flow(monkeypatch) -> None:
         "NSDownloadsFolderUsageDescription",
     ):
         assert req_key in mac_info and len(mac_info[req_key]) > 8
+    assert mac_ent.get("com.apple.security.device.camera") is True
     assert mac_ent.get("com.apple.security.device.audio-input") is True
     assert mac_ent.get("com.apple.security.automation.apple-events") is True
     assert mac_ent.get("com.apple.security.network.server") is True
@@ -648,7 +675,7 @@ def test_macos_drag_permission_helper_layout_and_conflict_detection(monkeypatch,
         tab_labels = [lbl for _k, lbl, _ic in sv.settings_tabs._items]
         assert "系统权限" in tab_labels
         sec = sv._build_macos_permissions_section()
-        assert sec is not None and len(sv._mac_perm_list_col.controls) == 7
+        assert sec is not None and len(sv._mac_perm_list_col.controls) == 8
 
 
 def test_unified_workspace_controls_switch_textfield_dropdown() -> None:

@@ -1,6 +1,6 @@
 [project]
 name = "MTools"
-version = "0.2.27"
+version = "0.2.28"
 description = "Multi-functional desktop application with media processing, encoding conversion, and more"
 readme = "README.md"
 license = {text = "MIT"}
@@ -85,8 +85,9 @@ path = "src"
 target_arch = ["arm64"]
 
 # macOS TCC 隐私权限说明与 Hardened Runtime 能力声明，确保打包 MTools.app 调用
-# 麦克风、自动化控制终端、局域网共享及访问桌面/文稿/下载目录时正常弹出系统授权框而非被 TCC 拒绝。
+# 摄像头、麦克风、自动化控制终端、局域网共享及访问桌面/文稿/下载目录时正常弹出系统授权框而非被 TCC 拒绝。
 [tool.flet.macos.info]
+NSCameraUsageDescription = "MTools AI 换脸与实时摄像头预览需要访问摄像头。"
 NSMicrophoneUsageDescription = "MTools 屏幕录制功能需要访问麦克风以录制语音旁白。"
 NSAppleEventsUsageDescription = "MTools 远程主机管理与容器终端面板需要向系统终端（Terminal / iTerm2）发送控制指令。"
 NSLocalNetworkUsageDescription = "MTools 局域网快传、静态服务器、FTP/TFTP、反向代理与网络诊断工具需要访问本地局域网。"
@@ -96,6 +97,7 @@ NSDownloadsFolderUsageDescription = "MTools 文件处理、磁盘分析与文件
 NSSystemAdministrationUsageDescription = "MTools GitHub 加速、Hosts 管理与软件更新在修改系统文件时需要管理员授权。"
 
 [tool.flet.macos.entitlement]
+"com.apple.security.device.camera" = true
 "com.apple.security.device.audio-input" = true
 "com.apple.security.automation.apple-events" = true
 "com.apple.security.network.server" = true

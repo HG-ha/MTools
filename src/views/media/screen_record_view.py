@@ -1160,12 +1160,15 @@ class ScreenRecordView(ft.Container):
     def _on_mac_grant_mic_perm(self, e=None) -> None:
         from utils.macos_permissions import request_microphone_permission
 
-        ok = request_microphone_permission(open_settings=True)
-        self._refresh_macos_perm_banner(update=True)
-        self._show_message(
-            "麦克风权限已就绪" if ok else "已请求麦克风权限并打开系统设置，勾选后点击「刷新状态」",
-            ft.Colors.GREEN if ok else ft.Colors.ORANGE,
-        )
+        def _worker() -> None:
+            ok = request_microphone_permission(open_settings=True)
+            self._refresh_macos_perm_banner(update=True)
+            self._show_message(
+                "麦克风权限已就绪" if ok else "已请求麦克风权限并打开系统设置，勾选后点击「刷新状态」",
+                ft.Colors.GREEN if ok else ft.Colors.ORANGE,
+            )
+
+        threading.Thread(target=_worker, daemon=True, name="sr-mac-mic-perm").start()
 
     def _on_back_click(self, e=None) -> None:
         """处理返回按钮点击。"""
@@ -1271,7 +1274,14 @@ class ScreenRecordView(ft.Container):
                 request_microphone_permission,
             )
             if not is_microphone_granted():
-                request_microphone_permission(open_settings=False)
+                threading.Thread(
+                    target=lambda: (
+                        request_microphone_permission(open_settings=False),
+                        self._refresh_macos_perm_banner(update=True),
+                    ),
+                    daemon=True,
+                    name="sr-mic-chk-perm",
+                ).start()
             self._refresh_macos_perm_banner(update=False)
         elif sys.platform == "darwin":
             self._refresh_macos_perm_banner(update=False)
@@ -1711,10 +1721,11 @@ class ScreenRecordView(ft.Container):
                     self._show_message("开始录制前需先授予 macOS「屏幕录制」权限，已为您打开系统设置", ft.Colors.ORANGE)
                     return
                 if self.record_mic.value and not is_microphone_granted():
-                    request_microphone_permission(open_settings=True)
+                    if not request_microphone_permission(open_settings=True):
+                        self._refresh_macos_perm_banner(update=True)
+                        self._show_message("录制麦克风需先授予 macOS「麦克风」权限，已为您打开系统设置", ft.Colors.ORANGE)
+                        return
                     self._refresh_macos_perm_banner(update=True)
-                    self._show_message("录制麦克风需先授予 macOS「麦克风」权限，已为您打开系统设置", ft.Colors.ORANGE)
-                    return
 
             # 再次检查 FFmpeg 可用性
             is_available, _ = self.ffmpeg_service.is_ffmpeg_available()

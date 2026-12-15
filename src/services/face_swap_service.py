@@ -2812,11 +2812,45 @@ class FFmpegLivePusher:
             pass
 
 
-def probe_available_cameras(max_devices: int = 4) -> List[Tuple[int, str]]:
-    """探测主机可用的物理或虚拟摄像头索引（静默快速探测，不抢占前台焦点）。"""
+def probe_available_cameras(max_devices: int = 4, config_service: Any = None) -> List[Tuple[int, str]]:
+    """探测主机可用的物理或虚拟摄像头索引与真实设备名（静默快速探测，不抢占前台焦点）。"""
     found: List[Tuple[int, str]] = []
-    is_darwin = hasattr(os, "uname") and os.uname().sysname == "Darwin"
+    is_darwin = sys.platform == "darwin"
     if is_darwin:
+        try:
+            from services.ffmpeg_service import FFmpegService
+
+            ff = FFmpegService(config_service)
+            ok, _ = ff.is_ffmpeg_available()
+            ff_bin = ff.get_ffmpeg_path() if ok else None
+            if ff_bin:
+                cp = subprocess.run(
+                    [ff_bin, "-hide_banner", "-nostdin", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                    capture_output=True,
+                    text=True,
+                    timeout=2.5,
+                )
+                in_video = False
+                for line in (cp.stderr or "").splitlines():
+                    if "AVFoundation video devices" in line:
+                        in_video = True
+                        continue
+                    if "AVFoundation audio devices" in line:
+                        break
+                    if not in_video:
+                        continue
+                    m = re.search(r"\]\s*\[(\d+)\]\s*(.+)$", line)
+                    if not m:
+                        continue
+                    idx = int(m.group(1))
+                    name = m.group(2).strip()
+                    if "capture screen" in name.lower():
+                        continue
+                    found.append((idx, f"#{idx} · {name}"))
+                if found:
+                    return found[: max(1, int(max_devices))]
+        except Exception:
+            pass
         os.environ.setdefault("OPENCV_AVFOUNDATION_SKIP_AUTH", "1")
     backend = cv2.CAP_AVFOUNDATION if is_darwin else cv2.CAP_ANY
     if os.name == "nt":
@@ -3095,7 +3129,14 @@ class LiveCamSwapRunner:
             return path
 
     def _try_run_macos_ffmpeg_isolated_camera(self, camera_index: int, width: int, height: int) -> bool:
-        """打包版 macOS `.app` 环境下的进程隔离摄像头采集（借由独立 FFmpeg `avfoundation` 子进程消除 CoreML ANE 争抢）。"""
+        """打包版 macOS `.app` 环境下的进程隔离摄像头采集（借由独立 FFmpeg `avfoundation` 子进程消除 CoreML ANE 争抢）。
+
+        关键细节：
+        1. 必须传入 `-fps_mode passthrough`，否则 `avfoundation` 的 `1000k tbr` 微秒时基会导致 FFmpeg 按 1,000,000 FPS
+           恒定帧率将首帧重复复制数万份（导致 FPS 正常计数但画面完全静止）；
+        2. 优先请求原生 `-video_size WxH`；若设备不支持该档原生尺寸（如竖屏连续互通相机），自动降级为保持长宽比留黑边的
+           `force_original_aspect_ratio=decrease` 缩放，杜绝人脸被横向压扁拉伸。
+        """
         try:
             from services.ffmpeg_service import FFmpegService
 
@@ -3113,71 +3154,98 @@ class LiveCamSwapRunner:
         w = max(2, int(width) & ~1)
         h = max(2, int(height) & ~1)
         frame_bytes = w * h * 3
-        cmd = [
-            ffmpeg_bin,
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-nostdin",
-            "-f",
-            "avfoundation",
-            "-framerate",
-            "30",
-            "-i",
-            f"{int(camera_index)}:none",
-            "-vf",
-            f"scale={w}:{h}",
-            "-pix_fmt",
-            "bgr24",
-            "-f",
-            "rawvideo",
-            "pipe:1",
-        ]
-        proc: Optional[subprocess.Popen] = None
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                bufsize=frame_bytes * 2,
-            )
+
+        def _stream_once(use_native_size: bool) -> tuple[bool, bool]:
+            cmd = [
+                ffmpeg_bin,
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-nostdin",
+                "-fflags",
+                "nobuffer",
+                "-flags",
+                "low_delay",
+                "-f",
+                "avfoundation",
+                "-framerate",
+                "30",
+            ]
+            if use_native_size:
+                cmd.extend(["-video_size", f"{w}x{h}"])
+            cmd.extend([
+                "-i",
+                f"{int(camera_index)}:none",
+                "-fps_mode",
+                "passthrough",
+            ])
+            if not use_native_size:
+                cmd.extend([
+                    "-vf",
+                    f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black",
+                ])
+            cmd.extend([
+                "-pix_fmt",
+                "bgr24",
+                "-f",
+                "rawvideo",
+                "pipe:1",
+            ])
+
+            proc: Optional[subprocess.Popen] = None
             got_first = False
-            while not self._stop_event.is_set():
-                if proc.stdout is None:
-                    break
-                buf = proc.stdout.read(frame_bytes)
-                if not buf or len(buf) < frame_bytes:
-                    break
-                got_first = True
-                frame = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy()
-                with self._state_lock:
-                    mirror = self._mirror
-                if mirror:
-                    frame = cv2.flip(frame, 1)
-                with self._state_lock:
-                    self._latest_raw = frame
-                    self._latest_raw_seq += 1
-                self._frame_event.set()
-            return got_first
-        except Exception as exc:
-            logger.debug("FFmpeg avfoundation 隔离采集回退默认模式: %s", exc)
-            return False
-        finally:
-            if proc is not None:
-                try:
-                    if proc.stdout:
-                        proc.stdout.close()
-                except Exception:
-                    pass
-                if proc.poll() is None:
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    bufsize=frame_bytes * 2,
+                )
+                while not self._stop_event.is_set():
+                    if proc.stdout is None:
+                        break
+                    buf = proc.stdout.read(frame_bytes)
+                    if not buf or len(buf) < frame_bytes:
+                        break
+                    got_first = True
+                    frame = np.frombuffer(buf, dtype=np.uint8).reshape((h, w, 3)).copy()
+                    with self._state_lock:
+                        mirror = self._mirror
+                    if mirror:
+                        frame = cv2.flip(frame, 1)
+                    with self._state_lock:
+                        self._latest_raw = frame
+                        self._latest_raw_seq += 1
+                    self._frame_event.set()
+                return self._stop_event.is_set(), got_first
+            except Exception as exc:
+                logger.debug("FFmpeg avfoundation 隔离采集异常 (native=%s): %s", use_native_size, exc)
+                return False, got_first
+            finally:
+                if proc is not None:
                     try:
-                        proc.terminate()
-                        proc.wait(timeout=1.2)
+                        if proc.stdout:
+                            proc.stdout.close()
                     except Exception:
+                        pass
+                    if proc.poll() is None:
                         try:
-                            proc.kill()
+                            proc.terminate()
+                            proc.wait(timeout=1.2)
                         except Exception:
-                            pass
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+
+        clean_stopped, got_any = _stream_once(use_native_size=True)
+        if clean_stopped:
+            return True
+        if not got_any and not self._stop_event.is_set():
+            clean_stopped, _ = _stream_once(use_native_size=False)
+            if clean_stopped:
+                return True
+        return False
 
     def _try_run_macos_isolated_camera(self, camera_index: int, width: int, height: int) -> bool:
         """macOS 专用进程隔离零拷贝 `mmap` 摄像头采集：

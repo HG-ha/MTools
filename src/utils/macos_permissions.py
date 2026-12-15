@@ -257,8 +257,12 @@ def request_screen_recording_permission(*, open_settings: bool = True) -> bool:
 # ── 3. 麦克风（屏幕录制采集麦克风音频） ────────────────────────────
 
 
+_AV_CAPTURE_METADATA_REGISTERED = False
+
+
 def _get_av_capture_device_cls():
-    """懒加载 macOS AVFoundation.framework 中的 AVCaptureDevice（零额外三方依赖）。"""
+    """懒加载 macOS AVFoundation.framework 中的 AVCaptureDevice 并注册 Block 回调签名（零额外三方依赖）。"""
+    global _AV_CAPTURE_METADATA_REGISTERED
     try:
         import objc
         from Foundation import NSBundle
@@ -266,6 +270,25 @@ def _get_av_capture_device_cls():
         bundle = NSBundle.bundleWithPath_("/System/Library/Frameworks/AVFoundation.framework")
         if bundle is not None:
             bundle.load()
+        if not _AV_CAPTURE_METADATA_REGISTERED:
+            objc.registerMetaDataForSelector(
+                b"AVCaptureDevice",
+                b"requestAccessForMediaType:completionHandler:",
+                {
+                    "arguments": {
+                        3: {
+                            "callable": {
+                                "retval": {"type": b"v"},
+                                "arguments": {
+                                    0: {"type": b"^v"},
+                                    1: {"type": objc._C_NSBOOL},
+                                },
+                            }
+                        }
+                    }
+                },
+            )
+            _AV_CAPTURE_METADATA_REGISTERED = True
         return objc.lookUpClass("AVCaptureDevice")
     except Exception as ex:
         logger.debug(f"加载 AVFoundation AVCaptureDevice 失败: {ex}")
@@ -304,7 +327,7 @@ def is_microphone_granted() -> bool:
     return st == "authorized"
 
 
-def request_microphone_permission(*, open_settings: bool = True) -> bool:
+def request_microphone_permission(*, open_settings: bool = True, wait_seconds: float = 15.0) -> bool:
     """请求 macOS「麦克风」权限（未询问时触发系统弹窗，已拒绝时直达系统设置）。"""
     if not is_macos():
         return True
@@ -324,7 +347,7 @@ def request_microphone_permission(*, open_settings: bool = True) -> bool:
 
             try:
                 cls.requestAccessForMediaType_completionHandler_("soun", _handler)
-                done.wait(timeout=0.35)
+                done.wait(timeout=max(0.5, float(wait_seconds)))
                 if granted_box[0]:
                     return True
             except Exception as ex:
@@ -399,11 +422,8 @@ def request_camera_permission(*, open_settings: bool = True, wait_seconds: float
 # ── 4. 自动化（控制 Terminal / iTerm2 等外部应用） ─────────────────
 
 
-def get_automation_status(bundle_id: str = "com.apple.Terminal") -> str:
-    """被动检测对指定目标应用的 AppleEvents 自动化权限（askUserIfNeeded=False，绝不弹窗）。
-
-    返回: "authorized" | "denied" | "not_determined" | "on_demand" | "unknown"
-    """
+def _determine_automation_permission(bundle_id: str = "com.apple.Terminal", *, ask_user: bool = False) -> str:
+    """查询或主动请求对指定目标应用的 AppleEvents 自动化权限。"""
     if not is_macos():
         return "authorized"
     ae_path = "/System/Library/Frameworks/CoreServices.framework/Frameworks/AE.framework/AE"
@@ -434,7 +454,7 @@ def get_automation_status(bundle_id: str = "com.apple.Terminal") -> str:
         try:
             code = int(
                 ae.AEDeterminePermissionToAutomateTarget(
-                    ctypes.byref(desc), type_wildcard, type_wildcard, False
+                    ctypes.byref(desc), type_wildcard, type_wildcard, bool(ask_user)
                 )
             )
         finally:
@@ -446,12 +466,61 @@ def get_automation_status(bundle_id: str = "com.apple.Terminal") -> str:
             return "denied"
         if code == -1744:  # errAEEventWouldRequireUserConsent
             return "not_determined"
-        if code == -600:  # procNotFound (目标应用当前未启动，首次调用时系统按需询问)
+        if code == -600:  # procNotFound (目标应用当前未启动)
             return "on_demand"
         return "unknown"
     except Exception as ex:
-        logger.debug(f"检测自动化权限失败 ({bundle_id}): {ex}")
+        logger.debug(f"检测自动化权限失败 ({bundle_id}, ask_user={ask_user}): {ex}")
         return "unknown"
+
+
+def get_automation_status(bundle_id: str = "com.apple.Terminal") -> str:
+    """被动检测对指定目标应用的 AppleEvents 自动化权限（askUserIfNeeded=False，绝不弹窗）。
+
+    返回: "authorized" | "denied" | "not_determined" | "on_demand" | "unknown"
+    """
+    return _determine_automation_permission(bundle_id, ask_user=False)
+
+
+def request_automation_permission(
+    bundle_id: str = "com.apple.Terminal",
+    *,
+    open_settings: bool = True,
+) -> bool:
+    """主动触发 macOS「自动化」系统授权弹窗（使应用注册进系统隐私列表），若已拒绝则跳转系统设置。"""
+    if not is_macos():
+        return True
+    st = get_automation_status(bundle_id)
+    if st == "authorized":
+        return True
+
+    if st == "on_demand":
+        # 目标应用尚未运行时 AEDeterminePermissionToAutomateTarget 返回 -600 无法弹窗；
+        # 以无焦点后台隐藏方式 (-g -j) 预热目标进程后再发起授权请求，不抢占用户当前窗口焦点。
+        try:
+            subprocess.run(
+                ["open", "-g", "-j", "-b", bundle_id],
+                capture_output=True,
+                timeout=3.5,
+            )
+            import time as _time
+
+            for _ in range(10):
+                _time.sleep(0.15)
+                st = get_automation_status(bundle_id)
+                if st != "on_demand":
+                    break
+        except Exception as ex:
+            logger.debug(f"后台预热自动化目标应用失败 ({bundle_id}): {ex}")
+
+    if st in ("not_determined", "unknown"):
+        st = _determine_automation_permission(bundle_id, ask_user=True)
+        if st == "authorized":
+            return True
+
+    if open_settings and st != "authorized":
+        open_system_privacy_pane("automation")
+    return get_automation_status(bundle_id) == "authorized"
 
 
 def is_automation_error(stderr_text: str) -> bool:
@@ -523,18 +592,39 @@ def request_macos_permission(key: str, *, open_settings: bool = True) -> Optiona
         return request_accessibility_permission(open_settings=open_settings)
     if key == "screen_recording":
         return request_screen_recording_permission(open_settings=open_settings)
+    if key == "camera":
+        return request_camera_permission(open_settings=open_settings)
     if key == "microphone":
         return request_microphone_permission(open_settings=open_settings)
+    if key == "automation":
+        return request_automation_permission(open_settings=open_settings)
     if key in PRIVACY_URLS:
         if open_settings:
             open_system_privacy_pane(key)
         if key == "full_disk_access":
             return is_full_disk_access_granted()
-        if key == "automation":
-            st = get_automation_status()
-            return True if st == "authorized" else (False if st in ("denied", "not_determined") else None)
         return None
     return None
+
+
+def bundle_declares_usage_description(info_key: str) -> bool:
+    """检查当前打包 .app 的 Info.plist 是否已声明指定的隐私权限描述键（源码模式默认返回 True）。"""
+    if not is_macos():
+        return True
+    info = get_responsible_app_info()
+    if info.get("is_dev"):
+        return True
+    app_path = str(info.get("host_app_path") or "").strip()
+    if not app_path:
+        return True
+    plist_file = Path(app_path) / "Contents" / "Info.plist"
+    if not plist_file.is_file():
+        return True
+    try:
+        raw = plistlib.loads(plist_file.read_bytes())
+        return bool(str(raw.get(info_key) or "").strip())
+    except Exception:
+        return True
 
 
 def _extract_app_bundle(path_str: str) -> Optional[Path]:
@@ -903,6 +993,17 @@ def get_all_macos_permissions() -> list[dict[str, Any]]:
             "action_label": "请求授权",
         },
         {
+            "key": "camera",
+            "title": "摄像头",
+            "granted": is_camera_granted(),
+            "optional": False,
+            "supports_drag": False,
+            "pane": "camera",
+            "tools": "AI 换脸（摄像头实时换脸与直播推流）",
+            "detail": "实时采集摄像头画面进行本地离线换脸预览、录制与推流时需要",
+            "action_label": "请求授权",
+        },
+        {
             "key": "microphone",
             "title": "麦克风",
             "granted": is_microphone_granted(),
@@ -922,7 +1023,7 @@ def get_all_macos_permissions() -> list[dict[str, Any]]:
             "pane": "automation",
             "tools": "远程主机 SSH 外部终端、Docker 外部容器终端",
             "detail": "一键拉起系统 Terminal / iTerm2 执行 SSH 或容器 Shell 时需要",
-            "action_label": "打开设置",
+            "action_label": "请求授权",
         },
         {
             "key": "local_network",

@@ -676,6 +676,8 @@ def _seal_macos_bundles() -> None:
     """Seal resource changes made after Flutter signed the macOS app."""
     if sys.platform != "darwin":
         return
+    import plistlib
+
     apps = sorted((PROJECT_ROOT / "build" / "macos").glob("*.app"))
     if not apps:
         raise RuntimeError("未找到 macOS 应用，无法验证发布包签名")
@@ -689,7 +691,31 @@ def _seal_macos_bundles() -> None:
         subprocess.run([
             "/usr/bin/codesign", "--verify", "--deep", "--strict", str(app),
         ], check=True)
-        print(f"  [post-build] macOS 资源签名已刷新并验证：{app.name}")
+        info_plist = app / "Contents" / "Info.plist"
+        if info_plist.is_file():
+            raw_info = plistlib.loads(info_plist.read_bytes())
+            if raw_info.get("CFBundleIdentifier") == "com.hgha.mtools":
+                for req_key in (
+                    "NSCameraUsageDescription",
+                    "NSMicrophoneUsageDescription",
+                    "NSAppleEventsUsageDescription",
+                ):
+                    if not str(raw_info.get(req_key) or "").strip():
+                        raise RuntimeError(f"macOS Info.plist 缺少关键隐私声明: {req_key}")
+                ent_cp = subprocess.run(
+                    ["/usr/bin/codesign", "-d", "--entitlements", "-", "--xml", str(app)],
+                    check=True,
+                    capture_output=True,
+                )
+                ent_dict = plistlib.loads(ent_cp.stdout) if ent_cp.stdout else {}
+                for req_ent in (
+                    "com.apple.security.device.camera",
+                    "com.apple.security.device.audio-input",
+                    "com.apple.security.automation.apple-events",
+                ):
+                    if ent_dict.get(req_ent) is not True:
+                        raise RuntimeError(f"macOS Entitlements 缺少关键能力声明: {req_ent}")
+        print(f"  [post-build] macOS 资源签名与隐私权限声明已刷新并验证：{app.name}")
 
 
 def _restore_opencv_loader_sources() -> None:

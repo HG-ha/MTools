@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from typing import Optional, List, Dict
 import sys
+import threading
 from utils import logger
 import flet as ft
 from components.workspace_ui import workspace_dropdown, workspace_switch, workspace_text_field, workspace_panel
@@ -657,12 +658,12 @@ class SettingsHotkeyPermissionsMixin:
             )
 
     def _on_macos_request_permission(self, pane: str) -> None:
-        from utils.macos_permissions import request_macos_permission
+        from utils.macos_permissions import bundle_declares_usage_description, request_macos_permission
 
-        res = request_macos_permission(pane, open_settings=True)
         labels = {
             "screen_recording": "屏幕录制",
             "accessibility": "辅助功能",
+            "camera": "摄像头",
             "microphone": "麦克风",
             "automation": "自动化（控制终端）",
             "local_network": "本地网络",
@@ -672,17 +673,29 @@ class SettingsHotkeyPermissionsMixin:
             "login_items": "登录项与扩展",
         }
         title = labels.get(pane, pane)
-        if res is True:
-            msg = f"{title}权限已就绪"
-            col = ft.Colors.GREEN
-        elif res is False:
-            msg = f"已请求「{title}」授权并打开系统设置，勾选后请点击「刷新状态」"
-            col = ft.Colors.ORANGE
-        else:
-            msg = f"已为您打开 macOS「{title}」系统设置"
-            col = ft.Colors.BLUE
-        self._refresh_macos_permissions_rows(update=True, notify=False)
-        self._show_snackbar(msg, col)
+
+        if pane == "camera" and not bundle_declares_usage_description("NSCameraUsageDescription"):
+            self._show_snackbar(
+                "当前已安装的 MTools.app 外壳缺少摄像头权限声明（增量更新不会替换外层 Info.plist），请更新完整安装包后即可弹出系统摄像头授权",
+                ft.Colors.ORANGE,
+            )
+            return
+
+        def _worker() -> None:
+            res = request_macos_permission(pane, open_settings=True)
+            if res is True:
+                msg = f"{title}权限已就绪"
+                col = ft.Colors.GREEN
+            elif res is False:
+                msg = f"已请求「{title}」授权并打开系统设置，勾选后请点击「刷新状态」"
+                col = ft.Colors.ORANGE
+            else:
+                msg = f"已为您打开 macOS「{title}」系统设置"
+                col = ft.Colors.BLUE
+            self._refresh_macos_permissions_rows(update=True, notify=False)
+            self._show_snackbar(msg, col)
+
+        threading.Thread(target=_worker, daemon=True, name=f"mac-perm-{pane}").start()
 
     def _on_macos_reveal_executable(self, e=None) -> None:
         from utils.macos_permissions import reveal_executable_in_finder
