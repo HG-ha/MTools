@@ -1370,3 +1370,95 @@ DEPTH_MODELS: Final[dict[str, DepthModelInfo]] = {
 }
 
 DEFAULT_DEPTH_MODEL_KEY: Final[str] = "dav2_vits"
+
+
+@dataclass
+class FaceSwapModelInfo:
+    """AI 换脸与五官修复 ONNX 模型套件信息。"""
+
+    name: str
+    display_name: str
+    det_url: str
+    rec_url: str
+    swap_url: str
+    size_mb: int
+    quality: str
+    performance: str
+    det_filename: str
+    rec_filename: str
+    swap_filename: str
+    det_fallback_url: str = ""
+    rec_fallback_url: str = ""
+    swap_fallback_url: str = ""
+    enhance_url: str = ""
+    enhance_filename: str = ""
+    enhance_fallback_url: str = ""
+    version: str = "1.0"
+
+
+_MS_FACESWAP = (
+    "https://www.modelscope.cn/models/yiminger/MyTools_Models/resolve/master/"
+    "models/face_swap"
+)
+_HF_MIRROR_BUFFALO = "https://hf-mirror.com/public-data/insightface/resolve/main/models/buffalo_l"
+_HF_ORIGIN_BUFFALO = "https://huggingface.co/public-data/insightface/resolve/main/models/buffalo_l"
+_HF_MIRROR_DLC = "https://hf-mirror.com/hacksider/deep-live-cam/resolve/main"
+_HF_ORIGIN_DLC = "https://huggingface.co/hacksider/deep-live-cam/resolve/main"
+_HF_MIRROR_INSWAPPER32 = "https://hf-mirror.com/ezioruan/inswapper_128.onnx/resolve/main"
+_HF_ORIGIN_INSWAPPER32 = "https://huggingface.co/ezioruan/inswapper_128.onnx/resolve/main"
+
+FACE_SWAP_MODELS: Final[dict[str, FaceSwapModelInfo]] = {
+    "inswapper_128_fp16": FaceSwapModelInfo(
+        name="inswapper_128_fp16",
+        display_name="InSwapper 128 FP16 极速套件（推荐）",
+        det_url=f"{_MS_FACESWAP}/det_10g.onnx",
+        det_fallback_url=f"{_HF_MIRROR_BUFFALO}/det_10g.onnx|{_HF_ORIGIN_BUFFALO}/det_10g.onnx",
+        rec_url=f"{_MS_FACESWAP}/w600k_r50.onnx",
+        rec_fallback_url=f"{_HF_MIRROR_BUFFALO}/w600k_r50.onnx|{_HF_ORIGIN_BUFFALO}/w600k_r50.onnx",
+        swap_url=f"{_MS_FACESWAP}/inswapper_128_fp16.onnx",
+        swap_fallback_url=f"{_HF_MIRROR_DLC}/inswapper_128_fp16.onnx|{_HF_ORIGIN_DLC}/inswapper_128_fp16.onnx",
+        size_mb=447,
+        quality="自然融合 · 肤色自适应与口型保留",
+        performance="极速 | 适合图片、长视频与摄像头实时换脸",
+        det_filename="det_10g.onnx",
+        rec_filename="w600k_r50.onnx",
+        swap_filename="inswapper_128_fp16.onnx",
+    ),
+    "inswapper_128_gfpgan": FaceSwapModelInfo(
+        name="inswapper_128_gfpgan",
+        display_name="InSwapper 128 + GFPGAN v1.4 高清五官修复套件",
+        det_url=f"{_MS_FACESWAP}/det_10g.onnx",
+        det_fallback_url=f"{_HF_MIRROR_BUFFALO}/det_10g.onnx|{_HF_ORIGIN_BUFFALO}/det_10g.onnx",
+        rec_url=f"{_MS_FACESWAP}/w600k_r50.onnx",
+        rec_fallback_url=f"{_HF_MIRROR_BUFFALO}/w600k_r50.onnx|{_HF_ORIGIN_BUFFALO}/w600k_r50.onnx",
+        swap_url=f"{_MS_FACESWAP}/inswapper_128_fp16.onnx",
+        swap_fallback_url=f"{_HF_MIRROR_DLC}/inswapper_128_fp16.onnx|{_HF_ORIGIN_DLC}/inswapper_128_fp16.onnx",
+        enhance_url=f"{_MS_FACESWAP}/GFPGANv1.4.onnx",
+        enhance_fallback_url=f"{_HF_MIRROR_DLC}/GFPGANv1.4.onnx|{_HF_ORIGIN_DLC}/GFPGANv1.4.onnx",
+        size_mb=772,
+        quality="512×512 高清五官与皮肤纹理超分重建",
+        performance="高清 | 共享极速底模，适合大图特写与精修视频",
+        det_filename="det_10g.onnx",
+        rec_filename="w600k_r50.onnx",
+        swap_filename="inswapper_128_fp16.onnx",
+        enhance_filename="GFPGANv1.4.onnx",
+    ),
+    "inswapper_128_fp32": FaceSwapModelInfo(
+        name="inswapper_128_fp32",
+        display_name="InSwapper 128 FP32 标准全精度套件",
+        det_url=f"{_MS_FACESWAP}/det_10g.onnx",
+        det_fallback_url=f"{_HF_MIRROR_BUFFALO}/det_10g.onnx|{_HF_ORIGIN_BUFFALO}/det_10g.onnx",
+        rec_url=f"{_MS_FACESWAP}/w600k_r50.onnx",
+        rec_fallback_url=f"{_HF_MIRROR_BUFFALO}/w600k_r50.onnx|{_HF_ORIGIN_BUFFALO}/w600k_r50.onnx",
+        swap_url=f"{_MS_FACESWAP}/inswapper_128.onnx",
+        swap_fallback_url=f"{_HF_MIRROR_INSWAPPER32}/inswapper_128.onnx|{_HF_ORIGIN_INSWAPPER32}/inswapper_128.onnx",
+        size_mb=711,
+        quality="FP32 全精度权重 · 兼容早期设备",
+        performance="稳健 | 适合不支持 FP16 加速的环境",
+        det_filename="det_10g.onnx",
+        rec_filename="w600k_r50.onnx",
+        swap_filename="inswapper_128.onnx",
+    ),
+}
+
+DEFAULT_FACE_SWAP_MODEL_KEY: Final[str] = "inswapper_128_fp16"

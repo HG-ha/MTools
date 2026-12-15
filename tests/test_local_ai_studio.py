@@ -4761,3 +4761,171 @@ def test_qwen_image_21_and_10_companions_detection_and_turbo_cli(tmp_path: Path)
     assert cmd[cmd.index("--vae") + 1] == str(f_vae)
     assert cmd[cmd.index("--sigmas") + 1] == "qwen-image-2.1-turbo"
     assert cmd[cmd.index("--cfg-scale") + 1] == "1.00"
+
+
+def test_market_dynamic_sorting_category_live_feed_url_paste_and_responsive_bar(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from services._gguf.remote_feed_mixin import _extract_direct_repo_spec, _parse_remote_timestamp
+    from services.gguf_model_service import GgufModelService, OFFICIAL_SEED_REPOS
+    from views.ai.local_ai_view import LocalAiView
+
+    assert _extract_direct_repo_spec("https://huggingface.co/unsloth/Qwen3.8-27B-GGUF/tree/main") == (
+        "unsloth/Qwen3.8-27B-GGUF",
+        "huggingface",
+    )
+    assert _extract_direct_repo_spec("https://hf-mirror.com/bartowski/Flux-Dev-GGUF") == (
+        "bartowski/Flux-Dev-GGUF",
+        "huggingface",
+    )
+    assert _extract_direct_repo_spec("https://www.modelscope.cn/models/Qwen/Qwen3-VL-8B-Instruct-GGUF/files") == (
+        "Qwen/Qwen3-VL-8B-Instruct-GGUF",
+        "modelscope",
+    )
+    assert _extract_direct_repo_spec("unsloth/Qwen3.8-Flash-Next-GGUF") == (
+        "unsloth/Qwen3.8-Flash-Next-GGUF",
+        "modelscope",
+    )
+    assert _extract_direct_repo_spec("千问 识图") is None
+    assert _parse_remote_timestamp("2026-12-15T02:55:55.000Z") > 1700000000
+    assert _parse_remote_timestamp(1797300703000) == 1797300703
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    now_epoch = int(time.time())
+    ms_seen: list[tuple[str, str, int]] = []
+
+    def _fake_ms(kw: str, *, page_size: int = 24, sort_by: str = "Default", page_number: int = 1):
+        ms_seen.append((kw, sort_by, page_number))
+        return [
+            {
+                "repo_id": "community/Hot-Today-MS-GGUF",
+                "source": "modelscope",
+                "title": "Hot-Today-MS",
+                "org": "community",
+                "capability": "music_gen" if "Music" in kw else "chat",
+                "tags": ["gguf", "music-generation"] if "Music" in kw else ["gguf"],
+                "downloads": 850_000,
+                "updated_ts": now_epoch - 600,
+                "_best_rank": 0,
+                "_live_hit": True,
+                "summary": "社区今日热门模型",
+            },
+            {
+                "repo_id": "community/Mega-Download-MS-GGUF",
+                "source": "modelscope",
+                "title": "Mega-Download-MS",
+                "org": "community",
+                "capability": "music_gen" if "Music" in kw else "chat",
+                "tags": ["gguf"],
+                "downloads": 9_800_000,
+                "updated_ts": now_epoch - 86400 * 180,
+                "_best_rank": 6,
+                "_live_hit": True,
+                "summary": "历史超高下载模型",
+            },
+        ]
+
+    def _fake_hf(kw: str, *, limit: int = 24, sort: str = "trendingScore"):
+        return [
+            {
+                "repo_id": "hf-lab/Trending-Star-HF-GGUF",
+                "source": "huggingface",
+                "title": "Trending-Star-HF",
+                "org": "hf-lab",
+                "capability": "music_gen" if "Music" in kw else "chat",
+                "tags": ["gguf"],
+                "downloads": 1_200_000,
+                "trending_score": 920.0,
+                "updated_ts": now_epoch - 120,
+                "_best_rank": 0,
+                "_live_hit": True,
+                "summary": "HF 实时飙升模型",
+            }
+        ]
+
+    seed_keys = {s["repo_id"].lower() for s in OFFICIAL_SEED_REPOS}
+    with patch.object(svc, "_query_modelscope_gguf", side_effect=_fake_ms), \
+         patch.object(svc, "_query_huggingface_gguf", side_effect=_fake_hf):
+        trending_rows = svc.fetch_official_feed(category="all", sort_by="trending", force_refresh=True)
+        latest_rows = svc.fetch_official_feed(category="all", sort_by="latest", force_refresh=True)
+        dl_rows = svc.fetch_official_feed(category="all", sort_by="downloads", force_refresh=True)
+        curated_rows = svc.fetch_official_feed(category="all", sort_by="curated", force_refresh=True)
+        music_rows = svc.fetch_official_feed(category="music_gen", sort_by="trending", force_refresh=True)
+
+    # 1. 默认「实时热榜」首屏由真实双源热门模型占据，HuggingFace 高热模型不再被压制在内置种子之后
+    top3_trending = [r["repo_id"] for r in trending_rows[:3]]
+    assert "hf-lab/Trending-Star-HF-GGUF" in top3_trending
+    assert "community/Hot-Today-MS-GGUF" in top3_trending
+    assert trending_rows[0]["repo_id"].lower() not in seed_keys
+
+    # 2. 「最新更新」按真实时间戳降序，「下载最多」按下载量降序，「官方精选」优先展示内置校准种子
+    assert latest_rows[0]["repo_id"] == "hf-lab/Trending-Star-HF-GGUF"
+    assert dl_rows[0]["repo_id"] == "community/Mega-Download-MS-GGUF"
+    assert curated_rows[0]["repo_id"].lower() in seed_keys
+
+    # 3. 切换到细分模态标签时主动按模态关键词联网补流
+    assert any("Music" in kw for kw, _, _ in ms_seen)
+    assert any(r["repo_id"] == "hf-lab/Trending-Star-HF-GGUF" for r in music_rows)
+
+    # 4. 直接粘贴仓库链接时精准置顶目标仓库
+    with patch.object(
+        svc,
+        "_probe_direct_repo_entry",
+        return_value={
+            "repo_id": "custom-org/Direct-Paste-GGUF",
+            "source": "huggingface",
+            "title": "Direct-Paste",
+            "org": "custom-org",
+            "capability": "chat",
+            "tags": ["gguf"],
+            "downloads": 42,
+            "updated_ts": now_epoch,
+            "_best_rank": 0,
+            "_live_hit": True,
+            "_direct_hit": True,
+            "summary": "直达仓库",
+        },
+    ), patch.object(svc, "_query_modelscope_gguf", return_value=[]), \
+       patch.object(svc, "_query_huggingface_gguf", return_value=[]):
+        direct_rows = svc.fetch_official_feed(
+            query="https://huggingface.co/custom-org/Direct-Paste-GGUF",
+            force_refresh=True,
+        )
+    assert direct_rows[0]["repo_id"] == "custom-org/Direct-Paste-GGUF"
+
+    # 5. 验证模型广场顶栏排序选择器、窄窗口自适应折叠、卡片复用、内存秒切与触底无感加载（无丑陋 OutlinedButton）
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    big_rows = [
+        {
+            "repo_id": f"org/Model-{i}-GGUF",
+            "source": "modelscope",
+            "title": f"Model-{i}",
+            "org": "org",
+            "capability": "video_gen",
+            "downloads": 1000 + i,
+            "rec_bytes": 2 * (1024 ** 3),
+            "_size_probed": True,
+            "summary": "demo",
+        }
+        for i in range(30)
+    ]
+    view._market_mem_cache[("video_gen", "trending")] = big_rows
+    with patch.object(svc, "fetch_official_feed") as mock_feed, \
+         patch.object(view, "_inspect_repo_async"):
+        view._on_market_cat_change("video_gen")
+        assert mock_feed.call_count == 0
+    assert view._market_visible_limit == 20
+    first_card_ref = view.repo_list_col.controls[0]
+    assert not any(isinstance(c, ft.OutlinedButton) for c in view.repo_list_col.controls)
+
+    # 触底滚动自动从内存列表展开下一批，且既有卡片实例零重建复用
+    view._on_repo_list_scroll(SimpleNamespace(pixels=460.0, max_scroll_extent=500.0))
+    assert view._market_visible_limit == 30
+    assert view.repo_list_col.controls[0] is first_card_ref
+
+    for test_w in (1220, 880, 720):
+        view._on_market_filter_bar_resize(SimpleNamespace(width=test_w))
+        assert _walk_layout_violations(view) == []
+    assert view.market_search_btn.is_compact is True
+    assert view.market_refresh_btn.is_compact is True

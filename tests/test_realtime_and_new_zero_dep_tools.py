@@ -68,9 +68,9 @@ def test_registry_and_mcp_155_tools_wired(tmp_path: Path) -> None:
     register_others_mcp()
 
     tools = get_all_tools()
-    assert len(tools) == 160
-    assert len(TOOL_ID_MAP) == 160
-    assert all_tool_count() == 160
+    assert len(tools) == 162
+    assert len(TOOL_ID_MAP) == 162
+    assert all_tool_count() == 162
 
     expected_new = {
         "dev.mcp_inspector",

@@ -133,7 +133,20 @@ class LocalAiView(
 
         # 模型广场状态
         self._market_category: str = "all"
+        self._market_sort: str = "trending"
+        self._market_page: int = 1
+        self._market_visible_limit: int = 20
+        self._market_has_more: bool = True
+        self._market_loading_more: bool = False
         self._market_repos: list[dict[str, Any]] = list(OFFICIAL_SEED_REPOS)
+        self._market_mem_cache: dict[tuple[str, str], list[dict[str, Any]]] = {}
+        self._market_known_pool: dict[str, dict[str, Any]] = {
+            r["repo_id"].lower(): dict(r) for r in OFFICIAL_SEED_REPOS
+        }
+        self._market_inspected_cache: dict[str, dict[str, Any]] = {}
+        self._market_card_cache: dict[str, tuple[Any, SurfaceContainer]] = {}
+        self._market_warmed_sorts: set[str] = set()
+        self._market_disk_loaded: bool = False
         self._selected_repo: Optional[dict[str, Any]] = OFFICIAL_SEED_REPOS[0] if OFFICIAL_SEED_REPOS else None
         self._inspected_repo_data: Optional[dict[str, Any]] = None
         self._inspecting_repo_id: str = ""
@@ -180,6 +193,11 @@ class LocalAiView(
         self._last_task_ui_states.clear()
         self._installed_dl_refs.clear()
         self._market_dl_refs.clear()
+        self._market_mem_cache.clear()
+        self._market_inspected_cache.clear()
+        self._market_card_cache.clear()
+        self._market_warmed_sorts.clear()
+        self._market_disk_loaded = False
         self.gguf_service.add_task_listener(self._on_global_download_task_update)
         loaded_sess = self.engine_service.load_sessions()
         self._sessions = loaded_sess if loaded_sess else [self._make_new_session_dict()]

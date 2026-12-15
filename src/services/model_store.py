@@ -23,7 +23,8 @@ FAMILIES = {
     "depth": ("深度估计", "DEPTH_MODELS", "深度图"),
     "interpolation": ("视频插帧", "FRAME_INTERPOLATION_MODELS", "视频插帧"),
     "ocr": ("文字识别", "OCR_MODELS", "图片文字识别"),
-    "face": ("人脸检测", "FACE_DETECTION_MODELS", "证件照"),
+    "face": ("人脸检测", "FACE_DETECTION_MODELS", "证件照 · 人脸打码"),
+    "faceswap": ("AI 换脸", "FACE_SWAP_MODELS", "图片换脸 · 视频换脸 · 摄像头实时换脸"),
     "vocal": ("人声分离", "VOCAL_SEPARATION_MODELS", "音频 / 视频人声分离 · 语音降噪"),
     "whisper": ("语音识别 · Whisper", "WHISPER_MODELS", "音频转文字 · 视频字幕"),
     "sensevoice": ("语音识别 · SenseVoice", "SENSEVOICE_MODELS", "音频转文字 · 视频字幕"),
@@ -41,6 +42,7 @@ class Resource:
     url: str
     aliases: tuple[Path, ...] = ()
     archive: bool = False
+    fallback_urls: tuple[str, ...] = ()
 
     def existing(self):
         for path in (self.path, *self.aliases):
@@ -84,6 +86,7 @@ def build_catalog(data_dir: Path) -> dict[str, ModelSpec]:
                 "interpolation": root / "rife",
                 "ocr": root / "PPOCR-v5" / version,
                 "face": root / "face_detection" / version,
+                "faceswap": root / "face_swap",
                 "vocal": root / "vocal_separation",
                 "whisper": root / "whisper" / key,
                 "sensevoice": root / "whisper" / key,
@@ -106,14 +109,20 @@ def build_catalog(data_dir: Path) -> dict[str, ModelSpec]:
                 names, links = filenames.split(","), urls.split(",")
                 if len(names) != len(links):
                     raise ValueError(f"模型资源配置不匹配: {key}/{item.name}")
-                for name, url in zip(names, links):
+                fallback_raw = getattr(info, prefix + "fallback_url", "") or ""
+                fallback_groups = fallback_raw.split(",") if fallback_raw else []
+                for idx, (name, url) in enumerate(zip(names, links)):
                     name, url = name.strip(), url.strip()
                     aliases = (root / "vocal" / name,) if family == "vocal" else ()
-                    resources.append(Resource(directory / name, url, aliases))
+                    fb_group = fallback_groups[idx] if idx < len(fallback_groups) else ""
+                    fb_urls = tuple(u.strip() for u in fb_group.split("|") if u.strip())
+                    resources.append(Resource(directory / name, url, aliases, fallback_urls=fb_urls))
             for prefix in ("data_dir", "dict_dir"):
                 name, url = getattr(info, prefix + "_name", ""), getattr(info, prefix + "_url", "")
                 if name and url:
-                    resources.append(Resource(directory / name, url, archive=True))
+                    fb_raw = getattr(info, prefix + "_fallback_url", "") or ""
+                    fb_urls = tuple(u.strip() for u in fb_raw.split("|") if u.strip())
+                    resources.append(Resource(directory / name, url, archive=True, fallback_urls=fb_urls))
             model_id = f"{family}:{key}"
             result[model_id] = ModelSpec(model_id, key, family, info.display_name, info.size_mb,
                                         f"{info.quality} · {info.performance}", tuple(resources))
@@ -267,24 +276,49 @@ class ModelStore:
                     # Each transfer gets its own temporary file, never mistaken for a model.
                     with tempfile.TemporaryDirectory(prefix=".download-", dir=resource.path.parent) as scratch:
                         temporary = Path(scratch) / "payload"
-                        job.message = f"{index + 1}/{len(spec.resources)} · {resource.path.name}"
-                        with client.stream("GET", resource.url) as response:
-                            response.raise_for_status()
-                            # iter_bytes() decodes HTTP compression. Content-Length
-                            # describes the wire payload in that case.
-                            expected = (0 if response.headers.get("content-encoding") else
-                                        int(response.headers.get("content-length", 0)))
-                            received = 0
-                            with temporary.open("wb") as output:
-                                for chunk in response.iter_bytes(8192):
-                                    if job.cancel.is_set():
-                                        raise InterruptedError()
-                                    output.write(chunk)
-                                    received += len(chunk)
-                                    job.progress = (index + (min(received / expected, 1) if expected else 0)) / len(spec.resources)
-                                    job.message = f"{index + 1}/{len(spec.resources)} · {received / 1048576:.1f} MB" + (f" / {expected / 1048576:.1f} MB" if expected else "")
-                            if received == 0 or (expected and received != expected):
-                                raise RuntimeError("文件下载不完整，请重试")
+                        candidate_urls = [u for u in (resource.url, *resource.fallback_urls) if u]
+                        last_err: Exception | None = None
+                        for attempt_idx, target_url in enumerate(candidate_urls):
+                            if job.cancel.is_set():
+                                raise InterruptedError()
+                            if temporary.exists():
+                                temporary.unlink()
+                            prefix_label = f"{index + 1}/{len(spec.resources)} · {resource.path.name}"
+                            if attempt_idx > 0:
+                                job.message = f"{prefix_label}（备用源 {attempt_idx}）"
+                            else:
+                                job.message = prefix_label
+                            try:
+                                with client.stream("GET", target_url) as response:
+                                    response.raise_for_status()
+                                    ctype = (response.headers.get("content-type") or "").lower()
+                                    if resource.path.suffix.lower() in {".onnx", ".bin", ".gz"} and ctype.startswith("text/html"):
+                                        raise RuntimeError("返回了无效的网页响应而非模型文件")
+                                    # iter_bytes() decodes HTTP compression. Content-Length
+                                    # describes the wire payload in that case.
+                                    expected = (0 if response.headers.get("content-encoding") else
+                                                int(response.headers.get("content-length", 0)))
+                                    received = 0
+                                    with temporary.open("wb") as output:
+                                        for chunk in response.iter_bytes(65536):
+                                            if job.cancel.is_set():
+                                                raise InterruptedError()
+                                            output.write(chunk)
+                                            received += len(chunk)
+                                            job.progress = (index + (min(received / expected, 1) if expected else 0)) / len(spec.resources)
+                                            job.message = f"{index + 1}/{len(spec.resources)} · {received / 1048576:.1f} MB" + (f" / {expected / 1048576:.1f} MB" if expected else "")
+                                    if received == 0 or (expected and received != expected):
+                                        raise RuntimeError("文件下载不完整，请重试")
+                                last_err = None
+                                break
+                            except InterruptedError:
+                                raise
+                            except Exception as err:
+                                last_err = err
+                                if attempt_idx + 1 >= len(candidate_urls):
+                                    raise
+                        if last_err is not None:
+                            raise last_err
                         if job.cancel.is_set():
                             raise InterruptedError()
                         if resource.archive:

@@ -1013,7 +1013,7 @@ class LocalAiStudioLayoutMixin:
             on_click=self._on_clear_market_search,
         )
         self.market_search_tf = ft.TextField(
-            hint_text="搜索模型或用途（如 千问 / DeepSeek / 识图）…",
+            hint_text="搜索关键词，或直接粘贴 org/repo 与仓库链接…",
             hint_style=ft.TextStyle(
                 size=12,
                 color=ft.Colors.with_opacity(0.58, ft.Colors.ON_SURFACE_VARIANT),
@@ -1031,7 +1031,7 @@ class LocalAiStudioLayoutMixin:
         )
         self.market_search_box = SurfaceContainer(
             surface_role="input",
-            width=262,
+            width=242,
             height=34,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -1047,6 +1047,37 @@ class LocalAiStudioLayoutMixin:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
+        self.market_sort_dropdown = workspace_dropdown(
+            width=116,
+            height=34,
+            text_size=12,
+            value=self._market_sort,
+            content_padding=ft.Padding.only(left=10, right=4, top=2, bottom=2),
+            tooltip="切换模型广场排序维度",
+            options=[
+                ft.dropdown.Option("trending", "实时热榜"),
+                ft.dropdown.Option("latest", "最新更新"),
+                ft.dropdown.Option("downloads", "下载最多"),
+                ft.dropdown.Option("curated", "官方精选"),
+            ],
+            on_select=self._on_market_sort_change,
+        )
+        self.market_search_btn = WorkspaceActionPill(
+            "搜索",
+            ft.Icons.SEARCH_ROUNDED,
+            lambda e: self._refresh_market_feed(force=True),
+            tooltip="联网检索 ModelScope 与 HuggingFace 模型",
+        )
+        self.market_search_btn.height = 34
+        self.market_search_btn.border_radius = 8
+        self.market_refresh_btn = WorkspaceActionPill(
+            "刷新",
+            ft.Icons.REFRESH_ROUNDED,
+            lambda e: self._refresh_market_feed(force=True),
+            tooltip="立即刷新双源最新社区模型列表",
+        )
+        self.market_refresh_btn.height = 34
+        self.market_refresh_btn.border_radius = 8
 
         filter_bar = ft.Container(
             on_size_change=self._on_market_filter_bar_resize,
@@ -1054,21 +1085,12 @@ class LocalAiStudioLayoutMixin:
                 controls=[
                     self.market_cat_tabs,
                     ft.Container(expand=True),
+                    self.market_sort_dropdown,
                     self.market_search_box,
-                    ft.FilledTonalButton(
-                        "搜索",
-                        height=34,
-                        icon=ft.Icons.SEARCH_ROUNDED,
-                        on_click=lambda e: self._refresh_market_feed(force=True),
-                    ),
-                    ft.OutlinedButton(
-                        "刷新",
-                        height=34,
-                        icon=ft.Icons.REFRESH_ROUNDED,
-                        on_click=lambda e: self._refresh_market_feed(force=True),
-                    ),
+                    self.market_search_btn,
+                    self.market_refresh_btn,
                 ],
-                spacing=8,
+                spacing=6,
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
@@ -1220,12 +1242,20 @@ class LocalAiStudioLayoutMixin:
             return
         if w <= 0:
             return
-        narrow = w < 880.0
-        target_sb_w = 186 if narrow else 248
+        narrow = w < 960.0
+        ultra_narrow = w < 780.0
+        self.market_search_btn.set_compact(narrow, do_update=True)
+        self.market_refresh_btn.set_compact(narrow, do_update=True)
+        target_sort_w = 104 if ultra_narrow else (108 if narrow else 116)
+        if self.market_sort_dropdown.width != target_sort_w:
+            self.market_sort_dropdown.width = target_sort_w
+            self._safe_update(self.market_sort_dropdown)
+        target_sb_w = 152 if ultra_narrow else (178 if narrow else 242)
         if self.market_search_box.width != target_sb_w:
             self.market_search_box.width = target_sb_w
             self._safe_update(self.market_search_box)
-        avail_cat = max(140.0, w - float(target_sb_w) - 182.0)
+        btns_w = 78.0 if narrow else 152.0
+        avail_cat = max(130.0, w - float(target_sb_w) - float(target_sort_w) - btns_w - 32.0)
         self.market_cat_tabs.set_available_width(avail_cat, do_update=True)
 
     def _switch_to_mode(self, mode: str) -> None:

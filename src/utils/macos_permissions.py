@@ -38,6 +38,7 @@ TCC_SERVICE_MAP: dict[str, str] = {
     "accessibility": "Accessibility",
     "screen_recording": "ScreenCapture",
     "microphone": "Microphone",
+    "camera": "Camera",
     "automation": "AppleEvents",
     "full_disk_access": "SystemPolicyAllFiles",
     "all": "All",
@@ -47,6 +48,7 @@ PRIVACY_URLS: dict[str, str] = {
     "accessibility": "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
     "screen_recording": "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
     "microphone": "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+    "camera": "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
     "automation": "x-apple.systempreferences:com.apple.preference.security?Privacy_Automation",
     "local_network": "x-apple.systempreferences:com.apple.preference.security?Privacy_LocalNetwork",
     "files_and_folders": "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders",
@@ -331,6 +333,67 @@ def request_microphone_permission(*, open_settings: bool = True) -> bool:
     if open_settings and not is_microphone_granted():
         open_system_privacy_pane("microphone")
     return is_microphone_granted()
+
+
+def get_camera_status() -> str:
+    """被动查询 macOS 摄像头权限状态（不触发系统弹窗）。
+
+    返回: "authorized" | "not_determined" | "denied" | "restricted" | "unknown"
+    """
+    if not is_macos():
+        return "authorized"
+    cls = _get_av_capture_device_cls()
+    if cls is None:
+        return "unknown"
+    try:
+        code = int(cls.authorizationStatusForMediaType_("vide"))
+        return {
+            0: "not_determined",
+            1: "restricted",
+            2: "denied",
+            3: "authorized",
+        }.get(code, "unknown")
+    except Exception as ex:
+        logger.debug(f"查询摄像头权限状态失败: {ex}")
+        return "unknown"
+
+
+def is_camera_granted() -> bool:
+    """返回当前进程是否已获 macOS「摄像头」权限。"""
+    if not is_macos():
+        return True
+    return get_camera_status() == "authorized"
+
+
+def request_camera_permission(*, open_settings: bool = True, wait_seconds: float = 15.0) -> bool:
+    """请求 macOS「摄像头」权限（未询问时触发系统原生授权弹窗，已拒绝时可直达系统隐私设置）。"""
+    if not is_macos():
+        return True
+    st = get_camera_status()
+    if st == "authorized":
+        return True
+
+    if st == "not_determined":
+        cls = _get_av_capture_device_cls()
+        if cls is not None:
+            done = threading.Event()
+            granted_box = [False]
+
+            def _handler(ok: bool) -> None:
+                granted_box[0] = bool(ok)
+                done.set()
+
+            try:
+                cls.requestAccessForMediaType_completionHandler_("vide", _handler)
+                done.wait(timeout=max(0.5, float(wait_seconds)))
+                if granted_box[0]:
+                    return True
+            except Exception as ex:
+                logger.debug(f"调用 AVCaptureDevice 请求摄像头权限失败: {ex}")
+
+    if open_settings and not is_camera_granted():
+        open_system_privacy_pane("camera")
+    return is_camera_granted()
 
 
 # ── 4. 自动化（控制 Terminal / iTerm2 等外部应用） ─────────────────

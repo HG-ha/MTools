@@ -38,7 +38,7 @@ def _mtools_image_impl():
             "puzzle_merge", "puzzle_split", "search", "ocr", "color_space", "border", "depth",
             "face_blur", "qrcode_decode", "doc_scan", "app_icon", "screenshot_beautify", "dedup",
             "diff", "palette", "filter", "blind_watermark", "social_ascii",
-            "subtitle_long", "sprite_sheet", "exif_gps", "wcag_wallpaper",
+            "subtitle_long", "sprite_sheet", "exif_gps", "wcag_wallpaper", "face_swap",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -161,7 +161,7 @@ def _mtools_image_impl():
                 "watermark", "watermark_remove", "exif", "color_space",
                 "border", "puzzle_split", "gif", "search", "background",
                 "enhance", "depth", "ocr", "qrcode_decode", "doc_scan",
-                "app_icon", "screenshot_beautify", "face_blur", "diff",
+                "app_icon", "screenshot_beautify", "face_blur", "face_swap", "diff",
                 "palette", "filter", "blind_watermark",
             }
             if action in _single_file_actions or (action == "social_ascii" and social_op != "barcode"):
@@ -354,6 +354,40 @@ def _mtools_image_impl():
                         estimator.estimate_file(src, out, grayscale=grayscale)
                 finally:
                     estimator.unload_model()
+                return ok({"output_path": str(out), "model_key": key})
+            if action == "face_swap":
+                from constants.model_config import DEFAULT_FACE_SWAP_MODEL_KEY, FACE_SWAP_MODELS
+                from services.depth_service import is_video_path
+                from services.face_swap_service import FaceSwapService, imread_unicode
+                if not secondary_path.strip():
+                    return fail("face_swap 缺少必填参数 secondary_path（源参考人脸图片路径）")
+                src_face_file = resolve_input(secondary_path)
+                if not src_face_file.is_file():
+                    return fail(f"源参考人脸文件不存在: {src_face_file}")
+                key = model_key or cfg.get_config_value("face_swap_model_key", DEFAULT_FACE_SWAP_MODEL_KEY)
+                if key not in FACE_SWAP_MODELS:
+                    return fail(f"未知换脸模型套件: {key}")
+                info = FACE_SWAP_MODELS[key]
+                mdir = cfg.get_models_dir() / "face_swap"
+                det_p = mdir / info.det_filename
+                rec_p = mdir / info.rec_filename
+                swap_p = mdir / info.swap_filename
+                enh_p = (mdir / info.enhance_filename) if info.enhance_filename else None
+                for req_p in (det_p, rec_p, swap_p):
+                    if not req_p.is_file():
+                        return fail(f"换脸模型未下载，请先在 MTools 模型管理或 AI 换脸界面下载: {info.display_name}")
+                swapper = FaceSwapService(det_p, rec_p, swap_p, enh_p if (enh_p and enh_p.is_file()) else None, config_service=cfg)
+                try:
+                    profile = swapper.extract_source_face(imread_unicode(src_face_file))
+                    use_enh = bool(enh_p and enh_p.is_file() and key == "inswapper_128_gfpgan")
+                    if is_video_path(src):
+                        out = resolve_output(src, output_path or None, suffix="_swapped.mp4")
+                        swapper.swap_video_file(src, out, profile, keep_mouth=True, enhance_face=use_enh)
+                    else:
+                        out = resolve_output(src, output_path or None, suffix=f"_swapped{src.suffix or '.png'}")
+                        swapper.swap_image_file(src, out, profile, enhance_face=use_enh)
+                finally:
+                    swapper.unload()
                 return ok({"output_path": str(out), "model_key": key})
             if action == "ocr":
                 import cv2

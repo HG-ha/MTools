@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import threading
+import time
 from typing import Any, Optional
 import flet as ft
 from components.surface import SurfaceContainer
@@ -48,6 +50,8 @@ from ._compat import pick_files, reveal_in_file_manager
 from .helpers import (
     CAPABILITY_META,
     _build_io_pills,
+    _fmt_downloads,
+    _fmt_relative_time,
     _friendly_model_name,
     _friendly_edition_info,
     _split_installed_resident_and_mmap_bytes,
@@ -58,8 +62,183 @@ from .helpers import (
 class LocalAiMarketInstalledMixin:
     """本地 AI 视图：官方 GGUF 模型市场检索、量化档位探测、断点续传进度刷新与本地模型管理。"""
 
+    def _hydrate_market_mem_from_disk(self) -> None:
+        """首次进入模型广场时一次性将本地新鲜缓存桶加载进内存，实现跨分类标签 0ms 秒切。"""
+        if self._market_disk_loaded:
+            return
+        self._market_disk_loaded = True
+        cf = self.gguf_service.feed_cache_file
+        if not cf.is_file():
+            return
+        try:
+            doc = json.loads(cf.read_text(encoding="utf-8"))
+            if int(doc.get("schema_v") or 0) < 4:
+                return
+            now = time.time()
+            for bkey, bucket in (doc.get("feeds") or {}).items():
+                if not isinstance(bucket, dict) or ":" not in str(bkey):
+                    continue
+                if now - float(bucket.get("ts") or 0) >= 1800:
+                    continue
+                rows = bucket.get("items") or []
+                if not rows:
+                    continue
+                b_cat, b_sort = str(bkey).split(":", 1)
+                copied = [dict(r) for r in rows]
+                self._market_mem_cache[(b_cat, b_sort)] = copied
+                for r in copied:
+                    self._market_known_pool[r["repo_id"].lower()] = r
+        except Exception:
+            pass
+
+    def _record_known_repos(self, rows: list[dict[str, Any]]) -> None:
+        for r in rows:
+            self._market_known_pool[r["repo_id"].lower()] = r
+
+    def _lookup_cached_inspected(self, repo_id: str) -> Optional[dict[str, Any]]:
+        key = (repo_id or "").lower()
+        hit = self._market_inspected_cache.get(key)
+        if hit is not None:
+            return hit
+        svc_hit = self.gguf_service.get_recent_inspected_variants(repo_id)
+        if svc_hit is not None:
+            self._market_inspected_cache[key] = svc_hit
+            return svc_hit
+        return None
+
+    def _apply_selected_repo_from_rows(self, rows: list[dict[str, Any]], *, allow_async_inspect: bool = True) -> None:
+        if not rows:
+            return
+        row_ids = {r["repo_id"] for r in rows}
+        if self._selected_repo is not None and self._selected_repo["repo_id"] in row_ids:
+            # 保持当前已选模型不变，避免切换分类时右侧版本面板反复闪烁重置
+            return
+        self._selected_repo = rows[0]
+        cached_info = self._lookup_cached_inspected(rows[0]["repo_id"])
+        if cached_info is not None:
+            self._inspected_repo_data = cached_info
+            self._render_variant_details()
+        else:
+            self._inspected_repo_data = None
+            if allow_async_inspect:
+                self._inspect_repo_async(self._selected_repo)
+
+    def _probe_visible_slice_async(self, rows: list[dict[str, Any]], *, start_idx: int = 0, max_probe: int = 8) -> None:
+        window = rows[start_idx : start_idx + max_probe]
+        if not any(int(r.get("rec_bytes") or 0) <= 0 and not r.get("_size_probed") for r in window):
+            return
+        probe_gen = self._market_probe_gen
+
+        def _probe_worker() -> None:
+            self.gguf_service.enrich_repos_with_sizes(
+                rows,
+                start_index=start_idx,
+                max_probe=max_probe,
+                batch_size=max_probe,
+                cancel_check=lambda: self._market_probe_gen != probe_gen,
+                on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
+            )
+
+        threading.Thread(target=_probe_worker, daemon=True, name="gguf-slice-probe").start()
+
+    def _warm_categories_in_background(self, sort_by: str) -> None:
+        """后台静默预热其余模态分类缓存（不触碰任何 UI 控件），预热后点击任意分类均为 0ms 内存秒切。"""
+        if sort_by in self._market_warmed_sorts:
+            return
+        self._market_warmed_sorts.add(sort_by)
+        cats = ("chat", "vision", "image_gen", "video_gen", "tts", "music_gen", "svg")
+
+        def _warm_worker() -> None:
+            for c in cats:
+                if (c, sort_by) in self._market_mem_cache:
+                    continue
+                try:
+                    warmed = self.gguf_service.fetch_official_feed(
+                        category=c,
+                        query="",
+                        force_refresh=False,
+                        sort_by=sort_by,
+                        page=1,
+                        limit=48,
+                    )
+                    if warmed:
+                        self._market_mem_cache.setdefault((c, sort_by), warmed)
+                        self._record_known_repos(warmed)
+                except Exception:
+                    continue
+
+        threading.Thread(target=_warm_worker, daemon=True, name="gguf-cat-prewarm").start()
+
     def _on_market_cat_change(self, cat: str) -> None:
+        if cat == self._market_category and self._market_repos:
+            return
         self._market_category = cat
+        self._market_page = 1
+        self._market_visible_limit = 20
+        self._market_loading_more = False
+        query = (self.market_search_tf.value or "").strip()
+        if query:
+            self._market_has_more = True
+            self._refresh_market_feed(force=False)
+            return
+
+        self._hydrate_market_mem_from_disk()
+        cached = self._market_mem_cache.get((cat, self._market_sort))
+        if cached:
+            # 命中内存缓存：0 网络请求、0 磁盘读取、复用卡片控件秒切
+            self._market_probe_gen += 1
+            self._market_searching = False
+            self._market_repos = cached
+            self._market_has_more = len(cached) >= 16 and self._market_sort != "curated"
+            self._last_scroll_probe_idx = -1
+            self._apply_selected_repo_from_rows(cached, allow_async_inspect=True)
+            self._render_market_repo_list()
+            self._safe_update()
+            self._probe_visible_slice_async(cached, start_idx=0, max_probe=8)
+            return
+
+        # 首次访问尚未预热完成的分类：先用已知模型池 0ms 乐观渲染，后台无感静默补齐社区新模型
+        optimistic = [
+            r for r in self._market_known_pool.values()
+            if cat == "all" or r.get("capability") == cat
+        ]
+        if optimistic:
+            self._market_searching = False
+            self._market_repos = optimistic
+            self._market_has_more = False
+            self._apply_selected_repo_from_rows(optimistic, allow_async_inspect=True)
+            self._render_market_repo_list()
+            self._safe_update()
+            self._refresh_market_feed(force=False, silent=True)
+        else:
+            self._market_has_more = True
+            self._refresh_market_feed(force=False)
+
+    def _on_market_sort_change(self, e=None) -> None:
+        new_sort = str(getattr(self.market_sort_dropdown, "value", "") or "trending").strip() or "trending"
+        if new_sort == self._market_sort:
+            return
+        self._market_sort = new_sort
+        self._market_page = 1
+        self._market_visible_limit = 20
+        self._market_loading_more = False
+        query = (self.market_search_tf.value or "").strip()
+        if not query:
+            self._hydrate_market_mem_from_disk()
+            cached = self._market_mem_cache.get((self._market_category, new_sort))
+            if cached:
+                self._market_probe_gen += 1
+                self._market_searching = False
+                self._market_repos = cached
+                self._market_has_more = len(cached) >= 16 and new_sort != "curated"
+                self._last_scroll_probe_idx = -1
+                self._apply_selected_repo_from_rows(cached, allow_async_inspect=True)
+                self._render_market_repo_list()
+                self._safe_update()
+                self._probe_visible_slice_async(cached, start_idx=0, max_probe=8)
+                self._warm_categories_in_background(new_sort)
+                return
+        self._market_has_more = True
         self._refresh_market_feed(force=False)
 
     def _set_market_search_focus(self, focused: bool) -> None:
@@ -76,6 +255,9 @@ class LocalAiMarketInstalledMixin:
         self._safe_update(self.market_search_box)
         if self._search_debounce_timer is not None:
             self._search_debounce_timer.cancel()
+        self._market_page = 1
+        self._market_visible_limit = 20
+        self._market_has_more = True
         self._search_debounce_timer = threading.Timer(0.45, lambda: self._refresh_market_feed(force=True))
         self._search_debounce_timer.daemon = True
         self._search_debounce_timer.start()
@@ -83,17 +265,57 @@ class LocalAiMarketInstalledMixin:
     def _on_clear_market_search(self, e=None) -> None:
         self.market_search_tf.value = ""
         self._clear_search_btn.visible = False
+        self._market_page = 1
+        self._market_visible_limit = 20
+        self._market_has_more = True
         self._safe_update(self.market_search_box)
+        cached = self._market_mem_cache.get((self._market_category, self._market_sort))
+        if cached:
+            self._market_searching = False
+            self._market_repos = cached
+            self._apply_selected_repo_from_rows(cached, allow_async_inspect=True)
+            self._render_market_repo_list()
+            self._safe_update()
+            return
         self._refresh_market_feed(force=False)
 
-    def _refresh_market_feed(self, *, force: bool = False) -> None:
+    def _refresh_market_feed(self, *, force: bool = False, silent: bool = False) -> None:
         query = (self.market_search_tf.value or "").strip()
         cat = self._market_category
-        if query:
+        sort_by = self._market_sort
+        self._market_page = 1
+        self._market_visible_limit = 20
+        self._market_loading_more = False
+        self._hydrate_market_mem_from_disk()
+        if force and not query:
+            self._market_mem_cache.pop((cat, sort_by), None)
+            self._market_inspected_cache.clear()
+            self.gguf_service.clear_recent_inspected_variants()
+        if not force and not query and not silent:
+            cached = self._market_mem_cache.get((cat, sort_by))
+            if cached:
+                self._market_repos = cached
+                self._market_has_more = len(cached) >= 16 and sort_by != "curated"
+                self._apply_selected_repo_from_rows(cached, allow_async_inspect=True)
+                self._render_market_repo_list()
+                self._safe_update()
+                self._probe_visible_slice_async(cached, start_idx=0, max_probe=8)
+                self._warm_categories_in_background(sort_by)
+                return
+
+        if (query or force) and not silent:
             self._market_searching = True
+            loading_msg = (
+                f"正在联网检索「{query}」相关模型…"
+                if query
+                else "正在同步魔搭社区与 HuggingFace 最新模型列表…"
+            )
             self.repo_list_col.controls = [
                 ft.Row(
-                    [ft.ProgressRing(width=18, height=18, stroke_width=2.5), ft.Text(f"正在联网搜索「{query}」相关模型…", size=12, color=ft.Colors.ON_SURFACE_VARIANT)],
+                    [
+                        ft.ProgressRing(width=18, height=18, stroke_width=2.5),
+                        ft.Text(loading_msg, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ],
                     spacing=8,
                 )
             ]
@@ -103,44 +325,131 @@ class LocalAiMarketInstalledMixin:
         probe_gen = self._market_probe_gen
 
         def _worker() -> None:
-            rows = self.gguf_service.fetch_official_feed(category=cat, query=query, force_refresh=force)
+            rows = self.gguf_service.fetch_official_feed(
+                category=cat,
+                query=query,
+                force_refresh=force,
+                sort_by=sort_by,
+                page=1,
+                limit=60,
+            )
             if self._market_probe_gen != probe_gen:
                 return
+            if not query and rows:
+                self._market_mem_cache[(cat, sort_by)] = rows
+                self._record_known_repos(rows)
             self._market_searching = False
             self._market_repos = rows
+            self._market_has_more = len(rows) >= 16 and sort_by != "curated"
             self._last_scroll_probe_idx = -1
-            if rows and (self._selected_repo is None or self._selected_repo["repo_id"] not in {r["repo_id"] for r in rows}):
-                self._selected_repo = rows[0]
-                self._inspected_repo_data = None
+            if rows:
+                if silent and self._selected_repo is not None and self._selected_repo["repo_id"] in {r["repo_id"] for r in rows}:
+                    pass
+                elif self._selected_repo is None or self._selected_repo["repo_id"] not in {r["repo_id"] for r in rows}:
+                    self._selected_repo = rows[0]
+                    cached_info = self._lookup_cached_inspected(rows[0]["repo_id"])
+                    self._inspected_repo_data = cached_info
+                    if cached_info is not None:
+                        self._render_variant_details()
             self._render_market_repo_list()
             self._safe_update()
             if self._selected_repo and self._inspected_repo_data is None:
                 self._inspect_repo_async(self._selected_repo)
-            # 后台自动分批探测全部模型体积（无需手动点击），每完成一批实时刷新列表体积与硬件流畅标签
+            # 仅探测首屏可见的前 8 款模型体积（1 次批量回调），后续模型随滚动视口按需探测，彻底消除 60 次全表刷新的卡顿
             self.gguf_service.enrich_repos_with_sizes(
                 rows,
                 start_index=0,
-                batch_size=6,
+                max_probe=8,
+                batch_size=8,
                 cancel_check=lambda: self._market_probe_gen != probe_gen,
                 on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
             )
+            if not query:
+                self._warm_categories_in_background(sort_by)
 
         threading.Thread(target=_worker, daemon=True, name="gguf-feed-sync").start()
 
+    def _on_reveal_or_load_more(self, e=None) -> None:
+        """优先从内存列表中瞬时展开下一批，内存耗尽后再后台无感拉取下一页远端模型。"""
+        if self._market_visible_limit < len(self._market_repos):
+            prev_limit = self._market_visible_limit
+            self._market_visible_limit = min(len(self._market_repos), self._market_visible_limit + 18)
+            self._render_market_repo_list()
+            self._safe_update()
+            self._probe_visible_slice_async(self._market_repos, start_idx=prev_limit, max_probe=8)
+            return
+        if self._market_has_more:
+            self._on_load_more_market_repos()
+
+    def _on_load_more_market_repos(self, e=None) -> None:
+        if self._market_loading_more or self._market_searching:
+            return
+        query = (self.market_search_tf.value or "").strip()
+        cat = self._market_category
+        sort_by = self._market_sort
+        next_page = self._market_page + 1
+        probe_gen = self._market_probe_gen
+        self._market_loading_more = True
+        self._market_render_sig = None
+        self._render_market_repo_list()
+        self._safe_update()
+
+        def _more_worker() -> None:
+            try:
+                more_rows = self.gguf_service.fetch_official_feed(
+                    category=cat,
+                    query=query,
+                    force_refresh=True,
+                    sort_by=sort_by,
+                    page=next_page,
+                    limit=60 + next_page * 30,
+                )
+            except Exception:
+                more_rows = []
+            if self._market_probe_gen != probe_gen:
+                return
+            existing_keys = {r["repo_id"].lower() for r in self._market_repos}
+            appended = [r for r in more_rows if r["repo_id"].lower() not in existing_keys]
+            prev_len = len(self._market_repos)
+            if appended:
+                self._market_repos.extend(appended)
+                if not query:
+                    self._record_known_repos(appended)
+                self._market_page = next_page
+                self._market_visible_limit = min(len(self._market_repos), self._market_visible_limit + 18)
+                self._market_has_more = len(appended) >= 4
+            else:
+                self._market_has_more = False
+            self._market_loading_more = False
+            self._market_render_sig = None
+            self._render_market_repo_list()
+            self._safe_update()
+            if appended:
+                self._probe_visible_slice_async(self._market_repos, start_idx=prev_len, max_probe=8)
+
+        threading.Thread(target=_more_worker, daemon=True, name="gguf-feed-more").start()
+
     def _on_repo_list_scroll(self, e) -> None:
-        """滑动模型列表时，立即优先探测当前视口附近的模型体积与硬件适配度。"""
+        """滑动模型列表时：触底自动无感加载更多，并按当前视口按需探测模型体积。"""
         repos = self._market_repos
-        if not repos or self._scroll_probe_busy:
+        if not repos:
             return
         max_ext = float(getattr(e, "max_scroll_extent", 0.0) or 0.0)
         pixels = float(getattr(e, "pixels", 0.0) or 0.0)
         if max_ext <= 0:
             return
+        if (max_ext - pixels) <= 130.0 and not self._market_loading_more and not self._market_searching:
+            if self._market_visible_limit < len(repos) or self._market_has_more:
+                self._on_reveal_or_load_more()
+                return
+        if self._scroll_probe_busy:
+            return
+        visible_cnt = min(len(repos), self._market_visible_limit)
         ratio = min(max(pixels / max_ext, 0.0), 1.0)
-        approx_idx = int(ratio * max(0, len(repos) - 4))
+        approx_idx = int(ratio * max(0, visible_cnt - 4))
         if abs(approx_idx - self._last_scroll_probe_idx) < 2:
             return
-        window = repos[max(0, approx_idx - 1) : approx_idx + 9]
+        window = repos[max(0, approx_idx - 1) : min(visible_cnt, approx_idx + 8)]
         if not any(int(r.get("rec_bytes") or 0) <= 0 and not r.get("_size_probed") for r in window):
             return
 
@@ -153,8 +462,8 @@ class LocalAiMarketInstalledMixin:
                 self.gguf_service.enrich_repos_with_sizes(
                     repos,
                     start_index=max(0, approx_idx - 1),
-                    max_probe=8,
-                    batch_size=4,
+                    max_probe=6,
+                    batch_size=6,
                     cancel_check=lambda: self._market_probe_gen != probe_gen,
                     on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
                 )
@@ -165,35 +474,44 @@ class LocalAiMarketInstalledMixin:
 
     def _render_market_repo_list(self) -> None:
         sel_id = (self._selected_repo or {}).get("repo_id", "")
+        visible_repos = self._market_repos[: self._market_visible_limit]
+        has_unrevealed_or_more = (self._market_visible_limit < len(self._market_repos)) or self._market_has_more
         sig = (
             self._market_category,
+            self._market_sort,
+            has_unrevealed_or_more,
+            self._market_loading_more,
             sel_id,
-            len(self._market_repos),
+            len(visible_repos),
             tuple(
                 (
                     r["repo_id"],
                     int(r.get("rec_bytes") or 0),
                     int(r.get("resident_bytes") or 0),
+                    int(r.get("downloads") or 0),
+                    int(r.get("updated_ts") or 0),
                     bool(r.get("no_variants")),
                     bool(r.get("_size_probed")),
                     str(r.get("capability") or ""),
                     bool(r.get("has_mmproj")),
                 )
-                for r in self._market_repos
+                for r in visible_repos
             ),
         )
         if not self._market_searching and sig == self._market_render_sig and self.repo_list_col.controls:
             return
         self._market_render_sig = sig
 
+        if len(self._market_card_cache) > 260:
+            self._market_card_cache.clear()
+
         cards: list[ft.Control] = []
         hw = self.gguf_service.hardware_info()
         seed_ids = {r["repo_id"].lower() for r in OFFICIAL_SEED_REPOS}
-        for repo in self._market_repos:
+        for repo in visible_repos:
             rid = repo["repo_id"]
             is_sel = rid == sel_id
             cap = str(repo.get("capability") or "chat")
-            cap_label, cap_tone, _ = CAPABILITY_META.get(cap, CAPABILITY_META["chat"])
             clean_title = _friendly_model_name(repo.get("title") or rid.split("/")[-1])
 
             c_meta = self.gguf_service.get_cached_repo_meta(rid)
@@ -215,7 +533,7 @@ class LocalAiMarketInstalledMixin:
                 fit_info = evaluate_model_fit_detail(
                     res_sz,
                     hw,
-                    capability=str(repo.get("capability") or "chat"),
+                    capability=cap,
                 )
                 mmap_diff = max(0, rec_sz - res_sz)
                 if mmap_diff > 100_000_000:
@@ -228,51 +546,144 @@ class LocalAiMarketInstalledMixin:
                 sz_text = "自动获取体积中…"
                 pill_label, pill_tone = "获取中", "neutral"
 
+            src_tag = "魔搭" if repo.get("source") == "modelscope" else "HF"
+            org_name = str(repo.get("org") or (rid.split("/")[0] if "/" in rid else "")).strip()
+            dl_txt = _fmt_downloads(int(repo.get("downloads") or 0))
+            upd_txt = _fmt_relative_time(int(repo.get("updated_ts") or 0))
+            meta_parts = [p for p in (org_name or src_tag, dl_txt, upd_txt) if p]
+            meta_caption = " · ".join(meta_parts[:3])
+            summary_txt = repo.get("summary") or "支持本地离线使用"
+
+            card_state_key = (
+                rid,
+                is_sel,
+                clean_title,
+                cap,
+                bool(repo.get("has_mmproj")),
+                summary_txt,
+                sz_text,
+                pill_label,
+                pill_tone,
+                meta_caption,
+            )
+            cached_entry = self._market_card_cache.get(rid)
+            if cached_entry is not None and cached_entry[0] == card_state_key:
+                cards.append(cached_entry[1])
+                continue
+
+            title_children: list[ft.Control] = [
+                ft.Text(
+                    clean_title,
+                    size=13,
+                    weight=ft.FontWeight.W_600,
+                    max_lines=1,
+                    overflow=ft.TextOverflow.ELLIPSIS,
+                    expand=True,
+                ),
+            ]
+            if rid.lower() in seed_ids:
+                title_children.append(status_pill("精选", tone="info"))
+
+            bottom_children: list[ft.Control] = [
+                ft.Text(sz_text, size=11, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
+                status_pill(pill_label, tone=pill_tone),
+            ]
+            if meta_caption:
+                bottom_children.append(
+                    ft.Text(
+                        meta_caption,
+                        size=10.5,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                        max_lines=1,
+                        overflow=ft.TextOverflow.ELLIPSIS,
+                    )
+                )
+
+            card_ctrl = SurfaceContainer(
+                surface_role="card",
+                content=ft.Column(
+                    controls=[
+                        ft.Row(
+                            title_children,
+                            spacing=6,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        ft.Row(
+                            _build_io_pills(repo),
+                            spacing=5,
+                            run_spacing=4,
+                            wrap=True,
+                        ),
+                        ft.Text(
+                            summary_txt,
+                            size=11,
+                            color=ft.Colors.ON_SURFACE_VARIANT,
+                            max_lines=2,
+                            overflow=ft.TextOverflow.ELLIPSIS,
+                        ),
+                        ft.Row(
+                            bottom_children,
+                            spacing=6,
+                            run_spacing=4,
+                            wrap=True,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    ],
+                    spacing=5,
+                    tight=True,
+                ),
+                bgcolor=ft.Colors.PRIMARY_CONTAINER if is_sel else ft.Colors.SURFACE_CONTAINER_HIGH,
+                border=ft.Border.all(1.5 if is_sel else 1, ft.Colors.PRIMARY if is_sel else ft.Colors.OUTLINE_VARIANT),
+                border_radius=8,
+                padding=10,
+                ink=True,
+                on_click=lambda _, r=repo: self._on_select_market_repo(r),
+            )
+            self._market_card_cache[rid] = (card_state_key, card_ctrl)
+            cards.append(card_ctrl)
+
+        if not cards:
+            cards.append(ft.Text("没有找到匹配的模型，试试换个关键词或直接粘贴 org/repo 仓库名", size=12, color=ft.Colors.ON_SURFACE_VARIANT))
+        elif self._market_loading_more:
             cards.append(
-                SurfaceContainer(
-                    surface_role="card",
-                    content=ft.Column(
-                        controls=[
-                            ft.Text(clean_title, size=13, weight=ft.FontWeight.W_600, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                            ft.Row(
-                                _build_io_pills(repo),
-                                spacing=5,
-                                run_spacing=4,
-                                wrap=True,
-                            ),
-                            ft.Text(
-                                repo.get("summary") or "支持本地离线使用",
-                                size=11,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                max_lines=2,
-                                overflow=ft.TextOverflow.ELLIPSIS,
-                            ),
-                            ft.Row(
-                                [
-                                    ft.Text(sz_text, size=11, weight=ft.FontWeight.W_500, color=ft.Colors.ON_SURFACE_VARIANT),
-                                    status_pill(pill_label, tone=pill_tone),
-                                ],
-                                spacing=6,
-                                vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                            ),
+                ft.Container(
+                    padding=ft.Padding.symmetric(vertical=6),
+                    alignment=ft.Alignment.CENTER,
+                    content=ft.Row(
+                        [
+                            ft.ProgressRing(width=13, height=13, stroke_width=2.0),
+                            ft.Text("正在加载更多模型…", size=11, color=ft.Colors.with_opacity(0.68, ft.Colors.ON_SURFACE_VARIANT)),
                         ],
-                        spacing=5,
+                        spacing=6,
                         tight=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
                     ),
-                    bgcolor=ft.Colors.PRIMARY_CONTAINER if is_sel else ft.Colors.SURFACE_CONTAINER_HIGH,
-                    border=ft.Border.all(1.5 if is_sel else 1, ft.Colors.PRIMARY if is_sel else ft.Colors.OUTLINE_VARIANT),
-                    border_radius=8,
-                    padding=10,
-                    ink=True,
-                    on_click=lambda _, r=repo: self._on_select_market_repo(r),
                 )
             )
-        if not cards:
-            cards.append(ft.Text("没有找到匹配的模型，试试换个关键词搜索", size=12, color=ft.Colors.ON_SURFACE_VARIANT))
+        elif has_unrevealed_or_more:
+            cards.append(
+                ft.Container(
+                    padding=ft.Padding.symmetric(vertical=4),
+                    alignment=ft.Alignment.CENTER,
+                    on_click=self._on_reveal_or_load_more,
+                    content=ft.Text(
+                        "下滑自动加载更多",
+                        size=11,
+                        color=ft.Colors.with_opacity(0.50, ft.Colors.ON_SURFACE_VARIANT),
+                    ),
+                )
+            )
         self.repo_list_col.controls = cards
 
     def _on_select_market_repo(self, repo: dict[str, Any]) -> None:
         self._selected_repo = repo
+        cached_info = self._lookup_cached_inspected(repo["repo_id"])
+        if cached_info is not None:
+            self._inspected_repo_data = cached_info
+            self._render_variant_details()
+            self._render_market_repo_list()
+            self._safe_update()
+            return
         self._inspected_repo_data = None
         self._render_market_repo_list()
         self._inspect_repo_async(repo)
@@ -318,6 +729,7 @@ class LocalAiMarketInstalledMixin:
                 repo["has_mmproj"] = bool(info.get("mmproj"))
                 repo["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(repo)
                 repo["_size_probed"] = True
+                self._market_inspected_cache[rid.lower()] = info
                 self._inspected_repo_data = info
                 self._render_variant_details()
                 self._render_market_repo_list()
@@ -447,6 +859,15 @@ class LocalAiMarketInstalledMixin:
             "io_modalities": data.get("io_modalities"),
             "_size_probed": True,
         })
+        detail_src_label = "魔搭社区 (ModelScope)" if src == "modelscope" else "HuggingFace"
+        detail_meta_parts = [rid, detail_src_label]
+        dl_detail = _fmt_downloads(int(repo_meta.get("downloads") or 0))
+        if dl_detail:
+            detail_meta_parts.append(dl_detail)
+        upd_detail = _fmt_relative_time(int(repo_meta.get("updated_ts") or 0))
+        if upd_detail:
+            detail_meta_parts.append(upd_detail)
+
         items: list[ft.Control] = [
             ft.Column(
                 controls=[
@@ -458,6 +879,11 @@ class LocalAiMarketInstalledMixin:
                         spacing=8,
                         run_spacing=4,
                         wrap=True,
+                    ),
+                    ft.Text(
+                        " · ".join(detail_meta_parts),
+                        size=11,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
                     ),
                     ft.Text(display_desc, size=12, color=ft.Colors.ON_SURFACE_VARIANT),
                 ],

@@ -22,6 +22,8 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "image.enhance": ("mtools_image", "enhance"),
     "image.depth": ("mtools_image", "depth"),
     "video.depth": ("mtools_image", "depth"),
+    "image.face_swap": ("mtools_image", "face_swap"),
+    "video.face_swap": ("mtools_image", "face_swap"),
     "image.puzzle.merge": ("mtools_image", "puzzle_merge"),
     "image.puzzle.split": ("mtools_image", "puzzle_split"),
     "image.search": ("mtools_image", "search"),

@@ -23,6 +23,7 @@ from services import AudioService, ConfigService, FFmpegService
 
 if TYPE_CHECKING:
     from views.image.depth_view import ImageDepthView
+    from views.image.face_swap_view import FaceSwapView
     from views.media.audio_compress_view import AudioCompressView
     from views.media.audio_format_view import AudioFormatView
     from views.media.audio_speed_view import AudioSpeedView
@@ -117,6 +118,7 @@ class MediaView(ft.Container):
         self.video_convert_view: Optional[VideoConvertView] = None
         self.video_enhance_view: Optional[VideoEnhanceView] = None
         self.video_depth_view: Optional[ImageDepthView] = None
+        self.video_face_swap_view: Optional[FaceSwapView] = None
         self.video_interpolation_view: Optional[VideoInterpolationView] = None
         self.video_extract_audio_view: Optional[VideoExtractAudioView] = None
         self.video_repair_view: Optional[VideoRepairView] = None
@@ -304,6 +306,14 @@ class MediaView(ft.Container):
                 on_click=lambda e: self._open_view('video_depth'),
                 gradient_colors=("#5B86E5", "#36D1DC"),
                 tool_id="video.depth",
+            ),
+            self._create_card(
+                icon=ft.Icons.FACE_RETOUCHING_NATURAL,
+                title="AI 换脸",
+                description="视频流式无损音轨换脸、摄像头低延迟实时换脸与图片换脸",
+                on_click=lambda e: self._open_view('video_face_swap'),
+                gradient_colors=("#FF512F", "#DD2476"),
+                tool_id="video.face_swap",
             ),
             self._create_card(
                 icon=ft.Icons.AUTO_AWESOME,
@@ -687,6 +697,20 @@ class MediaView(ft.Container):
                 )
             self._switch_to_sub_view(self.video_depth_view, 'video_depth')
 
+        elif view_name == 'video_face_swap':
+            if not self.video_face_swap_view:
+                from services import ImageService
+                from views.image.face_swap_view import FaceSwapView
+                self.video_face_swap_view = FaceSwapView(
+                    self._saved_page,
+                    self.config_service,
+                    ImageService(self.config_service),
+                    self.ffmpeg_service,
+                    on_back=self._back_to_main,
+                    initial_tab="video",
+                )
+            self._switch_to_sub_view(self.video_face_swap_view, 'video_face_swap')
+
         elif view_name == 'video_enhance':
             if not self.video_enhance_view:
                 from views.media.video_enhance_view import VideoEnhanceView
@@ -961,6 +985,7 @@ class MediaView(ft.Container):
         
         # 如果当前已经是该视图，直接返回，避免重复切换
         if self.current_sub_view_type == view_type and self.current_sub_view == view:
+            self._hide_search_button()
             # 确保视图显示在容器中
             if self.parent_container.content != view:
                 self.parent_container.content = view
@@ -1007,6 +1032,7 @@ class MediaView(ft.Container):
                 "video_convert": "video_convert_view",
                 "video_enhance": "video_enhance_view",
                 "video_depth": "video_depth_view",
+                "video_face_swap": "video_face_swap_view",
                 "video_interpolation": "video_interpolation_view",
                 "subtitle_remove": "subtitle_remove_view",
                 "subtitle_convert": "subtitle_convert_view",
@@ -1253,6 +1279,7 @@ cd /d "{work_dir}"
             ("音频分轨与智能切片", _audio_exts | {'.cue'}, 'audio_split', "audio_split_view"),
             # 视频工具
             ("深度估计", _video_exts | {'.jpg', '.jpeg', '.jfif', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif', '.apng'}, 'video_depth', "video_depth_view"),
+            ("AI 换脸", _video_exts | {'.jpg', '.jpeg', '.jfif', '.png', '.gif', '.webp', '.bmp', '.tiff', '.tif', '.apng'}, 'video_face_swap', "video_face_swap_view"),
             ("视频增强", _video_exts, 'video_enhance', "video_enhance_view"),
             ("视频插帧", _video_exts, 'video_interpolation', "video_interpolation_view"),
             ("视频去字幕/水印", _video_exts, 'subtitle_remove', "subtitle_remove_view"),

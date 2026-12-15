@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from pathlib import Path
 import re
+import time
 import xml.etree.ElementTree as ET
 from typing import Any, Optional
 import flet as ft
@@ -293,3 +294,32 @@ def _fmt_size(num_bytes: int) -> str:
     if num_bytes >= 1024:
         return f"{num_bytes / 1024.0:.1f} KB"
     return f"{num_bytes} B"
+
+
+def _fmt_downloads(count: int) -> str:
+    n = int(count or 0)
+    if n <= 0:
+        return ""
+    if n < 1000:
+        return f"{n} 下载"
+    if n < 10_000:
+        return f"{n / 1000.0:.1f}k 下载"
+    if n >= 1_000_000:
+        return f"{int(round(n / 10_000.0))}万下载"
+    return f"{n / 10_000.0:.1f}万下载"
+
+
+def _fmt_relative_time(ts: int) -> str:
+    epoch = int(ts or 0)
+    if epoch <= 946684800:
+        return ""
+    age = max(0.0, time.time() - float(epoch))
+    if age < 86400:
+        return "今日更新"
+    if age < 86400 * 2:
+        return "昨日更新"
+    if age < 86400 * 30:
+        return f"{max(1, int(age // 86400))}天前"
+    if age < 86400 * 365:
+        return f"{max(1, int(age // (86400 * 30)))}个月前"
+    return time.strftime("%Y-%m", time.localtime(epoch))

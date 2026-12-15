@@ -4,12 +4,15 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
 import json
+import math
 import os
 from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 from ._compat import httpx, resolve_external_diffusion_companions
 from .catalog import (
     TRUSTED_GGUF_ORGS,
@@ -30,16 +33,90 @@ from .modality_policy import resolve_model_io_modalities, resolve_model_referenc
 from .hardware import evaluate_model_fit_detail
 
 
+_CATEGORY_LIVE_QUERIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "all": (("GGUF", "VL GGUF", "Z-Image GGUF"), ("GGUF",)),
+    "chat": (("GGUF", "Qwen GGUF", "DeepSeek GGUF"), ("GGUF", "Instruct")),
+    "vision": (("VL GGUF", "Vision GGUF", "OCR GGUF"), ("VL", "OCR")),
+    "image_gen": (("FLUX GGUF", "Z-Image GGUF", "Qwen-Image GGUF", "Stable-Diffusion GGUF"), ("FLUX", "Z-Image", "SDXL")),
+    "video_gen": (("Wan2.1 GGUF", "Wan2.2 GGUF", "LTX-Video GGUF", "HunyuanVideo GGUF"), ("Wan", "LTX-Video", "HunyuanVideo")),
+    "tts": (("TTS GGUF", "Qwen3-TTS GGUF", "Kokoro GGUF", "Orpheus GGUF"), ("TTS", "Kokoro", "Orpheus")),
+    "music_gen": (("Music GGUF", "ACE-Music GGUF", "YuE GGUF"), ("Music", "ACE-Step", "YuE")),
+    "svg": (("SVG GGUF", "Unlimited-SVG GGUF"), ("SVG",)),
+}
+
+_DIRECT_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _parse_remote_timestamp(raw: Any) -> int:
+    """将 ModelScope 秒/毫秒时间戳或 HuggingFace ISO-8601 时间统一解析为 Unix 秒级时间戳。"""
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+        if val > 1e12:
+            val /= 1000.0
+        return int(val) if val > 946684800 else 0
+    s = str(raw).strip()
+    if not s:
+        return 0
+    if s.isdigit():
+        val = float(s)
+        if val > 1e12:
+            val /= 1000.0
+        return int(val) if val > 946684800 else 0
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        ts = dt.timestamp()
+        return int(ts) if ts > 946684800 else 0
+    except Exception:
+        return 0
+
+
+def _extract_direct_repo_spec(raw_query: str) -> Optional[tuple[str, str]]:
+    """识别用户直接粘贴的 org/repo 或 ModelScope / HuggingFace / 镜像站仓库链接。"""
+    q = (raw_query or "").strip()
+    if not q or " " in q:
+        return None
+    if q.startswith(("http://", "https://")):
+        try:
+            parsed = urlparse(q)
+            host = (parsed.netloc or "").lower()
+            parts = [p for p in (parsed.path or "").split("/") if p]
+            if "modelscope.cn" in host:
+                if len(parts) >= 3 and parts[0].lower() == "models":
+                    cand = f"{parts[1]}/{parts[2]}"
+                    if _DIRECT_REPO_ID_RE.match(cand):
+                        return cand, "modelscope"
+            elif parts and len(parts) >= 2 and parts[0].lower() not in ("models", "datasets", "spaces", "docs", "api"):
+                cand = f"{parts[0]}/{parts[1]}"
+                if _DIRECT_REPO_ID_RE.match(cand):
+                    return cand, "huggingface"
+        except Exception:
+            return None
+        return None
+    clean = q.strip("/")
+    if _DIRECT_REPO_ID_RE.match(clean):
+        return clean, "modelscope"
+    return None
+
+
 class GgufRemoteFeedMixin:
     """ModelScope 与 HuggingFace 官方实时 GGUF 模型流与文件树探测。"""
 
-    def _query_modelscope_gguf(self, keyword: str, *, page_size: int = 24) -> list[dict[str, Any]]:
+    def _query_modelscope_gguf(
+        self,
+        keyword: str,
+        *,
+        page_size: int = 24,
+        sort_by: str = "Default",
+        page_number: int = 1,
+    ) -> list[dict[str, Any]]:
         r = httpx.put(
             "https://www.modelscope.cn/api/v1/dolphin/models",
             json={
                 "PageSize": page_size,
-                "PageNumber": 1,
-                "SortBy": "Default",
+                "PageNumber": max(1, int(page_number)),
+                "SortBy": sort_by,
                 "SingleCriterion": [],
                 "Name": keyword,
             },
@@ -49,7 +126,7 @@ class GgufRemoteFeedMixin:
         r.raise_for_status()
         models = r.json().get("Data", {}).get("Model", {}).get("Models", []) or []
         out: list[dict[str, Any]] = []
-        for m in models:
+        for idx, m in enumerate(models):
             org = str(m.get("Path") or "").strip()
             name = str(m.get("Name") or "").strip()
             if not org or not name:
@@ -60,8 +137,18 @@ class GgufRemoteFeedMixin:
             if "gguf" not in repo_id.lower() and "gguf" not in keyword.lower():
                 continue
             dl = int(m.get("Downloads") or 0)
-            if dl < 5 and org.lower() not in TRUSTED_GGUF_ORGS and keyword.upper() == "GGUF":
+            if (
+                sort_by != "GmtModified"
+                and dl < 5
+                and org.lower() not in TRUSTED_GGUF_ORGS
+                and keyword.upper() == "GGUF"
+            ):
                 continue
+            if sort_by == "GmtModified" and "gguf" not in repo_id.lower() and dl < 10 and org.lower() not in TRUSTED_GGUF_ORGS:
+                continue
+            updated_ts = _parse_remote_timestamp(
+                m.get("LastUpdatedTime") or m.get("GmtModified") or m.get("CreatedTime")
+            )
             desc = str(m.get("ChineseName") or m.get("Description") or "").strip()
             ms_tags = _normalize_tags([*(m.get("Tags") or []), *(m.get("Tasks") or []), m.get("Task")])
             out.append({
@@ -72,7 +159,11 @@ class GgufRemoteFeedMixin:
                 "capability": infer_repo_capability(repo_id, ms_tags),
                 "tags": ms_tags,
                 "downloads": dl,
-                "summary": desc[:90] if desc else "支持离线本地运行的 AI 模型",
+                "likes": int(m.get("Stars") or 0),
+                "updated_ts": updated_ts,
+                "_best_rank": idx + (max(1, int(page_number)) - 1) * page_size,
+                "_live_hit": True,
+                "summary": desc[:90] if desc else "支持离线本地运行的社区模型",
             })
         return out
 
@@ -99,10 +190,16 @@ class GgufRemoteFeedMixin:
                 hosts.append(clean)
         return hosts
 
-    def _query_huggingface_gguf(self, keyword: str, *, limit: int = 20) -> list[dict[str, Any]]:
+    def _query_huggingface_gguf(
+        self,
+        keyword: str,
+        *,
+        limit: int = 20,
+        sort: str = "trendingScore",
+    ) -> list[dict[str, Any]]:
         params: dict[str, Any] = {
             "filter": "gguf",
-            "sort": "trendingScore",
+            "sort": sort,
             "direction": "-1",
             "limit": str(limit),
         }
@@ -113,20 +210,24 @@ class GgufRemoteFeedMixin:
                 r = httpx.get(
                     f"{host}/api/models",
                     params=params,
-                    timeout=5.0,
+                    timeout=5.5,
                     follow_redirects=True,
                     headers={"User-Agent": "MTools-Desktop"},
                 )
                 if r.status_code != 200:
                     continue
                 out: list[dict[str, Any]] = []
-                for m in r.json():
+                for idx, m in enumerate(r.json()):
                     repo_id = str(m.get("id") or "").strip()
                     if "/" not in repo_id or _is_auxiliary_repo(repo_id):
                         continue
                     org, name = repo_id.split("/", 1)
                     dl = int(m.get("downloads") or 0)
+                    if sort == "lastModified" and "gguf" not in repo_id.lower() and dl < 10 and org.lower() not in TRUSTED_GGUF_ORGS:
+                        continue
                     tags = _normalize_tags([*(m.get("tags") or []), m.get("pipeline_tag")])
+                    updated_ts = _parse_remote_timestamp(m.get("lastModified") or m.get("createdAt"))
+                    t_score = float(m.get("trendingScore") or 0.0)
                     out.append({
                         "repo_id": repo_id,
                         "source": "huggingface",
@@ -135,6 +236,11 @@ class GgufRemoteFeedMixin:
                         "capability": infer_repo_capability(repo_id, tags),
                         "tags": tags,
                         "downloads": dl,
+                        "likes": int(m.get("likes") or 0),
+                        "trending_score": t_score,
+                        "updated_ts": updated_ts,
+                        "_best_rank": idx,
+                        "_live_hit": True,
                         "summary": "支持离线本地运行的社区热门模型",
                     })
                 return out
@@ -142,29 +248,127 @@ class GgufRemoteFeedMixin:
                 continue
         return []
 
+    def _probe_direct_repo_entry(self, repo_id: str, preferred_source: str) -> Optional[dict[str, Any]]:
+        """当用户直接输入 org/repo 或仓库 URL 时，精准探测双源仓库元信息并生成置顶模型条目。"""
+        if "/" not in repo_id:
+            return None
+        org, name = repo_id.split("/", 1)
+        seed_by_key = {s["repo_id"].lower(): s for s in OFFICIAL_SEED_REPOS}
+        seed_match = seed_by_key.get(repo_id.lower())
+        sources = ["modelscope", "huggingface"] if preferred_source == "modelscope" else ["huggingface", "modelscope"]
+
+        for src in sources:
+            if src == "modelscope":
+                try:
+                    r = httpx.get(
+                        f"https://www.modelscope.cn/api/v1/models/{repo_id}",
+                        timeout=5.5,
+                        follow_redirects=True,
+                        headers={"User-Agent": "MTools-Desktop"},
+                    )
+                    if r.status_code == 200:
+                        d = (r.json().get("Data") or {})
+                        real_org = str(d.get("Path") or org).strip()
+                        real_name = str(d.get("Name") or name).strip()
+                        real_id = f"{real_org}/{real_name}"
+                        tags = _normalize_tags([*(d.get("Tags") or []), *(d.get("Tasks") or []), d.get("Task")])
+                        desc = str(d.get("ChineseName") or d.get("Description") or "").strip()
+                        return {
+                            "repo_id": real_id,
+                            "source": "modelscope",
+                            "title": (seed_match or {}).get("title") or re.sub(r"[-_]?gguf$", "", real_name, flags=re.IGNORECASE) or real_name,
+                            "org": real_org,
+                            "capability": (seed_match or {}).get("capability") or infer_repo_capability(real_id, tags),
+                            "tags": tags,
+                            "downloads": int(d.get("Downloads") or (seed_match or {}).get("downloads") or 0),
+                            "updated_ts": _parse_remote_timestamp(d.get("LastUpdatedTime") or d.get("GmtModified")),
+                            "_best_rank": 0,
+                            "_live_hit": True,
+                            "_direct_hit": True,
+                            "summary": (seed_match or {}).get("summary") or (desc[:90] if desc else "精准匹配的远程模型仓库"),
+                        }
+                except Exception:
+                    pass
+            else:
+                for host in self._get_hf_hosts():
+                    try:
+                        r = httpx.get(
+                            f"{host}/api/models/{repo_id}",
+                            timeout=5.5,
+                            follow_redirects=True,
+                            headers={"User-Agent": "MTools-Desktop"},
+                        )
+                        if r.status_code == 200:
+                            m = r.json()
+                            real_id = str(m.get("id") or repo_id).strip()
+                            real_org, real_name = real_id.split("/", 1) if "/" in real_id else (org, name)
+                            tags = _normalize_tags([*(m.get("tags") or []), m.get("pipeline_tag")])
+                            return {
+                                "repo_id": real_id,
+                                "source": "huggingface",
+                                "title": (seed_match or {}).get("title") or re.sub(r"[-_]?gguf$", "", real_name, flags=re.IGNORECASE) or real_name,
+                                "org": real_org,
+                                "capability": (seed_match or {}).get("capability") or infer_repo_capability(real_id, tags),
+                                "tags": tags,
+                                "downloads": int(m.get("downloads") or (seed_match or {}).get("downloads") or 0),
+                                "likes": int(m.get("likes") or 0),
+                                "trending_score": float(m.get("trendingScore") or 0.0),
+                                "updated_ts": _parse_remote_timestamp(m.get("lastModified") or m.get("createdAt")),
+                                "_best_rank": 0,
+                                "_live_hit": True,
+                                "_direct_hit": True,
+                                "summary": (seed_match or {}).get("summary") or "精准匹配的 HuggingFace 模型仓库",
+                            }
+                    except Exception:
+                        continue
+        if seed_match is not None:
+            return {**seed_match, "_best_rank": 0, "_live_hit": True, "_direct_hit": True}
+        return None
+
     def fetch_official_feed(
         self,
         *,
         category: str = "all",
         query: str = "",
         force_refresh: bool = False,
+        sort_by: str = "trending",
+        page: int = 1,
+        limit: int = 60,
     ) -> list[dict[str, Any]]:
         q = (query or "").strip()
+        norm_cat = (category or "all").strip() or "all"
+        norm_sort = sort_by if sort_by in ("trending", "latest", "downloads", "curated") else "trending"
+        cur_page = max(1, int(page))
+        max_items = max(12, int(limit))
+        seed_map = {s["repo_id"].lower(): s for s in OFFICIAL_SEED_REPOS}
+        seed_keys = set(seed_map.keys())
+
         def _attach_fit(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
             hw = self.hardware_info()
-            seed_ids = {r["repo_id"].lower() for r in OFFICIAL_SEED_REPOS}
             for it in rows:
                 rid_low = it["repo_id"].lower()
+                seed_ref = seed_map.get(rid_low)
+                if seed_ref is not None:
+                    if not it.get("rec_bytes") and seed_ref.get("rec_bytes"):
+                        it["rec_bytes"] = int(seed_ref["rec_bytes"])
+                    if seed_ref.get("summary") and (
+                        not it.get("summary")
+                        or str(it.get("summary", "")).startswith("支持离线本地运行的")
+                    ):
+                        it["summary"] = seed_ref["summary"]
+                    if seed_ref.get("title"):
+                        it["title"] = seed_ref["title"]
+                    it["is_curated_seed"] = True
                 c_meta = self.get_cached_repo_meta(it["repo_id"])
                 no_vars = bool(c_meta.get("no_variants")) if c_meta else False
                 if no_vars:
                     sz = 0
                     res_sz = 0
-                elif c_meta is not None or rid_low in seed_ids:
+                elif c_meta is not None or rid_low in seed_keys:
                     sz = int(it.get("rec_bytes") or 0) or self.get_cached_repo_size(it["repo_id"])
                     res_sz = int(c_meta.get("resident_bytes") or 0) if c_meta else 0
                 else:
-                    sz = 0
+                    sz = int(it.get("rec_bytes") or 0)
                     res_sz = 0
                 it["rec_bytes"] = sz
                 it["resident_bytes"] = res_sz if res_sz > 0 else sz
@@ -197,28 +401,54 @@ class GgufRemoteFeedMixin:
                         it["io_modalities"] = c_meta.get("io_modalities") or resolve_model_io_modalities(it)
                     it["_size_probed"] = (sz > 0) or no_vars
                 else:
-                    if rid_low not in seed_ids and it.get("capability") == "vision":
-                        # 历史 feed_cache 中被旧规则误标为 vision 的非显式 VL 仓库立即纠正
+                    if rid_low not in seed_keys and it.get("capability") == "vision":
                         it["capability"] = infer_repo_capability(it["repo_id"], item_tags)
                     it["io_modalities"] = resolve_model_io_modalities(it)
             return rows
 
-        # 无搜索词时优先使用 4 小时内的新鲜缓存，避免每次切标签重复请求网络
-        if not q and not force_refresh and self.feed_cache_file.is_file():
+        cache_bucket_key = f"{norm_cat}:{norm_sort}"
+        # 无搜索词且在首页时，使用 30 分钟内的按分类+排序维度独立缓存，兼顾实时性与切页流畅度
+        if not q and cur_page == 1 and not force_refresh and self.feed_cache_file.is_file():
             try:
                 cached = json.loads(self.feed_cache_file.read_text(encoding="utf-8"))
-                if (
-                    int(cached.get("schema_v") or 0) >= 3
-                    and time.time() - float(cached.get("ts") or 0) < 14400
-                    and cached.get("items")
-                ):
-                    items = _attach_fit(cached["items"])
-                    return [x for x in items if category == "all" or x.get("capability") == category]
+                if int(cached.get("schema_v") or 0) >= 4:
+                    bucket = (cached.get("feeds") or {}).get(cache_bucket_key) or {}
+                    if time.time() - float(bucket.get("ts") or 0) < 1800 and bucket.get("items"):
+                        items = _attach_fit(list(bucket["items"]))
+                        if norm_cat != "all":
+                            items = [x for x in items if x.get("capability") == norm_cat]
+                        return items[:max_items]
             except Exception:
                 pass
 
+        def _invoke_ms(kw: str, *, page_size: int = 24, ms_sort: str = "Default", ms_page: int = 1) -> list[dict[str, Any]]:
+            try:
+                if ms_sort == "Default" and ms_page == 1:
+                    return self._query_modelscope_gguf(kw, page_size=page_size)
+                try:
+                    return self._query_modelscope_gguf(
+                        kw,
+                        page_size=page_size,
+                        sort_by=ms_sort,
+                        page_number=ms_page,
+                    )
+                except TypeError:
+                    return self._query_modelscope_gguf(kw, page_size=page_size)
+            except Exception:
+                return []
+
+        def _invoke_hf(kw: str, *, hf_limit: int = 24, hf_sort: str = "trendingScore") -> list[dict[str, Any]]:
+            try:
+                if hf_sort == "trendingScore":
+                    return self._query_huggingface_gguf(kw, limit=hf_limit)
+                try:
+                    return self._query_huggingface_gguf(kw, limit=hf_limit, sort=hf_sort)
+                except TypeError:
+                    return self._query_huggingface_gguf(kw, limit=hf_limit)
+            except Exception:
+                return []
+
         merged_by_key: dict[str, dict[str, Any]] = {}
-        seed_keys = {s["repo_id"].lower() for s in OFFICIAL_SEED_REPOS}
 
         def _add_many(rows: list[dict[str, Any]], *, prefer: bool = False) -> None:
             for it in rows:
@@ -226,39 +456,79 @@ class GgufRemoteFeedMixin:
                 existing = merged_by_key.get(norm_key)
                 if existing is None:
                     merged_by_key[norm_key] = dict(it)
-                else:
-                    merged_tags = _normalize_tags([*(existing.get("tags") or []), *(it.get("tags") or [])])
-                    if prefer:
-                        # 保留种子库中已经校准的友好中文标题、简介与体积
-                        merged = dict(it)
-                        if existing.get("rec_bytes") and not merged.get("rec_bytes"):
-                            merged["rec_bytes"] = existing["rec_bytes"]
-                        if existing in OFFICIAL_SEED_REPOS or norm_key in seed_keys:
-                            merged["title"] = existing["title"]
-                            merged["summary"] = existing["summary"]
-                            merged["capability"] = existing["capability"]
-                        elif (
-                            existing.get("capability") in _SPECIFIC_MODAL_CAPABILITIES
-                            and merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES
-                        ):
-                            merged["capability"] = existing["capability"]
-                        merged["tags"] = merged_tags
-                        if merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
-                            re_cap = infer_repo_capability(merged["repo_id"], merged_tags)
-                            if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
-                                merged["capability"] = re_cap
-                        merged_by_key[norm_key] = merged
-                    else:
-                        # 辅源（如 HuggingFace）合并标签，并在主源未识别出明确非文本模态时补齐精确能力
-                        existing["tags"] = merged_tags
-                        if existing.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
-                            if it.get("capability") in _SPECIFIC_MODAL_CAPABILITIES:
-                                existing["capability"] = it["capability"]
-                            else:
-                                re_cap = infer_repo_capability(existing["repo_id"], merged_tags)
-                                if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
-                                    existing["capability"] = re_cap
+                    continue
 
+                merged_tags = _normalize_tags([*(existing.get("tags") or []), *(it.get("tags") or [])])
+                best_dl = max(int(existing.get("downloads") or 0), int(it.get("downloads") or 0))
+                best_ts = max(int(existing.get("updated_ts") or 0), int(it.get("updated_ts") or 0))
+                best_trend = max(float(existing.get("trending_score") or 0.0), float(it.get("trending_score") or 0.0))
+                best_likes = max(int(existing.get("likes") or 0), int(it.get("likes") or 0))
+                best_rank = min(
+                    int(existing.get("_best_rank") if existing.get("_best_rank") is not None else 999),
+                    int(it.get("_best_rank") if it.get("_best_rank") is not None else 999),
+                )
+                is_live = bool(existing.get("_live_hit") or it.get("_live_hit"))
+                is_direct = bool(existing.get("_direct_hit") or it.get("_direct_hit"))
+
+                if prefer:
+                    merged = dict(it)
+                    if existing.get("rec_bytes") and not merged.get("rec_bytes"):
+                        merged["rec_bytes"] = existing["rec_bytes"]
+                    if norm_key in seed_keys:
+                        seed_ref = seed_map[norm_key]
+                        merged["title"] = seed_ref["title"]
+                        merged["summary"] = seed_ref["summary"]
+                        merged["capability"] = seed_ref["capability"]
+                    elif (
+                        existing.get("capability") in _SPECIFIC_MODAL_CAPABILITIES
+                        and merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES
+                    ):
+                        merged["capability"] = existing["capability"]
+                    merged["tags"] = merged_tags
+                    if merged.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
+                        re_cap = infer_repo_capability(merged["repo_id"], merged_tags)
+                        if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                            merged["capability"] = re_cap
+                    merged["downloads"] = best_dl
+                    merged["updated_ts"] = best_ts
+                    merged["trending_score"] = best_trend
+                    merged["likes"] = best_likes
+                    merged["_best_rank"] = best_rank
+                    merged["_live_hit"] = is_live
+                    merged["_direct_hit"] = is_direct
+                    merged_by_key[norm_key] = merged
+                else:
+                    existing["tags"] = merged_tags
+                    existing["downloads"] = best_dl
+                    existing["updated_ts"] = best_ts
+                    existing["trending_score"] = best_trend
+                    existing["likes"] = best_likes
+                    existing["_best_rank"] = best_rank
+                    existing["_live_hit"] = is_live
+                    existing["_direct_hit"] = is_direct
+                    if existing.get("capability") not in _SPECIFIC_MODAL_CAPABILITIES and norm_key not in seed_keys:
+                        if it.get("capability") in _SPECIFIC_MODAL_CAPABILITIES:
+                            existing["capability"] = it["capability"]
+                        else:
+                            re_cap = infer_repo_capability(existing["repo_id"], merged_tags)
+                            if re_cap in _SPECIFIC_MODAL_CAPABILITIES:
+                                existing["capability"] = re_cap
+
+        ms_sort_param = {
+            "trending": "Default",
+            "latest": "GmtModified",
+            "downloads": "DownloadsCount",
+            "curated": "Default",
+        }[norm_sort]
+        hf_sort_param = {
+            "trending": "trendingScore",
+            "latest": "lastModified",
+            "downloads": "downloads",
+            "curated": "trendingScore",
+        }[norm_sort]
+        hf_fetch_limit = min(80, max(26, cur_page * 26))
+
+        direct_spec = _extract_direct_repo_spec(q) if q else None
         if q:
             ql = q.lower()
             intent_aliases = {
@@ -269,76 +539,202 @@ class GgufRemoteFeedMixin:
                 "看图": "VL Vision",
                 "表格": "OCR VL",
                 "公式": "OCR VL",
-                "绘画": "dreamshaper SD-Turbo Z-Image",
-                "生图": "dreamshaper SD-Turbo Z-Image",
-                "画图": "dreamshaper SD-Turbo Z-Image",
+                "绘画": "FLUX SD-Turbo Z-Image",
+                "生图": "FLUX SD-Turbo Z-Image",
+                "画图": "FLUX SD-Turbo Z-Image",
                 "视频": "Wan2.1 LTX-Video",
                 "生视频": "Wan2.1 LTX-Video",
                 "语音": "Qwen3-TTS chatterbox Kokoro",
                 "配音": "Qwen3-TTS chatterbox Kokoro",
                 "克隆": "Qwen3-TTS chatterbox VoxCPM2",
                 "声音": "Qwen3-TTS chatterbox VoxCPM2",
-                "音乐": "MiniMax-Music YuE2",
-                "写歌": "MiniMax-Music YuE2",
-                "编曲": "MiniMax-Music YuE2",
+                "音乐": "ACE-Music MiniMax-Music YuE2",
+                "写歌": "ACE-Music MiniMax-Music YuE2",
+                "编曲": "ACE-Music MiniMax-Music YuE2",
                 "翻译": "Translate Qwen",
                 "编程": "Coder",
                 "代码": "Coder",
                 "图标": "SVG",
                 "矢量": "SVG",
             }
-            expanded_kw = next((eng for zh, eng in intent_aliases.items() if zh in ql), q)
-            # 先匹配内置校准种子，再并发检索 ModelScope 与 HuggingFace 官方源
+            search_term = direct_spec[0].split("/")[-1] if direct_spec else q
+            expanded_kw = next((eng for zh, eng in intent_aliases.items() if zh in ql), search_term)
             seed_hits = [
-                s for s in OFFICIAL_SEED_REPOS
-                if ql in s["repo_id"].lower() or ql in s.get("title", "").lower() or ql in s.get("summary", "").lower()
+                {**s, "_live_hit": False, "_best_rank": 50}
+                for s in OFFICIAL_SEED_REPOS
+                if ql in s["repo_id"].lower()
+                or ql in s.get("title", "").lower()
+                or ql in s.get("summary", "").lower()
+                or (direct_spec and s["repo_id"].lower() == direct_spec[0].lower())
             ]
             _add_many(seed_hits)
-            for kw_cand in dict.fromkeys([q, expanded_kw]):
+
+            tasks: list[tuple[str, Callable[[], list[dict[str, Any]]]]] = []
+            if direct_spec is not None:
+                d_repo, d_src = direct_spec
+                tasks.append((
+                    "direct",
+                    lambda dr=d_repo, ds=d_src: [x for x in [self._probe_direct_repo_entry(dr, ds)] if x is not None],
+                ))
+            for kw_cand in dict.fromkeys([search_term, expanded_kw]):
                 ms_q = kw_cand if "gguf" in kw_cand.lower() else f"{kw_cand} GGUF"
-                try:
-                    _add_many(self._query_modelscope_gguf(ms_q, page_size=28), prefer=True)
-                except Exception:
-                    pass
-                _add_many(self._query_huggingface_gguf(kw_cand, limit=20))
+                tasks.append(("ms", lambda mq=ms_q: _invoke_ms(mq, page_size=28, ms_sort=ms_sort_param, ms_page=cur_page)))
+                tasks.append(("hf", lambda hq=kw_cand: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param)))
+
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
+                futs = [(kind, pool.submit(fn)) for kind, fn in tasks]
+                for kind, fut in futs:
+                    rows = fut.result()
+                    if rows:
+                        _add_many(rows, prefer=(kind in ("ms", "direct")))
         else:
-            _add_many(OFFICIAL_SEED_REPOS)
-            for ms_kw in ("GGUF", "Z-Image GGUF", "VL GGUF"):
-                try:
-                    _add_many(self._query_modelscope_gguf(ms_kw, page_size=22), prefer=True)
-                except Exception:
-                    pass
-            _add_many(self._query_huggingface_gguf("GGUF", limit=20))
+            ms_kws, hf_kws = _CATEGORY_LIVE_QUERIES.get(norm_cat, _CATEGORY_LIVE_QUERIES["all"])
+            tasks = []
+            for ms_kw in ms_kws:
+                tasks.append(("ms", lambda mq=ms_kw: _invoke_ms(mq, page_size=24, ms_sort=ms_sort_param, ms_page=cur_page)))
+                if norm_sort == "trending" and ms_kw == ms_kws[0]:
+                    # 实时热榜同时混入魔搭社区最新活跃更新流，确保近期新发热门模型第一时间浮出首屏
+                    tasks.append(("ms", lambda mq=ms_kw: _invoke_ms(mq, page_size=18, ms_sort="GmtModified", ms_page=cur_page)))
+            for hf_kw in hf_kws:
+                tasks.append(("hf", lambda hq=hf_kw: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param)))
+
+            live_total = 0
+            with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
+                futs = [(kind, pool.submit(fn)) for kind, fn in tasks]
+                for kind, fut in futs:
+                    rows = fut.result()
+                    if rows:
+                        live_total += len(rows)
+                        _add_many(rows, prefer=(kind == "ms"))
+
+            # 官方精选模式或完全离线兜底时注入校准种子；动态模式下仅作为低优先级尾部补充，绝不霸占首屏
+            if norm_sort == "curated" or live_total == 0 or cur_page == 1:
+                matching_seeds = [
+                    {**s, "_live_hit": False, "_best_rank": 90 + idx}
+                    for idx, s in enumerate(OFFICIAL_SEED_REPOS)
+                    if norm_cat == "all" or s.get("capability") == norm_cat
+                ]
+                _add_many(matching_seeds, prefer=False)
 
         all_items = _attach_fit(list(merged_by_key.values()))
-        seed_keys = {s["repo_id"].lower() for s in OFFICIAL_SEED_REPOS}
-        ql_low = q.lower()
-        all_items.sort(
-            key=lambda x: (
-                0 if x.get("no_variants") else 1,
-                # 搜索时精确命中标题或简介的排最前，同时优先推荐本机可流畅运行的模型
-                1 if (q and (ql_low in x["repo_id"].lower() or ql_low in x.get("title", "").lower() or ql_low in x.get("summary", "").lower())) else 0,
-                1 if (not q and x["repo_id"].lower() in seed_keys and x.get("fit_tone") == "ok") else 0,
-                0 if x.get("fit_tone") == "error" else 1,
-                1 if x.get("source") == "modelscope" else 0,
-                1 if str(x.get("org", "")).lower() in TRUSTED_GGUF_ORGS else 0,
-                int(x.get("downloads") or 0),
-            ),
-            reverse=True,
-        )
+        if norm_cat != "all":
+            all_items = [
+                x for x in all_items
+                if x.get("capability") == norm_cat or x.get("_direct_hit")
+            ]
 
-        if not q and all_items:
+        now_ts = time.time()
+        ql_low = (direct_spec[0].lower() if direct_spec else q.lower())
+
+        def _trending_heat(x: dict[str, Any]) -> float:
+            t_score = max(0.0, float(x.get("trending_score") or 0.0))
+            hf_heat = min(180.0, math.sqrt(t_score) * 5.2)
+            rank_val = float(x.get("_best_rank") if x.get("_best_rank") is not None else 80)
+            rank_heat = max(0.0, 115.0 - rank_val * 3.0)
+            upd = int(x.get("updated_ts") or 0)
+            age_days = (now_ts - upd) / 86400.0 if upd > 0 else 9999.0
+            if age_days <= 3:
+                recency_heat = 58.0
+            elif age_days <= 14:
+                recency_heat = 38.0
+            elif age_days <= 45:
+                recency_heat = 20.0
+            elif age_days <= 120:
+                recency_heat = 8.0
+            else:
+                recency_heat = 0.0
+            dl_heat = math.log10(max(1, int(x.get("downloads") or 0)) + 1) * 16.0
+            org_bonus = 14.0 if str(x.get("org", "")).lower() in TRUSTED_GGUF_ORGS else 0.0
+            seed_bonus = 8.0 if x["repo_id"].lower() in seed_keys else 0.0
+            return hf_heat + rank_heat + recency_heat + dl_heat + org_bonus + seed_bonus
+
+        def _exact_match_rank(x: dict[str, Any]) -> int:
+            if not q:
+                return 0
+            if x.get("_direct_hit") or x["repo_id"].lower() == ql_low:
+                return 3
+            if ql_low in x["repo_id"].lower() or ql_low in x.get("title", "").lower():
+                return 2
+            if ql_low in x.get("summary", "").lower():
+                return 1
+            return 0
+
+        if norm_sort == "latest":
+            all_items.sort(
+                key=lambda x: (
+                    0 if x.get("no_variants") else 1,
+                    _exact_match_rank(x),
+                    1 if x.get("_live_hit") else 0,
+                    0 if x.get("fit_tone") == "error" else 1,
+                    int(x.get("updated_ts") or 0),
+                    int(x.get("downloads") or 0),
+                ),
+                reverse=True,
+            )
+        elif norm_sort == "downloads":
+            all_items.sort(
+                key=lambda x: (
+                    0 if x.get("no_variants") else 1,
+                    _exact_match_rank(x),
+                    0 if x.get("fit_tone") == "error" else 1,
+                    int(x.get("downloads") or 0),
+                    int(x.get("updated_ts") or 0),
+                ),
+                reverse=True,
+            )
+        elif norm_sort == "curated":
+            all_items.sort(
+                key=lambda x: (
+                    0 if x.get("no_variants") else 1,
+                    _exact_match_rank(x),
+                    1 if (not q and x["repo_id"].lower() in seed_keys and x.get("fit_tone") == "ok") else 0,
+                    1 if (not q and x["repo_id"].lower() in seed_keys) else 0,
+                    0 if x.get("fit_tone") == "error" else 1,
+                    1 if str(x.get("org", "")).lower() in TRUSTED_GGUF_ORGS else 0,
+                    int(x.get("downloads") or 0),
+                ),
+                reverse=True,
+            )
+        else:
+            # 默认「实时热榜」：以双源真实热度、近期更新活跃度与下载增速动态混排，不再将内置种子焊死在顶部
+            all_items.sort(
+                key=lambda x: (
+                    0 if x.get("no_variants") else 1,
+                    _exact_match_rank(x),
+                    1 if (q or x.get("_live_hit")) else 0,
+                    0 if x.get("fit_tone") == "error" else 1,
+                    round(_trending_heat(x), 3),
+                    int(x.get("downloads") or 0),
+                ),
+                reverse=True,
+            )
+
+        if not q and cur_page == 1 and all_items:
             try:
+                cache_doc: dict[str, Any] = {"schema_v": 4, "feeds": {}}
+                if self.feed_cache_file.is_file():
+                    try:
+                        prev_doc = json.loads(self.feed_cache_file.read_text(encoding="utf-8"))
+                        if int(prev_doc.get("schema_v") or 0) >= 4 and isinstance(prev_doc.get("feeds"), dict):
+                            cache_doc["feeds"] = prev_doc["feeds"]
+                    except Exception:
+                        pass
+                clean_rows = [
+                    {k: v for k, v in row.items() if not k.startswith("_") or k == "_live_hit"}
+                    for row in all_items[:80]
+                ]
+                cache_doc["feeds"][cache_bucket_key] = {
+                    "ts": time.time(),
+                    "items": clean_rows,
+                }
                 self.feed_cache_file.write_text(
-                    json.dumps({"schema_v": 3, "ts": time.time(), "items": all_items[:60]}, ensure_ascii=False, indent=2),
+                    json.dumps(cache_doc, ensure_ascii=False, indent=2),
                     encoding="utf-8",
                 )
             except Exception:
                 pass
 
-        if category != "all":
-            all_items = [x for x in all_items if x.get("capability") == category]
-        return all_items[:48]
+        return all_items[:max_items]
 
     def _probe_head_size(self, repo_id: str, rel_path: str, source: str) -> int:
         """当列表接口未返回 LFS 大小时，通过轻量 HEAD 请求补全真实字节数。"""
@@ -767,7 +1163,7 @@ class GgufRemoteFeedMixin:
             resident_bytes=rec_resident,
             no_variants=(len(variants) == 0),
         )
-        return {
+        result = {
             "repo_id": repo_id,
             "source": resolved_source,
             "capability": cap,
@@ -786,6 +1182,27 @@ class GgufRemoteFeedMixin:
             "all_exceed_hardware": all_exceed,
             "variants": variants,
         }
+        cache_map = getattr(self, "_recent_inspected_variants", None)
+        if cache_map is None:
+            cache_map = {}
+            self._recent_inspected_variants = cache_map
+        elif len(cache_map) > 180:
+            cache_map.clear()
+        cache_map[repo_id.lower()] = result
+        return result
+
+    def get_recent_inspected_variants(self, repo_id: str) -> Optional[dict[str, Any]]:
+        """获取本次会话后台体积探测或浏览期间已解析过的仓库版本树，供 UI 0ms 秒开详情。"""
+        cache_map = getattr(self, "_recent_inspected_variants", None)
+        if not cache_map:
+            return None
+        hit = cache_map.get((repo_id or "").lower())
+        return dict(hit) if hit is not None else None
+
+    def clear_recent_inspected_variants(self) -> None:
+        cache_map = getattr(self, "_recent_inspected_variants", None)
+        if cache_map:
+            cache_map.clear()
 
     def enrich_repos_with_sizes(
         self,

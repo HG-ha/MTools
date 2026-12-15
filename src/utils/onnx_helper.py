@@ -358,6 +358,7 @@ def create_provider_options(
     allow_darwin_gpu: bool = False,
     enable_model_cache: Optional[bool] = None,
     model_path: Optional[Path] = None,
+    coreml_compute_units: str = "CPUAndGPU",
 ) -> List[Union[str, Tuple[str, dict]]]:
     """创建统一的Execution Provider配置。
     
@@ -418,7 +419,7 @@ def create_provider_options(
         elif 'CoreMLExecutionProvider' in available_providers:
             cml_opts = {
                 'ModelFormat': 'MLProgram',
-                'MLComputeUnits': 'CPUAndGPU',
+                'MLComputeUnits': coreml_compute_units or 'CPUAndGPU',
             }
             eff_cache = (
                 enable_model_cache
@@ -427,7 +428,8 @@ def create_provider_options(
             )
             if eff_cache and model_path is not None:
                 try:
-                    cml_cache_dir = model_path.parent / ".coreml_cache" / model_path.stem
+                    cu_tag = str(cml_opts.get('MLComputeUnits', 'cpuandgpu')).lower()
+                    cml_cache_dir = model_path.parent / ".coreml_cache" / f"{model_path.stem}_{cu_tag}"
                     cml_cache_dir.mkdir(parents=True, exist_ok=True)
                     cml_opts['ModelCacheDirectory'] = str(cml_cache_dir)
                 except OSError:
@@ -509,6 +511,7 @@ def create_onnx_session_config(
     auto_optimize_for_provider: bool = True,
     allow_darwin_gpu: bool = False,
     use_gpu: Optional[bool] = None,
+    coreml_compute_units: str = "CPUAndGPU",
 ) -> Tuple[Any, List[Union[str, Tuple[str, dict]]]]:
     """创建完整的ONNX Runtime会话配置（SessionOptions + Providers）。
     
@@ -584,18 +587,6 @@ def create_onnx_session_config(
     if enable_model_cache is None:
         enable_model_cache = False
     
-    # 创建 SessionOptions
-    sess_options = create_session_options(
-        enable_memory_arena=enable_memory_arena,
-        enable_mem_pattern=enable_mem_pattern,
-        enable_mem_reuse=enable_mem_reuse,
-        cpu_threads=cpu_threads,
-        execution_mode=execution_mode,
-        enable_model_cache=enable_model_cache,
-        model_path=model_path,
-        auto_optimize_for_provider=auto_optimize_for_provider
-    )
-    
     # 创建 Providers（use_gpu=False 表示调用方强制 CPU，优先级高于全局 GPU 加速开关，用于显存不足降级）
     if use_gpu is False:
         providers = ["CPUExecutionProvider"]
@@ -607,8 +598,27 @@ def create_onnx_session_config(
             allow_darwin_gpu=allow_darwin_gpu,
             enable_model_cache=enable_model_cache,
             model_path=model_path,
+            coreml_compute_units=coreml_compute_units,
         )
-    
+
+    first_prov = providers[0] if providers else "CPUExecutionProvider"
+    first_prov_name = first_prov[0] if isinstance(first_prov, tuple) else first_prov
+    # CoreML / CUDA / DirectML 各自具备原生编译缓存（如 .coreml_cache）；
+    # 若写出 .optimized.onnx 会固化 CPU NCHWc 算子并切碎 CoreML MLProgram 分区导致数倍降速与双倍磁盘占用
+    cpu_only_opt_cache = bool(enable_model_cache and first_prov_name == "CPUExecutionProvider")
+
+    # 创建 SessionOptions
+    sess_options = create_session_options(
+        enable_memory_arena=enable_memory_arena,
+        enable_mem_pattern=enable_mem_pattern,
+        enable_mem_reuse=enable_mem_reuse,
+        cpu_threads=cpu_threads,
+        execution_mode=execution_mode,
+        enable_model_cache=cpu_only_opt_cache,
+        model_path=model_path,
+        auto_optimize_for_provider=auto_optimize_for_provider,
+    )
+
     return sess_options, providers
 
 
@@ -624,6 +634,8 @@ def create_onnx_session(
     execution_mode: Optional[str] = None,
     enable_model_cache: Optional[bool] = None,
     use_gpu: Optional[bool] = None,
+    allow_darwin_gpu: bool = False,
+    coreml_compute_units: str = "CPUAndGPU",
 ) -> Any:  # ort.InferenceSession
     """创建配置好的ONNX Runtime推理会话（一步到位）。
     
@@ -683,6 +695,8 @@ def create_onnx_session(
         enable_model_cache=enable_model_cache,
         model_path=model_path,
         use_gpu=use_gpu,
+        allow_darwin_gpu=allow_darwin_gpu,
+        coreml_compute_units=coreml_compute_units,
     )
     
     # 创建会话
@@ -693,8 +707,11 @@ def create_onnx_session(
         if enable_model_cache is not None
         else (config_service.get_config_value("onnx_enable_model_cache", False) if config_service is not None else False)
     )
+    first_prov = providers[0] if providers else "CPUExecutionProvider"
+    first_prov_name = first_prov[0] if isinstance(first_prov, tuple) else first_prov
+
     load_target = model_path
-    if eff_enable_cache:
+    if eff_enable_cache and first_prov_name == "CPUExecutionProvider":
         opt_candidate = model_path.with_suffix(".optimized.onnx")
         try:
             if opt_candidate.is_file() and opt_candidate.stat().st_size > 128 and opt_candidate.stat().st_mtime >= model_path.stat().st_mtime:
@@ -708,9 +725,6 @@ def create_onnx_session(
         model_path_str.encode('utf-8')
     except UnicodeEncodeError:
         pass  # 如果路径本身无法编码为 UTF-8，ONNX Runtime 会处理错误
-    
-    first_prov = providers[0] if providers else "CPUExecutionProvider"
-    first_prov_name = first_prov[0] if isinstance(first_prov, tuple) else first_prov
     try:
         session = ort.InferenceSession(
             model_path_str,

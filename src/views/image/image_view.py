@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from views.image.compress_view import ImageCompressView
     from views.image.crop_view import ImageCropView
     from views.image.depth_view import ImageDepthView
+    from views.image.face_swap_view import FaceSwapView
     from views.image.enhance_view import ImageEnhanceView
     from views.image.format_view import ImageFormatView
     from views.image.gif_adjustment_view import GifAdjustmentView
@@ -87,6 +88,7 @@ class ImageView(ft.Container):
         self.background_view: Optional[ImageBackgroundView] = None
         self.enhance_view: Optional[ImageEnhanceView] = None
         self.depth_view: Optional[ImageDepthView] = None
+        self.face_swap_view: Optional[FaceSwapView] = None
         self.split_view = None  # 九宫格切分视图
         self.merge_view = None  # 多图合并视图
         self.crop_view: Optional[ImageCropView] = None
@@ -243,6 +245,14 @@ class ImageView(ft.Container):
                     gradient_colors=("#5B86E5", "#36D1DC"),
                     on_click=self._open_depth_dialog,
                     tool_id="image.depth",
+                ),
+                self._create_card(
+                    icon=ft.Icons.FACE_RETOUCHING_NATURAL,
+                    title="AI 换脸",
+                    description="纯本地 ONNX 单图/批量换脸、长视频换脸与摄像头实时换脸",
+                    gradient_colors=("#FF512F", "#DD2476"),
+                    on_click=self._open_face_swap_dialog,
+                    tool_id="image.face_swap",
                 ),
                 self._create_card(
                     icon=ft.Icons.GRID_ON,
@@ -521,6 +531,7 @@ class ImageView(ft.Container):
             ("背景移除", _img_no_gif, self._open_background_dialog, "background_view"),
             ("图像增强", _img_no_gif, self._open_enhance_dialog, "enhance_view"),
             ("深度估计", _img_no_gif | {".gif", ".apng", ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}, self._open_depth_dialog, "depth_view"),
+            ("AI 换脸", _img_no_gif | {".gif", ".apng", ".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v"}, self._open_face_swap_dialog, "face_swap_view"),
             ("单图切分", _img_no_gif, self._open_split_dialog, "split_view"),
             ("多图拼接", _img_no_gif, self._open_merge_dialog, "merge_view"),
             ("图片裁剪", _img_no_gif, self._open_crop_dialog, "crop_view"),
@@ -846,6 +857,27 @@ class ImageView(ft.Container):
         self.current_sub_view = self.depth_view
         self.current_sub_view_type = "depth"
         self.parent_container.content = self.depth_view
+        self._safe_page_update()
+
+    def _open_face_swap_dialog(self, e: ft.ControlEvent = None) -> None:
+        """切换到 AI 换脸工作台界面。"""
+        if not self.parent_container:
+            logger.error("错误: 未设置父容器")
+            return
+        self._hide_search_button()
+
+        if not self.face_swap_view:
+            from views.image.face_swap_view import FaceSwapView
+            self.face_swap_view = FaceSwapView(
+                self._saved_page,
+                self.config_service,
+                self.image_service,
+                on_back=self._back_to_main,
+                initial_tab="image",
+            )
+        self.current_sub_view = self.face_swap_view
+        self.current_sub_view_type = "face_swap"
+        self.parent_container.content = self.face_swap_view
         self._safe_page_update()
     
     def _open_split_dialog(self, e: ft.ControlEvent) -> None:
@@ -1530,6 +1562,7 @@ class ImageView(ft.Container):
                 "background": "background_view",
                 "enhance": "enhance_view",
                 "depth": "depth_view",
+                "face_swap": "face_swap_view",
                 "split": "split_view",
                 "merge": "merge_view",
                 "crop": "crop_view",
@@ -1636,6 +1669,7 @@ class ImageView(ft.Container):
         """
         if self.parent_container and self.current_sub_view:
             # 如果之前在子视图中，恢复到子视图
+            self._hide_search_button()
             self.parent_container.content = self.current_sub_view
             
             self._safe_page_update()
@@ -1659,6 +1693,7 @@ class ImageView(ft.Container):
         
         # 如果当前已经打开了该工具，直接返回现有视图，不创建新实例
         if self.current_sub_view_type == expected_view_type and self.current_sub_view is not None:
+            self._hide_search_button()
             # 确保当前视图显示在容器中
             if self.parent_container and self.parent_container.content != self.current_sub_view:
                 self.parent_container.content = self.current_sub_view
@@ -1696,6 +1731,7 @@ class ImageView(ft.Container):
             "ocr": self._open_ocr_dialog,
             "enhance": self._open_enhance_dialog,
             "depth": self._open_depth_dialog,
+            "face_swap": self._open_face_swap_dialog,
             "color_space": self._open_color_space_dialog,
             "border": self._open_border_dialog,
             "face_blur": self._open_face_blur_dialog,

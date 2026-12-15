@@ -236,6 +236,19 @@ def register_all_tools():
         tool_id="image.depth",
         gradient_colors=("#5B86E5", "#36D1DC"),
     )
+
+    register_tool_manual(
+        name="AI 换脸",
+        description="纯本地 ONNX 单图/批量换脸、长视频流式换脸与摄像头实时换脸",
+        category="图片处理",
+        keywords=[
+            "换脸", "AI换脸", "人脸替换", "Deep-Live-Cam", "InSwapper", "GFPGAN",
+            "face swap", "deepfake", "实时换脸", "摄像头换脸", "视频换脸", "五官修复",
+        ],
+        icon="FACE_RETOUCHING_NATURAL",
+        tool_id="image.face_swap",
+        gradient_colors=("#FF512F", "#DD2476"),
+    )
     
     register_tool_manual(
         name="多图拼接",
@@ -739,6 +752,19 @@ def register_all_tools():
         icon="LAYERS",
         tool_id="video.depth",
         gradient_colors=("#5B86E5", "#36D1DC"),
+    )
+
+    register_tool_manual(
+        name="AI 换脸",
+        description="视频流式无损音轨换脸、摄像头低延迟实时换脸与图片换脸",
+        category="媒体处理",
+        keywords=[
+            "视频换脸", "实时换脸", "摄像头换脸", "直播换脸", "AI换脸",
+            "Deep-Live-Cam", "InSwapper", "GFPGAN", "face swap", "口型保留",
+        ],
+        icon="FACE_RETOUCHING_NATURAL",
+        tool_id="video.face_swap",
+        gradient_colors=("#FF512F", "#DD2476"),
     )
     
     register_tool_manual(

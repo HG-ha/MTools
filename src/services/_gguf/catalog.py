@@ -295,15 +295,19 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[Any]] = None) -> str
         return "svg"
     if any(
         k in low
-        for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen")
+        for k in (
+            "minimax-music", "yue2", "yue-", "acestep", "ace-step",
+            "ace-music", "acemusic", "yingmusic", "songbloom", "diffrhythm", "musicgen",
+        )
     ) or bool(tset & _MUSIC_GEN_TAGS):
         return "music_gen"
     if any(
         k in low
         for k in (
-            "-tts", "_tts", "/tts", "kokoro", "voxcpm", "chatterbox",
+            "-tts", "_tts", "/tts", "indextts", "kokoro", "voxcpm", "chatterbox",
             "outetts", "orpheus", "soprano", "tiny-voca", "zonos", "drama-3",
-            "cosyvoice", "sparktts", "f5-tts", "f5_tts",
+            "cosyvoice", "sparktts", "f5-tts", "f5_tts", "pocket-tts", "pocket_tts",
+            "fish-speech", "fish_speech", "vibevoice",
         )
     ) or bool(tset & _TTS_TAGS):
         return "tts"
@@ -341,7 +345,8 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[Any]] = None) -> str
         if any(
             k in low
             for k in (
-                "wan2.1", "wan2.2", "wan2.5", "wan-1.3b", "wan-14b", "wan_",
+                "wan2.1", "wan2.2", "wan2.5", "wan-2.1", "wan-2.2", "wan-2.5",
+                "wan-1.3b", "wan-14b", "wan_",
                 "ltx-video", "ltx-2", "ltx_2", "ltx2", "cogvideo",
                 "hunyuanvideo", "hunyuan-video", "mochi-1",
                 "minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3",

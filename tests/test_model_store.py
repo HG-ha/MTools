@@ -40,7 +40,14 @@ class ModelStoreTests(unittest.TestCase):
 
     def test_catalog_covers_files_and_legacy_vocal_directory(self):
         catalog = build_catalog(self.root)
-        self.assertEqual(len(catalog), 59)
+        self.assertEqual(len(catalog), 62)
+        self.assertIn("faceswap:inswapper_128_fp16", catalog)
+        self.assertIn("faceswap:inswapper_128_gfpgan", catalog)
+        self.assertIn("faceswap:inswapper_128_fp32", catalog)
+        self.assertTrue(all(
+            len(r.fallback_urls) >= 2 and "modelscope.cn" in r.url
+            for r in catalog["faceswap:inswapper_128_fp16"].resources
+        ))
         self.assertTrue(all(spec.resources and all(r.url.startswith("https://") for r in spec.resources)
                             for spec in catalog.values()))
         spec = catalog["vocal:kim_vocal_2"]
@@ -295,6 +302,46 @@ class ModelStoreTests(unittest.TestCase):
         self.assertEqual(config.get_data_dir(), self.root)
         store.cancel(key)
         self.assertTrue(SettingsView._storage_change_available(view))
+
+    def test_modelscope_primary_falls_back_to_huggingface_on_failure_or_html(self):
+        visited = []
+
+        def respond(request):
+            visited.append(str(request.url))
+            if "modelscope.cn" in str(request.url):
+                return httpx.Response(404, content=b"not uploaded yet")
+            if "hf-mirror.com" in str(request.url):
+                return httpx.Response(200, headers={"content-type": "text/html; charset=utf-8"}, content=b"<html>error</html>")
+            return httpx.Response(200, headers={"content-type": "application/octet-stream"}, content=b"\x08\x06onnx-payload")
+
+        store = self.store(respond)
+        spec = ModelSpec(
+            "faceswap:test",
+            "test",
+            "faceswap",
+            "Test FaceSwap",
+            1,
+            "",
+            (
+                Resource(
+                    self.root / "model.onnx",
+                    "https://www.modelscope.cn/models/yiminger/MyTools_Models/resolve/master/models/face_swap/model.onnx",
+                    fallback_urls=(
+                        "https://hf-mirror.com/repo/resolve/main/model.onnx",
+                        "https://huggingface.co/repo/resolve/main/model.onnx",
+                    ),
+                ),
+            ),
+        )
+        store.catalog = {spec.id: spec}
+        job = store.start(spec.id)
+        self.wait_job(job)
+        self.assertEqual(job.state, "complete")
+        self.assertEqual(spec.resources[0].path.read_bytes(), b"\x08\x06onnx-payload")
+        self.assertEqual(len(visited), 3)
+        self.assertIn("modelscope.cn", visited[0])
+        self.assertIn("hf-mirror.com", visited[1])
+        self.assertIn("huggingface.co", visited[2])
 
 
 if __name__ == "__main__":

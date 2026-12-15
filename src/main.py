@@ -50,7 +50,7 @@ def main(page: ft.Page) -> None:
     try:
         config_service.activate_process_temp_dir()
         from utils.lifecycle import AppLifecycleRegistry
-        AppLifecycleRegistry.register(lambda: config_service.cleanup_temp_dir(max_age_seconds=0.0))
+        AppLifecycleRegistry.register("process_temp_dir", lambda: config_service.cleanup_temp_dir(max_age_seconds=0.0))
     except Exception as exc:
         logger.debug("绑定进程临时缓存目录失败: %s", exc)
 

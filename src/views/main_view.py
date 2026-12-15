@@ -38,7 +38,8 @@ class _PersistentViewRouter:
       避免每次重复 diff/销毁/重建 300–560 个卡片控件，且主线程 ``page.update()`` 跳过隐藏网格。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_active_change=None) -> None:
+        self._on_active_change = on_active_change
         self._tool_slot = ft.Container(expand=True, visible=False)
         self._stack = ft.Stack(controls=[self._tool_slot], expand=True)
         self.host = ft.Container(
@@ -93,6 +94,12 @@ class _PersistentViewRouter:
             self._tool_slot.content = view
             self._tool_slot.visible = True
             self._active_slot = self._tool_slot
+
+        if callable(self._on_active_change):
+            try:
+                self._on_active_change(view)
+            except Exception:
+                pass
 
     @property
     def opacity(self) -> float:
@@ -409,7 +416,7 @@ class MainView(ft.Column):
         )
         
         # 创建内容容器（隔离常驻分类槽位路由器，切换/返回零重建）
-        self.content_container = _PersistentViewRouter()
+        self.content_container = _PersistentViewRouter(on_active_change=self._on_router_content_changed)
         
         # 注册所有工具（需要在创建视图前注册）
         register_all_tools()
@@ -662,6 +669,32 @@ class MainView(ft.Column):
         self._show_settings_layer()
         self._page.update()
     
+    def _is_catalog_root_view(self, view: Optional[ft.Control] = None) -> bool:
+        """判断给定视图（默认当前激活视图）是否为一级工具网格/推荐页（仅此类页面允许显示右下角浮动搜索按钮）。"""
+        target = self.content_container.content if (view is None and self.content_container is not None) else view
+        if target is None:
+            return False
+        if getattr(self, "settings_layer", None) is not None and self.settings_layer.visible:
+            return False
+        if getattr(self, "_immersive_fullscreen", False):
+            return False
+        if target is getattr(self, "local_ai_view", None) or target is getattr(self, "settings_view", None):
+            return False
+        return bool(target is getattr(self, "recommendations_view", None) or getattr(target, "_keep_mounted", False))
+
+    def _on_router_content_changed(self, view: Optional[ft.Control]) -> None:
+        """路由容器内容切换时自动同步右下角浮动搜索按钮显隐，彻底杜绝子工具页残留搜索按钮。"""
+        if getattr(self, "search_entry", None) is None:
+            return
+        should_show = self._is_catalog_root_view(view)
+        if self.search_entry.visible != should_show:
+            self.search_entry.visible = should_show
+            if self._page:
+                try:
+                    self.search_entry.update()
+                except Exception:
+                    pass
+
     def set_immersive_fullscreen(
         self,
         enabled: bool,
@@ -674,7 +707,7 @@ class MainView(ft.Column):
         if getattr(self, "navigation_container", None) is not None:
             self.navigation_container.visible = not enabled
         if getattr(self, "search_entry", None) is not None:
-            self.search_entry.visible = not enabled
+            self.search_entry.visible = False if enabled else self._is_catalog_root_view()
         if getattr(self, "title_bar", None) is not None:
             self.title_bar.visible = not (enabled and os_fullscreen)
 
@@ -1024,6 +1057,7 @@ class MainView(ft.Column):
                 "subtitle": "video_subtitle",
                 "subtitle_remove": "subtitle_remove",
                 "depth": "video_depth",
+                "face_swap": "video_face_swap",
                 "silence_remove": "silence_remove",
                 "trim_merge": "video_trim_merge",
                 "to_gif": "video_to_gif",

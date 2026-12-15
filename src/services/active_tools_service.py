@@ -47,6 +47,7 @@ _SUB_VIEW_TO_TOOL_ID: Dict[tuple[str, str], str] = {
     ("media", "video_subtitle"): "video.subtitle",
     ("media", "subtitle_remove"): "video.subtitle_remove",
     ("media", "video_depth"): "video.depth",
+    ("media", "video_face_swap"): "video.face_swap",
     ("media", "silence_remove"): "video.silence_remove",
     ("media", "video_trim_merge"): "video.trim_merge",
     ("media", "video_to_gif"): "video.to_gif",
