@@ -11,6 +11,11 @@ import webbrowser
 from typing import Any, Optional
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
+from components.inline_media_player import (
+    build_inline_audio_player,
+    build_inline_video_player,
+    stop_all_inline_media_players,
+)
 from components.media_previewer import (
     close_media_preview,
     open_image_preview,
@@ -353,6 +358,7 @@ class LocalAiConversationBubblesMixin:
         if sig == self._conv_render_sig and (self.messages_col.controls or self.welcome_box.content is not None):
             return
         self._conv_render_sig = sig
+        stop_all_inline_media_players()
 
         if not msgs and not has_live_here:
             self.messages_col.visible = False
@@ -1179,18 +1185,14 @@ class LocalAiConversationBubblesMixin:
                 if thumb_p.is_file():
                     preview_img_src = str(thumb_p)
 
-            vid_controls: list[ft.Control] = []
-            if preview_img_src:
-                vid_controls.append(
-                    wrap_preview_trigger(
-                        ft.Image(src=preview_img_src, height=185, fit=ft.BoxFit.CONTAIN, border_radius=8),
-                        on_click=lambda _, p=gen_vid: self._open_video_preview(p),
-                        badge_text="软件内播放",
-                        badge_icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
-                        tooltip="点击在软件内直接播放与逐帧预览",
-                    )
-                )
-            vid_controls.append(
+            vid_controls: list[ft.Control] = [
+                build_inline_video_player(
+                    self._saved_page,
+                    gen_vid,
+                    preview_img_src=preview_img_src,
+                    height=205,
+                    on_open_fullscreen=lambda p=gen_vid: self._open_video_preview(p),
+                ),
                 SurfaceContainer(
                     surface_role="card",
                     bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
@@ -1205,7 +1207,7 @@ class LocalAiConversationBubblesMixin:
                                     ft.Column(
                                         [
                                             ft.Row([ft.Text(vid_p.name, size=13, weight=ft.FontWeight.W_600), status_pill("AI 视频", tone="warn")], spacing=6, tight=True),
-                                            ft.Text("视频已生成完毕，可直接在软件内预览、使用系统播放器有声播放，或流转至插帧与超分增强", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                            ft.Text("支持上方进度条直接播放与拖动预览，或大屏逐帧查看及流转至插帧与超分增强", size=11, color=ft.Colors.ON_SURFACE_VARIANT),
                                         ],
                                         spacing=2,
                                         tight=True,
@@ -1220,8 +1222,8 @@ class LocalAiConversationBubblesMixin:
                             ft.Row(
                                 controls=[
                                     ft.FilledTonalButton(
-                                        "软件内预览",
-                                        icon=ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED,
+                                        "大屏预览",
+                                        icon=ft.Icons.FULLSCREEN_ROUNDED,
                                         on_click=lambda _, p=gen_vid: self._open_video_preview(p),
                                     ),
                                     ft.OutlinedButton(
@@ -1253,8 +1255,8 @@ class LocalAiConversationBubblesMixin:
                         spacing=8,
                         tight=True,
                     ),
-                )
-            )
+                ),
+            ]
             body_items.append(ft.Column(controls=vid_controls, spacing=6, tight=True))
 
         gen_aud = str(msg.get("audio_path") or "")
@@ -1276,6 +1278,33 @@ class LocalAiConversationBubblesMixin:
                 meta_parts.append("单声道")
             meta_parts.append(f"无损 {ext_up}" if ext_up in ("WAV", "FLAC") else ext_up)
             aud_meta = " · ".join(meta_parts) if meta_parts else aud_p.name
+            aud_action_btns: list[ft.Control] = [
+                ft.FilledTonalButton(
+                    "保存音频",
+                    icon=ft.Icons.SAVE_ALT_ROUNDED,
+                    on_click=lambda _, p=gen_aud: self._saved_page.run_task(self._save_generated_audio_as, p),
+                ),
+                ft.OutlinedButton(
+                    "打开位置",
+                    icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                    on_click=lambda _, p=gen_aud: reveal_in_file_manager(p),
+                ),
+                ft.OutlinedButton(
+                    "系统播放",
+                    icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                    on_click=lambda _, p=gen_aud: LocalAiEngineService.play_local_media(p),
+                ),
+            ]
+            if aud_kind != "AI 音乐":
+                aud_action_btns.insert(
+                    1,
+                    ft.OutlinedButton(
+                        "存入音色库",
+                        icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+                        tooltip="将该段人声存入本地常用音色库，供声音克隆模型随时选用",
+                        on_click=lambda _, p=gen_aud: self._open_save_voice_preset_dialog(audio_path=p),
+                    ),
+                )
             body_items.append(
                 SurfaceContainer(
                     surface_role="card",
@@ -1314,24 +1343,13 @@ class LocalAiConversationBubblesMixin:
                                 tight=True,
                                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
                             ),
+                            build_inline_audio_player(
+                                self._saved_page,
+                                gen_aud,
+                                duration_s=float(dur_s or 0.0),
+                            ),
                             ft.Row(
-                                controls=[
-                                    ft.FilledTonalButton(
-                                        "播放试听",
-                                        icon=ft.Icons.VOLUME_UP_ROUNDED,
-                                        on_click=lambda _, p=gen_aud: LocalAiEngineService.play_local_media(p),
-                                    ),
-                                    ft.OutlinedButton(
-                                        "保存音频",
-                                        icon=ft.Icons.SAVE_ALT_ROUNDED,
-                                        on_click=lambda _, p=gen_aud: self._saved_page.run_task(self._save_generated_audio_as, p),
-                                    ),
-                                    ft.OutlinedButton(
-                                        "打开位置",
-                                        icon=ft.Icons.FOLDER_OPEN_OUTLINED,
-                                        on_click=lambda _, p=gen_aud: reveal_in_file_manager(p),
-                                    ),
-                                ],
+                                controls=aud_action_btns,
                                 spacing=8,
                                 run_spacing=6,
                                 wrap=True,

@@ -393,81 +393,227 @@ class RemoteManagerService:
     # ── OpenSSH ~/.ssh/config 解析与导出 ──
 
     @staticmethod
-    def parse_ssh_config(text: str) -> list[dict[str, Any]]:
-        """解析 OpenSSH config 文本，返回标准化 SSH 主机列表（自动忽略通配符 *）。"""
+    def parse_ssh_config(
+        text: str,
+        *,
+        base_dir: Optional[Path] = None,
+        _visited: Optional[set[Path]] = None,
+    ) -> list[dict[str, Any]]:
+        """解析 OpenSSH config 文本（支持 Include、IdentityFile ~ 展开、ProxyJump、多别名，自动忽略通配符）。"""
         hosts: list[dict[str, Any]] = []
         current_aliases: list[str] = []
-        current_opts: dict[str, str] = {}
+        current_opts: dict[str, Any] = {}
+        root_dir = Path(base_dir).expanduser() if base_dir is not None else (Path.home() / ".ssh")
+        seen_files = _visited if _visited is not None else set()
+
+        def _strip_quotes(raw_s: str) -> str:
+            s = raw_s.strip()
+            if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+                return s[1:-1].strip()
+            return s
+
+        def _resolve_identity_file(candidates: list[str]) -> str:
+            if not candidates:
+                return ""
+            expanded = [str(Path(_strip_quotes(c)).expanduser()) for c in candidates if _strip_quotes(c)]
+            if not expanded:
+                return ""
+            for ep in expanded:
+                if Path(ep).is_file():
+                    return ep
+            return expanded[0]
 
         def _flush() -> None:
             if not current_aliases:
                 return
             for alias in current_aliases:
-                if any(ch in alias for ch in ("*", "?", "!")):
+                clean_alias = _strip_quotes(alias)
+                if not clean_alias or any(ch in clean_alias for ch in ("*", "?", "!")):
                     continue
-                hostname = current_opts.get("hostname") or alias
+                hostname = _strip_quotes(str(current_opts.get("hostname") or clean_alias))
                 try:
-                    port = int(current_opts.get("port", "22"))
+                    port = int(str(current_opts.get("port", "22")).strip())
                 except ValueError:
                     port = 22
+                id_files = list(current_opts.get("_identity_files") or [])
                 hosts.append({
-                    "name": alias,
+                    "name": clean_alias,
                     "protocol": "ssh",
                     "group": "SSH Config",
                     "host": hostname,
                     "port": port,
-                    "username": current_opts.get("user", ""),
-                    "key_path": current_opts.get("identityfile", ""),
-                    "proxy_jump": current_opts.get("proxyjump", ""),
-                    "extra_args": "-A" if current_opts.get("forwardagent", "").lower() == "yes" else "",
-                    "notes": f"来自 ~/.ssh/config ({alias})",
+                    "username": _strip_quotes(str(current_opts.get("user", ""))),
+                    "key_path": _resolve_identity_file(id_files),
+                    "proxy_jump": _strip_quotes(str(current_opts.get("proxyjump", ""))),
+                    "extra_args": "-A" if str(current_opts.get("forwardagent", "")).lower() == "yes" else "",
+                    "notes": f"来自 SSH Config ({clean_alias})",
                 })
 
         for raw_line in text.splitlines():
             line = raw_line.strip()
             if not line or line.startswith("#"):
                 continue
-            # 去掉行尾注释（保留引号内内容）
-            if "#" in line and '"' not in line:
+            if "#" in line and '"' not in line and "'" not in line:
                 line = line.split("#", 1)[0].strip()
             parts = re.split(r"[\s=]+", line, maxsplit=1)
             if len(parts) < 2:
                 continue
-            key, val = parts[0].lower(), parts[1].strip().strip('"')
-            if key == "host":
+            key, val = parts[0].lower(), parts[1].strip()
+            if key == "include":
                 _flush()
-                current_aliases = [a for a in val.split() if a]
+                current_aliases = []
+                current_opts = {}
+                try:
+                    inc_patterns = shlex.split(val)
+                except ValueError:
+                    inc_patterns = val.split()
+                for pat in inc_patterns:
+                    exp_pat = Path(pat).expanduser()
+                    if exp_pat.is_absolute():
+                        matches = sorted(Path(exp_pat.anchor).glob(str(exp_pat.relative_to(exp_pat.anchor))))
+                    else:
+                        matches = sorted(root_dir.glob(str(exp_pat)))
+                    for inc_file in matches:
+                        if not inc_file.is_file():
+                            continue
+                        try:
+                            rp = inc_file.resolve()
+                        except OSError:
+                            continue
+                        if rp in seen_files:
+                            continue
+                        seen_files.add(rp)
+                        try:
+                            sub_txt = rp.read_text(encoding="utf-8", errors="replace")
+                            hosts.extend(
+                                RemoteManagerService.parse_ssh_config(
+                                    sub_txt,
+                                    base_dir=rp.parent,
+                                    _visited=seen_files,
+                                )
+                            )
+                        except OSError:
+                            pass
+            elif key == "host":
+                _flush()
+                try:
+                    current_aliases = [a for a in shlex.split(val) if a]
+                except ValueError:
+                    current_aliases = [a for a in val.split() if a]
                 current_opts = {}
             elif key == "match":
                 _flush()
                 current_aliases = []
                 current_opts = {}
-            elif current_aliases and key not in current_opts:
-                current_opts[key] = val
+            elif current_aliases:
+                clean_v = _strip_quotes(val)
+                if key == "identityfile":
+                    current_opts.setdefault("_identity_files", []).append(clean_v)
+                    if "identityfile" not in current_opts:
+                        current_opts["identityfile"] = clean_v
+                elif key not in current_opts:
+                    current_opts[key] = clean_v
 
         _flush()
-        return hosts
+        # 去重同名 alias（按 OpenSSH 先匹配优先语义保留首次出现的有效定义）
+        deduped: list[dict[str, Any]] = []
+        seen_names: set[str] = set()
+        for h in hosts:
+            nm = h["name"]
+            if nm not in seen_names:
+                seen_names.add(nm)
+                deduped.append(h)
+        return deduped
 
-    def import_ssh_config(self, config_path: Optional[Path] = None) -> dict[str, Any]:
-        """从 ~/.ssh/config 导入 SSH 主机到加密资产库（按 name/host/port/user 去重）。"""
-        path = Path(config_path) if config_path else (Path.home() / ".ssh" / "config")
+    def preview_ssh_config(self, config_path: Optional[Path] = None) -> dict[str, Any]:
+        """预览解析指定 ~/.ssh/config 文件并返回带是否已存在标记的候选主机列表。"""
+        path = Path(config_path).expanduser() if config_path else (Path.home() / ".ssh" / "config")
         if not path.is_file():
-            return {"imported": 0, "skipped": 0, "path": str(path), "error": f"未找到文件: {path}"}
-        parsed = self.parse_ssh_config(path.read_text(encoding="utf-8", errors="replace"))
-        imported = 0
-        skipped = 0
+            return {"hosts": [], "path": str(path), "error": f"未找到文件: {path}"}
+        visited = {path.resolve()}
+        parsed = self.parse_ssh_config(
+            path.read_text(encoding="utf-8", errors="replace"),
+            base_dir=path.parent,
+            _visited=visited,
+        )
         with self._lock:
-            existing_names = {h.get("name") for h in self._data["hosts"] if h.get("protocol") == "ssh"}
+            existing_map = {
+                str(h.get("name") or ""): str(h.get("id") or "")
+                for h in self._data["hosts"]
+                if h.get("protocol") == "ssh"
+            }
+        enriched: list[dict[str, Any]] = []
+        for item in parsed:
+            ex_id = existing_map.get(item["name"], "")
+            enriched.append({
+                **item,
+                "exists": bool(ex_id),
+                "existing_id": ex_id,
+            })
+        return {"hosts": enriched, "path": str(path), "total_found": len(enriched)}
+
+    def import_ssh_config(
+        self,
+        config_path: Optional[Path] = None,
+        *,
+        selected_names: Optional[set[str]] = None,
+        overwrite: bool = False,
+    ) -> dict[str, Any]:
+        """从 ~/.ssh/config 导入 SSH 主机到加密资产库（支持勾选子集与覆盖同名已有配置）。"""
+        path = Path(config_path).expanduser() if config_path else (Path.home() / ".ssh" / "config")
+        if not path.is_file():
+            return {"imported": 0, "updated": 0, "skipped": 0, "path": str(path), "error": f"未找到文件: {path}"}
+        visited = {path.resolve()}
+        parsed = self.parse_ssh_config(
+            path.read_text(encoding="utf-8", errors="replace"),
+            base_dir=path.parent,
+            _visited=visited,
+        )
+        imported = 0
+        updated = 0
+        skipped = 0
+        last_saved_id = ""
+        with self._lock:
+            existing_idx = {
+                str(h.get("name") or ""): idx
+                for idx, h in enumerate(self._data["hosts"])
+                if h.get("protocol") == "ssh"
+            }
             for item in parsed:
-                if item["name"] in existing_names:
-                    skipped += 1
+                nm = item["name"]
+                if selected_names is not None and nm not in selected_names:
                     continue
-                self._data["hosts"].append(self._normalize_host(item))
-                existing_names.add(item["name"])
+                if nm in existing_idx:
+                    if overwrite:
+                        idx = existing_idx[nm]
+                        prev = self._data["hosts"][idx]
+                        merged = dict(prev)
+                        merged.update(item)
+                        merged["id"] = prev["id"]
+                        if prev.get("group") and prev.get("group") != "默认":
+                            merged["group"] = prev["group"]
+                        norm_h = self._normalize_host(merged)
+                        self._data["hosts"][idx] = norm_h
+                        last_saved_id = norm_h["id"]
+                        updated += 1
+                    else:
+                        skipped += 1
+                    continue
+                norm_h = self._normalize_host(item)
+                self._data["hosts"].append(norm_h)
+                existing_idx[nm] = len(self._data["hosts"]) - 1
+                last_saved_id = norm_h["id"]
                 imported += 1
-            if imported:
+            if imported or updated:
                 self._save()
-        return {"imported": imported, "skipped": skipped, "total_found": len(parsed), "path": str(path)}
+        return {
+            "imported": imported,
+            "updated": updated,
+            "skipped": skipped,
+            "total_found": len(parsed),
+            "last_saved_id": last_saved_id,
+            "path": str(path),
+        }
 
     def export_ssh_config(self, hosts: Optional[list[dict[str, Any]]] = None) -> str:
         """将 SSH 主机导出为标准 OpenSSH config 片段。"""

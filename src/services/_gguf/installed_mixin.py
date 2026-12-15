@@ -766,6 +766,7 @@ class GgufInstalledMixin:
                 "has_guidance_embed": main_meta.get("has_guidance_embed", False),
                 "languages": mm_meta.get("languages") or main_meta.get("languages") or [],
                 "embedded_voices": mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or [],
+                "default_voice": mm_meta.get("default_voice") or main_meta.get("default_voice") or "",
             },
             "size_bytes": sz,
             "remote_sha256": "",

@@ -261,6 +261,41 @@ class AudioRuntimeMixin:
             tags_line = music_tags.strip() or "Genre: acoustic pop, warm melody, stereo studio quality, 96 BPM"
             final_prompt = f"[Tags]\n{tags_line}\n[Lyrics]\n{final_prompt}"
 
+        arch_low = str(meta.get("architecture") or "").strip().lower()
+        proj_low = str(meta.get("projector_type") or "").strip().lower()
+        is_kokoro = (arch_low == "kokoro" or proj_low == "kokoro" or "kokoro" in low_id) and cap != "music_gen"
+        kokoro_ipa_chunks: list[str] = []
+        kokoro_eff_voice = voice.strip()
+        if is_kokoro:
+            from .kokoro_g2p import (
+                concat_wav_files,
+                convert_zh_bilingual_to_kokoro_ipa,
+                has_cjk_text,
+                has_japanese_kana,
+                pick_default_kokoro_voice,
+                split_kokoro_ipa_chunks,
+            )
+
+            lang_norm = lang.strip().lower()
+            is_zh_prompt = has_cjk_text(final_prompt) or lang_norm in ("zh", "zh-cn", "zh-tw", "yue", "cmn")
+            is_ja_prompt = (not is_zh_prompt) and (has_japanese_kana(final_prompt) or lang_norm == "ja")
+            if not kokoro_eff_voice:
+                kokoro_eff_voice = pick_default_kokoro_voice(
+                    list(meta.get("embedded_voices") or []),
+                    prefer_zh=is_zh_prompt,
+                    prefer_ja=is_ja_prompt,
+                )
+            if is_zh_prompt and final_prompt:
+                if on_progress:
+                    on_progress(0.12, "正在转换中文/双语音素词典…")
+                ipa_text = convert_zh_bilingual_to_kokoro_ipa(
+                    final_prompt,
+                    data_dir=Path(self.config_service.get_data_dir()),
+                    model_path=model_path,
+                )
+                if ipa_text.strip():
+                    kokoro_ipa_chunks = split_kokoro_ipa_chunks(ipa_text)
+
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
         base_cmd = [str(tts_bin), "-m", str(model_path)]
         mmproj = str(model_record.get("mmproj_path") or "").strip()
@@ -268,7 +303,9 @@ class AudioRuntimeMixin:
             base_cmd.extend(["-mm", mmproj])
 
         ngl_tts_arg = str(comp.get("ngl_cli") or int(comp["effective_ngl"]))
-        base_cmd.extend(["-ngl", ngl_tts_arg, "-p", final_prompt, "--output", str(out_wav)])
+        base_cmd.extend(["-ngl", ngl_tts_arg])
+        if not kokoro_ipa_chunks:
+            base_cmd.extend(["-p", final_prompt, "--output", str(out_wav)])
         if not comp["llama_use_gpu"]:
             base_cmd.extend(["--device", "none"])
         elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
@@ -335,13 +372,20 @@ class AudioRuntimeMixin:
                 base_cmd.extend(["--tts-speaker-file", str(norm_spk)])
                 if speaker_text.strip():
                     opt_flags.extend(["--tts-speaker-text", speaker_text.strip()])
-            elif voice.strip():
-                opt_flags.extend(["--tts-voice", voice.strip()])
-
-            if lang.strip():
-                supp_langs = meta.get("languages") or []
-                if not supp_langs or lang.strip().lower() in supp_langs:
+            elif is_kokoro:
+                if kokoro_eff_voice:
+                    base_cmd.extend(["--tts-voice", kokoro_eff_voice])
+                if kokoro_ipa_chunks:
+                    base_cmd.extend(["--tts-lang", "zh"])
+                elif lang.strip():
                     opt_flags.extend(["--tts-lang", lang.strip()])
+            else:
+                if voice.strip():
+                    opt_flags.extend(["--tts-voice", voice.strip()])
+                if lang.strip():
+                    supp_langs = meta.get("languages") or []
+                    if not supp_langs or lang.strip().lower() in supp_langs:
+                        opt_flags.extend(["--tts-lang", lang.strip()])
 
         if on_progress:
             on_progress(
@@ -362,34 +406,70 @@ class AudioRuntimeMixin:
 
         t0 = time.perf_counter()
         tail_logs: deque[str] = deque(maxlen=45)
-        cmd_variants = [base_cmd + opt_flags]
-        if opt_flags:
-            cmd_variants.append(base_cmd)
+
+        def _run_tts_cmd_once(cmd_to_run: list[str], prog_base: float = 0.25, prog_span: float = 0.60) -> None:
+            tail_logs.clear()
+            proc = subprocess.Popen(cmd_to_run, **popen_kwargs)
+            with self._lock:
+                self._tts_proc = proc
+            try:
+                if proc.stdout is not None:
+                    for raw_line in iter(proc.stdout.readline, b""):
+                        if cancel_event and cancel_event.is_set():
+                            _terminate_proc_tree(proc)
+                            raise InterruptedError("已取消音频生成")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if line:
+                            tail_logs.append(line)
+                            if on_progress:
+                                low_l = line.lower()
+                                if "generated " in low_l and "frames" in low_l:
+                                    on_progress(min(0.92, prog_base + prog_span * 0.90), "正在解码合成波形…")
+                                elif "embeddings required" in low_l or "prompt eval" in low_l:
+                                    on_progress(min(0.88, prog_base + prog_span * 0.55), "正在推理声学特征…")
+                                elif "threadpool init" in low_l:
+                                    on_progress(min(0.80, prog_base + prog_span * 0.25), "引擎已就绪，正在合成语音…")
+                proc.wait(timeout=10.0)
+            finally:
+                with self._lock:
+                    if self._tts_proc is proc:
+                        self._tts_proc = None
+                _terminate_proc_tree(proc)
 
         try:
-            for attempt_cmd in cmd_variants:
-                tail_logs.clear()
-                proc = subprocess.Popen(attempt_cmd, **popen_kwargs)
-                with self._lock:
-                    self._tts_proc = proc
-                try:
-                    if proc.stdout is not None:
-                        for raw_line in iter(proc.stdout.readline, b""):
-                            if cancel_event and cancel_event.is_set():
-                                _terminate_proc_tree(proc)
-                                raise InterruptedError("已取消音频生成")
-                            line = raw_line.decode("utf-8", errors="replace").strip()
-                            if line:
-                                tail_logs.append(line)
-                    proc.wait(timeout=10.0)
-                finally:
-                    with self._lock:
-                        if self._tts_proc is proc:
-                            self._tts_proc = None
-                    _terminate_proc_tree(proc)
-
-                if out_wav.is_file() and out_wav.stat().st_size > 128:
-                    break
+            if kokoro_ipa_chunks:
+                if len(kokoro_ipa_chunks) == 1:
+                    chunk_cmd = [*base_cmd, *opt_flags, "-p", kokoro_ipa_chunks[0], "--output", str(out_wav)]
+                    _run_tts_cmd_once(chunk_cmd)
+                else:
+                    chunk_dir = Path(tempfile.mkdtemp(prefix="mtools_kokoro_chunks_"))
+                    chunk_wavs: list[Path] = []
+                    try:
+                        total_c = len(kokoro_ipa_chunks)
+                        for idx, c_ipa in enumerate(kokoro_ipa_chunks):
+                            c_wav = chunk_dir / f"seg_{idx:03d}.wav"
+                            p_base = 0.20 + 0.65 * (idx / total_c)
+                            p_span = 0.65 / total_c
+                            if on_progress:
+                                on_progress(p_base, f"正在分段合成长语音 ({idx + 1}/{total_c})…")
+                            chunk_cmd = [*base_cmd, *opt_flags, "-p", c_ipa, "--output", str(c_wav)]
+                            _run_tts_cmd_once(chunk_cmd, prog_base=p_base, prog_span=p_span)
+                            if c_wav.is_file() and c_wav.stat().st_size > 128:
+                                chunk_wavs.append(c_wav)
+                            else:
+                                break
+                        if len(chunk_wavs) == len(kokoro_ipa_chunks):
+                            concat_wav_files(chunk_wavs, out_wav)
+                    finally:
+                        shutil.rmtree(chunk_dir, ignore_errors=True)
+            else:
+                cmd_variants = [base_cmd + opt_flags]
+                if opt_flags:
+                    cmd_variants.append(base_cmd)
+                for attempt_cmd in cmd_variants:
+                    _run_tts_cmd_once(attempt_cmd)
+                    if out_wav.is_file() and out_wav.stat().st_size > 128:
+                        break
         finally:
             if speaker_tmp_dir is not None:
                 shutil.rmtree(speaker_tmp_dir, ignore_errors=True)

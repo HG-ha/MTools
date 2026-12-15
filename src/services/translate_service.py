@@ -1,37 +1,25 @@
 # -*- coding: utf-8 -*-
 """翻译服务模块。
 
-使用 Bing 翻译 API 进行文本翻译。
+采用多源高可用免费翻译链路（无需用户配置 API Key）：
+1. 主引擎：Bing 网页大模型翻译接口（cn.bing.com / www.bing.com ttranslatev3，国内直连可用，带 12 分钟会话缓存）
+2. 备用引擎：Google Translate GTX 接口（translate.googleapis.com，零鉴权秒级回退）
 """
 
-import httpx
+from __future__ import annotations
+
 import asyncio
-from typing import Optional, Dict, Any
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
+
 from utils import logger
 
 
-# 错误代码映射
-ERROR_CODES = {
-    "400000": "某个请求输入无效。",
-    "400001": "scope参数无效。",
-    "400002": "category参数无效。",
-    "400003": "语言说明符缺失或无效。",
-    "400004": "目标脚本说明符缺失或无效。",
-    "400005": "输入文本缺失或无效。",
-    "400006": "语言和脚本的组合无效。",
-    "400019": "指定的某个语言不受支持。",
-    "400035": "源语言无效。",
-    "400036": "目标语言缺失或无效。",
-    "400050": "输入文本过长。",
-    "401000": "由于凭据缺失或无效，请求未授权。",
-    "403001": "订阅已超过免费配额。",
-    "429000": "请求过于频繁，服务器拒绝了请求。",
-    "500000": "发生了意外错误。",
-    "503000": "服务暂时不可用。",
-}
-
 # 支持的语言列表
-SUPPORTED_LANGUAGES = {
+SUPPORTED_LANGUAGES: Dict[str, str] = {
     "zh-Hans": "简体中文",
     "zh-Hant": "繁体中文",
     "en": "英语",
@@ -54,165 +42,289 @@ SUPPORTED_LANGUAGES = {
     "tr": "土耳其语",
 }
 
+_GOOGLE_LANG_MAP: Dict[str, str] = {
+    "zh-Hans": "zh-CN",
+    "zh-Hant": "zh-TW",
+    "auto-detect": "auto",
+    "": "auto",
+}
+
+_BING_LANG_MAP: Dict[str, str] = {
+    "zh-CN": "zh-Hans",
+    "zh-TW": "zh-Hant",
+    "zh": "zh-Hans",
+    "auto": "auto-detect",
+    "": "auto-detect",
+}
+
+_BROWSER_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def resolve_smart_target_lang(text: str, configured_target: str = "zh-Hans", source_lang: str = "") -> str:
+    """智能双向目标语种：当目标设为中文且识别出的原文已是纯中文（不含日文假名）时，自动互译为英文。"""
+    tgt = (configured_target or "zh-Hans").strip()
+    if source_lang.strip():
+        return tgt
+    if tgt not in ("zh-Hans", "zh-Hant", "zh", "zh-CN", "zh-TW"):
+        return tgt
+    cjk_cnt = 0
+    kana_or_hangul = 0
+    latin_or_other = 0
+    for ch in text or "":
+        cp = ord(ch)
+        if (0x3040 <= cp <= 0x30FF) or (0xAC00 <= cp <= 0xD7AF):
+            kana_or_hangul += 1
+        elif (0x4E00 <= cp <= 0x9FFF) or (0x3400 <= cp <= 0x4DBF):
+            cjk_cnt += 1
+        elif ch.isalpha():
+            latin_or_other += 1
+    total_alpha = cjk_cnt + kana_or_hangul + latin_or_other
+    if total_alpha > 0 and kana_or_hangul == 0 and (cjk_cnt / float(total_alpha)) >= 0.60:
+        return "en"
+    return tgt
+
 
 class TranslateService:
-    """Bing 翻译服务。"""
-    
-    def __init__(self):
-        self._auth_token: Optional[str] = None
+    """多源高可用文本翻译服务（Bing Web LLM + Google GTX 自动故障切换）。"""
+
+    # 进程级共享 Bing Web 会话缓存，避免每次快捷键触发都重新握手网页
+    _bing_cache: Optional[Dict[str, Any]] = None
+    _bing_cache_ts: float = 0.0
+    _BING_TTL_SEC: float = 600.0
+
+    def __init__(self) -> None:
         self._token_lock = asyncio.Lock()
-    
-    async def _get_auth_token(self) -> str:
-        """获取认证令牌（异步）。"""
+
+    @classmethod
+    def _clear_bing_cache(cls) -> None:
+        cls._bing_cache = None
+        cls._bing_cache_ts = 0.0
+
+    async def _get_bing_web_session(self, *, force_refresh: bool = False) -> Optional[Dict[str, Any]]:
         async with self._token_lock:
-            ua = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36 Edg/120.0.0.0"
+            now = time.monotonic()
+            if (
+                not force_refresh
+                and self.__class__._bing_cache is not None
+                and (now - self.__class__._bing_cache_ts) < self._BING_TTL_SEC
+            ):
+                return self.__class__._bing_cache
+
+            for entry_url in ("https://cn.bing.com/translator", "https://www.bing.com/translator"):
+                try:
+                    async with httpx.AsyncClient(
+                        follow_redirects=True,
+                        timeout=8.0,
+                        headers={"User-Agent": _BROWSER_UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
+                    ) as client:
+                        resp = await client.get(entry_url)
+                        if resp.status_code != 200:
+                            continue
+                        html = resp.text
+                        ig_m = re.search(r'IG:"([^"]+)"', html)
+                        prm_m = re.search(r'params_AbusePreventionHelper\s*=\s*\[(\d+),\s*"([^"]+)"', html)
+                        if not (ig_m and prm_m):
+                            continue
+                        iid_m = re.search(r'data-iid="([^"]+)"', html)
+                        session_info: Dict[str, Any] = {
+                            "host": resp.url.host or "cn.bing.com",
+                            "ig": ig_m.group(1),
+                            "iid": iid_m.group(1) if iid_m else "translator.5024",
+                            "key": prm_m.group(1),
+                            "token": prm_m.group(2),
+                            "cookies": dict(client.cookies),
+                            "count": 1,
+                        }
+                        self.__class__._bing_cache = session_info
+                        self.__class__._bing_cache_ts = time.monotonic()
+                        return session_info
+                except Exception as ex:
+                    logger.debug(f"握手 Bing 翻译节点 {entry_url} 失败: {ex}")
+            return None
+
+    async def _translate_via_bing_web(
+        self,
+        text: str,
+        target_lang: str,
+        source_lang: str,
+    ) -> Optional[str]:
+        from_lang = _BING_LANG_MAP.get(source_lang, source_lang or "auto-detect")
+        to_lang = _BING_LANG_MAP.get(target_lang, target_lang or "zh-Hans")
+
+        for attempt in range(2):
+            sess = await self._get_bing_web_session(force_refresh=(attempt > 0))
+            if not sess:
+                return None
+            req_idx = int(sess.get("count", 1))
+            sess["count"] = req_idx + 1
+            url = f"https://{sess['host']}/ttranslatev3"
+            params = {
+                "isVertical": "1",
+                "IG": sess["ig"],
+                "IID": f"{sess['iid']}.{req_idx}",
             }
-            auth_url = "https://edge.microsoft.com/translate/auth"
-            
+            form_data = {
+                "fromLang": from_lang,
+                "text": text,
+                "to": to_lang,
+                "token": sess["token"],
+                "key": sess["key"],
+                "tryFetchingGenderDebiasedTranslations": "true",
+            }
+            headers = {
+                "User-Agent": _BROWSER_UA,
+                "Referer": f"https://{sess['host']}/translator",
+                "Origin": f"https://{sess['host']}",
+            }
             try:
-                async with httpx.AsyncClient(timeout=10) as client:
-                    resp = await client.get(auth_url, headers=ua)
-                    if resp.status_code == 200:
-                        self._auth_token = resp.text
-                        return self._auth_token
-                    else:
-                        logger.error(f"获取翻译认证令牌失败: {resp.status_code}")
-                        return ""
+                async with httpx.AsyncClient(
+                    follow_redirects=True,
+                    timeout=12.0,
+                    cookies=sess.get("cookies"),
+                    headers=headers,
+                ) as client:
+                    resp = await client.post(url, params=params, data=form_data)
+                    if resp.status_code != 200:
+                        self._clear_bing_cache()
+                        continue
+                    payload = resp.json()
+                    if isinstance(payload, dict) and payload.get("statusCode"):
+                        # token 过期 (如 statusCode=205)，刷新重试一次
+                        self._clear_bing_cache()
+                        continue
+                    if isinstance(payload, list) and payload:
+                        trans_list = payload[0].get("translations") or []
+                        if trans_list and trans_list[0].get("text") is not None:
+                            return str(trans_list[0]["text"])
             except Exception as ex:
-                logger.error(f"获取翻译认证令牌异常: {ex}")
-                return ""
-    
+                logger.debug(f"Bing 网页翻译请求异常 (attempt={attempt + 1}): {ex}")
+                self._clear_bing_cache()
+        return None
+
+    async def _translate_via_google_gtx(
+        self,
+        text: str,
+        target_lang: str,
+        source_lang: str,
+    ) -> Tuple[Optional[str], str]:
+        sl = _GOOGLE_LANG_MAP.get(source_lang, source_lang or "auto")
+        tl = _GOOGLE_LANG_MAP.get(target_lang, target_lang or "zh-CN")
+        try:
+            async with httpx.AsyncClient(
+                timeout=12.0,
+                headers={"User-Agent": _BROWSER_UA},
+            ) as client:
+                resp = await client.get(
+                    "https://translate.googleapis.com/translate_a/single",
+                    params={
+                        "client": "gtx",
+                        "sl": sl,
+                        "tl": tl,
+                        "dt": "t",
+                        "q": text,
+                    },
+                )
+                if resp.status_code != 200:
+                    return None, f"HTTP {resp.status_code}"
+                data = resp.json()
+                if isinstance(data, list) and data and isinstance(data[0], list):
+                    pieces = [str(seg[0]) for seg in data[0] if isinstance(seg, list) and seg and seg[0] is not None]
+                    if pieces:
+                        return "".join(pieces), ""
+                return None, "响应格式异常"
+        except httpx.TimeoutException:
+            return None, "请求超时"
+        except Exception as ex:
+            return None, str(ex)
+
     async def translate(
         self,
         text: str,
         target_lang: str = "zh-Hans",
         source_lang: str = "",
     ) -> Dict[str, Any]:
-        """翻译文本（异步）。
-        
-        Args:
-            text: 要翻译的文本
-            target_lang: 目标语言代码
-            source_lang: 源语言代码（空字符串表示自动检测）
-        
-        Returns:
-            翻译结果字典，包含 code、message、data
-        """
+        """翻译文本（异步，自动故障切换）。"""
         if not text or not text.strip():
             return {
                 "code": 200,
                 "message": "success",
-                "data": {"text": ""}
+                "data": {"text": ""},
             }
-        
-        # 获取认证令牌
-        auth_token = await self._get_auth_token()
-        if not auth_token:
+
+        # 1. 优先使用 Bing Web 大模型翻译（国内直连稳定、上下文自然）
+        bing_out = await self._translate_via_bing_web(text, target_lang=target_lang, source_lang=source_lang)
+        if bing_out is not None and bing_out.strip():
             return {
-                "code": 401,
-                "message": "无法获取认证令牌",
-                "data": {"text": text}
+                "code": 200,
+                "message": "success",
+                "data": {"text": bing_out, "engine": "bing"},
             }
-        
-        url = f"https://api-edge.cognitive.microsofttranslator.com/translate?from={source_lang}&to={target_lang}&api-version=3.0&includeSentenceLength=true"
-        
-        post_data = [{"Text": text}]
-        
-        headers = {
-            "accept": "*/*",
-            "accept-language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "authorization": f"Bearer {auth_token}",
-            "content-type": "application/json",
-            "sec-ch-ua": "\"Microsoft Edge\";v=\"120\", \"Chromium\";v=\"120\"",
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": "\"Windows\"",
-            "sec-fetch-dest": "empty",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-site": "cross-site",
-            "referer": "https://www.bing.com/",
+
+        # 2. 自动回退 Google GTX 免鉴权接口
+        gtx_out, gtx_err = await self._translate_via_google_gtx(text, target_lang=target_lang, source_lang=source_lang)
+        if gtx_out is not None and gtx_out.strip():
+            return {
+                "code": 200,
+                "message": "success",
+                "data": {"text": gtx_out, "engine": "google"},
+            }
+
+        logger.error(f"多源翻译均失败: {gtx_err or '网络不可达'}")
+        return {
+            "code": 503,
+            "message": gtx_err or "翻译服务暂时不可用，请检查网络连接",
+            "data": {"text": text},
         }
-        
-        try:
-            async with httpx.AsyncClient(timeout=30) as client:
-                resp = await client.post(url, json=post_data, headers=headers)
-                
-                try:
-                    data = resp.json()
-                except Exception:
-                    logger.error(f"翻译响应解析失败: {resp.text}")
-                    return {
-                        "code": 500,
-                        "message": "响应解析失败",
-                        "data": {"text": text}
-                    }
-                
-                if isinstance(data, dict) and "error" in data:
-                    error_code = str(data["error"].get("code", ""))
-                    msg = ERROR_CODES.get(error_code, f"未知错误: {error_code}")
-                    logger.error(f"翻译失败: {msg}")
-                    return {
-                        "code": int(error_code) if error_code.isdigit() else 500,
-                        "message": msg,
-                        "data": {"text": text}
-                    }
-                else:
-                    translated_text = data[0]["translations"][0]["text"]
-                    return {
-                        "code": 200,
-                        "message": "success",
-                        "data": {"text": translated_text}
-                    }
-        
-        except httpx.TimeoutException:
-            logger.error("翻译请求超时")
-            return {
-                "code": 408,
-                "message": "请求超时",
-                "data": {"text": text}
-            }
-        except Exception as ex:
-            logger.error(f"翻译异常: {ex}")
-            return {
-                "code": 500,
-                "message": str(ex),
-                "data": {"text": text}
-            }
-    
+
     async def translate_batch(
         self,
-        texts: list,
+        texts: List[str],
         target_lang: str = "zh-Hans",
         source_lang: str = "",
         progress_callback=None,
-    ) -> list:
-        """批量翻译文本（异步）。
-        
-        Args:
-            texts: 要翻译的文本列表
-            target_lang: 目标语言代码
-            source_lang: 源语言代码
-            progress_callback: 进度回调函数 (current, total)
-        
-        Returns:
-            翻译结果列表
-        """
-        results = []
+    ) -> List[str]:
+        """批量翻译文本列表（优先单次合并整段上下文极速翻译，行数不一致时自动逐条回退）。"""
         total = len(texts)
-        
-        for i, text in enumerate(texts):
-            result = await self.translate(text, target_lang, source_lang)
-            results.append(result["data"]["text"])
-            
+        if total == 0:
+            return []
+
+        # 单行无换行符的短句列表（如 OCR 逐框文本 / 字幕行）：合并为单次请求大幅提速并保持上下文一致
+        non_empty_indices = [i for i, t in enumerate(texts) if t and str(t).strip()]
+        if not non_empty_indices:
+            return ["" for _ in texts]
+
+        can_join_once = (
+            1 < len(non_empty_indices) <= 60
+            and all("\n" not in str(texts[i]) for i in non_empty_indices)
+            and sum(len(str(texts[i])) for i in non_empty_indices) <= 3600
+        )
+        if can_join_once:
+            joined_src = "\n".join(str(texts[i]).strip() for i in non_empty_indices)
+            merged_res = await self.translate(joined_src, target_lang=target_lang, source_lang=source_lang)
+            if merged_res.get("code") == 200:
+                merged_txt = str((merged_res.get("data") or {}).get("text") or "")
+                split_lines = [ln.strip() for ln in merged_txt.splitlines() if ln.strip()]
+                if len(split_lines) == len(non_empty_indices):
+                    out = list(texts)
+                    for idx_pos, orig_idx in enumerate(non_empty_indices):
+                        out[orig_idx] = split_lines[idx_pos]
+                    if progress_callback:
+                        progress_callback(total, total)
+                    return out
+
+        results: List[str] = []
+        for i, item in enumerate(texts):
+            res = await self.translate(str(item), target_lang=target_lang, source_lang=source_lang)
+            results.append(str((res.get("data") or {}).get("text") or item))
             if progress_callback:
                 progress_callback(i + 1, total)
-            
-            # 添加小延迟避免请求过于频繁
             if i < total - 1:
-                await asyncio.sleep(0.05)
-        
+                await asyncio.sleep(0.04)
         return results
-    
+
     @staticmethod
     def get_supported_languages() -> Dict[str, str]:
         """获取支持的语言列表。"""

@@ -70,6 +70,7 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         "has_vace_tensors": False,
         "has_vid_audio_tensors": False,
         "embedded_voices": [],
+        "default_voice": "",
         "aux_role": "",
     }
     cache_key: Optional[tuple[str, int, int, int, int]] = None
@@ -188,7 +189,7 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                 k = _read_str(decode=True)
                 (vt,) = struct.unpack("<I", _read_exact(4))
                 if vt == 9:
-                    keep_arr = k in ("general.tags", "general.languages")
+                    keep_arr = k in ("general.tags", "general.languages") or k.endswith(".voices")
                     meta[k] = _read_val(vt, keep=keep_arr)
                 else:
                     meta[k] = _read_val(vt, keep=True)
@@ -381,7 +382,22 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             parts = t.split(".")
             if len(parts) >= 2 and parts[1] not in voices:
                 voices.append(parts[1])
+    for mk, mv in meta.items():
+        if mk.endswith(".voices") and isinstance(mv, list):
+            for v_item in mv:
+                vs = str(v_item or "").strip()
+                if vs and vs not in voices:
+                    voices.append(vs)
+    if not voices:
+        low_hint = f"{arch} {gname} {p.name}".lower()
+        if "orpheus" in low_hint and ("tts" in low_hint or "3b" in low_hint):
+            voices = ["tara", "leah", "jess", "leo", "dan", "mia", "zac", "zoe"]
+        elif "qwen3" in low_hint and "tts" in low_hint and any(
+            w in low_hint for w in ("customvoice", "custom_voice", "custom-voice")
+        ):
+            voices = ["vivian", "serena", "uncle_fu", "dylan", "eric", "ryan", "aiden", "ono_anna", "sohee"]
     out["embedded_voices"] = voices
+    out["default_voice"] = str(meta.get("clip.gen.audio.default_voice") or "").strip()
 
     has_spk_kv = any(k.startswith("clip.audio.spk.") or "spk_emb" in k.lower() for k in meta)
     has_spk_tag = "voice-cloning" in out["tags"]

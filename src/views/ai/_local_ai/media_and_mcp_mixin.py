@@ -12,6 +12,11 @@ from typing import Any, Optional
 
 import flet as ft
 
+from components.inline_media_player import (
+    build_inline_audio_player,
+    build_inline_video_player,
+    stop_all_inline_media_players,
+)
 from components.media_previewer import (
     close_media_preview,
     open_image_preview,
@@ -40,8 +45,14 @@ from services.local_ai_agent_harness import (
 )
 from services.local_ai_engine_service import LocalAiEngineService
 from utils.tool_handoff import send_to_tool
-from ._compat import reveal_in_file_manager
-from .helpers import _fmt_size, _friendly_model_name
+from ._compat import pick_files, reveal_in_file_manager
+from .helpers import (
+    _fmt_size,
+    _friendly_model_name,
+    delete_voice_preset,
+    list_saved_voice_presets,
+    update_voice_preset,
+)
 
 _MEDIA_IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
 _MEDIA_VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
@@ -52,6 +63,7 @@ _MEDIA_KIND_META: dict[str, tuple[str, str, Any]] = {
     "video": ("视频", "warn", ft.Icons.MOVIE_CREATION_OUTLINED),
     "audio": ("音频", "ok", ft.Icons.GRAPHIC_EQ_ROUNDED),
     "svg": ("SVG 矢量", "ok", ft.Icons.POLYLINE_OUTLINED),
+    "voice_preset": ("常用音色", "ok", ft.Icons.RECORD_VOICE_OVER_ROUNDED),
 }
 
 
@@ -90,16 +102,23 @@ class LocalAiMediaAndMcpMixin:
                 ("video", "视频", ft.Icons.MOVIE_CREATION_OUTLINED),
                 ("audio", "音频", ft.Icons.GRAPHIC_EQ_ROUNDED),
                 ("svg", "矢量 SVG", ft.Icons.POLYLINE_OUTLINED),
+                ("voice_preset", "音色库", ft.Icons.RECORD_VOICE_OVER_ROUNDED),
             ],
             "all",
             self._on_media_cat_change,
         )
         self.media_count_pill = status_pill("0 项作品", tone="neutral")
         self.media_search_tf = workspace_text_field(
-            hint_text="搜索提示词、文件名或模型…",
+            hint_text="搜索提示词、文件名或音色名…",
             prefix_icon=ft.Icons.SEARCH_ROUNDED,
-            width=226,
+            width=216,
             on_change=self._on_media_search_change,
+        )
+        self.media_import_voice_btn = WorkspaceActionPill(
+            "导入音色",
+            ft.Icons.MIC_NONE_ROUNDED,
+            lambda _: self._saved_page and self._saved_page.run_task(self._import_external_voice_to_library),
+            tooltip="从本地导入一段 3~15 秒 WAV/MP3 人声样本存入音色库",
         )
         self.media_open_dir_btn = WorkspaceActionPill(
             "输出目录",
@@ -111,7 +130,7 @@ class LocalAiMediaAndMcpMixin:
             "刷新",
             ft.Icons.REFRESH_ROUNDED,
             lambda _: self._refresh_media_library(do_update=True),
-            tooltip="重新扫描生成的图片、视频、音频与 SVG",
+            tooltip="重新扫描生成的图片、视频、音频、SVG 与常用音色库",
         )
 
         media_toolbar = ft.Container(
@@ -122,6 +141,7 @@ class LocalAiMediaAndMcpMixin:
                     self.media_count_pill,
                     ft.Container(expand=True),
                     self.media_search_tf,
+                    self.media_import_voice_btn,
                     self.media_open_dir_btn,
                     self.media_refresh_btn,
                 ],
@@ -205,14 +225,15 @@ class LocalAiMediaAndMcpMixin:
             return
         if w <= 0:
             return
-        narrow = w < 860.0
+        narrow = w < 940.0
+        self.media_import_voice_btn.set_compact(narrow, do_update=True)
         self.media_open_dir_btn.set_compact(narrow, do_update=True)
         self.media_refresh_btn.set_compact(narrow, do_update=True)
-        target_sw = 168 if narrow else 226
+        target_sw = 160 if narrow else 216
         if self.media_search_tf.width != target_sw:
             self.media_search_tf.width = target_sw
             self._safe_update(self.media_search_tf)
-        right_reserve = float(target_sw) + (82.0 if narrow else 168.0) + 92.0
+        right_reserve = float(target_sw) + (120.0 if narrow else 245.0) + 92.0
         self.media_cat_tabs.set_available_width(max(140.0, w - right_reserve), do_update=True)
 
     def _ai_studio_output_dir(self) -> Path:
@@ -367,6 +388,39 @@ class LocalAiMediaAndMcpMixin:
                 }
             )
 
+        # 合并本地常用音色库（用于 Qwen3-TTS-Base / VoxCPM2 等零样本克隆模型）
+        presets = list_saved_voice_presets(Path(self.config_service.get_data_dir()))
+        for vp in presets:
+            vp_obj = Path(vp["audio_path"])
+            if not vp_obj.is_file():
+                continue
+            try:
+                st_v = vp_obj.stat()
+                resolved_v = str(vp_obj.resolve())
+            except OSError:
+                continue
+            items.append(
+                {
+                    "path": str(vp_obj),
+                    "resolved": resolved_v,
+                    "name": vp["name"],
+                    "file_name": vp_obj.name,
+                    "preset_id": vp["id"],
+                    "kind": "voice_preset",
+                    "size_bytes": int(st_v.st_size),
+                    "mtime": float(st_v.st_mtime),
+                    "time_str": datetime.fromtimestamp(st_v.st_mtime).strftime("%Y-%m-%d %H:%M"),
+                    "prompt": vp.get("ref_text") or "",
+                    "model": "支持全部克隆模型共享",
+                    "metrics": "常用克隆音色样本",
+                    "audio_kind": "常用音色",
+                    "svg_code": "",
+                    "session_id": "",
+                    "session_title": "",
+                    "thumb_src": "",
+                }
+            )
+
         items.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
         return items
 
@@ -415,6 +469,26 @@ class LocalAiMediaAndMcpMixin:
         self.media_count_pill.content = new_pill.content
 
         if not filtered:
+            is_voice_tab = (str(getattr(self, "_media_category", "all") or "all") == "voice_preset")
+            self.media_empty_box = empty_state_box(
+                ft.Icons.RECORD_VOICE_OVER_ROUNDED if is_voice_tab else ft.Icons.PERM_MEDIA_OUTLINED,
+                "音色库暂无常用人声样本" if is_voice_tab else "暂无生成的媒体作品",
+                (
+                    "点击下方或右上角「导入音色」上传 3~15 秒清晰人声，或在对话创作的语音卡片上点击「存入音色库」"
+                    if is_voice_tab
+                    else "通过对话创作或开放接口生成的图片、视频、音频与 SVG 会自动汇总于此"
+                ),
+                button_label="导入本地人声样本" if is_voice_tab else "前往对话创作",
+                button_icon=ft.Icons.MIC_NONE_ROUNDED if is_voice_tab else ft.Icons.AUTO_AWESOME_OUTLINED,
+                on_click=(
+                    (lambda _: self._saved_page and self._saved_page.run_task(self._import_external_voice_to_library))
+                    if is_voice_tab
+                    else (lambda _: self._switch_to_mode("studio"))
+                ),
+                expand=True,
+            )
+            if self.media_list_col.parent is not None and isinstance(self.media_list_col.parent, ft.Column):
+                self.media_list_col.parent.controls[0] = self.media_empty_box
             self.media_empty_box.visible = True
             self.media_list_col.visible = False
             self.media_list_col.controls = []
@@ -469,7 +543,11 @@ class LocalAiMediaAndMcpMixin:
                     ),
                 )
 
-            title_txt = it["prompt"].replace("\n", " ").strip() or it["name"]
+            title_txt = (
+                it["name"]
+                if kind == "voice_preset"
+                else (it["prompt"].replace("\n", " ").strip() or it["name"])
+            )
             meta_segs = [_fmt_size(it["size_bytes"]), it["time_str"]]
             if it["model"]:
                 meta_segs.insert(0, it["model"])
@@ -548,6 +626,7 @@ class LocalAiMediaAndMcpMixin:
         self._render_media_inspector(selected, filtered)
 
     def _render_media_inspector(self, item: dict[str, Any], current_list: list[dict[str, Any]]) -> None:
+        stop_all_inline_media_players()
         self.media_detail_empty_box.visible = False
         self.media_detail_col.visible = True
 
@@ -582,88 +661,79 @@ class LocalAiMediaAndMcpMixin:
                 ),
             )
         elif kind == "video":
-            if item["thumb_src"]:
-                vid_inner: ft.Control = wrap_preview_trigger(
-                    ft.Image(
-                        src=self._resolve_media_image_src(item["thumb_src"]),
-                        height=205,
-                        fit=ft.BoxFit.CONTAIN,
-                        border_radius=6,
-                    ),
-                    on_click=lambda _, vp=p_str: self._open_video_preview(vp),
-                    badge_text="软件内播放",
-                    badge_icon=ft.Icons.PLAY_CIRCLE_FILLED_ROUNDED,
-                    tooltip="点击在软件内播放与逐帧预览",
-                )
-            else:
-                vid_inner = ft.Column(
-                    controls=[
-                        ft.Container(
-                            width=52,
-                            height=52,
-                            border_radius=14,
-                            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
-                            alignment=ft.Alignment.CENTER,
-                            content=ft.Icon(ft.Icons.PLAY_CIRCLE_OUTLINE_ROUNDED, size=28, color=ft.Colors.PRIMARY),
-                        ),
-                        ft.Text(item["name"], size=12.5, weight=ft.FontWeight.W_600, text_align=ft.TextAlign.CENTER),
-                    ],
-                    spacing=8,
-                    tight=True,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                )
+            thumb_resolved = self._resolve_media_image_src(item["thumb_src"]) if item["thumb_src"] else ""
             preview_stage = SurfaceContainer(
                 surface_role="input",
-                height=225,
                 bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                 border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                 border_radius=10,
                 padding=10,
                 alignment=ft.Alignment.CENTER,
-                ink=not bool(item["thumb_src"]),
-                on_click=(lambda _, vp=p_str: self._open_video_preview(vp)) if not item["thumb_src"] else None,
-                content=vid_inner,
+                content=build_inline_video_player(
+                    self._saved_page,
+                    p_str,
+                    preview_img_src=thumb_resolved,
+                    height=195,
+                    on_open_fullscreen=lambda vp=p_str: self._open_video_preview(vp),
+                ),
             )
         else:
             aud_music = "音乐" in str(item.get("audio_kind") or "")
             preview_stage = SurfaceContainer(
                 surface_role="input",
-                height=168,
+                height=186,
                 bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
                 border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
                 border_radius=10,
-                padding=14,
+                padding=12,
                 alignment=ft.Alignment.CENTER,
                 content=ft.Column(
                     controls=[
-                        ft.Container(
-                            width=48,
-                            height=48,
-                            border_radius=14,
-                            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
-                            border=ft.Border.all(1, ft.Colors.with_opacity(0.24, ft.Colors.PRIMARY)),
-                            alignment=ft.Alignment.CENTER,
-                            content=ft.Icon(
-                                ft.Icons.MUSIC_NOTE_ROUNDED if aud_music else ft.Icons.GRAPHIC_EQ_ROUNDED,
-                                size=24,
-                                color=ft.Colors.PRIMARY,
-                            ),
-                        ),
-                        ft.Text(item["name"], size=12.5, weight=ft.FontWeight.W_600, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                         ft.Row(
                             controls=[
-                                ft.FilledTonalButton(
-                                    "播放试听",
-                                    icon=ft.Icons.VOLUME_UP_ROUNDED,
-                                    height=32,
-                                    on_click=lambda _, ap=p_str: LocalAiEngineService.play_local_media(ap),
+                                ft.Container(
+                                    width=36,
+                                    height=36,
+                                    border_radius=10,
+                                    bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
+                                    border=ft.Border.all(1, ft.Colors.with_opacity(0.24, ft.Colors.PRIMARY)),
+                                    alignment=ft.Alignment.CENTER,
+                                    content=ft.Icon(
+                                        ft.Icons.MUSIC_NOTE_ROUNDED if aud_music else ft.Icons.GRAPHIC_EQ_ROUNDED,
+                                        size=20,
+                                        color=ft.Colors.PRIMARY,
+                                    ),
                                 ),
+                                ft.Text(
+                                    item["name"],
+                                    size=12.5,
+                                    weight=ft.FontWeight.W_600,
+                                    max_lines=1,
+                                    overflow=ft.TextOverflow.ELLIPSIS,
+                                    expand=True,
+                                ),
+                            ],
+                            spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                        build_inline_audio_player(
+                            self._saved_page,
+                            p_str,
+                            duration_s=float(item.get("duration_s") or 0.0),
+                        ),
+                        ft.Row(
+                            controls=[
                                 ft.OutlinedButton(
                                     "另存音频",
                                     icon=ft.Icons.SAVE_ALT_ROUNDED,
-                                    height=32,
+                                    height=30,
                                     on_click=lambda _, ap=p_str: self._saved_page.run_task(self._save_generated_audio_as, ap),
+                                ),
+                                ft.OutlinedButton(
+                                    "系统播放",
+                                    icon=ft.Icons.OPEN_IN_NEW_ROUNDED,
+                                    height=30,
+                                    on_click=lambda _, ap=p_str: LocalAiEngineService.play_local_media(ap),
                                 ),
                             ],
                             spacing=8,
@@ -679,7 +749,24 @@ class LocalAiMediaAndMcpMixin:
 
         # 2. 操作栏
         actions: list[ft.Control] = []
-        if kind in ("image", "video", "audio"):
+        if kind == "voice_preset":
+            actions.append(
+                ft.FilledButton(
+                    "去克隆配音",
+                    icon=ft.Icons.RECORD_VOICE_OVER_ROUNDED,
+                    height=32,
+                    on_click=lambda _, it_obj=item: self._use_voice_preset_in_studio(it_obj),
+                )
+            )
+            actions.append(
+                ft.FilledTonalButton(
+                    "编辑名称/台词",
+                    icon=ft.Icons.EDIT_OUTLINED,
+                    height=32,
+                    on_click=lambda _, it_obj=item: self._open_edit_voice_preset_dialog(it_obj),
+                )
+            )
+        elif kind in ("image", "video", "audio"):
             actions.append(
                 ft.FilledButton(
                     "设为参考继续创作",
@@ -688,7 +775,18 @@ class LocalAiMediaAndMcpMixin:
                     on_click=lambda _, it_obj=item: self._reuse_media_in_studio(it_obj, attach_ref=True),
                 )
             )
-        if item["prompt"]:
+            if kind == "audio" and "音乐" not in str(item.get("audio_kind") or ""):
+                actions.append(
+                    ft.FilledTonalButton(
+                        "存入音色库",
+                        icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+                        height=32,
+                        on_click=lambda _, fp=p_str, pr=item.get("prompt", ""): self._open_save_voice_preset_dialog(
+                            audio_path=fp, default_ref_text=pr
+                        ),
+                    )
+                )
+        if item["prompt"] and kind != "voice_preset":
             actions.append(
                 ft.FilledTonalButton(
                     "复用提示词",
@@ -774,8 +872,9 @@ class LocalAiMediaAndMcpMixin:
             ),
         ]
 
-        # 3. 提示词卡片
+        # 3. 提示词 / 样本原台词卡片
         if item["prompt"]:
+            prompt_card_lbl = "样本原台词" if kind == "voice_preset" else "提示词"
             sections.append(
                 SurfaceContainer(
                     surface_role="card",
@@ -787,7 +886,7 @@ class LocalAiMediaAndMcpMixin:
                         controls=[
                             ft.Row(
                                 controls=[
-                                    ft.Text("提示词", size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(prompt_card_lbl, size=11.5, weight=ft.FontWeight.W_600, color=ft.Colors.ON_SURFACE_VARIANT),
                                     ft.Container(expand=True),
                                     ft.IconButton(
                                         icon=ft.Icons.CONTENT_COPY_ROUNDED,
@@ -812,9 +911,11 @@ class LocalAiMediaAndMcpMixin:
 
         # 4. 结构化元数据
         kv_items: list[ft.Control] = [
-            kv_row("文件名称", item["name"]),
+            kv_row("音色名称" if kind == "voice_preset" else "文件名称", item["name"]),
             kv_row("媒体类型", k_lbl),
         ]
+        if kind == "voice_preset" and item.get("file_name"):
+            kv_items.append(kv_row("底层音频", str(item["file_name"])))
         if item["model"]:
             kv_items.append(kv_row("生成模型", item["model"]))
         if item["metrics"]:
@@ -906,23 +1007,123 @@ class LocalAiMediaAndMcpMixin:
             self._toast("已将提示词填入输入框")
         self._safe_update()
 
+    def _open_voice_library_tab(self) -> None:
+        """一键跳转至「媒体库 → 音色库」管理界面。"""
+        self._switch_to_mode("media")
+        self._media_category = "voice_preset"
+        if hasattr(self, "_set_media_cat_tab"):
+            self._set_media_cat_tab("voice_preset")
+        self._refresh_media_library(do_update=True)
+        self._safe_update()
+
+    async def _import_external_voice_to_library(self) -> None:
+        files = await pick_files(
+            self._saved_page,
+            dialog_title="选择要存入音色库的参考人声样本 (建议 3~15 秒清晰人声)",
+            allowed_extensions=["wav", "mp3", "flac", "m4a", "ogg"],
+            allow_multiple=False,
+        )
+        if files and getattr(files[0], "path", None):
+            self._open_save_voice_preset_dialog(audio_path=files[0].path)
+
+    def _use_voice_preset_in_studio(self, item: dict[str, Any]) -> None:
+        pid = str(item.get("preset_id") or "").strip()
+        if not pid:
+            return
+        # 若当前选中的模型不是支持声音克隆的 TTS 模型，自动切换到已安装的克隆型 TTS 模型
+        cur_rec = self._active_model_record()
+        cur_pol = self._active_reference_policy(cur_rec)
+        if not (cur_rec and str(cur_rec.get("capability")) == "tts" and int(cur_pol.get("max_audios") or 0) > 0):
+            for cand in self.gguf_service.list_installed_models():
+                if str(cand.get("capability")) == "tts":
+                    c_pol = self._active_reference_policy(cand)
+                    if int(c_pol.get("max_audios") or 0) > 0:
+                        self._selected_model_id = str(cand["id"])
+                        self.model_dropdown.value = self._selected_model_id
+                        self._current_session()["model_id"] = self._selected_model_id
+                        break
+        self._pending_speaker_audio = ""
+        self._switch_to_mode("studio")
+        self._sync_composer_for_capability()
+        opt_key = f"preset:{pid}"
+        valid_keys = {o.key for o in (self.tts_voice_dropdown.options or [])}
+        if opt_key in valid_keys:
+            self.tts_voice_dropdown.value = opt_key
+            self._on_tts_voice_select()
+            self._toast(f"已选用音色：{item['name']}，输入文字即可克隆配音")
+        else:
+            # 若本机当前选中的是固定音色模型（未安装克隆基座），提示切换克隆模型
+            self._toast("请先在右上角选择支持声音克隆的语音模型（如 Qwen3-TTS-Base / VoxCPM2）")
+        self._safe_update()
+
+    def _open_edit_voice_preset_dialog(self, item: dict[str, Any]) -> None:
+        pid = str(item.get("preset_id") or "").strip()
+        if not pid or not self._saved_page:
+            return
+        name_tf = workspace_text_field(label="音色名称", value=item["name"], autofocus=True)
+        ref_tf = workspace_text_field(
+            label="样本原台词（选填，提升克隆还原度）",
+            value=item.get("prompt") or "",
+            multiline=True,
+            min_lines=2,
+            max_lines=3,
+        )
+
+        def _save_edit(_e=None) -> None:
+            nm = (name_tf.value or "").strip()
+            if not nm:
+                self._toast("音色名称不能为空", error=True)
+                return
+            if update_voice_preset(Path(self.config_service.get_data_dir()), pid, nm, (ref_tf.value or "").strip()):
+                self._saved_page.pop_dialog()
+                self._refresh_media_library(do_update=True)
+                rec = self._active_model_record()
+                if rec and str(rec.get("capability")) == "tts":
+                    self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
+                self._toast(f"已更新音色：{nm}")
+                self._safe_update()
+
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="编辑常用音色信息",
+            icon=ft.Icons.EDIT_OUTLINED,
+            width=440,
+            content=ft.Column([name_tf, ref_tf], spacing=12, tight=True),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.FilledButton("保存修改", on_click=_save_edit),
+            ],
+        )
+        self._saved_page.show_dialog(dlg)
+
     def _on_confirm_delete_media_item(self, item: dict[str, Any]) -> None:
         p_obj = Path(item["path"])
-        if not p_obj.is_file():
+        is_voice_preset = (item.get("kind") == "voice_preset")
+        preset_id = str(item.get("preset_id") or "").strip()
+        if not is_voice_preset and not p_obj.is_file():
             self._refresh_media_library(do_update=True)
             return
 
         def _do_remove() -> None:
-            try:
-                p_obj.unlink(missing_ok=True)
-                sidecar = p_obj.with_suffix(".preview.png")
-                if sidecar.is_file():
-                    sidecar.unlink(missing_ok=True)
-            except OSError as exc:
-                self._toast(f"删除失败：{exc}", error=True)
-                return
+            if is_voice_preset and preset_id:
+                delete_voice_preset(Path(self.config_service.get_data_dir()), preset_id)
+                if str(self.tts_voice_dropdown.value or "") == f"preset:{preset_id}":
+                    self.tts_voice_dropdown.value = ""
+                    self.delete_voice_preset_btn.visible = False
+                rec = self._active_model_record()
+                if rec and str(rec.get("capability")) == "tts":
+                    self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
+            else:
+                try:
+                    p_obj.unlink(missing_ok=True)
+                    sidecar = p_obj.with_suffix(".preview.png")
+                    if sidecar.is_file():
+                        sidecar.unlink(missing_ok=True)
+                except OSError as exc:
+                    self._toast(f"删除失败：{exc}", error=True)
+                    return
             self._refresh_media_library(do_update=True)
-            self._toast(f"已删除 {p_obj.name}")
+            self._toast(f"已移除音色：{item['name']}" if is_voice_preset else f"已删除 {p_obj.name}")
 
         if not self._saved_page:
             _do_remove()
@@ -934,17 +1135,21 @@ class LocalAiMediaAndMcpMixin:
 
         dlg = workspace_dialog(
             self._saved_page,
-            title="删除媒体文件",
+            title="从音色库移除音色" if is_voice_preset else "删除媒体文件",
             icon=ft.Icons.DELETE_OUTLINE_ROUNDED,
             width=420,
             content=ft.Text(
-                f"确定从本地磁盘删除「{p_obj.name}」（{_fmt_size(item['size_bytes'])}）吗？此操作不可撤销。",
+                (
+                    f"确定从常用音色库移除「{item['name']}」及其样本文件吗？此操作不可撤销。"
+                    if is_voice_preset
+                    else f"确定从本地磁盘删除「{p_obj.name}」（{_fmt_size(item['size_bytes'])}）吗？此操作不可撤销。"
+                ),
                 size=12.5,
                 color=ft.Colors.ON_SURFACE_VARIANT,
             ),
             actions=[
                 ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
-                ft.FilledButton("确定删除", on_click=_confirm),
+                ft.FilledButton("确定移除" if is_voice_preset else "确定删除", on_click=_confirm),
             ],
         )
         self._saved_page.show_dialog(dlg)

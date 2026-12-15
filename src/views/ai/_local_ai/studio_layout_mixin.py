@@ -556,7 +556,7 @@ class LocalAiStudioLayoutMixin:
         )
         self.tts_format_dropdown = workspace_dropdown(
             label="输出格式",
-            width=138,
+            width=158,
             value="wav",
             options=[
                 ft.dropdown.Option("wav", "WAV (无损 PCM)"),
@@ -567,7 +567,7 @@ class LocalAiStudioLayoutMixin:
         )
         self.tts_speed_dropdown = workspace_dropdown(
             label="语速",
-            width=132,
+            width=150,
             value="1.0",
             options=[
                 ft.dropdown.Option("0.75", "0.75x (慢速)"),
@@ -587,16 +587,41 @@ class LocalAiStudioLayoutMixin:
             visible=False,
             tooltip="输入自定义语速倍率（0.5 ~ 2.0，自动保调不变声）",
         )
+        self.tts_voice_dropdown = workspace_dropdown(
+            label="预置音色",
+            width=236,
+            value="",
+            options=[
+                ft.dropdown.Option("", "自动匹配默认音色"),
+                ft.dropdown.Option("__custom__", "自定义音色代号…"),
+            ],
+            on_select=self._on_tts_voice_select,
+        )
+        self.delete_voice_preset_btn = ft.IconButton(
+            ft.Icons.DELETE_OUTLINE_ROUNDED,
+            icon_size=18,
+            visible=False,
+            tooltip="从常用音色库移除当前选中音色",
+            on_click=self._on_delete_selected_voice_preset,
+        )
         self.tts_voice_tf = workspace_text_field(
-            label="预置音色（选填）",
+            label="自定义音色代号",
             hint_text="如 af_heart / default",
-            width=155,
+            width=165,
+            visible=False,
         )
         self.pick_speaker_btn = ft.OutlinedButton(
             "上传参考人声（克隆音色）",
             icon=ft.Icons.MIC_NONE_ROUNDED,
             tooltip="上传一段 3~15 秒清晰 WAV/MP3 人声样本，即可离线克隆该声音朗读下方文字",
             on_click=self._on_pick_speaker_audio,
+        )
+        self.save_voice_preset_btn = ft.OutlinedButton(
+            "存入音色库",
+            icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+            visible=False,
+            tooltip="将当前参考人声保存到本地常用音色库，供所有克隆语音模型下拉直接选用",
+            on_click=lambda _: self._open_save_voice_preset_dialog(),
         )
         self.tts_ref_text_tf = workspace_text_field(
             label="参考音频原台词（选填，提升克隆还原度）",
@@ -612,8 +637,11 @@ class LocalAiStudioLayoutMixin:
                 self.tts_format_dropdown,
                 self.tts_speed_dropdown,
                 self.tts_custom_speed_tf,
+                self.tts_voice_dropdown,
+                self.delete_voice_preset_btn,
                 self.tts_voice_tf,
                 self.pick_speaker_btn,
+                self.save_voice_preset_btn,
                 self.tts_ref_text_tf,
             ],
             spacing=8,
@@ -677,7 +705,7 @@ class LocalAiStudioLayoutMixin:
         )
         self.music_format_dropdown = workspace_dropdown(
             label="输出格式",
-            width=138,
+            width=158,
             value="wav",
             options=[
                 ft.dropdown.Option("wav", "WAV (无损 PCM)"),

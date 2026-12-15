@@ -57,6 +57,7 @@ tests/*
 !tests/test_auto_updater.py
 !tests/test_ui_ux_and_db_upgrades.py
 !tests/test_face_swap.py
+!tests/test_tts_docker_ssh_translate_upgrades.py
 .pytest_cache/
 .DS_Store
 

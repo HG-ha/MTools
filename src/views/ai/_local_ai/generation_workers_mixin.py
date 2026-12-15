@@ -44,7 +44,7 @@ from services.local_ai_engine_service import (
     resolve_adaptive_media_dimensions,
     search_web_context,
 )
-from .helpers import ROLE_PRESETS, _friendly_model_name
+from .helpers import ROLE_PRESETS, _friendly_model_name, list_saved_voice_presets
 
 
 class LocalAiGenerationWorkersMixin:
@@ -114,6 +114,17 @@ class LocalAiGenerationWorkersMixin:
         self._pending_docs.clear()
         speaker_for_run = self._pending_speaker_audio
         speaker_txt_for_run = (self.tts_ref_text_tf.value or "").strip()
+        if cap == "tts" and not speaker_for_run:
+            sel_v_pre = str(self.tts_voice_dropdown.value or "").strip()
+            if sel_v_pre.startswith("preset:"):
+                pid = sel_v_pre.split(":", 1)[1]
+                presets = list_saved_voice_presets(Path(self.config_service.get_data_dir()))
+                hit_p = next((p for p in presets if p["id"] == pid), None)
+                if hit_p and Path(hit_p["audio_path"]).is_file():
+                    speaker_for_run = hit_p["audio_path"]
+                    user_msg["speaker_audio"] = f"音色库 · {hit_p['name']}"
+                    if not speaker_txt_for_run:
+                        speaker_txt_for_run = hit_p.get("ref_text", "")
         self._pending_ref_images.clear()
         self._pending_end_image = ""
         self._pending_ref_videos.clear()
@@ -319,7 +330,16 @@ class LocalAiGenerationWorkersMixin:
                 name="local-ai-vidgen",
             ).start()
         elif cap in ("tts", "music_gen"):
-            voice_val = (self.tts_voice_tf.value or "").strip()
+            sel_voice_key = str(self.tts_voice_dropdown.value or "").strip() if cap == "tts" else ""
+            raw_tf_voice = (self.tts_voice_tf.value or "").strip()
+            if sel_voice_key == "__custom__":
+                voice_val = raw_tf_voice
+            elif sel_voice_key.startswith("preset:") or sel_voice_key == "__upload__":
+                voice_val = ""
+            elif sel_voice_key:
+                voice_val = sel_voice_key
+            else:
+                voice_val = raw_tf_voice
             lang_val = str(self.tts_lang_dropdown.value or "")
             mtags_val = (self.music_tags_tf.value or "").strip()
             if cap == "music_gen":

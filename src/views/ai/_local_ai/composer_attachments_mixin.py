@@ -60,7 +60,13 @@ from services.local_ai_engine_service import (
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES
 from ._compat import pick_files
-from .helpers import _friendly_model_name
+from .helpers import (
+    _friendly_model_name,
+    delete_voice_preset,
+    format_embedded_voice_option,
+    list_saved_voice_presets,
+    save_voice_preset,
+)
 
 
 class LocalAiComposerAttachmentsMixin:
@@ -491,9 +497,11 @@ class LocalAiComposerAttachmentsMixin:
         self.image_gen_bar.visible = is_img_gen
         self.video_gen_bar.visible = is_vid_gen
         self.tts_bar.visible = is_tts
-        self.pick_speaker_btn.visible = is_tts and (int(ref_policy.get("max_audios") or 0) > 0)
+        supports_spk_clone = is_tts and (int(ref_policy.get("max_audios") or 0) > 0)
+        self.pick_speaker_btn.visible = supports_spk_clone
         self.pick_speaker_btn.content = "更换参考人声 (1/1)" if self._pending_speaker_audio else "上传参考人声 (3~15秒)"
         self.pick_speaker_btn.tooltip = str(ref_policy.get("summary") or "")
+        self.save_voice_preset_btn.visible = supports_spk_clone and bool(self._pending_speaker_audio)
         self.music_bar.visible = is_music
         self.svg_img2svg_bar.visible = is_img2svg
         self.think_chip.visible = cap in ("chat", "vision")
@@ -504,7 +512,8 @@ class LocalAiComposerAttachmentsMixin:
         self.attach_audio_btn.visible = (not is_media_gen) and (int(ref_policy.get("max_audios") or 0) > 0)
         self.attach_doc_btn.visible = (not is_media_gen) and (int(ref_policy.get("max_docs") or 0) > 0)
         self.ocr_quick_btn.visible = is_vision
-        self.tts_ref_text_tf.visible = is_tts and (int(ref_policy.get("max_audios") or 0) > 0) and bool(self._pending_speaker_audio)
+        has_preset_sel = str(self.tts_voice_dropdown.value or "").startswith("preset:")
+        self.tts_ref_text_tf.visible = supports_spk_clone and (bool(self._pending_speaker_audio) or has_preset_sel)
         self._update_reference_button_badges(ref_policy)
 
         if is_img_gen:
@@ -522,18 +531,14 @@ class LocalAiComposerAttachmentsMixin:
             self.send_btn.content = "生成视频"
             self.send_btn.icon = ft.Icons.MOVIE_CREATION_OUTLINED
         elif is_tts:
-            emb_voices = list((rec or {}).get("gguf_meta", {}).get("embedded_voices") or [])
-            self.tts_voice_tf.hint_text = (
-                f"内嵌音色: {', '.join(str(v) for v in emb_voices[:3])}"
-                if emb_voices
-                else "如 af_heart / default"
-            )
+            self._populate_tts_voice_dropdown(rec, ref_policy)
+            has_clone_src = bool(self._pending_speaker_audio) or str(self.tts_voice_dropdown.value or "").startswith("preset:")
             self.prompt_input.hint_text = (
-                "输入需要合成配音的文字内容（上传上方参考人声即可离线克隆该声音朗读）…"
+                "输入需要合成配音的文字内容（可直接在上方音色库选择常用音色，或上传参考人声离线克隆）…"
                 if "语音" in in_mods
                 else "输入需要合成配音的文字内容…"
             )
-            self.send_btn.content = "克隆并合成" if (self._pending_speaker_audio and "语音" in in_mods) else "生成语音"
+            self.send_btn.content = "克隆并合成" if (has_clone_src and "语音" in in_mods) else "生成语音"
             self.send_btn.icon = ft.Icons.GRAPHIC_EQ_ROUNDED
         elif is_music:
             self.prompt_input.hint_text = "输入歌词结构（如 [verse] ... [chorus] ...）或纯音乐氛围描述…"
@@ -1021,9 +1026,11 @@ class LocalAiComposerAttachmentsMixin:
             self._pending_audios.remove(path)
         elif kind == "speaker":
             self._pending_speaker_audio = ""
-            self.tts_ref_text_tf.visible = False
+            self.save_voice_preset_btn.visible = False
+            has_preset_sel = str(self.tts_voice_dropdown.value or "").startswith("preset:")
+            self.tts_ref_text_tf.visible = has_preset_sel
             if self._active_capability() == "tts":
-                self.send_btn.content = "生成语音"
+                self.send_btn.content = "克隆并合成" if has_preset_sel else "生成语音"
                 self.pick_speaker_btn.content = "上传参考人声 (3~15秒)"
         elif kind == "img" and path in self._pending_images:
             self._pending_images.remove(path)
@@ -1048,10 +1055,209 @@ class LocalAiComposerAttachmentsMixin:
             if not self._validate_and_cache_audio_candidate(fp, pol):
                 return
             self._pending_speaker_audio = fp
+            if str(self.tts_voice_dropdown.value or "").startswith("preset:"):
+                self.tts_voice_dropdown.value = ""
+                self.delete_voice_preset_btn.visible = False
             self.tts_ref_text_tf.visible = True
+            self.save_voice_preset_btn.visible = True
             self.send_btn.content = "克隆并合成"
             self.pick_speaker_btn.content = "更换参考人声 (1/1)"
             self._render_attachments_bar()
+            self._safe_update()
+
+    def _populate_tts_voice_dropdown(self, rec: Optional[dict[str, Any]], ref_policy: dict[str, Any]) -> None:
+        meta = dict((rec or {}).get("gguf_meta") or {})
+        if rec and not meta.get("embedded_voices") and rec.get("model_path"):
+            try:
+                meta = _enrich_record_gguf_meta(rec)
+            except Exception:
+                pass
+        emb_voices = [str(v).strip() for v in (meta.get("embedded_voices") or []) if str(v).strip()]
+        default_v = str(meta.get("default_voice") or "").strip()
+        low_id = f"{(rec or {}).get('id', '')} {(rec or {}).get('title', '')} {meta.get('architecture', '')}".lower()
+        is_kokoro = "kokoro" in low_id
+        supports_clone = int(ref_policy.get("max_audios") or 0) > 0
+        prev_val = str(self.tts_voice_dropdown.value or "")
+
+        if emb_voices:
+            self.tts_voice_tf.hint_text = f"内嵌音色: {', '.join(emb_voices[:3])}"
+            scored = []
+            seen: set[str] = set()
+            for idx, vid in enumerate(emb_voices):
+                if vid in seen:
+                    continue
+                seen.add(vid)
+                rank, lbl = format_embedded_voice_option(vid)
+                scored.append((rank, idx, vid, lbl))
+            scored.sort(key=lambda t: (t[0], t[1]))
+            auto_lbl = (
+                "自动匹配音色 (中/英自适应)"
+                if is_kokoro
+                else (f"默认预置音色 ({default_v})" if default_v else "模型默认预置音色")
+            )
+            opts = [
+                ft.dropdown.Option("", auto_lbl),
+                *[ft.dropdown.Option(vid, lbl) for _, _, vid, lbl in scored],
+                ft.dropdown.Option("__custom__", "自定义音色代号…"),
+            ]
+            self.tts_voice_dropdown.label = f"预置音色 ({len(scored)}种)"
+            self.tts_voice_dropdown.options = opts
+            valid_keys = {o.key for o in opts}
+            self.tts_voice_dropdown.value = prev_val if prev_val in valid_keys else ""
+            self.delete_voice_preset_btn.visible = False
+        elif supports_clone:
+            presets = list_saved_voice_presets(Path(self.config_service.get_data_dir()))
+            self.tts_voice_tf.hint_text = "该模型为克隆基座，请上传参考人声或选常用音色"
+            opts = [
+                ft.dropdown.Option("", "模型原生默认原声"),
+                *[ft.dropdown.Option(f"preset:{p['id']}", f"★ 常用音色 · {p['name']}") for p in presets],
+                ft.dropdown.Option("__upload__", "+ 上传参考人声克隆…"),
+                ft.dropdown.Option("__manage__", "⚙ 管理音色库 (媒体库)…"),
+                ft.dropdown.Option("__custom__", "手动输入音色代号…"),
+            ]
+            self.tts_voice_dropdown.label = f"音色选择 (音色库 {len(presets)})" if presets else "音色选择 (支持克隆)"
+            self.tts_voice_dropdown.options = opts
+            valid_keys = {o.key for o in opts if o.key not in ("__upload__", "__manage__")}
+            self.tts_voice_dropdown.value = prev_val if prev_val in valid_keys else ""
+            self.delete_voice_preset_btn.visible = str(self.tts_voice_dropdown.value or "").startswith("preset:")
+        else:
+            self.tts_voice_tf.hint_text = "如 default"
+            opts = [
+                ft.dropdown.Option("", "模型内置默认音色"),
+                ft.dropdown.Option("__custom__", "自定义音色代号…"),
+            ]
+            self.tts_voice_dropdown.label = "预置音色"
+            self.tts_voice_dropdown.options = opts
+            valid_keys = {o.key for o in opts}
+            self.tts_voice_dropdown.value = prev_val if prev_val in valid_keys else ""
+            self.delete_voice_preset_btn.visible = False
+
+        self.tts_voice_tf.visible = (self.tts_voice_dropdown.value == "__custom__")
+        has_preset_sel = str(self.tts_voice_dropdown.value or "").startswith("preset:")
+        self.tts_ref_text_tf.visible = supports_clone and (bool(self._pending_speaker_audio) or has_preset_sel)
+        self.save_voice_preset_btn.visible = supports_clone and bool(self._pending_speaker_audio)
+
+    def _on_tts_voice_select(self, e=None) -> None:
+        sel = str(self.tts_voice_dropdown.value or "")
+        rec = self._active_model_record()
+        ref_pol = self._active_reference_policy(rec)
+        supports_clone = int(ref_pol.get("max_audios") or 0) > 0
+        if sel == "__upload__":
+            self.tts_voice_dropdown.value = ""
+            self.tts_voice_tf.visible = False
+            self.delete_voice_preset_btn.visible = False
+            self._safe_update(self.tts_bar)
+            if self._saved_page:
+                self._saved_page.run_task(self._on_pick_speaker_audio)
+            return
+        if sel == "__manage__":
+            self.tts_voice_dropdown.value = ""
+            self.tts_voice_tf.visible = False
+            self.delete_voice_preset_btn.visible = False
+            if hasattr(self, "_open_voice_library_tab"):
+                self._open_voice_library_tab()
+            return
+        self.tts_voice_tf.visible = (sel == "__custom__")
+        is_preset = sel.startswith("preset:")
+        self.delete_voice_preset_btn.visible = is_preset
+        if is_preset:
+            pid = sel.split(":", 1)[1]
+            presets = list_saved_voice_presets(Path(self.config_service.get_data_dir()))
+            hit = next((p for p in presets if p["id"] == pid), None)
+            if hit and hit.get("ref_text") and not (self.tts_ref_text_tf.value or "").strip():
+                self.tts_ref_text_tf.value = hit["ref_text"]
+        self.tts_ref_text_tf.visible = supports_clone and (bool(self._pending_speaker_audio) or is_preset)
+        if self._active_capability() == "tts":
+            has_clone_src = bool(self._pending_speaker_audio) or is_preset
+            self.send_btn.content = "克隆并合成" if (has_clone_src and supports_clone) else "生成语音"
+        self._safe_update()
+
+    def _open_save_voice_preset_dialog(self, audio_path: str = "", default_ref_text: str = "") -> None:
+        src_p_str = str(audio_path or self._pending_speaker_audio or "").strip()
+        if not src_p_str or not Path(src_p_str).is_file():
+            self._toast("请先上传一段参考人声或选择音频后再存入音色库", error=True)
+            return
+        src_p = Path(src_p_str)
+        name_tf = workspace_text_field(
+            label="音色名称",
+            value=src_p.stem[:20],
+            hint_text="如：温柔女声旁白 / 我的声音",
+            autofocus=True,
+        )
+        ref_tf = workspace_text_field(
+            label="样本原台词（选填，克隆还原度更高）",
+            value=default_ref_text or (self.tts_ref_text_tf.value or "").strip(),
+            hint_text="这段参考音频里朗读的原文内容…",
+            multiline=True,
+            min_lines=2,
+            max_lines=3,
+        )
+
+        def _do_save(_e=None) -> None:
+            nm = (name_tf.value or "").strip()
+            if not nm:
+                self._toast("请输入音色名称", error=True)
+                return
+            try:
+                saved = save_voice_preset(
+                    Path(self.config_service.get_data_dir()),
+                    nm,
+                    src_p,
+                    ref_text=(ref_tf.value or "").strip(),
+                )
+            except Exception as exc:
+                self._toast(f"保存音色失败: {exc}", error=True)
+                return
+            self._saved_page.pop_dialog()
+            rec = self._active_model_record()
+            ref_pol = self._active_reference_policy(rec)
+            self._populate_tts_voice_dropdown(rec, ref_pol)
+            if int(ref_pol.get("max_audios") or 0) > 0 and not ((rec or {}).get("gguf_meta") or {}).get("embedded_voices"):
+                self.tts_voice_dropdown.value = f"preset:{saved['id']}"
+                self.delete_voice_preset_btn.visible = True
+            if hasattr(self, "_refresh_media_library"):
+                self._refresh_media_library(do_update=(self._active_mode == "media"))
+            self._toast(f"已存入音色库：{saved['name']}（可在「媒体库 → 音色库」查看与管理）")
+            self._safe_update()
+
+        dlg = workspace_dialog(
+            self._saved_page,
+            title="保存到常用音色库",
+            icon=ft.Icons.RECORD_VOICE_OVER_ROUNDED,
+            width=450,
+            content=ft.Column(
+                [
+                    ft.Text(
+                        "保存后可在上方「媒体库 → 音色库」集中试听、重命名与管理，并在 Qwen3-TTS-Base、VoxCPM2 等所有声音克隆模型的下拉框中直接选用。",
+                        size=12,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    name_tf,
+                    ref_tf,
+                ],
+                spacing=12,
+                tight=True,
+            ),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.FilledButton("保存音色", icon=ft.Icons.BOOKMARK_ADDED_ROUNDED, on_click=_do_save),
+            ],
+        )
+        self._saved_page.show_dialog(dlg)
+
+    def _on_delete_selected_voice_preset(self, e=None) -> None:
+        sel = str(self.tts_voice_dropdown.value or "")
+        if not sel.startswith("preset:"):
+            return
+        pid = sel.split(":", 1)[1]
+        if delete_voice_preset(Path(self.config_service.get_data_dir()), pid):
+            self.tts_voice_dropdown.value = ""
+            self.delete_voice_preset_btn.visible = False
+            rec = self._active_model_record()
+            self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
+            if hasattr(self, "_refresh_media_library"):
+                self._refresh_media_library(do_update=(self._active_mode == "media"))
+            self._toast("已从常用音色库移除该音色")
             self._safe_update()
 
     async def _on_pick_images(self, e=None) -> None:

@@ -323,3 +323,251 @@ def _fmt_relative_time(ts: int) -> str:
     if age < 86400 * 365:
         return f"{max(1, int(age // (86400 * 30)))}个月前"
     return time.strftime("%Y-%m", time.localtime(epoch))
+
+
+_KNOWN_EMBEDDED_VOICE_LABELS: dict[str, tuple[int, str]] = {
+    # Kokoro 中文女声 / 男声
+    "zf_xiaoxiao": (10, "中文女声 · 晓晓 ★推荐"),
+    "zf_xiaobei": (11, "中文女声 · 小北"),
+    "zf_xiaoni": (12, "中文女声 · 小妮"),
+    "zf_xiaoyi": (13, "中文女声 · 小伊"),
+    "zm_yunxi": (15, "中文男声 · 云希 ★推荐"),
+    "zm_yunjian": (16, "中文男声 · 云健"),
+    "zm_yunxia": (17, "中文男声 · 云夏"),
+    "zm_yunyang": (18, "中文男声 · 云扬"),
+    # Qwen3-TTS CustomVoice 官方预置音色
+    "vivian": (20, "中文女声 · Vivian 明亮清脆"),
+    "serena": (21, "中文女声 · Serena 温柔知性"),
+    "uncle_fu": (22, "中文男声 · Uncle Fu 沉稳醇厚"),
+    "dylan": (23, "中文男声 · Dylan 北京青年"),
+    "eric": (24, "中文男声 · Eric 川味活泼"),
+    "ryan": (35, "英文男声 · Ryan 富有张力"),
+    "aiden": (36, "英文男声 · Aiden 阳光自然"),
+    "ono_anna": (55, "日语女声 · Ono Anna 灵动甜美"),
+    "sohee": (58, "韩语女声 · Sohee 温暖细腻"),
+    # Kokoro 美式英语女声 / 男声
+    "af_heart": (30, "美音女声 · Heart ★推荐"),
+    "af_bella": (31, "美音女声 · Bella"),
+    "af_nicole": (32, "美音女声 · Nicole"),
+    "af_nova": (32, "美音女声 · Nova"),
+    "af_sarah": (32, "美音女声 · Sarah"),
+    "af_sky": (32, "美音女声 · Sky"),
+    "af_alloy": (33, "美音女声 · Alloy"),
+    "af_aoede": (33, "美音女声 · Aoede"),
+    "af_jessica": (33, "美音女声 · Jessica"),
+    "af_kore": (33, "美音女声 · Kore"),
+    "af_river": (33, "美音女声 · River"),
+    "am_michael": (38, "美音男声 · Michael ★推荐"),
+    "am_fenrir": (39, "美音男声 · Fenrir"),
+    "am_puck": (39, "美音男声 · Puck"),
+    "am_adam": (40, "美音男声 · Adam"),
+    "am_echo": (40, "美音男声 · Echo"),
+    "am_eric": (40, "美音男声 · Eric"),
+    "am_liam": (40, "美音男声 · Liam"),
+    "am_onyx": (40, "美音男声 · Onyx"),
+    "am_santa": (41, "美音男声 · Santa"),
+    # Kokoro 英式英语
+    "bf_emma": (45, "英音女声 · Emma ★推荐"),
+    "bf_alice": (46, "英音女声 · Alice"),
+    "bf_isabella": (46, "英音女声 · Isabella"),
+    "bf_lily": (46, "英音女声 · Lily"),
+    "bm_george": (48, "英音男声 · George"),
+    "bm_daniel": (49, "英音男声 · Daniel"),
+    "bm_fable": (49, "英音男声 · Fable"),
+    "bm_lewis": (49, "英音男声 · Lewis"),
+    # Pocket-TTS 官方预置音色
+    "alba": (50, "预置女声 · Alba"),
+    "fantine": (50, "预置女声 · Fantine"),
+    "cosette": (50, "预置女声 · Cosette"),
+    "eponine": (50, "预置女声 · Eponine"),
+    "azelma": (50, "预置女声 · Azelma"),
+    "marius": (51, "预置男声 · Marius"),
+    "javert": (51, "预置男声 · Javert"),
+    "jean": (51, "预置男声 · Jean"),
+    # Orpheus-TTS 官方预置音色
+    "tara": (52, "英文女声 · Tara ★推荐"),
+    "leah": (52, "英文女声 · Leah"),
+    "jess": (52, "英文女声 · Jess"),
+    "mia": (52, "英文女声 · Mia"),
+    "zoe": (52, "英文女声 · Zoe"),
+    "leo": (53, "英文男声 · Leo"),
+    "dan": (53, "英文男声 · Dan"),
+    "zac": (53, "英文男声 · Zac"),
+}
+
+_KOKORO_PREFIX_LANG: dict[str, tuple[int, str]] = {
+    "zf_": (14, "中文女声"),
+    "zm_": (19, "中文男声"),
+    "af_": (34, "美音女声"),
+    "am_": (42, "美音男声"),
+    "bf_": (47, "英音女声"),
+    "bm_": (49, "英音男声"),
+    "jf_": (56, "日语女声"),
+    "jm_": (57, "日语男声"),
+    "ff_": (60, "法语女声"),
+    "fm_": (61, "法语男声"),
+    "ef_": (62, "西语女声"),
+    "em_": (63, "西语男声"),
+    "if_": (64, "意语女声"),
+    "im_": (65, "意语男声"),
+    "pf_": (66, "葡语女声"),
+    "pm_": (67, "葡语男声"),
+    "hf_": (68, "印地语女声"),
+    "hm_": (69, "印地语男声"),
+}
+
+
+def format_embedded_voice_option(voice_id: str) -> tuple[int, str]:
+    """将任意 GGUF 模型内嵌音色 ID 格式化为排序权重与中文可读标签。"""
+    vid = str(voice_id or "").strip()
+    low = vid.lower()
+    hit = _KNOWN_EMBEDDED_VOICE_LABELS.get(low)
+    if hit is not None:
+        return hit[0], f"{hit[1]} ({vid})"
+    for pref, (rank, prefix_lbl) in _KOKORO_PREFIX_LANG.items():
+        if low.startswith(pref) and len(vid) > len(pref):
+            raw_name = vid[len(pref):].replace("_", " ").strip().title()
+            return rank, f"{prefix_lbl} · {raw_name} ({vid})"
+    pretty = vid.replace("_", " ").replace("-", " ").strip().title() or vid
+    return 80, f"{pretty} ({vid})" if pretty.lower() != low or "_" in vid else f"预置音色 · {pretty} ({vid})"
+
+
+def _voice_presets_dir(data_dir: Path) -> Path:
+    return Path(data_dir) / "models" / "gguf" / "voice_presets"
+
+
+def list_saved_voice_presets(data_dir: Path) -> list[dict[str, str]]:
+    """读取用户保存在本地常用音色库中的参考人声预设（供所有零样本克隆 TTS 模型共享选用）。"""
+    import json
+
+    vdir = _voice_presets_dir(data_dir)
+    idx_file = vdir / "presets.json"
+    out: list[dict[str, str]] = []
+    if idx_file.is_file():
+        try:
+            items = json.loads(idx_file.read_text(encoding="utf-8"))
+            if isinstance(items, list):
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    pid = str(it.get("id") or "").strip()
+                    name = str(it.get("name") or "").strip()
+                    fname = str(it.get("audio_file") or "").strip()
+                    if not (pid and name and fname):
+                        continue
+                    ap = vdir / fname
+                    if ap.is_file():
+                        out.append({
+                            "id": pid,
+                            "name": name,
+                            "audio_file": fname,
+                            "audio_path": str(ap),
+                            "ref_text": str(it.get("ref_text") or "").strip(),
+                        })
+        except Exception:
+            pass
+    return out
+
+
+def save_voice_preset(data_dir: Path, name: str, src_audio: Path, ref_text: str = "") -> dict[str, str]:
+    """将一段参考音频复制存入本地常用音色库。"""
+    import json
+    import shutil
+    import uuid
+
+    src_p = Path(src_audio)
+    if not src_p.is_file():
+        raise FileNotFoundError(f"参考音频文件不存在: {src_p}")
+    clean_name = str(name or "").strip() or src_p.stem[:24] or "自定义音色"
+    vdir = _voice_presets_dir(data_dir)
+    vdir.mkdir(parents=True, exist_ok=True)
+    pid = uuid.uuid4().hex[:10]
+    ext = src_p.suffix.lower() if src_p.suffix.lower() in (".wav", ".mp3", ".flac", ".m4a", ".ogg") else ".wav"
+    fname = f"voice_{pid}{ext}"
+    dst_p = vdir / fname
+    shutil.copy2(src_p, dst_p)
+
+    current = list_saved_voice_presets(data_dir)
+    raw_items = [
+        {
+            "id": it["id"],
+            "name": it["name"],
+            "audio_file": it["audio_file"],
+            "ref_text": it.get("ref_text", ""),
+        }
+        for it in current
+    ]
+    new_rec = {
+        "id": pid,
+        "name": clean_name,
+        "audio_file": fname,
+        "ref_text": str(ref_text or "").strip(),
+    }
+    raw_items.insert(0, new_rec)
+    (vdir / "presets.json").write_text(json.dumps(raw_items, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {**new_rec, "audio_path": str(dst_p)}
+
+
+def delete_voice_preset(data_dir: Path, preset_id: str) -> bool:
+    """从本地常用音色库删除指定音色预设。"""
+    import json
+
+    pid = str(preset_id or "").strip()
+    if not pid:
+        return False
+    vdir = _voice_presets_dir(data_dir)
+    current = list_saved_voice_presets(data_dir)
+    kept: list[dict[str, str]] = []
+    removed = False
+    for it in current:
+        if it["id"] == pid:
+            removed = True
+            try:
+                Path(it["audio_path"]).unlink(missing_ok=True)
+            except OSError:
+                pass
+        else:
+            kept.append({
+                "id": it["id"],
+                "name": it["name"],
+                "audio_file": it["audio_file"],
+                "ref_text": it.get("ref_text", ""),
+            })
+    if removed:
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "presets.json").write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    return removed
+
+
+def update_voice_preset(data_dir: Path, preset_id: str, name: str, ref_text: str = "") -> bool:
+    """修改本地常用音色库中指定音色的名称与样本原台词。"""
+    import json
+
+    pid = str(preset_id or "").strip()
+    clean_name = str(name or "").strip()
+    if not pid or not clean_name:
+        return False
+    vdir = _voice_presets_dir(data_dir)
+    current = list_saved_voice_presets(data_dir)
+    updated = False
+    raw_items: list[dict[str, str]] = []
+    for it in current:
+        if it["id"] == pid:
+            updated = True
+            raw_items.append({
+                "id": it["id"],
+                "name": clean_name,
+                "audio_file": it["audio_file"],
+                "ref_text": str(ref_text or "").strip(),
+            })
+        else:
+            raw_items.append({
+                "id": it["id"],
+                "name": it["name"],
+                "audio_file": it["audio_file"],
+                "ref_text": it.get("ref_text", ""),
+            })
+    if updated:
+        vdir.mkdir(parents=True, exist_ok=True)
+        (vdir / "presets.json").write_text(json.dumps(raw_items, ensure_ascii=False, indent=2), encoding="utf-8")
+    return updated

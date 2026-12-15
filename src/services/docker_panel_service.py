@@ -502,8 +502,14 @@ class DockerPanelService:
         cmd_str = " ".join(shlex.quote(x) for x in argv)
         if sys.platform == "darwin":
             osa_cmd = cmd_str.replace("\\", "\\\\").replace('"', '\\"')
+            apple_script = (
+                'tell application "Terminal"\n'
+                f'    do script "{osa_cmd}"\n'
+                "    activate\n"
+                "end tell"
+            )
             proc = subprocess.run(
-                ["osascript", "-e", f'tell application "Terminal" to do script "{osa_cmd}"'],
+                ["osascript", "-e", apple_script],
                 capture_output=True,
                 text=True,
                 timeout=6,

@@ -847,8 +847,8 @@ class GlobalHotkeyService:
         except Exception as ex:
             logger.debug(f"打开应用内剪贴板快选窗失败: {ex}")
 
-    def _capture_and_ocr_text(self) -> tuple[str, int]:
-        """框选屏幕区域并执行本地 OCR，返回 (识别文本, 行数)。"""
+    def _capture_and_ocr_region(self) -> Optional[dict]:
+        """框选屏幕区域并执行本地 OCR，返回包含原始截图、屏幕坐标、缩放倍率与逐框坐标的结果字典。"""
         selected = None
         img_array = None
         img_bgr = None
@@ -862,34 +862,45 @@ class GlobalHotkeyService:
                 if not is_screen_recording_granted():
                     request_screen_recording_permission(open_settings=True)
                     self._show_notification("需要 macOS「屏幕录制」权限才能框选截图，已为您打开系统设置")
-                    return "", 0
+                    return None
             from utils.screen_selector import select_screen_region
+            from utils.screen_translate_overlay import dismiss_active_translate_overlay
+
+            dismiss_active_translate_overlay()
             region = select_screen_region(
-                hint_main="🔤 点击选择窗口  |  拖拽框选区域",
-                hint_sub="按 F 识别当前屏幕  |  ESC 取消",
+                hint_main="🌐 点击选择窗口  |  拖拽框选翻译区域",
+                hint_sub="松开即原位贴合翻译（点击画面可切换原文/译文） | ESC 取消",
             )
             if region is None:
-                return "", 0
-            x, y, w, h = region
+                return None
+            x, y, w, h = region[:4]
             if w < 10 or h < 10:
                 self._show_notification("选择区域太小")
-                return "", 0
+                return None
 
-            if sys.platform == 'darwin':
+            scale = 1.0
+            orig_rgb = None
+            if sys.platform == "darwin":
                 try:
                     from AppKit import NSScreen
-                    scale = NSScreen.mainScreen().backingScaleFactor()
+                    scale = float(NSScreen.mainScreen().backingScaleFactor() or 1.0)
                 except Exception:
                     scale = 1.0
-                grab_bbox = (int(x / scale), int(y / scale), int((x + w) / scale), int((y + h) / scale))
+                pt_x, pt_y, pt_w, pt_h = x / scale, y / scale, w / scale, h / scale
+                from utils.screen_translate_overlay import grab_macos_retina_region
+                orig_rgb = grab_macos_retina_region(pt_x, pt_y, pt_w, pt_h)
+                grab_bbox = (int(pt_x), int(pt_y), int(pt_x + pt_w), int(pt_y + pt_h))
             else:
                 grab_bbox = (x, y, x + w, y + h)
 
-            selected = ImageGrab.grab(bbox=grab_bbox, all_screens=True)
-            img_array = np.array(selected)
+            if orig_rgb is None:
+                selected = ImageGrab.grab(bbox=grab_bbox, all_screens=True).convert("RGB")
+                orig_rgb = selected.copy()
+                del selected
+                selected = None
+            img_array = np.array(orig_rgb)
             img_bgr = cv2.cvtColor(img_array, cv2.COLOR_RGB2BGR)
-            del selected
-            selected = None
+            img_h, img_w = img_bgr.shape[:2]
             del img_array
             img_array = None
 
@@ -900,7 +911,7 @@ class GlobalHotkeyService:
             success, message = ocr_service.load_model(model_key)
             if not success:
                 self._show_notification(f"OCR 模型加载失败: {message}")
-                return "", 0
+                return None
 
             success, results = ocr_service.ocr_image(img_bgr)
             del img_bgr
@@ -908,14 +919,23 @@ class GlobalHotkeyService:
 
             if not (success and results):
                 self._show_notification("未识别到文字")
-                return "", 0
+                return None
 
-            sorted_results = sorted(
-                results,
-                key=lambda item: (min(pt[1] for pt in item[0]), min(pt[0] for pt in item[0])),
-            )
-            text_lines = [text for _, text, _ in sorted_results]
-            return "\n".join(text_lines), len(text_lines)
+            from utils.screen_translate_overlay import merge_ocr_line_boxes
+            blocks = merge_ocr_line_boxes(results, img_w, img_h)
+            if not blocks:
+                self._show_notification("未识别到有效文字")
+                return None
+
+            full_text = "\n".join(b["src_text"] for b in blocks)
+            return {
+                "orig_rgb": orig_rgb,
+                "blocks": blocks,
+                "full_text": full_text,
+                "line_count": len(blocks),
+                "region_px": (x, y, w, h),
+                "scale": scale,
+            }
         finally:
             try:
                 if selected is not None:
@@ -933,33 +953,82 @@ class GlobalHotkeyService:
             except Exception:
                 pass
 
+    def _capture_and_ocr_text(self) -> tuple[str, int]:
+        """兼容接口：框选屏幕区域并执行本地 OCR，返回 (识别文本, 行数)。"""
+        cap = self._capture_and_ocr_region()
+        if not cap:
+            return "", 0
+        return str(cap["full_text"]), int(cap["line_count"])
+
     def _trigger_ocr_translate(self) -> None:
-        """触发截图 → OCR → 翻译并复制译文到剪贴板。"""
+        """触发截图 → OCR → 原位贴合翻译浮窗（点击切换原文/译文）并复制译文到剪贴板。"""
         if not self._ocr_lock.acquire(blocking=False):
             logger.warning("截图识别正在进行中，忽略此次触发")
             return
 
         def do_ocr_translate():
             try:
-                full_text, line_count = self._capture_and_ocr_text()
-                if not full_text:
+                cap = self._capture_and_ocr_region()
+                if not cap:
                     return
                 import asyncio
-                from services.translate_service import TranslateService
+                from services.translate_service import TranslateService, resolve_smart_target_lang
+                from utils.screen_translate_overlay import (
+                    render_inplace_translated_image,
+                    show_screen_translate_overlay,
+                )
 
-                target_lang = self.config_service.get_config_value("ocr_translate_target_lang", "zh-Hans")
-                res = asyncio.run(TranslateService().translate(full_text, target_lang=target_lang))
-                translated = (res.get("data") or {}).get("text", "")
-                if res.get("code") == 200 and translated:
-                    copied = self._copy_to_clipboard(translated)
-                    preview = translated.replace("\n", " ")[:48]
-                    if copied:
-                        self._show_notification(f"已翻译 {line_count} 行并复制: {preview}")
+                full_src = str(cap["full_text"])
+                blocks = list(cap["blocks"])
+                cfg_lang = str(self.config_service.get_config_value("ocr_translate_target_lang", "zh-Hans") or "zh-Hans")
+                target_lang = resolve_smart_target_lang(full_src, configured_target=cfg_lang)
+
+                svc = TranslateService()
+                src_lines = [str(b["src_text"]) for b in blocks]
+                dst_lines = asyncio.run(svc.translate_batch(src_lines, target_lang=target_lang))
+
+                any_translated = False
+                for blk, dst_line in zip(blocks, dst_lines):
+                    clean_dst = str(dst_line or "").strip()
+                    if clean_dst:
+                        blk["dst_text"] = clean_dst
+                        if clean_dst != blk["src_text"]:
+                            any_translated = True
                     else:
-                        self._show_notification(f"翻译完成: {preview}")
-                else:
-                    self._copy_to_clipboard(full_text)
-                    self._show_notification(f"翻译失败({res.get('message', '')})，已复制原文")
+                        blk["dst_text"] = blk["src_text"]
+
+                full_dst = "\n".join(str(b.get("dst_text") or b["src_text"]) for b in blocks).strip()
+                if not full_dst:
+                    self._copy_to_clipboard(full_src)
+                    self._show_notification("翻译服务未返回结果，已复制原文")
+                    return
+
+                # 若批量接口因断网全部原样退回，做一次单段兜底校验以便准确提示错误
+                if not any_translated and len(blocks) == 1:
+                    probe = asyncio.run(svc.translate(full_src, target_lang=target_lang))
+                    if probe.get("code") != 200:
+                        self._copy_to_clipboard(full_src)
+                        self._show_notification(f"翻译失败({probe.get('message', '')})，已复制原文")
+                        return
+                    pr_txt = str((probe.get("data") or {}).get("text") or "").strip()
+                    if pr_txt:
+                        blocks[0]["dst_text"] = pr_txt
+                        full_dst = pr_txt
+
+                self._copy_to_clipboard(full_dst)
+                trans_rgb = render_inplace_translated_image(cap["orig_rgb"], blocks)
+                shown = show_screen_translate_overlay(
+                    orig_rgb=cap["orig_rgb"],
+                    trans_rgb=trans_rgb,
+                    region_px=cap["region_px"],
+                    scale=float(cap["scale"]),
+                    src_text=full_src,
+                    dst_text=full_dst,
+                    copy_fn=self._copy_to_clipboard,
+                )
+                if not shown:
+                    preview = full_dst.replace("\n", " ")[:48]
+                    self._show_notification(f"已翻译 {len(blocks)} 行并复制: {preview}")
             except Exception as ex:
                 logger.error(f"OCR 截图翻译失败: {ex}", exc_info=True)
                 self._show_notification(f"截图翻译失败: {ex}")

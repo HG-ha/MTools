@@ -393,6 +393,7 @@ class GgufDownloadMixin:
                         "has_guidance_embed": main_meta.get("has_guidance_embed", False),
                         "languages": mm_meta.get("languages") or main_meta.get("languages") or [],
                         "embedded_voices": mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or [],
+                        "default_voice": mm_meta.get("default_voice") or main_meta.get("default_voice") or "",
                     },
                     "size_bytes": completed_prior,
                     "remote_sha256": str(variant["files"][0].get("sha256") or ""),
@@ -412,6 +413,17 @@ class GgufDownloadMixin:
                     ]
                     items.insert(0, record)
                     self._save_installed_raw(items)
+
+                if (
+                    str(main_meta.get("architecture") or "").lower() == "kokoro"
+                    or "kokoro" in repo_id.lower()
+                ):
+                    try:
+                        from services._local_ai_engine.kokoro_g2p import resolve_kokoro_zh_lexicon_path
+
+                        resolve_kokoro_zh_lexicon_path(self.data_dir, allow_download=True)
+                    except Exception:
+                        pass
 
                 task.state = "complete"
                 task.progress = 1.0

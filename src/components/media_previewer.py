@@ -2236,6 +2236,7 @@ def open_video_preview(
     cap_lock = threading.Lock()
     state: dict[str, Any] = {
         "playing": True,
+        "ended": False,
         "closed": False,
         "released": False,
         "frame_idx": 0,
@@ -2286,8 +2287,21 @@ def open_video_preview(
                 time_lbl.value = f"{_fmt_timecode(idx / fps)} / {_fmt_timecode(duration_s)}"
                 _safe_update(frame_img, slider, time_lbl)
 
+    from components.inline_media_player import MEDIA_PLAYER_HUB, NativeAudioController
+
+    aud_sync = NativeAudioController(vid_p, fallback_duration=duration_s)
+    lb_slot_id = f"lb_vid_{id(vid_p)}"
+
     def _on_slider_change_start(_=None) -> None:
         state["seeking"] = True
+
+    def _on_slider_change(e: Any) -> None:
+        try:
+            target = max(0, min(int(round(float(e.control.value or 0))), max(0, total_frames - 1)))
+        except Exception:
+            target = 0
+        time_lbl.value = f"{_fmt_timecode(target / fps)} / {_fmt_timecode(duration_s)}"
+        _safe_update(time_lbl)
 
     def _on_slider_change_end(e: Any) -> None:
         state["seeking"] = False
@@ -2295,22 +2309,38 @@ def open_video_preview(
             target = int(round(float(e.control.value or 0)))
         except Exception:
             target = 0
+        state["ended"] = False
         state["pending_seek"] = target
+        aud_sync.seek(max(0.0, target / fps))
         if not state["playing"]:
             _read_and_show_frame(target)
             state["pending_seek"] = None
 
     def _toggle_play(_=None) -> None:
         state["playing"] = not state["playing"]
-        if state["playing"] and state["frame_idx"] >= total_frames - 1:
-            state["pending_seek"] = 0
+        if state["playing"]:
+            MEDIA_PLAYER_HUB.activate(lb_slot_id)
+            if state["ended"] or state["frame_idx"] >= total_frames - 1:
+                state["ended"] = False
+                state["frame_idx"] = 0
+                state["pending_seek"] = 0
+                slider.value = 0.0
+                time_lbl.value = f"00:00.0 / {_fmt_timecode(duration_s)}"
+                aud_sync.seek(0.0)
+            aud_sync.play()
+        else:
+            aud_sync.pause()
         _set_playing_ui(state["playing"])
-        _safe_update(play_btn)
+        _safe_update(play_btn, slider, time_lbl)
 
     def _step_frame(delta: int) -> None:
         state["playing"] = False
+        state["ended"] = False
+        aud_sync.pause()
         _set_playing_ui(False)
-        _read_and_show_frame(state["frame_idx"] + delta)
+        next_idx = max(0, min(state["frame_idx"] + delta, max(0, total_frames - 1)))
+        aud_sync.seek(next_idx / fps)
+        _read_and_show_frame(next_idx)
         _safe_update(play_btn)
 
     slider = ft.Slider(
@@ -2319,6 +2349,7 @@ def open_video_preview(
         value=0,
         expand=True,
         on_change_start=_on_slider_change_start,
+        on_change=_on_slider_change,
         on_change_end=_on_slider_change_end,
     )
 
@@ -2394,7 +2425,7 @@ def open_video_preview(
     bottom_bar = ft.Row(
         controls=[
             ft.Text(
-                "Space 播放/暂停 · ←/→ 逐帧 · Esc 关闭（软件内画面预览静音播放）",
+                "Space 播放/暂停 · ←/→ 逐帧 · 拖动进度条跳转 · Esc 关闭",
                 size=11,
                 color="#9AA5B4",
                 max_lines=1,
@@ -2452,6 +2483,8 @@ def open_video_preview(
     def _cleanup_video() -> None:
         state["closed"] = True
         state["playing"] = False
+        aud_sync.close()
+        MEDIA_PLAYER_HUB.unregister(lb_slot_id)
         with cap_lock:
             if not state["released"]:
                 state["released"] = True
@@ -2459,6 +2492,12 @@ def open_video_preview(
                     cap.release()
                 except Exception:
                     pass
+
+    MEDIA_PLAYER_HUB.register(
+        lb_slot_id,
+        lambda: (state.__setitem__("playing", False), aud_sync.pause(), _set_playing_ui(False), _safe_update(play_btn)),
+        _cleanup_video,
+    )
 
     def _on_key(e: Any) -> bool:
         k = str(getattr(e, "key", "") or "").strip().upper()
@@ -2487,9 +2526,7 @@ def open_video_preview(
                     cap.grab()
             ok_f, bgr = cap.read()
             if not ok_f or bgr is None:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
-                state["frame_idx"] = 0
-                return False, None, 0, False
+                return False, None, max(0, total_frames - 1), False
             cur_pos = max(0, int(cap.get(cv2.CAP_PROP_POS_FRAMES) or (state["frame_idx"] + 1)) - 1)
             return True, bgr, cur_pos, False
 
@@ -2497,6 +2534,8 @@ def open_video_preview(
         target_display_fps = min(fps, 30.0)
         frame_step = max(1, int(round(fps / target_display_fps)))
         interval = frame_step / fps
+        MEDIA_PLAYER_HUB.activate(lb_slot_id)
+        aud_sync.play()
         while not state["closed"]:
             if not state["playing"] or state["seeking"]:
                 await asyncio.sleep(0.05)
@@ -2509,7 +2548,16 @@ def open_video_preview(
             if stopped or state["closed"]:
                 break
             if not ok_f or bgr is None:
-                await asyncio.sleep(0.05)
+                # 播放至尾帧自动停止（不无限循环），点击播放按钮可从头重播
+                state["playing"] = False
+                state["ended"] = True
+                state["frame_idx"] = max(0, total_frames - 1)
+                aud_sync.close()
+                _set_playing_ui(False)
+                if not state["seeking"]:
+                    slider.value = float(max(1, total_frames - 1))
+                time_lbl.value = f"{_fmt_timecode(duration_s)} / {_fmt_timecode(duration_s)}"
+                _safe_update(play_btn, slider, time_lbl)
                 continue
             enc = await asyncio.to_thread(_encode_frame, bgr)
             if state["closed"]:

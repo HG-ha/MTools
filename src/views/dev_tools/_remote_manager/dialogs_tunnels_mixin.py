@@ -65,12 +65,222 @@ class RemoteDialogsTunnelsMixin:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_import_ssh_config(self, _=None) -> None:
-        res = self.service.import_ssh_config()
-        if res.get("error"):
-            self._snack(res["error"], error=True)
+        if self._is_mock_page():
+            res = self.service.import_ssh_config()
+            if not res.get("error"):
+                self._refresh_hosts(update=False)
             return
-        self._refresh_hosts(update=True)
-        self._snack(f"已从 ~/.ssh/config 导入 {res['imported']} 台（跳过重复 {res['skipped']} 台）")
+        self._open_import_ssh_config_dialog()
+
+    def _open_import_ssh_config_dialog(self, initial_path: Optional[Path] = None) -> None:
+        state: dict[str, Any] = {
+            "path": Path(initial_path).expanduser() if initial_path else (Path.home() / ".ssh" / "config"),
+            "hosts": [],
+            "selected": set(),
+            "overwrite": False,
+        }
+
+        path_txt = ft.Text("", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS, expand=True)
+        summary_txt = ft.Text("", size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        list_col = ft.Column(spacing=6, scroll=ft.ScrollMode.AUTO, height=300)
+        overwrite_sw = workspace_switch(label="覆盖更新同名已有主机", value=False)
+        confirm_btn = ft.FilledButton("导入选中主机", icon=ft.Icons.DOWNLOAD_ROUNDED)
+
+        def _sync_confirm_label() -> None:
+            cnt = len(state["selected"])
+            confirm_btn.content = f"导入选中主机 ({cnt})" if cnt > 0 else "导入选中主机"
+            confirm_btn.disabled = cnt == 0
+
+        def _rebuild_list(reload_disk: bool = True) -> None:
+            if reload_disk:
+                info = self.service.preview_ssh_config(state["path"])
+                path_txt.value = f"配置文件：{info['path']}"
+                if info.get("error"):
+                    state["hosts"] = []
+                    state["selected"] = set()
+                    summary_txt.value = str(info["error"])
+                    list_col.controls = [
+                        empty_state_box(
+                            ft.Icons.DESCRIPTION_OUTLINED,
+                            "未找到默认 ~/.ssh/config",
+                            "点击右上角「选择其他文件…」导入任意位置的 OpenSSH config 文件",
+                        )
+                    ]
+                    _sync_confirm_label()
+                    return
+                hosts = info["hosts"]
+                state["hosts"] = hosts
+                # 默认勾选新增主机；若全部均已存在，则默认全选并自动打开“覆盖更新”方便同步
+                new_names = {h["name"] for h in hosts if not h.get("exists")}
+                if new_names:
+                    state["selected"] = set(new_names)
+                else:
+                    state["selected"] = {h["name"] for h in hosts}
+                    if hosts:
+                        overwrite_sw.value = True
+                        state["overwrite"] = True
+
+            hosts = state["hosts"]
+            if not hosts:
+                summary_txt.value = "当前配置文件中未解析到非通配符的 Host 主机条目"
+                list_col.controls = [
+                    empty_state_box(
+                        ft.Icons.SEARCH_OFF_ROUNDED,
+                        "未发现可导入的 SSH 主机",
+                        "仅含 Host * 的全局规则已自动跳过，请选择包含具体 Host 别名的配置文件",
+                    )
+                ]
+                _sync_confirm_label()
+                return
+
+            new_cnt = sum(1 for h in hosts if not h.get("exists"))
+            exist_cnt = len(hosts) - new_cnt
+            summary_txt.value = f"共识别 {len(hosts)} 台主机（新增 {new_cnt} 台 · 已存在 {exist_cnt} 台，自动支持 Include 子配置）"
+
+            rows: list[ft.Control] = []
+            for item in hosts:
+                nm = item["name"]
+                checked = nm in state["selected"]
+                ep = f"{item['username']}@{item['host']}:{item['port']}" if item.get("username") else f"{item['host']}:{item['port']}"
+                tags: list[str] = []
+                if item.get("key_path"):
+                    tags.append(f"密钥: {Path(item['key_path']).name}")
+                if item.get("proxy_jump"):
+                    tags.append(f"跳板: {item['proxy_jump']}")
+                sub_line = " · ".join([ep, *tags])
+
+                def _on_chk(ev: Any, host_name: str = nm) -> None:
+                    if ev.control.value:
+                        state["selected"].add(host_name)
+                    else:
+                        state["selected"].discard(host_name)
+                    _sync_confirm_label()
+                    if not self._is_mock_page():
+                        self._page.update()
+
+                cb = ft.Checkbox(value=checked, on_change=_on_chk)
+                pill = (
+                    status_pill("已存在", tone="warn")
+                    if item.get("exists")
+                    else status_pill("新增", tone="success")
+                )
+                rows.append(
+                    ft.Container(
+                        bgcolor=ft.Colors.with_opacity(0.32, ft.Colors.SURFACE_CONTAINER_HIGH),
+                        border=ft.Border.all(1, ft.Colors.with_opacity(0.18, ft.Colors.OUTLINE)),
+                        border_radius=8,
+                        padding=ft.Padding.symmetric(horizontal=10, vertical=7),
+                        content=ft.Row(
+                            controls=[
+                                cb,
+                                ft.Column(
+                                    controls=[
+                                        ft.Row([ft.Text(nm, size=13, weight=ft.FontWeight.W_600), pill], spacing=6, tight=True),
+                                        ft.Text(sub_line, size=11.5, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                    ],
+                                    spacing=2,
+                                    tight=True,
+                                    expand=True,
+                                ),
+                            ],
+                            spacing=8,
+                            vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                        ),
+                    )
+                )
+            list_col.controls = rows
+            _sync_confirm_label()
+
+        def _toggle_select_all(_=None) -> None:
+            all_names = {h["name"] for h in state["hosts"]}
+            if state["selected"] == all_names:
+                state["selected"] = set()
+            else:
+                state["selected"] = set(all_names)
+            _rebuild_list(reload_disk=False)
+            if not self._is_mock_page():
+                self._page.update()
+
+        async def _pick_custom_file() -> None:
+            files = await pick_files(self._page, dialog_title="选择 OpenSSH config 配置文件")
+            if not files or not getattr(files[0], "path", None):
+                return
+            state["path"] = Path(files[0].path)
+            _rebuild_list(reload_disk=True)
+            if not self._is_mock_page():
+                self._page.update()
+
+        def _on_overwrite_change(ev: Any) -> None:
+            state["overwrite"] = bool(ev.control.value)
+
+        overwrite_sw.on_change = _on_overwrite_change
+
+        dlg_box: list[ft.AlertDialog] = []
+
+        def _close_this_dlg(_=None) -> None:
+            if dlg_box:
+                self._pop_modal_dialog(dlg_box[0])
+
+        def _do_import(_=None) -> None:
+            res = self.service.import_ssh_config(
+                state["path"],
+                selected_names=set(state["selected"]),
+                overwrite=bool(overwrite_sw.value),
+            )
+            if res.get("error"):
+                self._snack(str(res["error"]), error=True)
+                return
+            _close_this_dlg()
+            if res.get("last_saved_id"):
+                self._selected_host_id = res["last_saved_id"]
+            self._refresh_hosts(update=True)
+            parts = [f"新增 {res['imported']} 台"]
+            if res.get("updated"):
+                parts.append(f"更新 {res['updated']} 台")
+            if res.get("skipped"):
+                parts.append(f"跳过同名 {res['skipped']} 台")
+            self._snack(f"SSH 配置导入完成：{'，'.join(parts)}")
+
+        confirm_btn.on_click = _do_import
+        _rebuild_list(reload_disk=True)
+
+        body = ft.Column(
+            controls=[
+                ft.Row(
+                    controls=[
+                        path_txt,
+                        ft.TextButton("全选 / 反选", on_click=_toggle_select_all),
+                        ft.OutlinedButton(
+                            "选择其他文件…",
+                            icon=ft.Icons.FOLDER_OPEN_OUTLINED,
+                            on_click=lambda _: self._page.run_task(_pick_custom_file),
+                        ),
+                    ],
+                    spacing=6,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                summary_txt,
+                list_col,
+                overwrite_sw,
+            ],
+            spacing=8,
+            tight=True,
+        )
+
+        dlg = workspace_dialog(
+            self._page,
+            title="从 ~/.ssh/config 导入 SSH 主机",
+            icon=ft.Icons.TERMINAL_ROUNDED,
+            width=560,
+            on_close=_close_this_dlg,
+            content=body,
+            actions=[
+                ft.TextButton("取消", on_click=_close_this_dlg),
+                confirm_btn,
+            ],
+        )
+        dlg_box.append(dlg)
+        self._show_modal_dialog(dlg)
 
     def _on_import_rdp(self, _=None) -> None:
         if self._is_mock_page():

@@ -344,6 +344,12 @@ class RemoteManagerView(
                         _menu_item("并发探活全部主机", icon=ft.Icons.NETWORK_CHECK, on_click=self._on_probe_all),
                     ],
                 ),
+                ft.OutlinedButton(
+                    "导入 SSH 配置",
+                    icon=ft.Icons.FILE_OPEN_OUTLINED,
+                    tooltip="从 ~/.ssh/config 或自定义 OpenSSH 配置文件可视化勾选导入主机",
+                    on_click=self._on_import_ssh_config,
+                ),
                 ft.FilledButton("新建主机", icon=ft.Icons.ADD, on_click=lambda _: self._open_host_dialog(None)),
             ],
         )
