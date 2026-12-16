@@ -35,14 +35,14 @@
 ## 合作伙伴
 
 <div align="center">
-<a href="https://www.dkdun.cn/">
+<a href="https://www.dkdun.cn/aff/ELKWZECA">
 <picture>
 <source media="(prefers-color-scheme: dark)" srcset="./assets/dkdun_logo_white.png">
 <source media="(prefers-color-scheme: light)" srcset="./assets/dkdun_logo.png">
 <img src="./assets/dkdun_logo.png" alt="林枫云" height="44">
 </picture>
 </a><br>
-<b><a href="https://www.dkdun.cn/">林枫云 www.dkdun.cn</a></b> — 提供稳定的云服务器资源，支持本项目运行
+<b><a href="https://www.dkdun.cn/aff/ELKWZECA">林枫云 www.dkdun.cn</a></b> — 提供稳定的云服务器资源，支持本项目运行
 </div>
 
 <div align="center">
@@ -252,7 +252,7 @@ MTools 采用「**专用视觉/语音推理（ONNX Runtime + sherpa-onnx）**」
 感谢以下合作伙伴对本项目的支持：
 
 - **[Atlas Cloud](https://www.atlascloud.ai/)** - 提供 AI API 赞助支持，OpenAI 兼容的多模态推理平台，一个 API 接入 300+ 模型
-- **[林枫云 www.dkdun.cn](https://www.dkdun.cn/)** - 提供稳定的云服务器资源
+- **[林枫云 www.dkdun.cn](https://www.dkdun.cn/aff/ELKWZECA)** - 提供稳定的云服务器资源
 - **[DMC dmc.cc](https://dmc.cc/)** - 国产开源大模型 API，OpenAI 兼容
 - **[辰亥聚合 API](https://sub2api.chenhaibot.com/)** - AI API 中转服务
 - **[霸天 AI](https://batianai.cc/)** - 多模型 API 中转服务
