@@ -1349,3 +1349,194 @@ def test_update_ui_never_exposes_incremental_jargon_to_user():
     assert "包大小 5.4 MB" in joined
     assert "增量" not in joined
     assert "免下完整包" not in joined
+
+
+@pytest.mark.asyncio
+async def test_auto_updater_survives_process_temp_dir_shutdown_wipe_and_replaces_app(tmp_path: Path, monkeypatch):
+    """回归测试：复现 main.py 绑定 {data_dir}/temp + 注册退出清空钩子后，自动更新文件绝不能在退出时被自删。"""
+    import tarfile
+    import tempfile as std_tempfile
+    from services.config_service import ConfigService
+    from utils.lifecycle import AppLifecycleRegistry
+
+    prev_tempdir = std_tempfile.tempdir
+    prev_bound = ConfigService._PROCESS_TEMP_BOUND
+    prev_bound_tmp = ConfigService._BOUND_TEMP_DIR
+    prev_bound_data = ConfigService._BOUND_DATA_DIR
+    saved_callbacks = dict(AppLifecycleRegistry._cleanup_callbacks)
+
+    try:
+        data_root = tmp_path / "mtools_data"
+        data_root.mkdir(parents=True, exist_ok=True)
+        cfg = ConfigService.__new__(ConfigService)
+        cfg.config = {"data_dir": str(data_root), "use_default_data_dir": False}
+
+        bound_temp = cfg.activate_process_temp_dir()
+        assert bound_temp == (data_root / "temp").resolve()
+        AppLifecycleRegistry.register(
+            "process_temp_dir",
+            lambda: cfg.cleanup_temp_dir(max_age_seconds=0.0),
+        )
+
+        # 在 {data_dir}/temp 中放入常规工具中间缓存与兜底保护前缀目录
+        normal_cache = bound_temp / "ffmpeg_frame_001.tmp"
+        normal_cache.write_bytes(b"transient-cache")
+        legacy_in_temp = bound_temp / "mtools_update_legacy_guard"
+        legacy_in_temp.mkdir(parents=True, exist_ok=True)
+        (legacy_in_temp / "payload.bin").write_bytes(b"must-survive")
+
+        # 构造真实 .tar.gz 更新包（内含新版 MTools.app）
+        src_bundle_dir = tmp_path / "pkg_build"
+        src_mac_bin = src_bundle_dir / "MTools.app" / "Contents" / "MacOS"
+        src_mac_bin.mkdir(parents=True, exist_ok=True)
+        (src_mac_bin / "MTools").write_text("new-v0.2.30-binary", encoding="utf-8")
+        archive_file = tmp_path / "MTools_Darwin_arm64.tar.gz"
+        with tarfile.open(archive_file, "w:gz") as tf:
+            tf.add(src_bundle_dir / "MTools.app", arcname="MTools.app")
+        archive_bytes = archive_file.read_bytes()
+
+        class FakeStreamResp:
+            status_code = 200
+            headers = {"content-length": str(len(archive_bytes))}
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def raise_for_status(self):
+                return None
+
+            async def aiter_bytes(self, chunk_size: int = 65536):
+                yield archive_bytes
+
+        class FakeAsyncClient:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def stream(self, method: str, url: str, headers=None):
+                return FakeStreamResp()
+
+        updater = AutoUpdater()
+        with patch("services.auto_updater.httpx.AsyncClient", FakeAsyncClient):
+            dl_path = await updater.download_update(
+                "https://github.com/HG-ha/MTools/releases/download/v0.2.30/MTools_Darwin_arm64.tar.gz",
+                expected_size=len(archive_bytes),
+            )
+
+        # 1) 验证更新下载包自动落入独立的 {data_dir}/updater_cache，而非会被退出清空的 {data_dir}/temp
+        expected_cache_root = (data_root / "updater_cache").resolve()
+        assert dl_path.resolve().is_relative_to(expected_cache_root)
+        assert not dl_path.resolve().is_relative_to(bound_temp)
+
+        extract_dir = updater.extract_update(dl_path)
+        assert (extract_dir / "MTools.app" / "Contents" / "MacOS" / "MTools").is_file()
+
+        # 准备旧版安装目标
+        install_dir = tmp_path / "Applications"
+        target_app = install_dir / "MTools.app"
+        (target_app / "Contents" / "MacOS").mkdir(parents=True, exist_ok=True)
+        (target_app / "Contents" / "MacOS" / "MTools").write_text("old-v0.2.27-binary", encoding="utf-8")
+
+        spawned: list[tuple[list[str], dict]] = []
+
+        def intercept_popen(cmd, **kwargs):
+            spawned.append((list(cmd), kwargs))
+            return SimpleNamespace(pid=77777)
+
+        # 模拟真实退出回调里像 title_bar._close_window 一样再次触发 AppLifecycleRegistry.shutdown_all()
+        with (
+            patch("services.auto_updater.subprocess.Popen", side_effect=intercept_popen),
+            patch.object(updater, "_force_exit_application"),
+        ):
+            updater._create_macos_update_script(
+                extract_dir,
+                target_app,
+                exit_callback=lambda: AppLifecycleRegistry.shutdown_all(),
+            )
+
+        assert len(spawned) == 1
+        cmd, popen_kw = spawned[0]
+        assert popen_kw.get("stdin") == subprocess.DEVNULL
+        assert popen_kw.get("stdout") == subprocess.DEVNULL
+        assert popen_kw.get("stderr") == subprocess.DEVNULL
+        script_path = Path(cmd[-1])
+        assert script_path.is_file()
+        assert script_path.resolve().is_relative_to(expected_cache_root)
+
+        # 2) 即使显式强制调用 cleanup_temp_dir(max_age_seconds=0.0)，常规缓存被清掉，
+        #    但 updater_cache 中的待更新包与 temp 内的受保护更新目录均完好无损
+        cfg.cleanup_temp_dir(max_age_seconds=0.0)
+        assert not normal_cache.exists(), "普通工具临时文件应在退出时正常清理"
+        assert legacy_in_temp.is_dir() and (legacy_in_temp / "payload.bin").is_file()
+        assert (extract_dir / "MTools.app" / "Contents" / "MacOS" / "MTools").is_file()
+        assert script_path.is_file()
+
+        # 3) 在 macOS/Linux 上真实运行该脚本（替换旧 PID 与 /usr/bin/open），验证 ditto 替换与自动重启 100% 成功
+        if sys.platform != "win32":
+            open_marker = tmp_path / "relaunch_verified.json"
+            fake_open = tmp_path / "fake_open_verify"
+            fake_open.write_text(
+                f'#!/usr/bin/env python3\nimport json, sys\n'
+                f'open({str(open_marker)!r}, "w").write(json.dumps(sys.argv[1:]))\n',
+                encoding="utf-8",
+            )
+            fake_open.chmod(0o755)
+
+            dummy_old = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(0.1)"])
+            patched_script = (
+                script_path.read_text(encoding="utf-8")
+                .replace(f"OLD_PID={os.getpid()}", f"OLD_PID={dummy_old.pid}")
+                .replace("/usr/bin/open", str(fake_open))
+            )
+            script_path.write_text(patched_script, encoding="utf-8")
+
+            env = os.environ.copy()
+            env["TMPDIR"] = str(tmp_path)
+            subprocess.run(["/bin/bash", str(script_path)], cwd=str(expected_cache_root), env=env, timeout=15, check=True)
+            dummy_old.wait(timeout=2)
+
+            assert (target_app / "Contents" / "MacOS" / "MTools").read_text(encoding="utf-8") == "new-v0.2.30-binary"
+            assert json.loads(open_marker.read_text(encoding="utf-8")) == ["-n", str(target_app)]
+            assert not extract_dir.parent.exists(), "更新完成后应自动清理 updater_cache 下的本次解压目录"
+            assert not script_path.exists(), "更新脚本完成后应自删除"
+    finally:
+        std_tempfile.tempdir = prev_tempdir
+        ConfigService._PROCESS_TEMP_BOUND = prev_bound
+        ConfigService._BOUND_TEMP_DIR = prev_bound_tmp
+        ConfigService._BOUND_DATA_DIR = prev_bound_data
+        with AppLifecycleRegistry._lock:
+            AppLifecycleRegistry._cleanup_callbacks.clear()
+            AppLifecycleRegistry._cleanup_callbacks.update(saved_callbacks)
+
+
+def test_force_exit_application_terminates_worker_children_without_killing_updater_script():
+    """回归测试：_force_exit_application 清理子进程时必须豁免外部更新脚本进程树，防止自杀导致更新中断。"""
+    updater = AutoUpdater()
+    worker_proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    updater_proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)", "mtools_updater_guard_test.sh"],
+        start_new_session=(sys.platform != "win32"),
+    )
+    updater._updater_pid = updater_proc.pid
+
+    try:
+        with patch("os._exit") as mock_os_exit:
+            updater._force_exit_application()
+            mock_os_exit.assert_called_once_with(0)
+
+        worker_proc.wait(timeout=3)
+        assert worker_proc.poll() is not None, "普通业务子进程应被正常终止"
+        assert updater_proc.poll() is None, "外部更新器脚本进程绝不能被 _force_exit_application 误杀"
+    finally:
+        for p in (worker_proc, updater_proc):
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=2)

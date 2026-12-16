@@ -37,6 +37,8 @@ from utils.patch_builder import (
 )
 from utils.platform_utils import build_clean_relaunch_env, is_admin
 
+_STDLIB_MKDTEMP = tempfile.mkdtemp
+
 
 def _is_packaged_app() -> bool:
     """判断当前是否为打包后的应用程序。
@@ -87,8 +89,37 @@ class AutoUpdater:
     def __init__(self) -> None:
         """初始化自动更新器。"""
         self.update_service = UpdateService()
+        self._updater_pid: Optional[int] = None
         # 启动时清理旧的临时文件
         self._cleanup_old_temp_files()
+
+    @staticmethod
+    def _resolve_updater_work_root() -> Path:
+        """解析自动更新独立暂存根目录。
+
+        当进程通过 ``ConfigService.activate_process_temp_dir()`` 将标准库 ``tempfile`` 绑定到
+        ``{data_dir}/temp`` 时，应用退出钩子 ``cleanup_temp_dir(max_age_seconds=0.0)`` 会清空该目录。
+        将自动更新下载包、解压目录及外部更新脚本隔离到同级 ``{data_dir}/updater_cache``
+        （若 ``tempfile.gettempdir`` 被测试打桩则尊重打桩路径），避免旧进程退出时自删待更新文件。
+        """
+        raw_tmp = Path(tempfile.gettempdir())
+        try:
+            from services.config_service import ConfigService
+
+            if getattr(ConfigService, "_PROCESS_TEMP_BOUND", False):
+                bound_tmp = getattr(ConfigService, "_BOUND_TEMP_DIR", None)
+                bound_data = getattr(ConfigService, "_BOUND_DATA_DIR", None)
+                if bound_tmp is None or bound_data is None:
+                    cfg = ConfigService()
+                    bound_tmp = cfg.get_temp_dir().resolve()
+                    bound_data = cfg.get_data_dir().resolve()
+                if raw_tmp.resolve() == Path(bound_tmp).resolve():
+                    staging = Path(bound_data).resolve() / "updater_cache"
+                    staging.mkdir(parents=True, exist_ok=True)
+                    return staging
+        except Exception:
+            pass
+        return raw_tmp
     
     async def download_update(
         self,
@@ -101,7 +132,15 @@ class AutoUpdater:
         fallback_urls: Optional[list[str]] = None,
     ) -> Path:
         """下载更新包（支持 .mpatch 增量包与完整包、SHA-256 校验、随时取消、断点续传与备用源切换）。"""
-        temp_dir = Path(tempfile.mkdtemp(prefix="mtools_update_"))
+        if tempfile.mkdtemp is not _STDLIB_MKDTEMP:
+            temp_dir = Path(tempfile.mkdtemp(prefix="mtools_update_"))
+        else:
+            temp_dir = Path(
+                tempfile.mkdtemp(
+                    prefix="mtools_update_",
+                    dir=str(self._resolve_updater_work_root()),
+                )
+            )
 
         raw_name = download_url.split("?")[0].split("/")[-1]
         filename = raw_name
@@ -828,7 +867,7 @@ exit /b 0
         exe_name = main_exe.name
         old_pid = os.getpid()
         extract_root = source_dir.parent
-        temp_base = Path(tempfile.gettempdir())
+        temp_base = self._resolve_updater_work_root()
         clean_env = build_clean_relaunch_env()
 
         creationflags = 0
@@ -889,7 +928,8 @@ exit /b 0
             }
             if creationflags:
                 popen_kwargs["creationflags"] = creationflags
-            subprocess.Popen(cmd, **popen_kwargs)
+            proc = subprocess.Popen(cmd, **popen_kwargs)
+            self._updater_pid = getattr(proc, "pid", None)
             logger.info("更新脚本已独立启动，主程序即将退出")
         except Exception as e:
             logger.error(f"启动更新脚本失败: {e}")
@@ -900,10 +940,17 @@ exit /b 0
     def _shutdown_for_update(self, exit_callback: Optional[Callable[[], None]] = None) -> None:
         """在更新脚本启动后可靠关闭当前应用。
 
+        0. 立即注销 ``process_temp_dir`` 退出清空钩子，防止退出清理误删待应用的更新文件；
         1. 限时异步关闭内部子服务（本地大模型引擎、远程隧道等），释放可能位于应用目录内的二进制锁；
         2. 启动 1.3s 硬件级保底退出看门狗，即使上层传入的 ``exit_callback`` 是异步调度或静默失败，
            也能保证旧进程在限定时间内通过 ``os._exit(0)`` 彻底退出。
         """
+        try:
+            from utils.lifecycle import AppLifecycleRegistry
+            AppLifecycleRegistry.unregister("process_temp_dir")
+        except Exception:
+            pass
+
         def _stop_services_best_effort() -> None:
             try:
                 from services.remote_manager_service import RemoteManagerService
@@ -955,9 +1002,31 @@ exit /b 0
         if HAS_PSUTIL:
             try:
                 current_process = psutil.Process()
-                
-                # 1. 先尝试终止所有子进程
-                children = current_process.children(recursive=True)
+                protected_pids: set[int] = set()
+                if self._updater_pid:
+                    protected_pids.add(int(self._updater_pid))
+                    try:
+                        updater_proc = psutil.Process(int(self._updater_pid))
+                        for sub in updater_proc.children(recursive=True):
+                            protected_pids.add(sub.pid)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+
+                raw_children = current_process.children(recursive=True)
+                for child in raw_children:
+                    if child.pid in protected_pids:
+                        continue
+                    try:
+                        cmdline_joined = " ".join(child.cmdline() or [])
+                        if "mtools_updater_" in cmdline_joined:
+                            protected_pids.add(child.pid)
+                            for sub in child.children(recursive=True):
+                                protected_pids.add(sub.pid)
+                    except (psutil.NoSuchProcess, psutil.AccessDenied):
+                        pass
+
+                # 1. 先尝试终止所有非更新器子进程（绝对不能误杀刚拉起的外部更新脚本）
+                children = [c for c in raw_children if c.pid not in protected_pids]
                 for child in children:
                     try:
                         child.terminate()
@@ -967,8 +1036,10 @@ exit /b 0
                 # 等待子进程退出
                 gone, alive = psutil.wait_procs(children, timeout=1)
                 
-                # 2. 强制杀死还活着的子进程
+                # 2. 强制杀死还活着的非更新器子进程
                 for p in alive:
+                    if p.pid in protected_pids:
+                        continue
                     try:
                         p.kill()
                     except (psutil.NoSuchProcess, psutil.AccessDenied):
@@ -1020,6 +1091,7 @@ unset PYTHONHOME PYTHONPATH PYTHONEXECUTABLE PYTHONINSPECT PYTHONNOUSERSITE PYTH
 
         return f'''#!/bin/bash
 set -u
+trap '' HUP PIPE
 OLD_PID={int(old_pid)}
 ORIGINAL_UID={int(original_uid)}
 NEW_APP={q_new_app}
@@ -1111,6 +1183,7 @@ exit 0
 
         return f'''#!/bin/bash
 set -u
+trap '' HUP PIPE
 OLD_PID={int(old_pid)}
 ORIGINAL_UID={int(original_uid)}
 PATCH_APP_DIR={q_patch_app}
@@ -1255,7 +1328,7 @@ exit 0
 
         old_pid = os.getpid()
         original_uid = os.getuid() if hasattr(os, "getuid") else 0
-        temp_base = Path(tempfile.gettempdir())
+        temp_base = self._resolve_updater_work_root()
         script_path = temp_base / f"mtools_updater_{old_pid}_{int(time.time())}.sh"
 
         if is_patch:
@@ -1285,7 +1358,7 @@ exit 0
         clean_env = build_clean_relaunch_env()
         if needs_admin:
             escaped_for_applescript = str(script_path).replace("\\", "\\\\").replace('"', '\\"')
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     "osascript",
                     "-e",
@@ -1295,15 +1368,22 @@ exit 0
                 env=clean_env,
                 start_new_session=True,
                 close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
         else:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 ["/bin/bash", str(script_path)],
                 cwd=str(temp_base),
                 env=clean_env,
                 start_new_session=True,
                 close_fds=True,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
             )
+        self._updater_pid = getattr(proc, "pid", None)
 
         self._shutdown_for_update(exit_callback)
 
@@ -1326,6 +1406,7 @@ exit 0
 
         return f'''#!/bin/bash
 set -u
+trap '' HUP PIPE
 OLD_PID={int(old_pid)}
 ACTUAL_SOURCE={q_source}
 EXTRACT_ROOT={q_extract_root}
@@ -1411,7 +1492,7 @@ exit 0
 
         old_pid = os.getpid()
         target_exe = target_dir / main_exe.name
-        temp_base = Path(tempfile.gettempdir())
+        temp_base = self._resolve_updater_work_root()
         script_path = temp_base / f"mtools_updater_{old_pid}_{int(time.time())}.sh"
 
         script_content = self._build_unix_update_script(
@@ -1426,7 +1507,7 @@ exit 0
             f.write(script_content)
         os.chmod(script_path, 0o755)
 
-        subprocess.Popen(
+        proc = subprocess.Popen(
             ["/bin/bash", str(script_path)],
             cwd=str(temp_base),
             env=build_clean_relaunch_env(),
@@ -1436,6 +1517,7 @@ exit 0
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        self._updater_pid = getattr(proc, "pid", None)
 
         self._shutdown_for_update(exit_callback)
     
@@ -1543,34 +1625,44 @@ exit 0
     def _cleanup_old_temp_files(self) -> None:
         """清理旧的更新临时文件。
         
-        在应用启动时调用，清理之前失败的更新留下的临时文件。
+        在应用启动时调用，清理之前失败的更新留下的临时文件（含系统临时目录与 updater_cache）。
         """
         try:
-            temp_base = Path(tempfile.gettempdir())
-            
-            # 查找所有以 mtools_update_ 开头的临时目录
-            for temp_dir in temp_base.glob("mtools_update_*"):
-                if temp_dir.is_dir():
-                    try:
-                        # 检查目录是否超过1天
-                        import time
-                        dir_age = time.time() - temp_dir.stat().st_mtime
-                        if dir_age > 86400:  # 超过24小时
-                            shutil.rmtree(temp_dir, ignore_errors=True)
-                    except Exception:
-                        pass  # 忽略单个目录清理失败
-            
-            # 清理旧的更新脚本（Windows / Unix）
-            patterns = ("update*.bat", "update*.ps1", "mtools_updater_*") if platform.system() == 'Windows' else ("update*.sh", "mtools_updater_*")
-            for pattern in patterns:
-                for script in temp_base.glob(pattern):
-                    try:
-                        script_age = time.time() - script.stat().st_mtime
-                        if script_age > 86400:
-                            script.unlink()
-                    except Exception:
-                        pass
-        
+            scan_roots: list[Path] = []
+            seen_roots: set[str] = set()
+            for candidate in (Path(tempfile.gettempdir()), self._resolve_updater_work_root()):
+                try:
+                    key = str(candidate.resolve())
+                except OSError:
+                    key = str(candidate)
+                if key not in seen_roots and candidate.is_dir():
+                    seen_roots.add(key)
+                    scan_roots.append(candidate)
+
+            patterns = (
+                ("update*.bat", "update*.ps1", "mtools_updater_*")
+                if platform.system() == "Windows"
+                else ("update*.sh", "mtools_updater_*")
+            )
+            now = time.time()
+
+            for temp_base in scan_roots:
+                for temp_dir in temp_base.glob("mtools_update_*"):
+                    if temp_dir.is_dir():
+                        try:
+                            if (now - temp_dir.stat().st_mtime) > 86400:
+                                shutil.rmtree(temp_dir, ignore_errors=True)
+                        except Exception:
+                            pass
+
+                for pattern in patterns:
+                    for script in temp_base.glob(pattern):
+                        try:
+                            if (now - script.stat().st_mtime) > 86400:
+                                script.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
         except Exception:
             # 清理失败不影响应用启动
             pass

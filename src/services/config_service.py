@@ -48,6 +48,14 @@ class ConfigService:
     _FERNET_CACHE: Dict[tuple[str, bytes], Fernet] = {}
     _DEFAULT_SALT_CACHE: Dict[str, bytes] = {}
     _PROCESS_TEMP_BOUND: bool = False
+    _BOUND_TEMP_DIR: Optional[Path] = None
+    _BOUND_DATA_DIR: Optional[Path] = None
+    _PROTECTED_UPDATER_PREFIXES = (
+        "mtools_update_",
+        "mtools_updater_",
+        "mtools_update.log",
+        ".mtools_patch",
+    )
     
     def __init__(self) -> None:
         """初始化配置服务。"""
@@ -627,6 +635,8 @@ class ConfigService:
                 pass
         tempfile.tempdir = bind_str
         ConfigService._PROCESS_TEMP_BOUND = True
+        ConfigService._BOUND_TEMP_DIR = temp_dir
+        ConfigService._BOUND_DATA_DIR = self.get_data_dir().resolve()
         return temp_dir
 
     def cleanup_temp_dir(self, *, max_age_seconds: float = 0.0) -> Dict[str, int]:
@@ -668,16 +678,22 @@ class ConfigService:
         for child in children:
             if child.name == ".DS_Store":
                 continue
+            is_protected_updater = child.name.startswith(self._PROTECTED_UPDATER_PREFIXES)
+            effective_min_age = (
+                max(86400.0, float(max_age_seconds))
+                if is_protected_updater
+                else float(max_age_seconds)
+            )
             try:
                 if child.is_dir() and not child.is_symlink():
                     sz, mtime = _tree_stats(child)
-                    if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
+                    if effective_min_age > 0 and (now - mtime) < effective_min_age:
                         continue
                     shutil.rmtree(child, ignore_errors=True)
                 else:
                     st = child.stat()
                     sz, mtime = st.st_size, st.st_mtime
-                    if max_age_seconds > 0 and (now - mtime) < max_age_seconds:
+                    if effective_min_age > 0 and (now - mtime) < effective_min_age:
                         continue
                     child.unlink(missing_ok=True)
                 if not child.exists():
