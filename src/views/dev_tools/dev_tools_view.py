@@ -125,6 +125,8 @@ class DevToolsView(ft.Container):
         self.mtr_tool_view: Optional[ft.Container] = None
         self.github_accel_view: Optional[ft.Container] = None
         self.ftp_server_view: Optional[ft.Container] = None
+        self.git_workbench_view: Optional[ft.Container] = None
+        self.infra_config_tool_view: Optional[ft.Container] = None
         
         # 记录当前显示的视图（用于状态恢复）
         self.current_sub_view: Optional[ft.Container] = None
@@ -137,6 +139,12 @@ class DevToolsView(ft.Container):
     def _safe_page_update(self) -> None:
         """安全地更新页面。"""
         page = getattr(self, '_saved_page', self._page)
+        if self.current_sub_view is not None and self.current_sub_view_type:
+            try:
+                from components.navigation_enhancements import decorate_tool_view
+                decorate_tool_view(page, f"dev.{self.current_sub_view_type}", self.current_sub_view)
+            except Exception:
+                pass
         if page:
             page.update()
     
@@ -758,6 +766,24 @@ class DevToolsView(ft.Container):
                     on_click=self._open_ftp_server,
                     tool_id="dev.ftp_server",
                 ),
+                # Git 可视化工作台
+                self._create_card(
+                    icon=ft.Icons.MERGE_TYPE_ROUNDED,
+                    title="Git 工作台",
+                    description="分支切换、暂存提交、可视化 Diff、Stash 与 AI Commit 建议",
+                    gradient_colors=("#F1502F", "#6E5494"),
+                    on_click=self._open_git_workbench,
+                    tool_id="dev.git_workbench",
+                ),
+                # Nginx / Docker Compose 检查与生成
+                self._create_card(
+                    icon=ft.Icons.SETTINGS_ETHERNET_ROUNDED,
+                    title="Nginx / Compose 工具",
+                    description="模板生成、语法/端口冲突/安全头体检与路由拓扑可视化",
+                    gradient_colors=("#009639", "#2496ED"),
+                    on_click=self._open_infra_config_tool,
+                    tool_id="dev.infra_config_tool",
+                ),
             ],
             wrap=True,
             spacing=PADDING_LARGE,
@@ -765,10 +791,46 @@ class DevToolsView(ft.Container):
             alignment=ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+
+        self._feature_grid = feature_cards
+        from components.navigation_enhancements import CategoryFilterBar, apply_category_grid_filter
+
+        def _on_filter(subgroup: str, query: str, compact: bool) -> None:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="dev",
+                subgroup=subgroup,
+                query=query,
+                compact_families=compact,
+            )
+            self._filter_bar.set_match_count(vis, tot)
+            try:
+                if getattr(self, "page", None) is not None:
+                    self.update()
+            except Exception:
+                pass
+
+        self._filter_bar = CategoryFilterBar(
+            "dev",
+            on_filter_change=_on_filter,
+            total_count=len(feature_cards.controls),
+            supports_compact_families=True,
+            config_service=self.config_service,
+        )
+        if self._filter_bar.compact_families:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="dev",
+                subgroup="all",
+                query="",
+                compact_families=True,
+            )
+            self._filter_bar.set_match_count(vis, tot)
         
         # 组装视图
         self.content = ft.Column(
             controls=[
+                self._filter_bar,
                 feature_cards,
             ],
             spacing=PADDING_MEDIUM,
@@ -853,6 +915,8 @@ class DevToolsView(ft.Container):
             ("MTR 路由追踪", set(), None, None, False),
             ("GitHub 加速", set(), None, None, False),
             ("FTP / TFTP 服务", _any_file, self._open_ftp_server, "ftp_server_view", True),
+            ("Git 工作台", _any_file, self._open_git_workbench, "git_workbench_view", True),
+            ("Nginx / Compose 工具", {'.conf', '.yaml', '.yml', '.txt'}, self._open_infra_config_tool, "infra_config_tool_view", False),
         ]
         
         # 卡片布局参数
@@ -1664,6 +1728,28 @@ class DevToolsView(ft.Container):
             self.current_sub_view_type = "ftp_server"
             self.parent_container.content = self.ftp_server_view
         self._safe_page_update()
+
+    def _open_git_workbench(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.git_workbench_view is None:
+            from views.dev_tools.git_workbench_view import GitWorkbenchView
+            self.git_workbench_view = GitWorkbenchView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.git_workbench_view
+            self.current_sub_view_type = "git_workbench"
+            self.parent_container.content = self.git_workbench_view
+        self._safe_page_update()
+
+    def _open_infra_config_tool(self, e: ft.ControlEvent = None) -> None:
+        self._hide_search_button()
+        if self.infra_config_tool_view is None:
+            from views.dev_tools.infra_config_view import InfraConfigView
+            self.infra_config_tool_view = InfraConfigView(self._saved_page, self.config_service, on_back=self._back_to_main)
+        if self.parent_container:
+            self.current_sub_view = self.infra_config_tool_view
+            self.current_sub_view_type = "infra_config_tool"
+            self.parent_container.content = self.infra_config_tool_view
+        self._safe_page_update()
     
     def _dispose_current_sub_view(self) -> None:
         """销毁当前活跃子视图并释放其内存与后台协程/监听句柄。"""
@@ -1729,6 +1815,8 @@ class DevToolsView(ft.Container):
                 "mtr_tool": "mtr_tool_view",
                 "github_accel": "github_accel_view",
                 "ftp_server": "ftp_server_view",
+                "git_workbench": "git_workbench_view",
+                "infra_config_tool": "infra_config_tool_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
             if view_attr:
@@ -1871,6 +1959,8 @@ class DevToolsView(ft.Container):
             "mtr_tool": self._open_mtr_tool,
             "github_accel": self._open_github_accel,
             "ftp_server": self._open_ftp_server,
+            "git_workbench": self._open_git_workbench,
+            "infra_config_tool": self._open_infra_config_tool,
         }
         
         # 查找并调用对应的方法

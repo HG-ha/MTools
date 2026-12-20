@@ -2036,3 +2036,80 @@ def register_all_tools():
         tool_id="others.reminder",
         gradient_colors=("#FF8008", "#FFC837"),
     )
+    register_tool_manual(
+        name="滚动长截图拼接",
+        description="自动剔除固定顶底栏、去重并无缝羽化拼接纵向/横向滚动截图",
+        category="图片处理",
+        keywords=[
+            "长截图", "滚动截图", "拼接长图", "接缝", "去重", "scroll stitch", "long screenshot",
+        ],
+        icon="VIEW_AGENDA_OUTLINED",
+        tool_id="image.scroll_stitch",
+        gradient_colors=("#11998E", "#38EF7D"),
+    )
+    register_tool_manual(
+        name="实时会议纪要",
+        description="麦克风离线实时听写，一键导出 MD/SRT 并提炼纪要与待办提醒",
+        category="媒体处理",
+        keywords=[
+            "会议纪要", "实时转写", "实时字幕", "听写", "录音转文字", "live transcribe", "meeting notes", "麦克风",
+        ],
+        icon="RECORD_VOICE_OVER_OUTLINED",
+        tool_id="audio.live_transcribe",
+        gradient_colors=("#00B4DB", "#0083B0"),
+    )
+    register_tool_manual(
+        name="Git 工作台",
+        description="分支切换、暂存提交、可视化 Diff、Stash 与 AI Commit 建议",
+        category="开发工具",
+        keywords=[
+            "git", "diff", "commit", "branch", "stash", "版本控制", "提交", "代码审查", "ai commit",
+        ],
+        icon="MERGE_TYPE_ROUNDED",
+        tool_id="dev.git_workbench",
+        gradient_colors=("#F1502F", "#6E5494"),
+    )
+    register_tool_manual(
+        name="Nginx / Compose 工具",
+        description="模板生成、语法/端口冲突/安全头体检与路由拓扑可视化",
+        category="开发工具",
+        keywords=[
+            "nginx", "docker compose", "compose", "反向代理", "配置检查", "端口冲突", "yaml", "infra",
+        ],
+        icon="SETTINGS_ETHERNET_ROUNDED",
+        tool_id="dev.infra_config_tool",
+        gradient_colors=("#009639", "#2496ED"),
+    )
+    register_tool_manual(
+        name="屏幕贴图与标注",
+        description="截图置顶悬浮贴屏、滚轮缩放改透明度，支持框线/箭头/马赛克/文字标注",
+        category="其他工具",
+        keywords=[
+            "贴图", "截图", "标注", "马赛克", "置顶", "snipaste", "pin", "screenshot", "annotate",
+        ],
+        icon="PUSH_PIN_OUTLINED",
+        tool_id="others.screen_pin",
+        gradient_colors=("#EC008C", "#FC6767"),
+    )
+    register_tool_manual(
+        name="取色器与标尺",
+        description="放大镜屏幕吸色（多格式代码复制）与拖拽测量屏幕像素间距",
+        category="其他工具",
+        keywords=[
+            "取色", "吸色", "取色器", "标尺", "像素测量", "tailwind", "hex", "rgb", "color picker", "ruler",
+        ],
+        icon="COLORIZE_ROUNDED",
+        tool_id="others.screen_ruler_picker",
+        gradient_colors=("#3B82F6", "#8B5CF6"),
+    )
+    register_tool_manual(
+        name="发票批量汇总",
+        description="离线识别电子 PDF/拍照发票与行程单，重复检测并导出带公式 Excel",
+        category="其他工具",
+        keywords=[
+            "发票", "报销", "票据", "增值税", "全电票", "行程单", "excel", "汇总", "查重", "invoice",
+        ],
+        icon="RECEIPT_LONG_OUTLINED",
+        tool_id="others.invoice_extractor",
+        gradient_colors=("#0BA360", "#3CBA92"),
+    )

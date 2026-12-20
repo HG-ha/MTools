@@ -240,7 +240,7 @@ class ZeroDepDevExpansionTests(unittest.TestCase):
 
         parent = ft.Container()
         dev_view = DevToolsView(self.page, self.config, EncodingService(), parent)
-        dev_grid = dev_view.content.controls[0]
+        dev_grid = dev_view._feature_grid
         self.assertEqual(len(dev_grid.controls), len(dev_view._drop_tool_map))
         new_dev_names = (
             "json_query_diff", "csv_tool", "url_parser", "radix_calc", "keygen",
@@ -252,7 +252,7 @@ class ZeroDepDevExpansionTests(unittest.TestCase):
             dev_view._back_to_main()
 
         others_view = OthersView(self.page, self.config, parent)
-        others_grid = others_view.content.controls[0]
+        others_grid = others_view._feature_grid
         self.assertEqual(len(others_grid.controls), len(others_view._drop_tool_map))
         for tname in ("project_stats", "svg_tool"):
             others_view.open_tool(tname)
@@ -270,7 +270,7 @@ class ZeroDepDevExpansionTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 162)
+        self.assertEqual(all_tool_count(), 169)
         new_tool_ids = (
             "dev.json_query_diff", "dev.csv_tool", "dev.url_parser", "dev.radix_calc",
             "dev.keygen", "dev.text_process", "dev.env_tool", "dev.mock_data",

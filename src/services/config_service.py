@@ -600,6 +600,22 @@ class ConfigService:
             是否已置顶
         """
         return tool_id in self.get_pinned_tools()
+
+    def record_recent_tool(self, tool_id: str, max_items: int = 16) -> None:
+        """记录最近打开的工具（按最近使用时间倒序去重）。"""
+        tid = str(tool_id or "").strip()
+        if not tid or "." not in tid:
+            return
+        recent = [str(x) for x in self.get_config_value("recent_tools", []) if x]
+        if tid in recent:
+            recent.remove(tid)
+        recent.insert(0, tid)
+        self.set_config_value("recent_tools", recent[: max(1, int(max_items))])
+
+    def get_recent_tools(self, limit: int = 12) -> list[str]:
+        """获取最近使用的 tool_id 列表（最新在前）。"""
+        recent = [str(x) for x in self.get_config_value("recent_tools", []) if x]
+        return recent[: max(0, int(limit))]
     
     def get_temp_dir(self) -> Path:
         """获取临时文件目录。

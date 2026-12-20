@@ -345,6 +345,12 @@ class CustomTitleBar(ft.Container):
             on_exit=_on_exit,
         )
 
+    def _on_titlebar_search_click(self, e: ft.ControlEvent = None) -> None:
+        """从标题栏打开全局智能搜索面板。"""
+        mv = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
+        if mv is not None and hasattr(mv, "_open_search"):
+            mv._open_search(e)
+
     def sync_view_mode_icon(self, mode: str) -> None:
         """同步标题栏工具展示模式切换按钮的图标与提示。"""
         if hasattr(self, "view_mode_icon") and self.view_mode_icon is not None:
@@ -479,6 +485,38 @@ class CustomTitleBar(ft.Container):
             ),
         )
 
+        self.search_entry = ft.Container(
+            key="search_fab",
+            content=ft.Row(
+                controls=[
+                    ft.Icon(ft.Icons.SEARCH_ROUNDED, size=13, color=ft.Colors.ON_SURFACE_VARIANT),
+                    ft.Text(
+                        "搜索工具…",
+                        size=11,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    ft.Text(
+                        "⌘K" if is_mac else "Ctrl+K",
+                        size=9.5,
+                        color=ft.Colors.OUTLINE,
+                    ),
+                ],
+                spacing=5,
+                tight=True,
+                vertical_alignment=ft.CrossAxisAlignment.CENTER,
+            ),
+            height=20 if is_mac else 22,
+            padding=ft.Padding.symmetric(horizontal=9),
+            margin=ft.Margin.only(right=6),
+            border_radius=10 if is_mac else 11,
+            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.ON_SURFACE),
+            border=ft.Border.all(0.75, ft.Colors.OUTLINE_VARIANT),
+            tooltip="全局搜索与剪贴板直达 (⌘K / Ctrl+K)",
+            ink=True,
+            on_click=self._on_titlebar_search_click,
+            visible=True,
+        )
+
         # ── 后台活动工具指示胶囊（仅在存在运行中/常驻/已完成工具时显示，保持与标题栏等高精简） ──
         self._active_tools_sig: Optional[tuple] = None
         self.active_tools_dot = ft.Container(
@@ -523,6 +561,7 @@ class CustomTitleBar(ft.Container):
 
             right_section = ft.Row(
                 controls=[
+                    self.search_entry,
                     self.active_tools_chip,
                     self.weather_container,
                     self.view_mode_icon,
@@ -570,6 +609,7 @@ class CustomTitleBar(ft.Container):
 
             right_section = ft.Row(
                 controls=[
+                    self.search_entry,
                     self.active_tools_chip,
                     self.weather_container,
                     self.view_mode_icon,

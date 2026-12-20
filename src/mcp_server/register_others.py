@@ -40,6 +40,7 @@ def _mtools_others_impl():
             "clipboard_history", "folder_watcher", "fulltext_search", "data_chart", "shamir_secret", "hosts_timezone",
             "lan_transfer", "excel_tool",
             "system_monitor", "pptx_epub_tool", "notepad", "reminder",
+            "screen_pin", "screen_ruler_picker", "invoice_extractor",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -623,6 +624,32 @@ def _mtools_others_impl():
                     )
                     return ok({"delivery": res})
                 return fail(f"未知 reminder_op: {reminder_op}")
+            if action == "screen_pin":
+                from services.screen_overlay_service import ScreenPinManager
+                mgr = ScreenPinManager(get_config_service())
+                return ok({"pins": mgr.list_pins(), "note": "悬浮置顶贴图与标注请在桌面 GUI 使用"})
+            if action == "screen_ruler_picker":
+                from services.screen_overlay_service import format_color_codes
+                hx = (text or "#3B82F6").strip().lstrip("#")
+                if len(hx) == 3:
+                    hx = "".join(c * 2 for c in hx)
+                if len(hx) == 6:
+                    r, g, b = int(hx[0:2], 16), int(hx[2:4], 16), int(hx[4:6], 16)
+                    return ok(format_color_codes(r, g, b))
+                return fail("请传入有效的 6 位或 3 位 HEX 颜色（如 #3B82F6）")
+            if action == "invoice_extractor":
+                from services.invoice_extractor_service import InvoiceExtractorService, parse_invoice_text
+                svc = InvoiceExtractorService()
+                if input_paths or input_path:
+                    paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                    recs = svc.extract_batch(paths)
+                    out = None
+                    if output_path:
+                        out = svc.export_to_excel(recs, Path(output_path).expanduser().resolve())
+                    return ok({"count": len(recs), "excel_path": str(out) if out else "", "records": [r.to_dict() for r in recs]})
+                if text:
+                    return ok({"record": parse_invoice_text(text).to_dict()})
+                return fail("请提供 input_paths（PDF/图片路径，逗号分隔）或 text")
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

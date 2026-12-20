@@ -300,11 +300,17 @@ class AutoUpdater:
             elif archive_path.name.endswith(".tar.gz"):
                 import tarfile
                 with tarfile.open(archive_path, "r:gz") as tar_ref:
-                    tar_ref.extractall(extract_dir)
+                    try:
+                        tar_ref.extractall(extract_dir, filter="data")
+                    except TypeError:
+                        tar_ref.extractall(extract_dir)
             elif archive_path.name.endswith(".tar.xz"):
                 import tarfile
                 with tarfile.open(archive_path, "r:xz") as tar_ref:
-                    tar_ref.extractall(extract_dir)
+                    try:
+                        tar_ref.extractall(extract_dir, filter="data")
+                    except TypeError:
+                        tar_ref.extractall(extract_dir)
             else:
                 raise Exception(f"不支持的压缩格式: {archive_path.suffix}")
 

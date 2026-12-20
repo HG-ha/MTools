@@ -177,6 +177,10 @@ class MainView(ft.Column):
         self._encoding_service: Optional["EncodingService"] = None
         self._ffmpeg_service: Optional["FFmpegService"] = None
         
+        # 保存打开的工具标签状态
+        self._open_tool_tabs: list[str] = []
+        self._active_tool_id: str = ""
+
         # 创建自定义标题栏（传递配置服务以保存窗口状态）
         self.title_bar: CustomTitleBar = CustomTitleBar(page, self.config_service)
         
@@ -274,9 +278,18 @@ class MainView(ft.Column):
                 if hasattr(sub_view, 'add_files'):
                     sub_view.add_files(files)
                     return
-            
-            # 备用：显示提示
-            self._show_drop_hint("当前页面不支持文件拖放")
+
+            # 3. 拖放到首页或分类网格时弹出智能识别推荐面板
+            try:
+                from components.navigation_enhancements import show_smart_drop_dialog
+
+                show_smart_drop_dialog(
+                    self._page,
+                    files,
+                    on_pick_tool=lambda tid, fls: self.open_tool_with_payload(tid, files=fls),
+                )
+            except Exception:
+                self._show_drop_hint("当前页面不支持文件拖放")
         
         self._page.run_thread(dispatch)
     
@@ -354,28 +367,15 @@ class MainView(ft.Column):
             bgcolor=ft.Colors.TRANSPARENT,
         )
         
-        # 保留右下角的搜索入口，用紧凑的中性样式减少对内容的遮挡。
-        self.search_entry = SurfaceContainer(
-            surface_role="card",
-            key="search_fab",
-            content=ft.Row(
-                controls=[
-                    ft.Icon(ft.Icons.SEARCH, size=15),
-                    ft.Text("搜索", size=12, weight=ft.FontWeight.W_500),
-                ],
-                spacing=4,
-                alignment=ft.MainAxisAlignment.CENTER,
-            ),
-            width=64,
-            height=28,
-            border_radius=7,
-            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
-            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            right=10,
-            bottom=10,
-            tooltip="搜索工具 (⌘K / Ctrl+K)",
-            on_click=self._open_search,
-            ink=True,
+        # 顶部搜索入口已迁入自定义标题栏，避免悬浮在右下角遮挡卡片内容
+        self.search_entry = self.title_bar.search_entry
+
+        # 已打开工具多标签工作台栏（仅在存在打开/后台保活工具时显示）
+        from components.navigation_enhancements import OpenToolTabsBar
+        self.open_tabs_bar = OpenToolTabsBar(
+            on_select=self._on_open_tab_select,
+            on_close=self._on_open_tab_close,
+            on_close_all=self._on_close_all_idle_tabs,
         )
 
         # 设置按钮（放在导航栏底部）
@@ -488,13 +488,12 @@ class MainView(ft.Column):
             expand=True,
         )
         
-        # 组装主视图（标题栏 + 主内容）
+        # 组装主视图（标题栏 + 可选多标签栏 + 主内容）
         self.controls = [
             self.title_bar,
+            self.open_tabs_bar,
             main_content,
         ]
-
-        self._page.overlay.append(self.search_entry)
         
         # 共享 FilePicker：Flet 0.84 中 FilePicker 是 Service，需注册到 page.services
         shared_fp = ft.FilePicker()
@@ -708,6 +707,8 @@ class MainView(ft.Column):
             self.navigation_container.visible = not enabled
         if getattr(self, "search_entry", None) is not None:
             self.search_entry.visible = False if enabled else self._is_catalog_root_view()
+        if getattr(self, "open_tabs_bar", None) is not None:
+            self.open_tabs_bar.visible = False if enabled else bool(self._open_tool_tabs)
         if getattr(self, "title_bar", None) is not None:
             self.title_bar.visible = not (enabled and os_fullscreen)
 
@@ -788,6 +789,7 @@ class MainView(ft.Column):
         # 根据路由路径确定要显示的内容和导航栏选中项
         if not parts or parts[0] == "":
             # 根路径 "/" - 推荐页
+            self._active_tool_id = ""
             if self.show_recommendations:
                 self.content_container.content = self.recommendations_view
                 self.navigation_rail.selected_index = 0
@@ -800,6 +802,7 @@ class MainView(ft.Column):
                 self._last_route = None  # 清除记录，允许重定向
                 self._safe_go("/image")
                 return
+            self._sync_open_tabs_bar(update=False)
         
         elif parts[0] == "image":
             # 图片处理路由
@@ -821,6 +824,8 @@ class MainView(ft.Column):
             else:
                 # 有子路径，如 "/image/compress"
                 tool_name = "/".join(parts[1:])
+                canonical_tid = f"image.{tool_name.replace('/', '.')}"
+                self._record_opened_tool(canonical_tid)
                 if hasattr(view, 'open_tool'):
                     self._schedule_route_open(
                         route=route,
@@ -850,6 +855,9 @@ class MainView(ft.Column):
             else:
                 # 有子路径，如 "/media/video_compress"
                 sub_view_name = parts[1]
+                canonical_tid = self._resolve_media_tool_id(sub_view_name)
+                if canonical_tid:
+                    self._record_opened_tool(canonical_tid)
                 if hasattr(view, '_open_view'):
                     self._schedule_route_open(
                         route=route,
@@ -879,6 +887,7 @@ class MainView(ft.Column):
             else:
                 # 有子路径，如 "/dev/json_viewer"
                 tool_name = "/".join(parts[1:])
+                self._record_opened_tool(f"dev.{tool_name.replace('/', '.')}")
                 if hasattr(view, 'open_tool'):
                     self._schedule_route_open(
                         route=route,
@@ -908,6 +917,7 @@ class MainView(ft.Column):
             else:
                 # 有子路径，如 "/others/weather"
                 tool_name = "/".join(parts[1:])
+                self._record_opened_tool(f"others.{tool_name.replace('/', '.')}")
                 if hasattr(view, 'open_tool'):
                     self._schedule_route_open(
                         route=route,
@@ -958,7 +968,142 @@ class MainView(ft.Column):
             return
         
         # 更新页面
+        self._sync_open_tabs_bar(update=False)
         page.update()
+
+    @staticmethod
+    def _resolve_media_tool_id(sub_view_name: str) -> str:
+        from services.active_tools_service import _SUB_VIEW_TO_TOOL_ID
+        mapped = _SUB_VIEW_TO_TOOL_ID.get(("media", sub_view_name))
+        if mapped:
+            return mapped
+        if sub_view_name == "live_transcribe":
+            return "audio.live_transcribe"
+        if sub_view_name == "screen_record":
+            return "video.screen_record"
+        if sub_view_name.startswith("audio_"):
+            return "audio." + sub_view_name.removeprefix("audio_")
+        if sub_view_name.startswith("video_"):
+            return "video." + sub_view_name.removeprefix("video_")
+        return ""
+
+    def _record_opened_tool(self, tool_id: str) -> None:
+        from utils import get_tool
+        if not tool_id or get_tool(tool_id) is None:
+            return
+        self._active_tool_id = tool_id
+        if hasattr(self.config_service, "record_recent_tool"):
+            try:
+                self.config_service.record_recent_tool(tool_id)
+            except Exception:
+                pass
+        if tool_id not in self._open_tool_tabs:
+            self._open_tool_tabs.append(tool_id)
+            if len(self._open_tool_tabs) > 8:
+                try:
+                    from services.active_tools_service import ActiveToolsManager
+                    mgr = ActiveToolsManager.instance()
+                    busy_ids = {x.tool_id for x in mgr.last_snapshot() if x.is_busy or x.is_pinned}
+                except Exception:
+                    busy_ids = set()
+                for idx, tid in enumerate(self._open_tool_tabs):
+                    if tid != tool_id and tid not in busy_ids:
+                        self._open_tool_tabs.pop(idx)
+                        break
+
+    def _sync_open_tabs_bar(self, *, update: bool = True) -> None:
+        bar = getattr(self, "open_tabs_bar", None)
+        if bar is None:
+            return
+        if getattr(self, "_immersive_fullscreen", False):
+            bar.visible = False
+            return
+        from utils import get_tool
+        status_map: dict[str, str] = {}
+        try:
+            from services.active_tools_service import ActiveToolsManager
+            mgr = ActiveToolsManager.instance()
+            for info in mgr.last_snapshot():
+                status_map[info.tool_id] = info.status
+        except Exception:
+            pass
+
+        tabs: list[dict] = []
+        for tid in list(self._open_tool_tabs):
+            meta = get_tool(tid)
+            if meta is None:
+                continue
+            tabs.append({
+                "tool_id": tid,
+                "name": meta.name,
+                "icon": meta.icon,
+                "status": status_map.get(tid, "idle"),
+            })
+        # 为当前打开的工具视图自动补挂「同家族切换条」与「下一步 → 结果流转条」
+        if self._active_tool_id and self.content_container is not None:
+            try:
+                from components.navigation_enhancements import decorate_tool_view
+                decorate_tool_view(self._page, self._active_tool_id, self.content_container.content)
+            except Exception:
+                pass
+        changed = bar.sync_tabs(tabs, active_tool_id=self._active_tool_id)
+        if changed and update and self._page:
+            try:
+                bar.update()
+            except Exception:
+                pass
+
+    def _on_open_tab_select(self, tool_id: str) -> None:
+        self._open_tool_by_id(tool_id)
+
+    def _on_open_tab_close(self, tool_id: str) -> None:
+        try:
+            from services.active_tools_service import ActiveToolsManager
+            mgr = ActiveToolsManager.instance()
+            info = next((x for x in mgr.last_snapshot() if x.tool_id == tool_id), None)
+            if info is not None and info.is_busy:
+                self._show_drop_hint(f"「{info.name}」正在后台运行，如需中止请在右上角活动面板停止")
+                return
+            if info is not None:
+                mgr.release(tool_id)
+        except Exception:
+            pass
+        if tool_id in self._open_tool_tabs:
+            self._open_tool_tabs.remove(tool_id)
+        if self._active_tool_id == tool_id:
+            if self._open_tool_tabs:
+                next_tid = self._open_tool_tabs[-1]
+                self._open_tool_by_id(next_tid)
+                return
+            self._active_tool_id = ""
+            if not self._navigate_back_current_tool():
+                self._safe_go("/" if self.show_recommendations else "/image")
+        self._sync_open_tabs_bar(update=True)
+
+    def _on_close_all_idle_tabs(self) -> None:
+        try:
+            from services.active_tools_service import ActiveToolsManager
+            mgr = ActiveToolsManager.instance()
+            busy_ids = {x.tool_id for x in mgr.last_snapshot() if x.is_busy or x.is_pinned}
+        except Exception:
+            busy_ids = set()
+        self._open_tool_tabs = [tid for tid in self._open_tool_tabs if tid in busy_ids]
+        if self._active_tool_id and self._active_tool_id not in self._open_tool_tabs:
+            self._active_tool_id = ""
+            if not self._navigate_back_current_tool():
+                self._safe_go("/" if self.show_recommendations else "/image")
+        self._sync_open_tabs_bar(update=True)
+
+    def _cycle_open_tab(self, step: int = 1) -> bool:
+        if len(self._open_tool_tabs) < 2:
+            return False
+        if self._active_tool_id in self._open_tool_tabs:
+            idx = self._open_tool_tabs.index(self._active_tool_id)
+            next_tid = self._open_tool_tabs[(idx + step) % len(self._open_tool_tabs)]
+        else:
+            next_tid = self._open_tool_tabs[0]
+        self._open_tool_by_id(next_tid)
+        return True
     
     def _on_navigation_change(self, e: ft.ControlEvent) -> None:
         """导航变更事件处理（使用路由系统）。
@@ -1036,6 +1181,7 @@ class MainView(ft.Column):
                 "speed": "audio_speed",
                 "vocal_extraction": "vocal_extraction",
                 "to_text": "audio_to_text",
+                "live_transcribe": "live_transcribe",
                 "edit": "audio_edit",
                 "effects": "audio_effects",
                 "split_track": "audio_split",
@@ -1191,6 +1337,11 @@ class MainView(ft.Column):
             e.alt and (e.key or "").lower() in ("arrow left", "left") and not e.ctrl and not e.meta
         ):
             if self._navigate_back_current_tool():
+                return
+
+        # 已打开工具标签循环切换：Ctrl+Tab / Alt+]
+        if (e.ctrl and (e.key or "").lower() == "tab") or (e.alt and e.key == "]" and not e.ctrl and not e.meta):
+            if self._cycle_open_tab(-1 if e.shift else 1):
                 return
         # 应用内剪贴板历史快捷键兜底（Linux 或系统热键未激活时依然可用）
         if self.config_service.get_config_value("clipboard_hotkey_enabled", True):

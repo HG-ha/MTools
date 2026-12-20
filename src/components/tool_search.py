@@ -86,6 +86,7 @@ class ToolSearchDialog(ft.AlertDialog):
                     ],
                     spacing=10,
                     tight=True,
+                    horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
                 ),
                 width=620,
                 height=490,

@@ -44,7 +44,7 @@ def register(mcp) -> None:
 
 def _mtools_audio_impl():
     def mtools_audio(
-        action: Literal["format", "compress", "speed", "vocal_extraction", "to_text", "text_to_speech", "edit", "effects", "split_track"],
+        action: Literal["format", "compress", "speed", "vocal_extraction", "to_text", "live_transcribe", "text_to_speech", "edit", "effects", "split_track"],
         input_path: str = "",
         output_path: str = "",
         input_paths: str = "",
@@ -121,6 +121,9 @@ def _mtools_audio_impl():
                 tts.generate_to_file(text, out, speed=speed, output_format=fmt)
                 tts.unload_model()
                 return ok({"output_path": str(out), "engine": "local", "model_key": key})
+            if action == "live_transcribe":
+                from services.live_transcribe_service import list_audio_input_devices
+                return ok({"devices": list_audio_input_devices(), "note": "实时麦克风听写请在 MTools 桌面端『实时会议纪要』视图中启动"})
             src = resolve_input(input_path)
             if action == "format":
                 from services.audio_service import AudioService

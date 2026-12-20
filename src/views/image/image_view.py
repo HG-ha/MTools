@@ -119,6 +119,7 @@ class ImageView(ft.Container):
         self.sprite_sheet_view = None  # CSS 雪碧图与图集拆分视图
         self.exif_gps_view = None  # EXIF 时间校准与 GPS 视图
         self.wcag_wallpaper_view = None  # WCAG 对比度与壁纸视图
+        self.scroll_stitch_view = None  # 滚动长截图拼接视图
         
         # 记录当前显示的视图（用于状态恢复）
         self.current_sub_view: Optional[ft.Container] = None
@@ -131,6 +132,19 @@ class ImageView(ft.Container):
     def _safe_page_update(self) -> None:
         """安全地更新页面,处理布局重建后页面引用丢失的情况。"""
         page = getattr(self, '_saved_page', self._page)
+        if self.current_sub_view is not None and self.current_sub_view_type:
+            try:
+                from components.navigation_enhancements import decorate_tool_view
+                sub_t = self.current_sub_view_type
+                alias_map = {
+                    "remove_exif": "image.exif",
+                    "puzzle_merge": "image.puzzle.merge",
+                    "puzzle_split": "image.puzzle.split",
+                }
+                tid = alias_map.get(sub_t, f"image.{sub_t}")
+                decorate_tool_view(page, tid, self.current_sub_view)
+            except Exception:
+                pass
         if page:
             page.update()
     
@@ -494,6 +508,14 @@ class ImageView(ft.Container):
                     on_click=self._open_wcag_wallpaper_dialog,
                     tool_id="image.wcag_wallpaper",
                 ),
+                self._create_card(
+                    icon=ft.Icons.VIEW_AGENDA_OUTLINED,
+                    title="滚动长截图拼接",
+                    description="自动剔除固定顶底栏、去重并无缝羽化拼接纵向/横向滚动截图",
+                    gradient_colors=("#11998E", "#38EF7D"),
+                    on_click=self._open_scroll_stitch_dialog,
+                    tool_id="image.scroll_stitch",
+                ),
             ],
             wrap=True,  # 自动换行
             spacing=PADDING_LARGE,
@@ -506,8 +528,45 @@ class ImageView(ft.Container):
         self._scroll_offset_y = 0.0
         
         # 组装视图 - 确保内容从左上角开始排列
+        self._feature_grid = feature_cards
+        from components.navigation_enhancements import CategoryFilterBar, apply_category_grid_filter
+
+        def _on_filter(subgroup: str, query: str, compact: bool) -> None:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="image",
+                subgroup=subgroup,
+                query=query,
+                compact_families=compact,
+            )
+            self._filter_bar.set_match_count(vis, tot)
+            try:
+                if getattr(self, "page", None) is not None:
+                    self.update()
+            except Exception:
+                pass
+
+        self._filter_bar = CategoryFilterBar(
+            "image",
+            on_filter_change=_on_filter,
+            total_count=len(feature_cards.controls),
+            supports_compact_families=True,
+            config_service=self.config_service,
+        )
+        if self._filter_bar.compact_families:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="image",
+                subgroup="all",
+                query="",
+                compact_families=True,
+            )
+            self._filter_bar.set_match_count(vis, tot)
+
+        # 组装视图
         self.content = ft.Column(
             controls=[
+                self._filter_bar,
                 feature_cards,
             ],
             spacing=PADDING_MEDIUM,
@@ -562,6 +621,7 @@ class ImageView(ft.Container):
             ("CSS 雪碧图与图集拆分", _img_no_gif, self._open_sprite_sheet_dialog, "sprite_sheet_view"),
             ("EXIF 校准与 GPS 转换", _img_no_gif, self._open_exif_gps_dialog, "exif_gps_view"),
             ("WCAG 对比度与 4K 壁纸", set(), None, None),
+            ("滚动长截图拼接", _img_no_gif, self._open_scroll_stitch_dialog, "scroll_stitch_view"),
         ]
         
         # 卡片布局参数（需要与 FeatureCard 的实际尺寸匹配）
@@ -1551,6 +1611,20 @@ class ImageView(ft.Container):
         self.current_sub_view_type = "wcag_wallpaper"
         self.parent_container.content = self.wcag_wallpaper_view
         self._safe_page_update()
+
+    def _open_scroll_stitch_dialog(self, e: ft.ControlEvent = None) -> None:
+        if not self.parent_container:
+            return
+        self._hide_search_button()
+        if not self.scroll_stitch_view:
+            from views.image.scroll_stitch_view import ScrollStitchView
+            self.scroll_stitch_view = ScrollStitchView(
+                self._saved_page, self.config_service, on_back=self._back_to_main,
+            )
+        self.current_sub_view = self.scroll_stitch_view
+        self.current_sub_view_type = "scroll_stitch"
+        self.parent_container.content = self.scroll_stitch_view
+        self._safe_page_update()
     
     def _dispose_current_sub_view(self) -> None:
         """销毁当前图片子视图并卸载大图缓存与模型引用。"""
@@ -1593,6 +1667,7 @@ class ImageView(ft.Container):
                 "sprite_sheet": "sprite_sheet_view",
                 "exif_gps": "exif_gps_view",
                 "wcag_wallpaper": "wcag_wallpaper_view",
+                "scroll_stitch": "scroll_stitch_view",
                 "image_tools_install": "image_tools_install_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
@@ -1749,6 +1824,7 @@ class ImageView(ft.Container):
             "sprite_sheet": self._open_sprite_sheet_dialog,
             "exif_gps": self._open_exif_gps_dialog,
             "wcag_wallpaper": self._open_wcag_wallpaper_dialog,
+            "scroll_stitch": self._open_scroll_stitch_dialog,
         }
         
         # 查找并调用对应的方法

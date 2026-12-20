@@ -38,7 +38,7 @@ def _mtools_image_impl():
             "puzzle_merge", "puzzle_split", "search", "ocr", "color_space", "border", "depth",
             "face_blur", "qrcode_decode", "doc_scan", "app_icon", "screenshot_beautify", "dedup",
             "diff", "palette", "filter", "blind_watermark", "social_ascii",
-            "subtitle_long", "sprite_sheet", "exif_gps", "wcag_wallpaper", "face_swap",
+            "subtitle_long", "sprite_sheet", "exif_gps", "wcag_wallpaper", "face_swap", "scroll_stitch",
         ],
         input_path: str = "",
         output_path: str = "",
@@ -532,6 +532,13 @@ def _mtools_image_impl():
                     s = int(seed) if seed > 0 else 42
                     return ok(ImageCreativeService.generate_wallpaper(out, style=wallpaper_style, width=w, height=h, seed=s))
                 return ok(ImageCreativeService.check_wcag_contrast(color or "#FFFFFF", bg_color or "#2563EB"))
+            if action == "scroll_stitch":
+                from services.scroll_stitch_service import ScrollStitchService
+                raw_paths = [resolve_input(p.strip()) for p in (input_paths or input_path).split(",") if p.strip()]
+                if len(raw_paths) < 2:
+                    return fail("scroll_stitch 需要逗号分隔的至少 2 张图片路径 (input_paths)")
+                out = Path(output_path).expanduser().resolve() if output_path else get_output_dir() / "scroll_stitched.png"
+                return ok(ScrollStitchService().stitch_images(raw_paths, output_path=out))
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

@@ -1,36 +1,76 @@
 # -*- coding: utf-8 -*-
 """推荐视图模块。
 
-基于用户使用历史智能推荐工具。
+包含「置顶常用」「最近使用 / 智能推荐」「一键场景模板」三段式桌面工作台首页。
 """
 
 import sys
-from pathlib import Path
 from typing import Optional, List
 
 import flet as ft
-from components.workspace_ui import tool_grid, tool_grid_index
-from utils.file_utils import wrap_dropzone
 
 from components import FeatureCard
+from components.surface import SurfaceContainer
+from components.workspace_ui import status_pill, tool_grid, tool_grid_index
 from constants import (
     NAVIGATION_RAIL_WIDTH,
     PADDING_LARGE,
     PADDING_MEDIUM,
     PADDING_SMALL,
-    BORDER_RADIUS_MEDIUM,
 )
 from services import ConfigService
 from utils import get_all_tools, get_tool
+from utils.file_utils import wrap_dropzone
+
+
+_SCENARIO_SHORTCUTS: list[dict] = [
+    {
+        "title": "截图去隐私美化",
+        "subtitle": "人脸/文字打码 → 美化 → 贴图",
+        "icon": ft.Icons.AUTO_AWESOME_MOSAIC,
+        "tool_id": "image.screenshot_beautify",
+        "chain": "隐私打码 · 美化 · 压缩",
+    },
+    {
+        "title": "视频压字幕瘦身",
+        "subtitle": "录屏/视频 → 生成字幕 → 压体积",
+        "icon": ft.Icons.SUBTITLES_OUTLINED,
+        "tool_id": "video.subtitle",
+        "chain": "字幕 · 压制 · 压缩",
+    },
+    {
+        "title": "扫描文档转可搜索 PDF",
+        "subtitle": "PDF OCR 双层文字 · 电子签章 · 压缩",
+        "icon": ft.Icons.DOCUMENT_SCANNER_OUTLINED,
+        "tool_id": "others.pdf_tool",
+        "chain": "OCR · 签章 · 对比",
+    },
+    {
+        "title": "发票识别汇总 Excel",
+        "subtitle": "批量 OCR 解析税号金额并去重导出",
+        "icon": ft.Icons.RECEIPT_LONG_OUTLINED,
+        "tool_id": "others.invoice_extractor",
+        "chain": "识别 · 查重 · 汇总",
+    },
+    {
+        "title": "实时会议纪要",
+        "subtitle": "麦克风离线转写 · AI 提炼待办提醒",
+        "icon": ft.Icons.RECORD_VOICE_OVER_OUTLINED,
+        "tool_id": "audio.live_transcribe",
+        "chain": "听写 · 纪要 · 提醒",
+    },
+    {
+        "title": "线上接口与服务排查",
+        "subtitle": "HTTP 套件 · MTR 追踪 · Docker 面板",
+        "icon": ft.Icons.TROUBLESHOOT_ROUNDED,
+        "tool_id": "dev.http_client",
+        "chain": "接口 · 路由 · 容器",
+    },
+]
 
 
 class RecommendationsView(ft.Container):
-    """推荐视图类。
-    
-    基于用户使用历史智能推荐工具，包括：
-    - 根据使用频率推荐
-    - 智能推荐常用工具
-    """
+    """推荐视图类：置顶常用 + 最近使用/智能推荐 + 场景快捷入口。"""
 
     _keep_mounted: bool = True
 
@@ -43,185 +83,240 @@ class RecommendationsView(ft.Container):
         config_service: Optional[ConfigService] = None,
         on_tool_click: Optional[callable] = None,
     ) -> None:
-        """初始化推荐视图。
-        
-        Args:
-            page: Flet页面对象
-            config_service: 配置服务实例
-            on_tool_click: 工具点击回调
-        """
         super().__init__()
-        # 使用 _saved_page 保存传入的 page，避免与 Flet 控件的 page 属性冲突
         self._saved_page: ft.Page = page
         self.config_service: ConfigService = config_service if config_service else ConfigService()
         self.on_tool_click_handler: Optional[callable] = on_tool_click
-        
+
         self.expand: bool = True
         self._scroll_offset_y = 0
-        self.padding: ft.padding = ft.Padding.only(
+        self.padding = ft.Padding.only(
             left=PADDING_MEDIUM,
             right=PADDING_MEDIUM,
             top=PADDING_MEDIUM,
-            bottom=PADDING_MEDIUM
+            bottom=PADDING_MEDIUM,
         )
-        
-        # 创建UI组件
+        self._last_state_sig: Optional[tuple] = None
         self._build_ui()
-    
-    def _build_ui(self) -> None:
-        """构建用户界面。"""
-        # 获取推荐的工具ID列表（置顶优先）
-        recommended_tool_ids = self._get_recommended_tool_ids()
-        self._last_recommended_ids = list(recommended_tool_ids)
-        self._last_pinned_ids = list(self.config_service.get_pinned_tools())
-        
-        # 构建工具卡片
-        recommended_cards = self._build_tool_cards(recommended_tool_ids)
-        
-        self.key = "recommendations_page"
-        # 组装内容 - 只显示工具卡片
-        self.content = ft.Column(
-            controls=[
-                tool_grid(
-                    controls=recommended_cards if recommended_cards else [
-                        ft.Text("暂无推荐工具，右键点击任意工具卡片可置顶", color=ft.Colors.ON_SURFACE_VARIANT)
+
+    def _get_pinned_ids(self) -> List[str]:
+        pinned = list(self.config_service.get_pinned_tools())
+        if sys.platform != "win32":
+            pinned = [tid for tid in pinned if tid != "others.windows_update"]
+        return [tid for tid in pinned if get_tool(tid) is not None]
+
+    def _get_recent_ids(self, exclude: set[str], limit: int = 8) -> List[str]:
+        if hasattr(self.config_service, "get_recent_tools"):
+            raw_recent = list(self.config_service.get_recent_tools(limit=16))
+        else:
+            raw_recent = []
+        out: List[str] = []
+        for tid in raw_recent:
+            if tid in exclude:
+                continue
+            if sys.platform != "win32" and tid == "others.windows_update":
+                continue
+            if get_tool(tid) is not None:
+                out.append(tid)
+            if len(out) >= limit:
+                break
+        return out
+
+    def _get_frequent_or_default_ids(self, exclude: set[str], limit: int = 8) -> List[str]:
+        tool_usage_count = self.config_service.get_config_value("tool_usage_count", {})
+        recommended_tool_ids: List[str] = []
+        if tool_usage_count:
+            sorted_tools = sorted(tool_usage_count.items(), key=lambda x: x[1], reverse=True)
+            name_to_id = {m.name: m.tool_id for m in get_all_tools()}
+            for name, _ in sorted_tools:
+                tid = name_to_id.get(name)
+                if not tid or tid in exclude:
+                    continue
+                if sys.platform != "win32" and tid == "others.windows_update":
+                    continue
+                if tid not in recommended_tool_ids:
+                    recommended_tool_ids.append(tid)
+                if len(recommended_tool_ids) >= limit:
+                    break
+        if not recommended_tool_ids:
+            defaults = [
+                "image.compress",
+                "video.compress",
+                "others.pdf_tool",
+                "others.screen_pin",
+                "dev.json_viewer",
+                "dev.git_workbench",
+                "audio.live_transcribe",
+                "others.invoice_extractor",
+            ]
+            recommended_tool_ids = [
+                tid for tid in defaults if tid not in exclude and get_tool(tid) is not None
+            ][:limit]
+        return recommended_tool_ids
+
+    def _get_recommended_tool_ids(self) -> List[str]:
+        """保留向后兼容方法：返回当前首页展示的合并 tool_id 顺序。"""
+        pinned = self._get_pinned_ids()
+        recent = self._get_recent_ids(set(pinned), limit=6)
+        freq = self._get_frequent_or_default_ids(set(pinned) | set(recent), limit=6)
+        return pinned + recent + freq
+
+    def _build_section_header(self, icon, title: str, badge_text: str = "") -> ft.Row:
+        controls: list[ft.Control] = [
+            ft.Icon(icon, size=15, color=ft.Colors.PRIMARY),
+            ft.Text(title, size=13, weight=ft.FontWeight.W_600),
+        ]
+        if badge_text:
+            controls.append(status_pill(badge_text, tone="neutral"))
+        return ft.Row(controls=controls, spacing=6, vertical_alignment=ft.CrossAxisAlignment.CENTER)
+
+    def _build_scenario_row(self) -> ft.ResponsiveRow:
+        cards: list[ft.Control] = []
+        for item in _SCENARIO_SHORTCUTS:
+            tid = item["tool_id"]
+            card = SurfaceContainer(
+                surface_role="card",
+                content=ft.Row(
+                    [
+                        ft.Container(
+                            content=ft.Icon(item["icon"], size=18, color=ft.Colors.PRIMARY),
+                            width=34,
+                            height=34,
+                            border_radius=9,
+                            bgcolor=ft.Colors.with_opacity(0.12, ft.Colors.PRIMARY),
+                            alignment=ft.Alignment.CENTER,
+                        ),
+                        ft.Column(
+                            [
+                                ft.Text(item["title"], size=12.5, weight=ft.FontWeight.W_600, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                                ft.Text(item["subtitle"], size=10.5, color=ft.Colors.ON_SURFACE_VARIANT, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
+                            ],
+                            spacing=2,
+                            expand=True,
+                        ),
+                        ft.Icon(ft.Icons.ARROW_FORWARD_IOS_ROUNDED, size=11, color=ft.Colors.OUTLINE),
                     ],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                padding=ft.Padding.symmetric(horizontal=11, vertical=9),
+                border_radius=10,
+                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                ink=True,
+                on_click=lambda e, target=tid: self._on_tool_click(target),
+                col={"xs": 12, "sm": 6, "lg": 4},
+            )
+            cards.append(card)
+        return ft.ResponsiveRow(controls=cards, spacing=10, run_spacing=10)
+
+    def _build_sections(self) -> list[ft.Control]:
+        pinned_ids = self._get_pinned_ids()
+        recent_ids = self._get_recent_ids(set(pinned_ids), limit=6)
+        freq_ids = self._get_frequent_or_default_ids(set(pinned_ids) | set(recent_ids), limit=6)
+        self._last_state_sig = (tuple(pinned_ids), tuple(recent_ids), tuple(freq_ids))
+
+        sections: list[ft.Control] = []
+
+        # 1) 置顶常用
+        if pinned_ids:
+            sections.append(self._build_section_header(ft.Icons.PUSH_PIN_ROUNDED, "置顶常用", f"{len(pinned_ids)} 项"))
+            sections.append(
+                tool_grid(
+                    controls=self._build_tool_cards(pinned_ids),
                     wrap=True,
                     spacing=PADDING_LARGE,
                     run_spacing=PADDING_LARGE,
                     alignment=ft.MainAxisAlignment.START,
-                ),
-            ],
+                )
+            )
+
+        # 2) 最近使用
+        if recent_ids:
+            sections.append(self._build_section_header(ft.Icons.HISTORY_ROUNDED, "最近使用", f"{len(recent_ids)} 项"))
+            sections.append(
+                tool_grid(
+                    controls=self._build_tool_cards(recent_ids),
+                    wrap=True,
+                    spacing=PADDING_LARGE,
+                    run_spacing=PADDING_LARGE,
+                    alignment=ft.MainAxisAlignment.START,
+                )
+            )
+
+        # 3) 常用推荐 / 智能推荐
+        if freq_ids:
+            has_hist = bool(self.config_service.get_config_value("tool_usage_count", {}))
+            sections.append(
+                self._build_section_header(
+                    ft.Icons.AUTO_AWESOME_OUTLINED,
+                    "高频推荐" if has_hist else "精选入门",
+                    "支持拖入文件直达",
+                )
+            )
+            sections.append(
+                tool_grid(
+                    controls=self._build_tool_cards(freq_ids),
+                    wrap=True,
+                    spacing=PADDING_LARGE,
+                    run_spacing=PADDING_LARGE,
+                    alignment=ft.MainAxisAlignment.START,
+                )
+            )
+
+        # 4) 一键场景模板
+        sections.append(self._build_section_header(ft.Icons.ROUTE_ROUNDED, "快捷场景入口", "直达高频工作流"))
+        sections.append(self._build_scenario_row())
+
+        return sections
+
+    def _build_ui(self) -> None:
+        self.key = "recommendations_page"
+        self.content = ft.Column(
+            controls=self._build_sections(),
             scroll=ft.ScrollMode.AUTO,
             on_scroll=lambda e: setattr(self, "_scroll_offset_y", e.pixels or 0),
             horizontal_alignment=ft.CrossAxisAlignment.START,
             alignment=ft.MainAxisAlignment.START,
             expand=True,
-            width=float('inf'),  # 占满可用宽度
-            spacing=0,
+            width=float("inf"),
+            spacing=12,
         )
-    
-    def _get_recommended_tool_ids(self) -> List[str]:
-        """获取推荐的工具ID列表（置顶优先）。
-        
-        Returns:
-            工具ID列表
-        """
-        # 获取置顶工具
-        pinned_tools = self.config_service.get_pinned_tools()
-        
-        # 获取使用历史
-        tool_usage_count = self.config_service.get_config_value("tool_usage_count", {})
-        
-        # 推荐的工具ID（不包括已置顶的）
-        recommended_tool_ids = []
-        
-        if tool_usage_count:
-            # 有使用历史，显示基于历史的推荐
-            sorted_tools = sorted(tool_usage_count.items(), key=lambda x: x[1], reverse=True)
-            recommended_tool_names = [name for name, count in sorted_tools[:8]]
-            
-            # 根据工具名称找到对应的tool_id
-            all_tools_meta = get_all_tools()
-            for tool_meta in all_tools_meta:
-                if tool_meta.name in recommended_tool_names:
-                    if tool_meta.tool_id not in pinned_tools:
-                        recommended_tool_ids.append(tool_meta.tool_id)
-        else:
-            # 没有使用历史，显示智能推荐
-            smart_recommended = [
-                "image.compress",    # 图片压缩
-                "video.compress",    # 视频压缩
-                "video.convert",     # 视频格式转换
-                "audio.format",      # 音频格式转换
-                "dev.json_viewer",   # JSON查看器
-                "dev.encoding",      # 编码转换
-                "image.format",      # 图片格式转换
-                "video.speed",       # 视频倍速
-            ]
-            recommended_tool_ids = [tid for tid in smart_recommended if tid not in pinned_tools]
-        
-        # 置顶的放在最前面（非 Windows 平台过滤 Windows 专属工具）
-        merged_ids = pinned_tools + recommended_tool_ids
-        if sys.platform != "win32":
-            merged_ids = [tid for tid in merged_ids if tid != "others.windows_update"]
-        return merged_ids
-    
+
     def _build_tool_cards(self, tool_ids: list) -> list:
-        """构建工具卡片列表。
-        
-        Args:
-            tool_ids: 工具ID列表
-        
-        Returns:
-            工具卡片列表
-        """
-        # 获取置顶工具列表
-        pinned_tools = self.config_service.get_pinned_tools()
-        
+        pinned_tools = set(self.config_service.get_pinned_tools())
         cards = []
         for tool_id in tool_ids:
             tool_meta = get_tool(tool_id)
             if not tool_meta:
                 continue
-            
-            # 获取图标
             icon = getattr(ft.Icons, tool_meta.icon, ft.Icons.HELP_OUTLINE)
-            
-            # 使用工具自己的渐变色
-            gradient_colors = tool_meta.gradient_colors
-            
-            # 检查是否已置顶
-            is_pinned = tool_id in pinned_tools
-            
             card = FeatureCard(
                 icon=icon,
                 title=tool_meta.name,
                 description=tool_meta.description,
                 on_click=lambda e, tid=tool_id: self._on_tool_click(tid),
-                gradient_colors=gradient_colors,
+                gradient_colors=tool_meta.gradient_colors,
                 tool_id=tool_id,
-                is_pinned=is_pinned,
+                is_pinned=tool_id in pinned_tools,
                 on_pin_change=self._on_pin_change,
             )
             wrapped = wrap_dropzone(
                 card,
                 on_dropped=lambda e, tid=tool_id: self._on_card_drop(e, tid),
             )
-            
             cards.append(wrapped)
-        
         return cards
-    
+
     def _on_pin_change(self, tool_id: str, is_pinned: bool) -> None:
-        """处理置顶状态变化。
-        
-        Args:
-            tool_id: 工具ID
-            is_pinned: 是否置顶
-        """
         if is_pinned:
             self.config_service.pin_tool(tool_id)
-            self._show_snackbar("已置顶到推荐")
+            self._show_snackbar("已置顶到首页")
         else:
             self.config_service.unpin_tool(tool_id)
             self._show_snackbar("已取消置顶")
-        
-        # 刷新视图
         self.refresh()
-    
-    def _get_gradient_for_category(self, category: str) -> tuple:
-        """根据分类获取渐变色。"""
-        gradient_map = {
-            "图片处理": ("#a8edea", "#fed6e3"),
-            "媒体处理": ("#84fab0", "#8fd3f4"),
-            "开发工具": ("#fbc2eb", "#a6c1ee"),
-            "其他工具": ("#ffecd2", "#fcb69f"),
-        }
-        return gradient_map.get(category, ("#e0e0e0", "#f5f5f5"))
-    
+
     def _on_card_drop(self, e, tool_id: str) -> None:
-        """处理卡片上的文件拖放：通过 _pending_drop_files 机制传递文件并跳转工具。"""
         from utils.file_utils import dropped_file_paths
 
         files = dropped_file_paths(e)
@@ -232,107 +327,53 @@ class RecommendationsView(ft.Container):
         self.on_tool_click_handler(tool_id)
 
     def _on_tool_click(self, tool_id: str) -> None:
-        """工具点击事件。"""
         if self.on_tool_click_handler:
             self.on_tool_click_handler(tool_id)
-    
-    def refresh(self) -> None:
-        """刷新推荐列表（内容未变化时跳过重建；变化时仅局部更新本隔离视图）。"""
-        # 获取推荐的工具ID列表（置顶优先）
-        recommended_tool_ids = self._get_recommended_tool_ids()
-        pinned_ids = list(self.config_service.get_pinned_tools())
-        if (
-            getattr(self, "_last_recommended_ids", None) == recommended_tool_ids
-            and getattr(self, "_last_pinned_ids", None) == pinned_ids
-        ):
-            return
-        self._last_recommended_ids = list(recommended_tool_ids)
-        self._last_pinned_ids = pinned_ids
-        
-        # 构建工具卡片
-        recommended_cards = self._build_tool_cards(recommended_tool_ids)
-        
-        # 更新内容
-        if hasattr(self, 'content') and self.content and isinstance(self.content, ft.Column):
-            grid = tool_grid(
-                controls=recommended_cards if recommended_cards else [
-                    ft.Text("暂无推荐工具，右键点击任意工具卡片可置顶", color=ft.Colors.ON_SURFACE_VARIANT)
-                ],
-                wrap=True,
-                spacing=PADDING_LARGE,
-                run_spacing=PADDING_LARGE,
-                alignment=ft.MainAxisAlignment.START,
-            )
-            if len(self.content.controls) > 0:
-                self.content.controls[0] = grid
-            else:
-                self.content.controls.append(grid)
 
-            # 隔离视图需显式调用 self.update() 以局部刷新卡片网格
+    def refresh(self) -> None:
+        pinned_ids = self._get_pinned_ids()
+        recent_ids = self._get_recent_ids(set(pinned_ids), limit=8)
+        freq_ids = self._get_frequent_or_default_ids(set(pinned_ids) | set(recent_ids), limit=8)
+        sig = (tuple(pinned_ids), tuple(recent_ids), tuple(freq_ids))
+        if sig == self._last_state_sig:
+            return
+        if hasattr(self, "content") and isinstance(self.content, ft.Column):
+            self.content.controls = self._build_sections()
             try:
                 if getattr(self, "page", None) is not None:
                     self.update()
             except Exception:
                 pass
-    
+
     def handle_dropped_files_at(self, files: list, x: int, y: int) -> None:
-        """处理拖放到推荐视图的文件。
-        
-        根据拖放位置找到对应的工具卡片，跳转到对应分类视图处理。
-        
-        Args:
-            files: 文件路径列表（Path 对象）
-            x: 鼠标 X 坐标
-            y: 鼠标 Y 坐标
-        """
         if not files or not self.on_tool_click_handler or not self._saved_page:
             return
-        
-        # 获取当前推荐的工具ID列表
         tool_ids = self._get_current_tool_ids()
         if not tool_ids:
             self._show_snackbar("暂无推荐工具")
             return
-        
-        # 计算点击的是哪个工具卡片
-        nav_width = NAVIGATION_RAIL_WIDTH  # 导航栏宽度
-        title_height = 32  # 系统标题栏高度
-        
-        # 调整坐标
+        nav_width = NAVIGATION_RAIL_WIDTH
+        title_height = 32
         local_x = x - nav_width - PADDING_MEDIUM
         local_y = y - title_height - PADDING_MEDIUM + self._scroll_offset_y
-        
         if local_x < 0 or local_y < 0:
             self._show_snackbar("请将文件拖放到工具卡片上")
             return
-        
-        window_width = getattr(self._saved_page.window, 'width', None) or 1000
+        window_width = getattr(self._saved_page.window, "width", None) or 1000
         content_width = window_width - nav_width - PADDING_MEDIUM * 2
         index = tool_grid_index(window_width, content_width, local_x, local_y)
-
         if index < 0 or index >= len(tool_ids):
             self._show_snackbar("请将文件拖放到工具卡片上")
             return
-        
         tool_id = tool_ids[index]
-        
-        # 保存待处理的文件到 page 属性（供分类视图使用）
         self._saved_page._pending_drop_files = files
         self._saved_page._pending_tool_id = tool_id
-        
-        # 跳转到对应工具
         self.on_tool_click_handler(tool_id)
-    
+
     def _get_current_tool_ids(self) -> List[str]:
-        """获取当前推荐的工具ID列表。"""
         return self._get_recommended_tool_ids()
-    
+
     def _show_snackbar(self, message: str) -> None:
-        """显示提示消息。"""
         if not self._saved_page:
             return
-        snackbar = ft.SnackBar(
-            content=ft.Text(message),
-            duration=3000,
-        )
-        self._saved_page.show_dialog(snackbar)
+        self._saved_page.show_dialog(ft.SnackBar(content=ft.Text(message), duration=2500))

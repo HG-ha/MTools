@@ -109,6 +109,9 @@ class OthersView(ft.Container):
             ("PPT 与电子书", {'.pptx', '.epub'}, self._open_pptx_epub_view, "pptx_epub_tool"),
             ("随手记事本", {'.txt', '.md', '.markdown', '.log', '.json', '.yaml', '.yml', '.csv', '.ini', '.conf'}, self._open_notepad_view, "notepad"),
             ("定时提醒", None, None, None),
+            ("屏幕贴图与标注", {'.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'}, self._open_screen_pin_view, "screen_pin"),
+            ("取色器与标尺", None, None, None),
+            ("发票批量汇总", {'.pdf', '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tiff', '.tif'}, self._open_invoice_extractor_view, "invoice_extractor"),
         ]
         
         # 创建UI组件
@@ -117,6 +120,12 @@ class OthersView(ft.Container):
     def _safe_page_update(self) -> None:
         """安全地更新页面。"""
         page = getattr(self, '_saved_page', self._page)
+        if self.current_sub_view is not None and self.current_sub_view_type:
+            try:
+                from components.navigation_enhancements import decorate_tool_view
+                decorate_tool_view(page, f"others.{self.current_sub_view_type}", self.current_sub_view)
+            except Exception:
+                pass
         if page:
             page.update()
     
@@ -445,6 +454,30 @@ class OthersView(ft.Container):
                     on_click=lambda _: self._open_reminder_view(),
                     tool_id="others.reminder",
                 ),
+                self._create_card(
+                    icon=ft.Icons.PUSH_PIN_OUTLINED,
+                    title="屏幕贴图与标注",
+                    description="截图置顶悬浮贴屏、滚轮缩放改透明度，支持框线/箭头/马赛克/文字标注",
+                    gradient_colors=("#EC008C", "#FC6767"),
+                    on_click=lambda _: self._open_screen_pin_view(),
+                    tool_id="others.screen_pin",
+                ),
+                self._create_card(
+                    icon=ft.Icons.COLORIZE_ROUNDED,
+                    title="取色器与标尺",
+                    description="放大镜屏幕吸色（多格式代码复制）与拖拽测量屏幕像素间距",
+                    gradient_colors=("#3B82F6", "#8B5CF6"),
+                    on_click=lambda _: self._open_screen_ruler_picker_view(),
+                    tool_id="others.screen_ruler_picker",
+                ),
+                self._create_card(
+                    icon=ft.Icons.RECEIPT_LONG_OUTLINED,
+                    title="发票批量汇总",
+                    description="离线识别电子 PDF/拍照发票与行程单，重复检测并导出带公式 Excel",
+                    gradient_colors=("#0BA360", "#3CBA92"),
+                    on_click=lambda _: self._open_invoice_extractor_view(),
+                    tool_id="others.invoice_extractor",
+                ),
             ],
             wrap=True,
             spacing=PADDING_LARGE,
@@ -452,10 +485,36 @@ class OthersView(ft.Container):
             alignment=ft.MainAxisAlignment.START,
             vertical_alignment=ft.CrossAxisAlignment.START,
         )
+
+        self._feature_grid = feature_cards
+        from components.navigation_enhancements import CategoryFilterBar, apply_category_grid_filter
+
+        def _on_filter(subgroup: str, query: str, compact: bool) -> None:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="others",
+                subgroup=subgroup,
+                query=query,
+                compact_families=compact,
+            )
+            self._filter_bar.set_match_count(vis, tot)
+            try:
+                if getattr(self, "page", None) is not None:
+                    self.update()
+            except Exception:
+                pass
+
+        self._filter_bar = CategoryFilterBar(
+            "others",
+            on_filter_change=_on_filter,
+            total_count=len(feature_cards.controls),
+            supports_compact_families=False,
+        )
         
         # 组装视图
         self.content = ft.Column(
             controls=[
+                self._filter_bar,
                 feature_cards,
             ],
             spacing=PADDING_MEDIUM,
@@ -1049,6 +1108,51 @@ class OthersView(ft.Container):
         self.current_sub_view_type = "reminder"
         self.parent_container.content = view
         self._safe_page_update()
+
+    def _open_screen_pin_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.screen_pin")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.screen_pin_view import ScreenPinView
+        view = ScreenPinView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "screen_pin"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_screen_ruler_picker_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.screen_ruler_picker")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.screen_ruler_picker_view import ScreenRulerPickerView
+        view = ScreenRulerPickerView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "screen_ruler_picker"
+        self.parent_container.content = view
+        self._safe_page_update()
+
+    def _open_invoice_extractor_view(self) -> None:
+        from utils import get_tool
+        tool_meta = get_tool("others.invoice_extractor")
+        if tool_meta:
+            self.config_service.record_tool_usage(tool_meta.name)
+        self._hide_search_button()
+        if not self.parent_container:
+            return
+        from views.others.invoice_extractor_view import InvoiceExtractorView
+        view = InvoiceExtractorView(page=self._saved_page, config_service=self.config_service, on_back=lambda: self._restore_main_view())
+        self.current_sub_view = view
+        self.current_sub_view_type = "invoice_extractor"
+        self.parent_container.content = view
+        self._safe_page_update()
     
     def open_tool(self, tool_name: str) -> None:
         """根据工具名称打开对应的工具。
@@ -1102,6 +1206,9 @@ class OthersView(ft.Container):
             "pptx_epub_tool": self._open_pptx_epub_view,
             "notepad": self._open_notepad_view,
             "reminder": self._open_reminder_view,
+            "screen_pin": self._open_screen_pin_view,
+            "screen_ruler_picker": self._open_screen_ruler_picker_view,
+            "invoice_extractor": self._open_invoice_extractor_view,
         }
         
         # 查找并调用对应的方法
@@ -1143,6 +1250,9 @@ class OthersView(ft.Container):
             "_open_pptx_epub_view": "pptx_epub_tool",
             "_open_notepad_view": "notepad",
             "_open_reminder_view": "reminder",
+            "_open_screen_pin_view": "screen_pin",
+            "_open_screen_ruler_picker_view": "screen_ruler_picker",
+            "_open_invoice_extractor_view": "invoice_extractor",
         }
         for attr_name, tool_name in method_to_tool.items():
             orig_fn = getattr(self, attr_name, None)

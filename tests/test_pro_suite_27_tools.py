@@ -367,7 +367,7 @@ class ProSuite27ToolsTests(unittest.TestCase):
         # Check 1:1 card vs _drop_tool_map parity across ALL 4 category views
         parent = ft.Container()
         dev_view = DevToolsView(self.page, self.config, EncodingService(), parent)
-        self.assertEqual(len(dev_view.content.controls[0].controls), len(dev_view._drop_tool_map))
+        self.assertEqual(len(dev_view._feature_grid.controls), len(dev_view._drop_tool_map))
         for tname in (
             "sqlite_viewer", "local_server", "webhook_inspector", "http_bench", "totp_tool",
             "docker_convert", "config_gen", "id_inspector", "unicode_inspector", "log_analyzer", "web_css_tool",
@@ -377,14 +377,14 @@ class ProSuite27ToolsTests(unittest.TestCase):
             dev_view._back_to_main()
 
         img_view = ImageView(self.page, self.config, im_svc, parent)
-        self.assertEqual(len(img_view.content.controls[0].controls), len(img_view._drop_tool_map))
+        self.assertEqual(len(img_view._feature_grid.controls), len(img_view._drop_tool_map))
         for tname in ("diff", "palette", "filter", "blind_watermark", "social_ascii"):
             img_view.open_tool(tname)
             self.assertEqual(img_view.current_sub_view_type, tname)
             img_view._back_to_main()
 
         media_view = MediaView(self.page, self.config, parent)
-        self.assertEqual(len(media_view.content.controls[0].controls), len(media_view._drop_tool_map))
+        self.assertEqual(len(media_view._feature_grid.controls), len(media_view._drop_tool_map))
         with patch.object(media_view.ffmpeg_service, "is_ffmpeg_available", return_value=(True, "ok")):
             for vname in ("audio_effects", "subtitle_tool", "video_transform", "video_bgm_mix"):
                 media_view._open_view(vname)
@@ -392,7 +392,7 @@ class ProSuite27ToolsTests(unittest.TestCase):
                 media_view._back_to_main()
 
         others_view = OthersView(self.page, self.config, parent)
-        self.assertEqual(len(others_view.content.controls[0].controls), len(others_view._drop_tool_map))
+        self.assertEqual(len(others_view._feature_grid.controls), len(others_view._drop_tool_map))
         for tname in ("archive_tool", "dir_sync", "disk_analyzer", "file_encrypt", "pii_redact", "snippet_vault", "unit_calc"):
             others_view.open_tool(tname)
             self.assertEqual(others_view.current_sub_view_type, tname)
@@ -409,7 +409,7 @@ class ProSuite27ToolsTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 162)
+        self.assertEqual(all_tool_count(), 169)
 
         new_27_ids = (
             "dev.sqlite_viewer", "dev.local_server", "dev.webhook_inspector", "dev.http_bench",

@@ -195,7 +195,7 @@ class NewDevAndOthersToolsTests(unittest.TestCase):
 
         parent = ft.Container()
         dev_view = DevToolsView(self.page, self.config, EncodingService(), parent)
-        dev_grid = dev_view.content.controls[0]
+        dev_grid = dev_view._feature_grid
         self.assertEqual(len(dev_grid.controls), len(dev_view._drop_tool_map))
         for tname in ("ssl_cert", "subnet_calc", "json_to_code", "curl_convert"):
             dev_view.open_tool(tname)
@@ -203,7 +203,7 @@ class NewDevAndOthersToolsTests(unittest.TestCase):
             dev_view._back_to_main()
 
         others_view = OthersView(self.page, self.config, parent)
-        others_grid = others_view.content.controls[0]
+        others_grid = others_view._feature_grid
         self.assertEqual(len(others_grid.controls), len(others_view._drop_tool_map))
         for tname in ("pdf_tool", "docx_tool", "batch_rename", "file_hash", "workflow"):
             others_view.open_tool(tname)
@@ -221,7 +221,7 @@ class NewDevAndOthersToolsTests(unittest.TestCase):
         from mcp_server.tool_ids import TOOL_ID_MAP
 
         init_runtime(self.config)
-        self.assertEqual(all_tool_count(), 162)
+        self.assertEqual(all_tool_count(), 169)
         new_tool_ids = (
             "image.face_blur", "image.qrcode_decode", "image.doc_scan", "image.app_icon",
             "image.screenshot_beautify", "image.dedup",

@@ -43,7 +43,7 @@ def _mtools_dev_impl():
             "llm_token", "reverse_proxy", "openapi_mock", "http_probe", "hex_inspector", "git_changelog", "mermaid_table",
             "remote_manager", "cloud_dns", "redis_manager",
             "mcp_inspector", "docker_panel", "har_analyzer", "mqtt_client",
-            "mtr_tool", "github_accel", "ftp_server",
+            "mtr_tool", "github_accel", "ftp_server", "git_workbench", "infra_config_tool",
         ],
         text: str = "",
         input_path: str = "",
@@ -822,6 +822,30 @@ def _mtools_dev_impl():
                     finally:
                         cli.close()
                 return ok({"ftp": hub.ftp.get_stats(), "tftp": hub.tftp.get_stats(), "logs": hub.get_combined_logs(limit=30)})
+            if action == "git_workbench":
+                from services.git_workbench_service import GitWorkbenchService
+                gw = GitWorkbenchService()
+                repo = gw.discover_repo(input_path or ".")
+                if repo is None:
+                    return fail("未发现有效 Git 仓库")
+                op = (text or "status").strip().lower()
+                if op == "log":
+                    return ok({"repo": str(repo), "commits": gw.get_log(repo, limit=25)})
+                if op == "diff":
+                    diff = gw.get_diff(repo)
+                    return ok({"repo": str(repo), "diff": diff[:12000], "review": gw.build_review_summary(diff)})
+                st = gw.get_status(repo)
+                return ok({"repo": str(repo), "status": st, "branches": gw.list_branches(repo)})
+            if action == "infra_config_tool":
+                from services.infra_config_service import audit_compose_config, audit_nginx_config
+                raw = (text or "").strip()
+                if not raw and input_path:
+                    raw = Path(input_path).read_text(encoding="utf-8", errors="replace")
+                if not raw:
+                    return fail("请提供 text 或 input_path")
+                if "services:" in raw and "server {" not in raw:
+                    return ok({"kind": "compose", **audit_compose_config(raw)})
+                return ok({"kind": "nginx", **audit_nginx_config(raw)})
             return fail(f"未知 action: {action}")
         except Exception as exc:
             return fail(str(exc))

@@ -45,6 +45,7 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "image.sprite_sheet": ("mtools_image", "sprite_sheet"),
     "image.exif_gps": ("mtools_image", "exif_gps"),
     "image.wcag_wallpaper": ("mtools_image", "wcag_wallpaper"),
+    "image.scroll_stitch": ("mtools_image", "scroll_stitch"),
     # 音频 9
     "audio.format": ("mtools_audio", "format"),
     "audio.compress": ("mtools_audio", "compress"),
@@ -55,6 +56,7 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "audio.edit": ("mtools_audio", "edit"),
     "audio.effects": ("mtools_audio", "effects"),
     "audio.split_track": ("mtools_audio", "split_track"),
+    "audio.live_transcribe": ("mtools_audio", "live_transcribe"),
     # 视频 22
     "video.compress": ("mtools_video", "compress"),
     "video.convert": ("mtools_video", "convert"),
@@ -139,6 +141,8 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "dev.mtr_tool": ("mtools_dev", "mtr_tool"),
     "dev.github_accel": ("mtools_dev", "github_accel"),
     "dev.ftp_server": ("mtools_dev", "ftp_server"),
+    "dev.git_workbench": ("mtools_dev", "git_workbench"),
+    "dev.infra_config_tool": ("mtools_dev", "infra_config_tool"),
     # 其他 30
     "others.windows_update": ("mtools_others", "windows_update"),
     "others.image_to_url": ("mtools_others", "image_to_url"),
@@ -172,4 +176,7 @@ TOOL_ID_MAP: dict[str, tuple[str, str]] = {
     "others.pptx_epub_tool": ("mtools_others", "pptx_epub_tool"),
     "others.notepad": ("mtools_others", "notepad"),
     "others.reminder": ("mtools_others", "reminder"),
+    "others.screen_pin": ("mtools_others", "screen_pin"),
+    "others.screen_ruler_picker": ("mtools_others", "screen_ruler_picker"),
+    "others.invoice_extractor": ("mtools_others", "invoice_extractor"),
 }

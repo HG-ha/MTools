@@ -44,6 +44,7 @@ CAPABILITIES = {
             "sprite_sheet": "image.sprite_sheet — CSS 雪碧图合图打包与自动切分",
             "exif_gps": "image.exif_gps — EXIF 时间批改与 GPS 坐标转换",
             "wcag_wallpaper": "image.wcag_wallpaper — WCAG 对比度检测与 4K 渐变壁纸生成",
+            "scroll_stitch": "image.scroll_stitch — 滚动长截图无缝拼接与固定顶底栏自动剔除",
         },
     },
     "mtools_audio": {
@@ -58,6 +59,7 @@ CAPABILITIES = {
             "edit": "audio.edit — 裁剪淡入淡出/拼接/响度标准化",
             "effects": "audio.effects — 音频降噪/声道/高清波形图",
             "split_track": "audio.split_track — 音频定长/CUE/静音自动分段",
+            "live_transcribe": "audio.live_transcribe — 麦克风离线实时听写与会议纪要待办提炼（GUI/设备列表）",
         },
     },
     "mtools_video": {
@@ -153,6 +155,8 @@ CAPABILITIES = {
             "mtr_tool": "dev.mtr_tool — MTR 逐跳路由追踪、持续丢包率/抖动统计与链路瓶颈智能诊断",
             "github_accel": "dev.github_accel — GitHub 免证书智能加速（多源 DoH + TLS SNI 择优、本地隧道代理、Hosts 与链接转换）",
             "ftp_server": "dev.ftp_server — 本地常驻 FTP / TFTP (UDP) 服务器管理与远程 FTP/FTPS 目录探查",
+            "git_workbench": "dev.git_workbench — Git 仓库状态、分支、可视化 Diff、暂存提交与 AI Commit 建议",
+            "infra_config_tool": "dev.infra_config_tool — Nginx / Docker Compose 模板生成、语法/端口冲突与安全头体检",
         },
     },
     "mtools_websocket": {
@@ -232,6 +236,9 @@ CAPABILITIES = {
             "pptx_epub_tool": "others.pptx_epub_tool — PPT 与电子书（.pptx/.epub 提取转 Markdown、导出内嵌原图及 MD 生成 PPTX）",
             "notepad": "others.notepad — 随手记事本（多笔记自动保存、检索、置顶与导出）",
             "reminder": "others.reminder — 定时提醒（倒计时、单次定点与每日/工作日/间隔/Cron 循环桌面通知）",
+            "screen_pin": "others.screen_pin — 屏幕贴图与轻量标注历史管理",
+            "screen_ruler_picker": "others.screen_ruler_picker — 屏幕取色器多格式换算、Tailwind 最近色与像素标尺计算",
+            "invoice_extractor": "others.invoice_extractor — 离线发票/票据字段解析、重复检测与汇总 Excel/CSV 导出",
         },
     },
 }

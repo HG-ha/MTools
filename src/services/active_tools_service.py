@@ -30,6 +30,7 @@ _SUB_VIEW_TO_TOOL_ID: Dict[tuple[str, str], str] = {
     ("media", "audio_speed"): "audio.speed",
     ("media", "vocal_extraction"): "audio.vocal_extraction",
     ("media", "audio_to_text"): "audio.to_text",
+    ("media", "live_transcribe"): "audio.live_transcribe",
     ("media", "text_to_speech"): "audio.text_to_speech",
     ("media", "audio_edit"): "audio.edit",
     ("media", "audio_effects"): "audio.effects",

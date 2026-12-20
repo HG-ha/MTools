@@ -108,6 +108,7 @@ class MediaView(ft.Container):
         self.audio_speed_view: Optional[AudioSpeedView] = None
         self.vocal_extraction_view = None  # 人声提取视图
         self.audio_to_text_view: Optional[AudioToTextView] = None  # 音视频转文字视图
+        self.live_transcribe_view = None  # 实时会议纪要视图
         self.text_to_speech_view: Optional[TextToSpeechView] = None  # 文字转语音视图
         self.audio_edit_view: Optional[AudioEditView] = None
         self.audio_effects_view = None
@@ -154,6 +155,17 @@ class MediaView(ft.Container):
     def _safe_page_update(self) -> None:
         """安全地更新页面。"""
         page = getattr(self, '_saved_page', self._page)
+        if self.current_sub_view is not None and self.current_sub_view_type:
+            try:
+                from components.navigation_enhancements import decorate_tool_view
+                from services.active_tools_service import _SUB_VIEW_TO_TOOL_ID
+                tid = _SUB_VIEW_TO_TOOL_ID.get(("media", self.current_sub_view_type), "")
+                if not tid and self.current_sub_view_type == "screen_record":
+                    tid = "video.screen_record"
+                if tid:
+                    decorate_tool_view(page, tid, self.current_sub_view)
+            except Exception:
+                pass
         if page:
             page.update()
     
@@ -265,6 +277,14 @@ class MediaView(ft.Container):
                 on_click=lambda e: self._open_view('audio_to_text'),
                 gradient_colors=("#a8c0ff", "#3f2b96"),
                 tool_id="audio.to_text",
+            ),
+            self._create_card(
+                icon=ft.Icons.RECORD_VOICE_OVER_OUTLINED,
+                title="实时会议纪要",
+                description="麦克风离线实时听写，一键导出 MD/SRT 并提炼纪要与待办提醒",
+                on_click=lambda e: self._open_view('live_transcribe'),
+                gradient_colors=("#00B4DB", "#0083B0"),
+                tool_id="audio.live_transcribe",
             ),
             self._create_card(
                 icon=ft.Icons.RECORD_VOICE_OVER,
@@ -513,16 +533,42 @@ class MediaView(ft.Container):
         # 初始化拖放工具映射
         self._init_drop_tool_map()
         
-        # 统一展示所有功能卡片
+        # 统一展示所有功能卡片（带顶部子分组筛选与即时过滤）
+        self._feature_grid = tool_grid(
+            controls=feature_cards,
+            wrap=True,
+            spacing=PADDING_LARGE,
+            run_spacing=PADDING_LARGE,
+            alignment=ft.MainAxisAlignment.START,
+        )
+        from components.navigation_enhancements import CategoryFilterBar, apply_category_grid_filter
+
+        def _on_filter(subgroup: str, query: str, compact: bool) -> None:
+            vis, tot = apply_category_grid_filter(
+                self._feature_grid,
+                category_key="media",
+                subgroup=subgroup,
+                query=query,
+                compact_families=compact,
+            )
+            self._filter_bar.set_match_count(vis, tot)
+            try:
+                if getattr(self, "page", None) is not None:
+                    self.update()
+            except Exception:
+                pass
+
+        self._filter_bar = CategoryFilterBar(
+            "media",
+            on_filter_change=_on_filter,
+            total_count=len(feature_cards),
+            supports_compact_families=False,
+        )
+
         self.content = ft.Column(
             controls=[
-                tool_grid(
-                    controls=feature_cards,
-                    wrap=True,
-                    spacing=PADDING_LARGE,
-                    run_spacing=PADDING_LARGE,
-                    alignment=ft.MainAxisAlignment.START,
-                ),
+                self._filter_bar,
+                self._feature_grid,
             ],
             scroll=ft.ScrollMode.AUTO,
             horizontal_alignment=ft.CrossAxisAlignment.START,
@@ -651,6 +697,16 @@ class MediaView(ft.Container):
                     on_back=self._back_to_main
                 )
             self._switch_to_sub_view(self.audio_to_text_view, 'audio_to_text')
+
+        elif view_name == 'live_transcribe':
+            if not self.live_transcribe_view:
+                from views.media.live_transcribe_view import LiveTranscribeView
+                self.live_transcribe_view = LiveTranscribeView(
+                    self._saved_page,
+                    self.config_service,
+                    on_back=self._back_to_main
+                )
+            self._switch_to_sub_view(self.live_transcribe_view, 'live_transcribe')
             
         elif view_name == 'text_to_speech':
             if not self.text_to_speech_view:
@@ -1054,6 +1110,7 @@ class MediaView(ft.Container):
                 "video_contact_sheet": "video_contact_sheet_view",
                 "video_compose_fx": "video_compose_fx_view",
                 "screen_record": "screen_record_view",
+                "live_transcribe": "live_transcribe_view",
                 "ffmpeg_install": "ffmpeg_install_view",
             }
             view_attr = view_map.get(self.current_sub_view_type)
@@ -1273,6 +1330,7 @@ cd /d "{work_dir}"
             ("音频倍速调整", _audio_exts, 'audio_speed', "audio_speed_view"),
             ("人声提取", _audio_exts, 'vocal_extraction', "vocal_extraction_view"),
             ("音视频转文字", _media_exts, 'audio_to_text', "audio_to_text_view"),
+            ("实时会议纪要", set(), 'live_transcribe', "live_transcribe_view"),
             ("文字转语音", set(), None, None),
             ("音频剪辑与响度", _audio_exts, 'audio_edit', "audio_edit_view"),
             ("音频降噪 / 声道 / 波形图", _audio_exts, 'audio_effects', "audio_effects_view"),
