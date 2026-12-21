@@ -678,6 +678,11 @@ jobs:
           APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
         run: |
+          echo "has_p12=$([ -n "$MACOS_CERT_P12_BASE64" ] && echo true || echo false)"
+          echo "has_p12_pwd=$([ -n "$MACOS_CERT_PASSWORD" ] && echo true || echo false)"
+          echo "has_apple_id=$([ -n "$APPLE_ID" ] && echo true || echo false)"
+          echo "has_apple_pwd=$([ -n "$APPLE_APP_SPECIFIC_PASSWORD" ] && echo true || echo false)"
+          echo "has_team_id=$([ -n "$APPLE_TEAM_ID" ] && echo true || echo false)"
           if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
             echo "未配置 MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD，跳过正式签名并保留 ad-hoc 签名"
             exit 0
@@ -685,16 +690,26 @@ jobs:
           CERT_PATH="$RUNNER_TEMP/mtools_build_cert.p12"
           KEYCHAIN_PATH="$RUNNER_TEMP/mtools-signing.keychain-db"
           KEYCHAIN_PWD="$(openssl rand -base64 24)"
-          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          python - <<'PY'
+          import base64, os, pathlib
+          raw = "".join(os.environ["MACOS_CERT_P12_BASE64"].split())
+          out = pathlib.Path(os.environ["RUNNER_TEMP"]) / "mtools_build_cert.p12"
+          out.write_bytes(base64.b64decode(raw))
+          PY
           security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
           security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
           security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          # 导入 Apple Developer ID G2 中间证书，确保临时钥匙串可验证证书链有效性
+          if curl -fsSL "https://www.apple.com/certificateauthority/DeveloperIDG2CA.cer" -o "$RUNNER_TEMP/DeveloperIDG2CA.cer"; then
+            security import "$RUNNER_TEMP/DeveloperIDG2CA.cer" -k "$KEYCHAIN_PATH" -t cert -f der || true
+            rm -f "$RUNNER_TEMP/DeveloperIDG2CA.cer"
+          fi
           security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
           security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
           echo "MACOS_SIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
-          MACOS_SIGN_KEYCHAIN="$KEYCHAIN_PATH" python scripts/sign_macos.py --build-dir build/macos
+          REQUIRE_MACOS_SIGN=1 MACOS_SIGN_KEYCHAIN="$KEYCHAIN_PATH" python scripts/sign_macos.py --build-dir build/macos
 
       - name: Cleanup macOS signing keychain
         if: always() && runner.os == 'macOS'

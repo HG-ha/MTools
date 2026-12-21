@@ -294,11 +294,33 @@ def _detect_identity_from_keychain(keychain: str) -> str:
     if keychain:
         cmd.append(keychain)
     cp = _run(cmd, capture=True, check=False)
-    for line in (cp.stdout or "").splitlines():
+    out = (cp.stdout or "").strip()
+    if out:
+        print(f"[sign_macos] find-identity -v:\n{out}")
+    for line in out.splitlines():
         if "Developer ID Application:" in line and '"' in line:
             parts = line.split('"')
             if len(parts) >= 2:
                 return parts[1].strip()
+    # 若临时钥匙串查询无结果，再检查无 -v 诊断输出（仅打印公开证书标签）
+    cmd_all = ["/usr/bin/security", "find-identity", "-p", "codesigning"]
+    if keychain:
+        cmd_all.append(keychain)
+    cp_all = _run(cmd_all, capture=True, check=False)
+    out_all = (cp_all.stdout or "").strip()
+    if out_all:
+        print(f"[sign_macos] find-identity (all):\n{out_all}")
+    # 兜底：若用户已在搜索列表挂载临时钥匙串，直接查全局有效列表
+    if keychain:
+        cp_global = _run(["/usr/bin/security", "find-identity", "-v", "-p", "codesigning"], capture=True, check=False)
+        out_g = (cp_global.stdout or "").strip()
+        if out_g:
+            print(f"[sign_macos] find-identity -v (global):\n{out_g}")
+        for line in out_g.splitlines():
+            if "Developer ID Application:" in line and '"' in line:
+                parts = line.split('"')
+                if len(parts) >= 2:
+                    return parts[1].strip()
     return ""
 
 
@@ -313,9 +335,13 @@ def main() -> int:
         return 0
 
     keychain = os.environ.get("MACOS_SIGN_KEYCHAIN", "").strip()
+    require_sign = os.environ.get("REQUIRE_MACOS_SIGN", "").strip().lower() in ("1", "true", "yes")
     identity = os.environ.get("MACOS_SIGN_IDENTITY", "").strip() or _detect_identity_from_keychain(keychain)
     if not identity:
-        print("[sign_macos] 未配置 MACOS_SIGN_IDENTITY 且临时钥匙串无 Developer ID Application 证书，保留 ad-hoc 签名")
+        msg = "[sign_macos] 未配置 MACOS_SIGN_IDENTITY 且临时钥匙串无有效 Developer ID Application 证书"
+        if require_sign:
+            raise RuntimeError(msg)
+        print(f"{msg}，保留 ad-hoc 签名")
         return 0
 
     build_dir = Path(args.build_dir).resolve()
