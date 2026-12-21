@@ -1222,6 +1222,15 @@ if kill -0 "$OLD_PID" 2>/dev/null; then
     esac
 fi
 
+# [2/5] 防护：若目标 .app 已使用 Developer ID 等正式证书签名，拒绝执行 --sign - 增量改包以保护签名与 TCC 授权
+SIGN_INFO="$(/usr/bin/codesign -dv --verbose=2 "$TARGET_APP" 2>&1 || true)"
+if ! printf '%s\n' "$SIGN_INFO" | grep -q "Signature=adhoc"; then
+    if printf '%s\n' "$SIGN_INFO" | grep -q "Authority=Developer ID" || printf '%s\n' "$SIGN_INFO" | grep "^TeamIdentifier=" | grep -vq "^TeamIdentifier=not set$"; then
+        echo "检测到目标应用为正式证书签名，中止 .mpatch 原地改包重签以保护签名与 TCC 授权，请改用完整签名包更新"
+        exit 1
+    fi
+fi
+
 # [2/5] 克隆当前 .app 至同目录临时副本，仅替换内部业务代码 app/ 目录
 STAGING_APP="${{INSTALL_DIR}}/.${{APP_NAME}}.patching.$$"
 rm -rf "$STAGING_APP" 2>/dev/null || true

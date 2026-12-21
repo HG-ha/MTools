@@ -665,6 +665,45 @@ jobs:
             exit 1
           fi
 
+      - name: Sign and notarize macOS app (if secrets configured)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [ -z "$MACOS_CERT_P12_BASE64" ] || [ -z "$MACOS_CERT_PASSWORD" ]; then
+            echo "未配置 MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD，跳过正式签名并保留 ad-hoc 签名"
+            exit 0
+          fi
+          CERT_PATH="$RUNNER_TEMP/mtools_build_cert.p12"
+          KEYCHAIN_PATH="$RUNNER_TEMP/mtools-signing.keychain-db"
+          KEYCHAIN_PWD="$(openssl rand -base64 24)"
+          echo "$MACOS_CERT_P12_BASE64" | base64 --decode > "$CERT_PATH"
+          security create-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          security import "$CERT_PATH" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PWD" "$KEYCHAIN_PATH"
+          rm -f "$CERT_PATH"
+          echo "MACOS_SIGN_KEYCHAIN=$KEYCHAIN_PATH" >> "$GITHUB_ENV"
+          MACOS_SIGN_KEYCHAIN="$KEYCHAIN_PATH" python scripts/sign_macos.py --build-dir build/macos
+
+      - name: Cleanup macOS signing keychain
+        if: always() && runner.os == 'macOS'
+        run: |
+          if [ -n "${MACOS_SIGN_KEYCHAIN:-}" ] && [ -f "$MACOS_SIGN_KEYCHAIN" ]; then
+            security delete-keychain "$MACOS_SIGN_KEYCHAIN" || true
+          fi
+          rm -f "$RUNNER_TEMP/mtools_build_cert.p12" || true
+
       - name: Package artifact (macOS)
         if: runner.os == 'macOS'
         run: |

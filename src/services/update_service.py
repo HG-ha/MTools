@@ -8,6 +8,7 @@ import platform
 import re
 import sys
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 from enum import Enum
 
@@ -521,6 +522,49 @@ class UpdateService:
             return None
         return remote_entry
 
+    @staticmethod
+    def is_macos_formally_signed(app_bundle: Optional[Path] = None) -> bool:
+        """探测 macOS 应用是否使用非 ad-hoc 的正式证书（如 Developer ID Application）签名。
+
+        正式签名版若在客户端原地应用 .mpatch 并以 --sign - 重签，会破坏正式签名导致 TCC 授权失效；
+        因此正式签名版 macOS 自动改走已签名的完整包更新。
+        """
+        if sys.platform != "darwin":
+            return False
+        target = app_bundle
+        if target is None:
+            exe = Path(sys.executable).resolve()
+            for p in (exe, *exe.parents):
+                if p.suffix == ".app" and p.is_dir():
+                    target = p
+                    break
+        if target is None or not target.is_dir():
+            return False
+        try:
+            import subprocess
+            cp = subprocess.run(
+                ["/usr/bin/codesign", "-dv", "--verbose=2", str(target)],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                check=False,
+            )
+            if cp.returncode != 0:
+                return False
+            info = (cp.stdout or "") + "\n" + (cp.stderr or "")
+            if "Signature=adhoc" in info:
+                return False
+            has_team = False
+            for line in info.splitlines():
+                if line.startswith("TeamIdentifier="):
+                    val = line.split("=", 1)[1].strip()
+                    if val and val.lower() != "not set":
+                        has_team = True
+                        break
+            return has_team or "Authority=Developer ID" in info
+        except Exception:
+            return False
+
     def _finalize_release_info(
         self,
         data: Dict[str, Any],
@@ -561,7 +605,8 @@ class UpdateService:
         patch_sha256: Optional[str] = None
 
         local_base = get_local_runtime_base()
-        if local_base and fetch_manifest_fn is not None:
+        # 正式签名的 macOS 应用跳过原地 .mpatch（避免 --sign - 覆盖 Developer ID 签名导致 TCC 授权失效）
+        if local_base and fetch_manifest_fn is not None and not self.is_macos_formally_signed():
             manifest_asset, patch_asset = self._find_incremental_assets(assets, platform_name)
             manifest_raw_url = (manifest_asset or {}).get("browser_download_url")
             raw_patch_url = (patch_asset or {}).get("browser_download_url")
