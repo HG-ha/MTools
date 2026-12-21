@@ -694,11 +694,12 @@ class GgufDownloadMixin:
             ("embeddings_connectors", "embeddings_connectors_path", "rel_embeddings_connectors_path"),
             ("clip_l", "clip_l_path", "rel_clip_l_path"),
             ("llm_vision", "llm_vision_path", "rel_llm_vision_path"),
+            ("clip_vision", "clip_vision_path", "rel_clip_vision_path"),
         ):
             if slot_key == "embeddings_connectors" and is_32b_te:
                 continue
-            if slot_key == "llm_vision" and (not need_vision or is_32b_te):
-                # 仅在上传了参考图进行图像编辑时才按需拉取视觉投影头，文生图免额外下载
+            if slot_key in ("llm_vision", "clip_vision") and (not need_vision or (slot_key == "llm_vision" and is_32b_te)):
+                # 仅在上传了参考图进行图像/视频条件编辑时才按需拉取视觉编码器，纯文生免额外下载
                 cur_vis = str(rec.get(path_field) or "")
                 if cur_vis and Path(cur_vis).is_file():
                     continue
@@ -706,6 +707,7 @@ class GgufDownloadMixin:
                 if ext_comp.get(slot_key) and cand_shared.is_file():
                     rec[path_field] = str(cand_shared)
                     rec[rel_field] = cand_shared.relative_to(self.models_root).as_posix()
+                    changed_local = True
                 continue
             comp_info = ext_comp.get(slot_key)
             if not comp_info:
@@ -715,8 +717,19 @@ class GgufDownloadMixin:
                 continue
             slot_defs.append((slot_key, path_field, rel_field, dict(comp_info)))
 
-        if ext_comp.get("te_kind") and not rec.get("te_kind"):
-            rec["te_kind"] = str(ext_comp["te_kind"])
+        if ext_comp.get("te_kind"):
+            desired_te_kind = str(ext_comp["te_kind"])
+            if (
+                not rec.get("te_kind")
+                or (not existing_te_name and rec.get("te_kind") != desired_te_kind)
+                or (
+                    desired_te_kind == "t5xxl"
+                    and any(k in existing_te_name for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1"))
+                    and rec.get("te_kind") != "t5xxl"
+                )
+            ):
+                rec["te_kind"] = desired_te_kind
+                changed_local = True
 
         if not slot_defs:
             if changed_local and rec.get("id"):
@@ -729,6 +742,7 @@ class GgufDownloadMixin:
                                 "audio_vae_path", "rel_audio_vae_path",
                                 "te_path", "rel_te_path", "te_kind",
                                 "llm_vision_path", "rel_llm_vision_path",
+                                "clip_vision_path", "rel_clip_vision_path",
                                 "embeddings_connectors_path", "rel_embeddings_connectors_path",
                                 "clip_l_path", "rel_clip_l_path",
                                 "gguf_meta",
@@ -744,7 +758,6 @@ class GgufDownloadMixin:
 
         # 先检查本地 _shared_aux/ 或同目录是否已有现成文件可零流量秒绑
         to_download: list[tuple[str, str, str, dict[str, Any], Path]] = []
-        changed_local = False
         for slot_key, path_field, rel_field, comp_info in slot_defs:
             fname = Path(str(comp_info["path"])).name
             exp_sz = int(comp_info.get("size") or 0)
@@ -882,6 +895,7 @@ class GgufDownloadMixin:
                             "audio_vae_path", "rel_audio_vae_path",
                             "te_path", "rel_te_path", "te_kind",
                             "llm_vision_path", "rel_llm_vision_path",
+                            "clip_vision_path", "rel_clip_vision_path",
                             "embeddings_connectors_path", "rel_embeddings_connectors_path",
                             "clip_l_path", "rel_clip_l_path",
                             "gguf_meta",

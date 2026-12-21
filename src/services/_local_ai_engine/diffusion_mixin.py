@@ -752,7 +752,10 @@ class DiffusionRuntimeMixin:
             if audio_vae_path and Path(audio_vae_path).is_file():
                 cmd.extend(["--audio-vae", audio_vae_path])
             if te_path and Path(te_path).is_file():
-                cmd.extend([f"--{te_kind or 't5xxl'}", te_path])
+                eff_te_flag = te_kind or "t5xxl"
+                if any(k in Path(te_path).name.lower() for k in ("umt5", "t5xxl", "t5-v1_1", "t5_v1_1")):
+                    eff_te_flag = "t5xxl"
+                cmd.extend([f"--{eff_te_flag}", te_path])
             if llm_vis_path and Path(llm_vis_path).is_file():
                 cmd.extend(["--llm_vision", llm_vis_path])
             if (

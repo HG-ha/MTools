@@ -578,6 +578,67 @@ def resolve_external_diffusion_companions(
                 "shared": True,
             },
         }
+    # 0d. Wan2.1 / Wan2.2 视频生成系列（社区量化仓库通常仅含独立 DiT 权重，缺文本编码器会报
+    #     "a checkpoint or text encoder path is required"）
+    #     - Wan2.2-TI2V-5B / Fun-5B：使用 wan2.2_vae.safetensors + umt5-xxl-encoder
+    #     - Wan2.1 (1.3B/14B) 与 Wan2.2-14B (T2V/I2V/S2V/VACE/Animate)：使用 wan_2.1_vae.safetensors + umt5-xxl-encoder
+    #     - Wan2.1 图生视频/首尾帧变体额外按需配对 clip_vision_h.safetensors（Wan2.2 A14B 不需要）
+    is_wan_aux_only = any(
+        k in low for k in ("umt5-xxl-encoder", "umt5_xxl", "wan_2.1_vae", "wan2.2_vae", "clip_vision_h")
+    )
+    is_wan_vid = (
+        not is_wan_aux_only
+        and (
+            arch_low in ("wan", "wan2")
+            or bool(re.search(r"(?:^|[-_.\s/])wan[-_.]?2[._]?(?:1|2|5)(?:$|[-_.\s/])", low))
+            or bool(re.search(r"(?:^|[-_.\s/])wan[-_.]?(?:14b|1\.3b|5b)(?:$|[-_.\s/])", low))
+            or "dasiwa-wan" in low
+            or "turbowan" in low
+            or "nsfw_wan" in low
+        )
+    )
+    if is_wan_vid:
+        is_wan_5b = bool(re.search(r"(?:^|[-_.\s/])5b(?:$|[-_.\s/])", low))
+        is_wan21 = bool(re.search(r"wan[-_.]?2[._]?1", low)) and not bool(re.search(r"wan[-_.]?2[._]?2", low))
+        needs_wan21_clip_vis = is_wan21 and any(
+            k in low for k in ("i2v", "flf2v", "inp", "vace", "humo", "magref")
+        )
+        wan_comp: dict[str, Any] = {
+            "vae": (
+                {
+                    "repo_id": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+                    "path": "split_files/vae/wan2.2_vae.safetensors",
+                    "size": 1409400960,
+                    "source": "modelscope",
+                    "shared": True,
+                }
+                if is_wan_5b
+                else {
+                    "repo_id": "Comfy-Org/Wan_2.2_ComfyUI_Repackaged",
+                    "path": "split_files/vae/wan_2.1_vae.safetensors",
+                    "size": 253815318,
+                    "source": "modelscope",
+                    "shared": True,
+                }
+            ),
+            "te": {
+                "repo_id": "city96/umt5-xxl-encoder-gguf",
+                "path": "umt5-xxl-encoder-Q4_K_M.gguf",
+                "size": 3655145312,
+                "source": "modelscope",
+                "shared": True,
+            },
+            "te_kind": "t5xxl",
+        }
+        if needs_wan21_clip_vis:
+            wan_comp["clip_vision"] = {
+                "repo_id": "Comfy-Org/Wan_2.1_ComfyUI_repackaged",
+                "path": "split_files/clip_vision/clip_vision_h.safetensors",
+                "size": 1264219396,
+                "source": "modelscope",
+                "shared": True,
+            }
+        return wan_comp
     # 1. FLUX.3 Image Klein (5.6B DiT + Qwen3-VL-4B-Instruct Text/Vision Encoder + Flux2 VAE)
     if any(k in low for k in ("flux-3", "flux3", "flux_3", "flux.3")):
         return {

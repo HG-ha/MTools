@@ -943,6 +943,8 @@ class GgufRemoteFeedMixin:
                     te_kind = str(ext_comp.get("te_kind") or te_kind)
                 if best_clip_l is None and ext_comp.get("clip_l"):
                     best_clip_l = dict(ext_comp["clip_l"])
+                if best_clip_vis is None and ext_comp.get("clip_vision"):
+                    best_clip_vis = dict(ext_comp["clip_vision"])
 
         # 识别独立拆分的 PLE / Engram / N-gram 词表分片（优先选用 11.5GB IQ4/Q4 或 21.7GB Q8 版本，避免误选 41GB BF16）
         ple_candidates = [f for f in gguf_files if _is_ple_or_ngram_gguf(f["path"])]
