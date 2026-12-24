@@ -11,6 +11,7 @@
 from utils import patch  # noqa: F401
 import sys
 import threading
+import webbrowser
 from typing import Optional
 import flet as ft
 
@@ -18,6 +19,7 @@ from constants import (
     APP_TITLE,
     APP_VERSION,
     OFFICIAL_QQ_GROUP,
+    OFFICIAL_QQ_CHANNEL_URL,
     BACKGROUND_COLOR,
     BORDER_RADIUS_MEDIUM,
     CARD_BACKGROUND,
@@ -441,6 +443,11 @@ def _show_official_group_notice(page: ft.Page, config_service: ConfigService) ->
                 controls=[
                     ft.Text(f"QQ交流群：{OFFICIAL_QQ_GROUP}", size=16, weight=ft.FontWeight.W_500),
                     ft.Text(
+                        "欢迎加入官方 QQ 频道获取更新公告、常见问题解答与反馈支持。",
+                        size=13,
+                        color=ft.Colors.ON_SURFACE_VARIANT,
+                    ),
+                    ft.Text(
                         "本软件没有官网，也不收费。\n"
                         "请勿轻信任何收费网站、付费客服或代下载。",
                         size=14,
@@ -450,6 +457,11 @@ def _show_official_group_notice(page: ft.Page, config_service: ConfigService) ->
                 spacing=12,
             ),
             actions=[
+                ft.Button(
+                    "加入 QQ 频道",
+                    icon=ft.Icons.FORUM_OUTLINED,
+                    on_click=lambda _: webbrowser.open(OFFICIAL_QQ_CHANNEL_URL),
+                ),
                 ft.Button(
                     "复制群号",
                     icon=ft.Icons.CONTENT_COPY,

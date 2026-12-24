@@ -20,7 +20,7 @@ from constants import (
 )
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
 from services.update_service import format_package_size
-from constants import APP_DESCRIPTION, OFFICIAL_QQ_GROUP
+from constants import APP_DESCRIPTION, OFFICIAL_QQ_GROUP, OFFICIAL_QQ_CHANNEL_URL
 from ._compat import pick_files, get_system_fonts
 
 
@@ -261,6 +261,11 @@ class SettingsFontUpdateAboutMixin:
                             ),
                             ft.Row(
                                 controls=[
+                                    ft.TextButton(
+                                        "QQ 频道",
+                                        icon=ft.Icons.FORUM_OUTLINED,
+                                        on_click=lambda _: webbrowser.open(OFFICIAL_QQ_CHANNEL_URL),
+                                    ),
                                     ft.TextButton(
                                         "国内下载页",
                                         icon=ft.Icons.ROCKET_LAUNCH_OUTLINED,

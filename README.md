@@ -18,6 +18,9 @@
 [![License](https://img.shields.io/badge/License-MIT-orange.svg)](./LICENSE)
 [![Platform](https://img.shields.io/badge/Platform-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey.svg)]()
 [![Downloads](https://img.shields.io/github/downloads/HG-ha/MTools/total?style=flat-square)](https://github.com/HG-ha/MTools/releases)
+[![QQ Channel](https://img.shields.io/badge/QQ%20Channel-Join-12B7F5?style=flat-square)](https://pd.qq.com/s/gr99cpb7i7)
+
+**[下载安装包](https://github.com/HG-ha/MTools/releases)** · **[加入 QQ 频道（公告 / 问答）](https://pd.qq.com/s/gr99cpb7i7)** · **[QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)**
 
 </div>
 
@@ -281,7 +284,7 @@ MTools 采用「**专用视觉/语音推理（ONNX Runtime + sherpa-onnx）**」
 
 **Made with Python & Flet**
 
-**作者**：[HG-ha](https://github.com/HG-ha) · [加入 QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)
+**作者**：[HG-ha](https://github.com/HG-ha) · [加入 QQ 频道](https://pd.qq.com/s/gr99cpb7i7) · [加入 QQ 交流群 1029212047](https://qm.qq.com/q/gHf7f0R3zy)
 
 **如果这个项目对你有帮助，欢迎点亮右上角 Star 支持！**
 
