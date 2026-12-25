@@ -16,6 +16,7 @@ from typing import Any, Callable, Optional, Sequence
 from PIL import Image, ImageOps
 from ._compat import subprocess, extract_reference_video_audio_wav
 from .media_preprocess import (
+    EngineNotInstalledError,
     probe_video_duration_seconds,
     _resolve_diffusion_spatial_grid,
     resolve_adaptive_media_dimensions,
@@ -33,8 +34,210 @@ from .web_and_runtime_utils import (
 )
 
 
+_IMAGE_OUTPUT_FORMATS = ("png", "jpg", "webp")
+_VIDEO_OUTPUT_FORMATS = ("mp4", "mov", "mkv", "webm", "gif", "webp")
+
+
 class DiffusionRuntimeMixin:
     """stable-diffusion.cpp 本地 GGUF 文生图、图生图、多参考编辑与视频生成。"""
+
+    @staticmethod
+    def _normalize_image_format(raw: str) -> str:
+        fmt = str(raw or "png").strip().lower().lstrip(".")
+        if fmt == "jpeg":
+            return "jpg"
+        return fmt if fmt in _IMAGE_OUTPUT_FORMATS else "png"
+
+    @staticmethod
+    def _normalize_video_format(raw: str) -> str:
+        fmt = str(raw or "mp4").strip().lower().lstrip(".")
+        return fmt if fmt in _VIDEO_OUTPUT_FORMATS else "mp4"
+
+    @staticmethod
+    def _is_h3_native_tiled_video_vae(
+        model_record: dict[str, Any],
+        meta: Optional[dict[str, Any]] = None,
+        model_path: Optional[Path] = None,
+    ) -> bool:
+        """MiniMax-H3 原版 ViT 视频 VAE 默认内置 256×256（16×16 latent）分块与对应 RoPE 归一化；
+        强行覆盖 --vae-tile-size 512x512 会导致网格/小方块接缝伪影。仅对 Sol-H3-VAE 例外。"""
+        vae_low = str(model_record.get("vae_path") or "").lower()
+        if "minimax_h3_sol_vae" in vae_low:
+            return False
+        m = meta if meta is not None else _enrich_record_gguf_meta(model_record)
+        name_part = model_path.name if model_path is not None else str(model_record.get("model_path") or "")
+        low_vid_name = f"{model_record.get('id', '')} {model_record.get('repo_id', '')} {name_part}".lower()
+        if any(k in low_vid_name for k in ("h3-image", "h3_image")):
+            return False
+        return (
+            str(m.get("architecture") or "").lower() == "ltx2"
+            or m.get("tensor_family") == "minimax_h3_av"
+            or any(k in low_vid_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
+        )
+
+    @staticmethod
+    def _convert_image_output_format(src_path: Path, fmt: str) -> Path:
+        target_fmt = DiffusionRuntimeMixin._normalize_image_format(fmt)
+        if target_fmt == "png":
+            return src_path
+        dst_path = src_path.with_suffix(f".{target_fmt}")
+        with Image.open(src_path) as im:
+            if target_fmt == "jpg":
+                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                    bg = Image.new("RGB", im.size, (255, 255, 255))
+                    rgba = im.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[3])
+                    save_im = bg
+                else:
+                    save_im = im.convert("RGB")
+                save_im.save(dst_path, format="JPEG", quality=95, optimize=True)
+            else:
+                save_im = im.convert("RGBA") if im.mode in ("RGBA", "LA", "P") else im.convert("RGB")
+                save_im.save(dst_path, format="WEBP", quality=95)
+        if dst_path.is_file() and dst_path.stat().st_size > 0:
+            src_path.unlink(missing_ok=True)
+            return dst_path
+        raise RuntimeError(f"图片格式转换失败: {target_fmt.upper()}")
+
+    @staticmethod
+    def _convert_video_output_format(
+        src_path: Path,
+        fmt: str,
+        ffmpeg_bin: Optional[Path],
+        *,
+        fps: int = 16,
+    ) -> Path:
+        target_fmt = DiffusionRuntimeMixin._normalize_video_format(fmt)
+        if src_path.suffix.lower().lstrip(".") == target_fmt:
+            return src_path
+        if ffmpeg_bin is None or not ffmpeg_bin.is_file():
+            raise EngineNotInstalledError(
+                "ffmpeg",
+                f"导出 {target_fmt.upper()} 视频格式需要本地 FFmpeg 组件支持，请在「扩展管理」中安装 FFmpeg",
+            )
+        dst_path = src_path.with_suffix(f".{target_fmt}")
+        if target_fmt in ("mov", "mkv"):
+            copy_cmd = [str(ffmpeg_bin), "-y", "-i", str(src_path), "-c", "copy"]
+            if target_fmt == "mov":
+                copy_cmd.extend(["-movflags", "+faststart"])
+            copy_cmd.append(str(dst_path))
+            cp = subprocess.run(
+                copy_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if cp.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+                fb_cmd = [
+                    str(ffmpeg_bin), "-y", "-i", str(src_path),
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+                    "-c:a", "aac", "-b:a", "192k",
+                ]
+                if target_fmt == "mov":
+                    fb_cmd.extend(["-movflags", "+faststart"])
+                fb_cmd.append(str(dst_path))
+                cp_fb = subprocess.run(
+                    fb_cmd,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                    check=False,
+                )
+                if cp_fb.returncode != 0:
+                    err = (cp_fb.stderr or b"").decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"视频转封装 {target_fmt.upper()} 失败: {err[-300:]}")
+        elif target_fmt == "webm":
+            cmd = [
+                str(ffmpeg_bin), "-y", "-i", str(src_path),
+                "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-pix_fmt", "yuv420p",
+                "-c:a", "libopus", "-b:a", "128k",
+                str(dst_path),
+            ]
+            cp = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if cp.returncode != 0:
+                err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"视频转码 WebM 失败: {err[-300:]}")
+        elif target_fmt == "gif":
+            eff_gif_fps = max(5, min(24, int(fps or 16)))
+            vf = (
+                f"fps={eff_gif_fps},scale=iw:-1:flags=lanczos,"
+                "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+            )
+            cmd = [
+                str(ffmpeg_bin), "-y", "-i", str(src_path),
+                "-vf", vf, "-loop", "0",
+                str(dst_path),
+            ]
+            cp = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if cp.returncode != 0:
+                err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
+                raise RuntimeError(f"视频转码 GIF 失败: {err[-300:]}")
+        elif target_fmt == "webp":
+            eff_wp_fps = max(5, min(24, int(fps or 16)))
+            cmd = [
+                str(ffmpeg_bin), "-y", "-i", str(src_path),
+                "-vcodec", "libwebp", "-filter:v", f"fps={eff_wp_fps}",
+                "-lossless", "0", "-q:v", "85", "-loop", "0", "-an",
+                str(dst_path),
+            ]
+            cp = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            if cp.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+                # 部分精简 FFmpeg 构建未内置 libwebp 编码器，回退至 cv2 + Pillow 合成动态 WebP
+                try:
+                    import cv2
+
+                    cap = cv2.VideoCapture(str(src_path))
+                    frames_pil: list[Image.Image] = []
+                    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or eff_wp_fps)
+                    step = max(1, int(round(src_fps / float(eff_wp_fps))))
+                    idx_f = 0
+                    while True:
+                        ok_f, bgr = cap.read()
+                        if not ok_f or bgr is None:
+                            break
+                        if idx_f % step == 0:
+                            frames_pil.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
+                        idx_f += 1
+                    cap.release()
+                    if not frames_pil:
+                        raise RuntimeError("未能读取视频帧")
+                    dur_ms = max(20, int(round(1000.0 / float(eff_wp_fps))))
+                    frames_pil[0].save(
+                        dst_path,
+                        format="WEBP",
+                        save_all=True,
+                        append_images=frames_pil[1:],
+                        duration=dur_ms,
+                        loop=0,
+                        quality=85,
+                    )
+                except Exception as wp_exc:
+                    err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
+                    raise RuntimeError(f"视频转码 WebP 失败: {wp_exc} | {err[-200:]}") from wp_exc
+
+        if dst_path.is_file() and dst_path.stat().st_size > 0:
+            src_path.unlink(missing_ok=True)
+            return dst_path
+        raise RuntimeError(f"视频格式转换失败: {target_fmt.upper()}")
 
     def generate_image(
         self,
@@ -51,6 +254,7 @@ class DiffusionRuntimeMixin:
         init_image: Optional[Path] = None,
         ref_images: Optional[Sequence[Path | str]] = None,
         strength: float = 0.72,
+        output_format: str = "png",
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
@@ -84,6 +288,7 @@ class DiffusionRuntimeMixin:
         steps = max(1, min(150, int(steps)))
         strength = max(0.05, min(1.0, float(strength)))
 
+        out_fmt = self._normalize_image_format(output_format)
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
@@ -383,6 +588,8 @@ class DiffusionRuntimeMixin:
                                 pass
                         else:
                             final_w, final_h = orig_w, orig_h
+                    if out_fmt != "png":
+                        out_path = self._convert_image_output_format(out_path, out_fmt)
                     elapsed_s = round(time.perf_counter() - t0, 2)
                     return {
                         "image_path": str(out_path),
@@ -390,6 +597,7 @@ class DiffusionRuntimeMixin:
                         "height": final_h,
                         "steps": steps,
                         "seed": actual_seed,
+                        "format": out_fmt,
                         "elapsed_s": elapsed_s,
                     }
                 if comp["sd_use_gpu"] and (not oom_retried) and self._is_vram_oom_log(list(tail_logs)):
@@ -514,6 +722,10 @@ class DiffusionRuntimeMixin:
         est_need_gb = weight_gb * 1.08 + act_gb
         if est_need_gb <= avail_vram * 0.90:
             return [], True
+        # MiniMax-H3 原版视频 VAE 内置 256×256 分块与对应 RoPE 布局，显存紧张时仅做 --offload-to-cpu，
+        # 不强加 --vae-tile-size 512x512 以避免视频画面出现规则小方块/网格伪影。
+        if int(video_frames) > 1 and self._is_h3_native_tiled_video_vae(model_record):
+            return ["--offload-to-cpu"], True
         return ["--offload-to-cpu", "--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"], True
 
     def _resolve_sd_vram_offload_flags(
@@ -553,6 +765,7 @@ class DiffusionRuntimeMixin:
         driving_audio: Optional[Path] = None,
         control_video: Optional[Path] = None,
         strict_source_size: bool = False,
+        output_format: str = "",
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
@@ -570,6 +783,7 @@ class DiffusionRuntimeMixin:
             or meta.get("tensor_family") == "minimax_h3_av"
             or any(k in low_vid_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
         )
+        is_h3_native_tiled = self._is_h3_native_tiled_video_vae(model_record, meta=meta, model_path=model_path)
         spatial_grid = 32 if is_h3_av else 16
         auto_vid_dims = int(width or 0) <= 0 or int(height or 0) <= 0
         if not auto_vid_dims:
@@ -692,8 +906,24 @@ class DiffusionRuntimeMixin:
 
         ffmpeg_bin_dir = str(ff_bin.parent) if ff_bin is not None else ""
         has_ffmpeg = ff_bin is not None
-        out_ext = ".mp4" if has_ffmpeg else ".webp"
-        out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}{out_ext}"
+        explicit_fmt_raw = str(output_format or "").strip().lower().lstrip(".")
+        if explicit_fmt_raw and explicit_fmt_raw not in _VIDEO_OUTPUT_FORMATS:
+            explicit_fmt_raw = ""
+        if explicit_fmt_raw in ("mov", "mkv", "webm", "gif") and not has_ffmpeg:
+            raise EngineNotInstalledError(
+                "ffmpeg",
+                f"导出 {explicit_fmt_raw.upper()} 视频格式需要本地 FFmpeg 组件支持，请在「扩展管理」中安装 FFmpeg，或改用 WebP 输出",
+            )
+        if explicit_fmt_raw == "webp":
+            target_vid_fmt = "webp"
+            sd_out_ext = ".webp"
+        elif has_ffmpeg:
+            target_vid_fmt = explicit_fmt_raw or "mp4"
+            sd_out_ext = ".mp4"
+        else:
+            target_vid_fmt = "webp"
+            sd_out_ext = ".webp"
+        out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}{sd_out_ext}"
 
         vae_path = str(model_record.get("vae_path") or "").strip()
         audio_vae_path = str(model_record.get("audio_vae_path") or "").strip()
@@ -741,7 +971,7 @@ class DiffusionRuntimeMixin:
                 cmd.extend(["-t", str(int(comp["effective_threads"]))])
             if "--offload-to-cpu" in vid_offload_flags:
                 cmd.append("--offload-to-cpu")
-            if int(width) * int(height) > 512 * 512 or "--vae-tiling" in vid_offload_flags:
+            if (not is_h3_native_tiled) and (int(width) * int(height) > 512 * 512 or "--vae-tiling" in vid_offload_flags):
                 cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
             if is_h3_av:
                 cmd.append("--diffusion-fa")
@@ -904,6 +1134,12 @@ class DiffusionRuntimeMixin:
                     _terminate_proc_tree(proc)
 
                 if out_path.is_file() and out_path.stat().st_size > 0:
+                    if target_vid_fmt != out_path.suffix.lower().lstrip("."):
+                        if on_progress:
+                            on_progress(0.97, f"正在封装/转码为 {target_vid_fmt.upper()} 格式…")
+                        out_path = self._convert_video_output_format(
+                            out_path, target_vid_fmt, ff_bin, fps=int(eff_fps)
+                        )
                     return {
                         "video_path": str(out_path),
                         "width": width,
@@ -911,6 +1147,7 @@ class DiffusionRuntimeMixin:
                         "frames": eff_frames,
                         "fps": eff_fps,
                         "seed": actual_seed,
+                        "format": target_vid_fmt,
                         "duration_s": actual_duration_s,
                         "elapsed_s": round(time.perf_counter() - t0, 1),
                     }
@@ -919,7 +1156,7 @@ class DiffusionRuntimeMixin:
                     if on_progress:
                         on_progress(0.04, "检测到显存紧张，已自动启用显存+内存分层卸载重试…")
                     retry_v_cmd = list(run_cmd_v) + ["--offload-to-cpu"]
-                    if "--vae-tiling" not in retry_v_cmd:
+                    if (not is_h3_native_tiled) and "--vae-tiling" not in retry_v_cmd:
                         retry_v_cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
                     vid_cmds_to_run.append(retry_v_cmd)
                     continue

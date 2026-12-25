@@ -401,6 +401,16 @@ class LocalAiStudioLayoutMixin:
                 ft.dropdown.Option("0.85", "0.85 (大幅重构)"),
             ],
         )
+        self.img_format_dropdown = workspace_dropdown(
+            label="输出格式",
+            width=136,
+            value="png",
+            options=[
+                ft.dropdown.Option("png", "PNG (无损)"),
+                ft.dropdown.Option("jpg", "JPG (高画质)"),
+                ft.dropdown.Option("webp", "WebP (轻量)"),
+            ],
+        )
         self.img_ref_hint_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
         self.image_gen_bar = ft.Row(
             controls=[
@@ -409,6 +419,7 @@ class LocalAiStudioLayoutMixin:
                 self.img_custom_h_tf,
                 self.steps_dropdown,
                 self.img_custom_steps_tf,
+                self.img_format_dropdown,
                 self.init_img_btn,
                 self.img_strength_dropdown,
                 self.img_ref_hint_txt,
@@ -467,6 +478,19 @@ class LocalAiStudioLayoutMixin:
                 ft.dropdown.Option("35", "35 步 (高精)"),
             ],
         )
+        self.video_format_dropdown = workspace_dropdown(
+            label="输出格式",
+            width=154,
+            value="mp4",
+            options=[
+                ft.dropdown.Option("mp4", "MP4 (通用)"),
+                ft.dropdown.Option("mov", "MOV (苹果/剪辑)"),
+                ft.dropdown.Option("mkv", "MKV (无损封装)"),
+                ft.dropdown.Option("webm", "WebM (VP9 网页)"),
+                ft.dropdown.Option("gif", "GIF (动图)"),
+                ft.dropdown.Option("webp", "WebP (轻量动图)"),
+            ],
+        )
         self.video_init_btn = ft.OutlinedButton(
             "首帧图片",
             icon=ft.Icons.ADD_PHOTO_ALTERNATE_OUTLINED,
@@ -503,6 +527,7 @@ class LocalAiStudioLayoutMixin:
                 self.video_frames_dropdown,
                 self.video_custom_sec_tf,
                 self.video_steps_dropdown,
+                self.video_format_dropdown,
                 self.video_init_btn,
                 self.video_end_btn,
                 self.video_ref_vid_btn,

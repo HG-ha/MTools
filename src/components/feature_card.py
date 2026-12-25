@@ -102,15 +102,21 @@ class FeatureCard(SurfaceContainer):
         self.title_text = ft.Text(
             self.card_title, size=15, weight=ft.FontWeight.W_600,
             max_lines=1, overflow=ft.TextOverflow.ELLIPSIS,
-            expand=self.is_pinned,
+            expand=bool(self.is_pinned and not self.tool_id),
         )
+        # 仅在没有右上角快捷置顶按钮（无 tool_id）时保留标题内静态图钉，避免收藏后出现两个图钉
         self.pin_icon: Optional[ft.Icon] = (
             ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
-            if self.is_pinned else None
+            if (self.is_pinned and not self.tool_id) else None
         )
         self._header_control: ft.Control = (
             ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
-            if self.is_pinned else self.title_text
+            if (self.is_pinned and self.pin_icon is not None)
+            else (
+                ft.Container(content=self.title_text, padding=ft.Padding.only(right=18))
+                if self.tool_id
+                else self.title_text
+            )
         )
         self._desc_text = ft.Text(
             self.card_description, size=12, color=ft.Colors.ON_SURFACE_VARIANT,
@@ -311,13 +317,18 @@ class FeatureCard(SurfaceContainer):
             self._icon_box.border_radius = 11
             self._icon_inner.size = 22
             self.title_text.size = 15
-            self.title_text.expand = self.is_pinned
+            self.title_text.expand = bool(self.is_pinned and self._hover_pin_btn is None)
             self._desc_text.size = 12
             self._desc_text.max_lines = 2
             self._desc_text.expand = False
             self._header_control = (
                 ft.Row(controls=[self.title_text, self.pin_icon], spacing=4)
-                if self.is_pinned and self.pin_icon is not None else self.title_text
+                if self.is_pinned and self.pin_icon is not None
+                else (
+                    ft.Container(content=self.title_text, padding=ft.Padding.only(right=18))
+                    if self._hover_pin_btn is not None
+                    else self.title_text
+                )
             )
             self._details_col.controls = [self._header_control, self._desc_text]
             self._details_col.alignment = ft.MainAxisAlignment.START
@@ -481,22 +492,22 @@ class FeatureCard(SurfaceContainer):
             return
         
         self.is_pinned = not self.is_pinned
-        self.title_text.expand = self.is_pinned
-        if self.is_pinned:
-            if self.pin_icon is None:
-                self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+        if self._hover_pin_btn is None:
+            self.title_text.expand = self.is_pinned
+            if self.is_pinned:
+                if self.pin_icon is None:
+                    self.pin_icon = ft.Icon(ft.Icons.PUSH_PIN, size=14, color=ft.Colors.PRIMARY)
+                else:
+                    self.pin_icon.visible = True
+                self._details_col.controls[0] = ft.Row(
+                    controls=[self.title_text, self.pin_icon], spacing=4
+                )
             else:
-                self.pin_icon.visible = True
-            self._details_col.controls[0] = ft.Row(
-                controls=[self.title_text, self.pin_icon], spacing=4
-            )
+                if self.pin_icon is not None:
+                    self.pin_icon.visible = False
+                self._details_col.controls[0] = self.title_text
         else:
-            if self.pin_icon is not None:
-                self.pin_icon.visible = False
-            self._details_col.controls[0] = self.title_text
-
-        if self._hover_pin_btn is not None:
-            self._hover_pin_icon.name = ft.Icons.PUSH_PIN if self.is_pinned else ft.Icons.PUSH_PIN_OUTLINED
+            self._hover_pin_icon.icon = ft.Icons.PUSH_PIN if self.is_pinned else ft.Icons.PUSH_PIN_OUTLINED
             self._hover_pin_icon.color = ft.Colors.PRIMARY if self.is_pinned else ft.Colors.ON_SURFACE_VARIANT
             self._hover_pin_btn.tooltip = "取消置顶" if self.is_pinned else "置顶到首页"
             self._hover_pin_btn.opacity = 1.0 if self.is_pinned else 0.0
@@ -505,9 +516,12 @@ class FeatureCard(SurfaceContainer):
         if self.on_pin_change:
             self.on_pin_change(self.tool_id, self.is_pinned)
         
-        if self.page:
+        if is_control_mounted(self):
             try:
                 self.update()
             except Exception:
-                self.page.update()
+                try:
+                    self.page.update()
+                except Exception:
+                    pass
 

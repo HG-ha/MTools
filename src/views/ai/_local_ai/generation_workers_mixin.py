@@ -276,9 +276,10 @@ class LocalAiGenerationWorkersMixin:
                 strength_val = max(0.05, min(1.0, float(self.img_strength_dropdown.value or "0.72")))
             except ValueError:
                 strength_val = 0.72
+            img_fmt_val = str(self.img_format_dropdown.value or "png").strip().lower()
             threading.Thread(
                 target=self._run_image_gen_worker,
-                args=(rec, session, text, img_w, img_h, steps_val, ref_imgs_for_run, strength_val, cancel_ev, live_status_txt, live_prog),
+                args=(rec, session, text, img_w, img_h, steps_val, ref_imgs_for_run, strength_val, cancel_ev, live_status_txt, live_prog, img_fmt_val),
                 daemon=True,
                 name="local-ai-imggen",
             ).start()
@@ -319,12 +320,13 @@ class LocalAiGenerationWorkersMixin:
                     v_sec = 0.0
                     v_frames = int(num_v)
             v_steps = int(self.video_steps_dropdown.value or "15")
+            vid_fmt_val = str(self.video_format_dropdown.value or "mp4").strip().lower()
             threading.Thread(
                 target=self._run_video_gen_worker,
                 args=(
                     rec, session, text, vid_w, vid_h, v_sec, v_frames, v_steps,
                     ref_imgs_for_run, end_img_for_run, ref_vids_for_run, ref_auds_for_run,
-                    cancel_ev, live_status_txt, live_prog, strict_vid_src,
+                    cancel_ev, live_status_txt, live_prog, strict_vid_src, vid_fmt_val,
                 ),
                 daemon=True,
                 name="local-ai-vidgen",
@@ -774,6 +776,7 @@ class LocalAiGenerationWorkersMixin:
         cancel_ev: threading.Event,
         live_status_txt: ft.Text,
         live_prog: ft.ProgressBar,
+        output_format: str = "png",
     ) -> None:
         try:
             def _on_prog(ratio: float, msg_txt: str) -> None:
@@ -802,15 +805,17 @@ class LocalAiGenerationWorkersMixin:
                 init_image=Path(ref_imgs[0]) if len(ref_imgs) == 1 else None,
                 ref_images=[Path(p) for p in ref_imgs] if ref_imgs else None,
                 strength=strength,
+                output_format=output_format,
                 cancel_event=cancel_ev,
                 on_progress=_on_draw_prog,
             )
+            out_img_fmt = str(res.get("format") or Path(res["image_path"]).suffix.lstrip(".") or "png").upper()
             session["messages"].append({
                 "role": "assistant",
                 "model": _friendly_model_name(rec["title"]),
                 "content": "",
                 "image_path": res["image_path"],
-                "metrics": f"用时 {res['elapsed_s']} 秒 · {res['width']}×{res['height']} · {res['steps']}步",
+                "metrics": f"用时 {res['elapsed_s']} 秒 · {res['width']}×{res['height']} · {res['steps']}步 · {out_img_fmt}",
             })
             self.engine_service.save_sessions(self._sessions)
         except InterruptedError:
@@ -843,6 +848,7 @@ class LocalAiGenerationWorkersMixin:
         live_status_txt: ft.Text,
         live_prog: ft.ProgressBar,
         strict_source_size: bool = False,
+        output_format: str = "mp4",
     ) -> None:
         try:
             def _on_prog(ratio: float, msg_txt: str) -> None:
@@ -873,6 +879,7 @@ class LocalAiGenerationWorkersMixin:
                 driving_audio=(Path(ref_auds[0]) if (ref_auds and v_mode == "speech_to_video") else None),
                 control_video=(Path(ref_vids[0]) if (ref_vids and v_mode == "control_video") else None),
                 strict_source_size=strict_source_size,
+                output_format=output_format,
                 cancel_event=cancel_ev,
                 on_progress=_on_prog,
             )
@@ -881,12 +888,13 @@ class LocalAiGenerationWorkersMixin:
             out_fps = res.get("fps", 16)
             out_w = res.get("width", width)
             out_h = res.get("height", height)
+            out_vid_fmt = str(res.get("format") or Path(res["video_path"]).suffix.lstrip(".") or "mp4").upper()
             session["messages"].append({
                 "role": "assistant",
                 "model": _friendly_model_name(rec["title"]),
                 "content": "",
                 "video_path": res["video_path"],
-                "metrics": f"用时 {res['elapsed_s']} 秒 · {out_w}×{out_h} · {out_dur}秒 ({out_frames}帧·{out_fps}fps)",
+                "metrics": f"用时 {res['elapsed_s']} 秒 · {out_w}×{out_h} · {out_dur}秒 ({out_frames}帧·{out_fps}fps) · {out_vid_fmt}",
             })
             self.engine_service.save_sessions(self._sessions)
         except InterruptedError:
