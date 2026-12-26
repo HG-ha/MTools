@@ -10,6 +10,7 @@ from typing import Callable, List, Optional
 import flet as ft
 from components.surface import SurfaceContainer
 from services.model_store import vocal_model_path
+from utils.lifecycle import close_dialog
 from components.model_controls import ModelToolView, attach_model_management, model_action
 from components.workspace_ui import FileWorkspaceColumn
 from components.workspace_ui import workspace_dropdown, workspace_text_field
@@ -935,12 +936,12 @@ class AudioToTextView(ModelToolView):
         
         if all_exist:
             # 模型已下载
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
         else:
             # 模型未下载或不完整
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.model_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
         
@@ -1057,7 +1058,7 @@ class AudioToTextView(ModelToolView):
             self.model_loading = True
             
             # 更新UI
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
+            self.model_status_icon.icon = ft.Icons.HOURGLASS_EMPTY
             self.model_status_icon.color = ft.Colors.BLUE
             self.model_status_text.value = "正在加载..."
             self._page.update()
@@ -1101,7 +1102,7 @@ class AudioToTextView(ModelToolView):
             engine_name = "SenseVoice" if self.current_engine == "sensevoice" else "Whisper"
             
             # 更新状态
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已加载 ({device_info})"
             
@@ -1109,7 +1110,7 @@ class AudioToTextView(ModelToolView):
             
         except Exception as e:
             logger.error(f"加载模型失败: {e}")
-            self.model_status_icon.name = ft.Icons.ERROR
+            self.model_status_icon.icon = ft.Icons.ERROR
             self.model_status_icon.color = ft.Colors.ERROR
             self.model_status_text.value = f"加载失败: {str(e)}"
             self.model_loaded = False
@@ -1129,7 +1130,7 @@ class AudioToTextView(ModelToolView):
             self.model_loaded = False
             
             # 更新状态
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
             
@@ -1198,12 +1199,12 @@ class AudioToTextView(ModelToolView):
         model_path = model_dir / vad_model_info.filename
         
         if model_path.exists():
-            self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.vad_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.vad_status_icon.color = ft.Colors.GREEN
             self.vad_status_text.value = "已下载"
             
         else:
-            self.vad_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.vad_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.vad_status_icon.color = ft.Colors.ORANGE
             self.vad_status_text.value = f"未下载 ({vad_model_info.size_mb}MB)"
     
@@ -1213,14 +1214,23 @@ class AudioToTextView(ModelToolView):
         model_path = vocal_model_path(self.config_service, vocal_model_info.filename)
         
         if model_path.exists():
-            self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.vocal_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.vocal_status_icon.color = ft.Colors.GREEN
             self.vocal_status_text.value = "已下载"
             
         else:
-            self.vocal_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.vocal_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.vocal_status_icon.color = ft.Colors.ORANGE
             self.vocal_status_text.value = f"未下载 ({vocal_model_info.size_mb}MB)"
+
+    def _run_on_ui(self, fn) -> None:
+        async def _apply() -> None:
+            fn()
+
+        try:
+            self._page.run_task(_apply)
+        except Exception:
+            pass
 
     def _load_vad_model(self) -> None:
         """加载 VAD 模型。"""
@@ -1238,15 +1248,26 @@ class AudioToTextView(ModelToolView):
             )
             
             self.vad_loaded = True
-            self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.vad_status_icon.color = ft.Colors.GREEN
-            self.vad_status_text.value = "已加载"
-            self._page.update()
+            self._last_vad_error = ""
+
+            def _ok_ui() -> None:
+                self.vad_status_icon.icon = ft.Icons.CHECK_CIRCLE
+                self.vad_status_icon.color = ft.Colors.GREEN
+                self.vad_status_text.value = "已加载"
+                self._page.update()
+
+            self._run_on_ui(_ok_ui)
             
         except Exception as ex:
-            self.vad_status_text.value = f"加载失败: {ex}"
-            self.vad_status_icon.color = ft.Colors.ERROR
-            self._page.update()
+            err_msg = f"加载失败: {ex}"
+            self._last_vad_error = err_msg
+
+            def _err_ui() -> None:
+                self.vad_status_text.value = err_msg
+                self.vad_status_icon.color = ft.Colors.ERROR
+                self._page.update()
+
+            self._run_on_ui(_err_ui)
 
     def _load_vocal_model(self) -> None:
         """加载人声分离模型。"""
@@ -1260,15 +1281,26 @@ class AudioToTextView(ModelToolView):
             )
             
             self.vocal_loaded = True
-            self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
-            self.vocal_status_icon.color = ft.Colors.GREEN
-            self.vocal_status_text.value = "已加载"
-            self._page.update()
+            self._last_vocal_error = ""
+
+            def _ok_ui() -> None:
+                self.vocal_status_icon.icon = ft.Icons.CHECK_CIRCLE
+                self.vocal_status_icon.color = ft.Colors.GREEN
+                self.vocal_status_text.value = "已加载"
+                self._page.update()
+
+            self._run_on_ui(_ok_ui)
             
         except Exception as ex:
-            self.vocal_status_text.value = f"加载失败: {ex}"
-            self.vocal_status_icon.color = ft.Colors.ERROR
-            self._page.update()
+            err_msg = f"加载失败: {ex}"
+            self._last_vocal_error = err_msg
+
+            def _err_ui() -> None:
+                self.vocal_status_text.value = err_msg
+                self.vocal_status_icon.color = ft.Colors.ERROR
+                self._page.update()
+
+            self._run_on_ui(_err_ui)
     
     def _on_punctuation_change(self, e: ft.ControlEvent) -> None:
         """标点恢复开关变更事件。"""
@@ -1284,12 +1316,12 @@ class AudioToTextView(ModelToolView):
         model_file = model_dir / punctuation_model_info.model_filename
         
         if model_file.exists():
-            self.punctuation_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.punctuation_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.punctuation_status_icon.color = ft.Colors.GREEN
             self.punctuation_status_text.value = "已下载"
             
         else:
-            self.punctuation_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.punctuation_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.punctuation_status_icon.color = ft.Colors.ORANGE
             self.punctuation_status_text.value = f"未下载 ({punctuation_model_info.size_mb}MB)"
 
@@ -1782,7 +1814,7 @@ class AudioToTextView(ModelToolView):
 
     def _close_dialog(self, dialog: ft.AlertDialog) -> None:
         """关闭对话框。"""
-        self._page.pop_dialog()
+        close_dialog(self._page, dialog)
 
     def add_files(self, files: list) -> None:
         """从拖放添加文件。"""
@@ -1831,11 +1863,11 @@ class AudioToTextView(ModelToolView):
         if self.use_vad and not self.vad_loaded:
             await asyncio.to_thread(self._load_vad_model)
             if not self.vad_loaded:
-                raise RuntimeError(self.vad_status_text.value)
+                raise RuntimeError(getattr(self, "_last_vad_error", "") or self.vad_status_text.value)
         if self.use_vocal_separation and not self.vocal_loaded:
             await asyncio.to_thread(self._load_vocal_model)
             if not self.vocal_loaded:
-                raise RuntimeError(self.vocal_status_text.value)
+                raise RuntimeError(getattr(self, "_last_vocal_error", "") or self.vocal_status_text.value)
         if self.use_punctuation and not self.speech_service.is_punctuation_model_loaded():
             from constants.model_config import DEFAULT_PUNCTUATION_MODEL_KEY, PUNCTUATION_MODELS
             info = PUNCTUATION_MODELS[DEFAULT_PUNCTUATION_MODEL_KEY]

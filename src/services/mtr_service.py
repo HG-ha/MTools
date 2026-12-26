@@ -218,7 +218,9 @@ class MtrSession:
     ) -> None:
         self.raw_target = target
         self.host, self.port = parse_target_host_port(target, default_port=port)
-        self.target_ip = socket.gethostbyname(self.host)
+        infos = socket.getaddrinfo(self.host, self.port or None, type=socket.SOCK_STREAM)
+        ipv4 = [i[4][0] for i in infos if i[0] == socket.AF_INET]
+        self.target_ip = ipv4[0] if ipv4 else infos[0][4][0]
         self.mode = mode.lower().strip()
         self.max_hops = max(3, min(36, int(max_hops)))
         self.resolve_ptr = resolve_ptr

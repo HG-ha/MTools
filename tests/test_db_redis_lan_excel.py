@@ -90,8 +90,137 @@ class _MiniRedisHandler(socketserver.StreamRequestHandler):
             return data.decode("utf-8")
         return payload.decode("utf-8")
 
+    def _exec_cmd(self, store: _MiniRedisStore, cmd: str, args: list[str]) -> bytes:
+        if cmd in ("AUTH", "CLIENT", "COMMAND", "HELLO"):
+            if cmd == "HELLO":
+                return b"-ERR unknown command 'HELLO'\r\n"
+            return b"+OK\r\n"
+        if cmd == "SELECT":
+            return b"+OK\r\n"
+        if cmd == "PING":
+            return b"+PONG\r\n"
+        if cmd == "DBSIZE":
+            return _encode_resp(len(store.data))
+        if cmd == "INFO":
+            info_txt = (
+                "# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Darwin\r\nuptime_in_days:12\r\n"
+                "# Clients\r\nconnected_clients:4\r\n"
+                "# Memory\r\nused_memory_human:2.45M\r\nused_memory_peak_human:4.10M\r\n"
+                "# Stats\r\nkeyspace_hits:900\r\nkeyspace_misses:100\r\ninstantaneous_ops_per_sec:35\r\n"
+                f"# Keyspace\r\ndb0:keys={len(store.data)},expires=1,avg_ttl=3600\r\n"
+            )
+            return _encode_resp(info_txt)
+        if cmd == "SCAN":
+            pat = "*"
+            for i, a in enumerate(args):
+                if str(a).upper() == "MATCH" and i + 1 < len(args):
+                    pat = str(args[i + 1])
+            import fnmatch
+            matched = [k for k in store.data.keys() if fnmatch.fnmatch(k, pat)]
+            return _encode_resp(["0", matched])
+        if cmd == "EXISTS":
+            return _encode_resp(1 if args[0] in store.data else 0)
+        if cmd == "TYPE":
+            t = store.data.get(args[0], ("none", None))[0]
+            return f"+{t}\r\n".encode()
+        if cmd == "TTL":
+            k = args[0]
+            return _encode_resp(-2 if k not in store.data else store.ttls.get(k, -1))
+        if cmd == "EXPIRE":
+            store.ttls[args[0]] = int(args[1])
+            return _encode_resp(1)
+        if cmd == "PERSIST":
+            store.ttls.pop(args[0], None)
+            return _encode_resp(1)
+        if cmd == "GET":
+            t, v = store.data.get(args[0], ("none", None))
+            return _encode_resp(v if t == "string" else None)
+        if cmd == "SET":
+            store.data[args[0]] = ("string", str(args[1]))
+            i = 2
+            while i < len(args):
+                opt = str(args[i]).upper()
+                if opt == "EX" and i + 1 < len(args):
+                    store.ttls[args[0]] = int(args[i + 1])
+                    i += 2
+                elif opt == "KEEPTTL":
+                    i += 1
+                else:
+                    i += 1
+            return b"+OK\r\n"
+        if cmd == "DEL":
+            removed = sum(1 for k in args if store.data.pop(k, None) is not None)
+            for k in args:
+                store.ttls.pop(k, None)
+            return _encode_resp(removed)
+        if cmd == "HGETALL":
+            _, d = store.data.get(args[0], ("hash", {}))
+            flat = []
+            for fk, fv in dict(d).items():
+                flat.extend([fk, fv])
+            return _encode_resp(flat)
+        if cmd == "HLEN":
+            _, d = store.data.get(args[0], ("hash", {}))
+            return _encode_resp(len(dict(d)))
+        if cmd == "HSET":
+            k = args[0]
+            _, cur = store.data.get(k, ("hash", {}))
+            d = dict(cur) if isinstance(cur, dict) else {}
+            for i in range(1, len(args) - 1, 2):
+                d[str(args[i])] = str(args[i + 1])
+            store.data[k] = ("hash", d)
+            return _encode_resp(len(args) // 2)
+        if cmd == "LLEN":
+            _, arr = store.data.get(args[0], ("list", []))
+            return _encode_resp(len(list(arr)))
+        if cmd == "LRANGE":
+            _, arr = store.data.get(args[0], ("list", []))
+            return _encode_resp(list(arr))
+        if cmd == "RPUSH":
+            k = args[0]
+            _, cur = store.data.get(k, ("list", []))
+            arr = list(cur) if isinstance(cur, list) else []
+            arr.extend(str(x) for x in args[1:])
+            store.data[k] = ("list", arr)
+            return _encode_resp(len(arr))
+        if cmd == "SCARD":
+            _, st = store.data.get(args[0], ("set", set()))
+            return _encode_resp(len(st))
+        if cmd == "SMEMBERS":
+            _, st = store.data.get(args[0], ("set", set()))
+            return _encode_resp(sorted(st))
+        if cmd == "SADD":
+            k = args[0]
+            _, cur = store.data.get(k, ("set", set()))
+            st = set(cur) if isinstance(cur, set) else set()
+            st.update(str(x) for x in args[1:])
+            store.data[k] = ("set", st)
+            return _encode_resp(len(args) - 1)
+        if cmd == "ZCARD":
+            _, zs = store.data.get(args[0], ("zset", {}))
+            return _encode_resp(len(dict(zs)))
+        if cmd == "ZRANGE":
+            _, zs = store.data.get(args[0], ("zset", {}))
+            items = sorted(dict(zs).items(), key=lambda kv: kv[1])
+            if any(str(a).upper() == "WITHSCORES" for a in args):
+                flat = []
+                for m, sc in items:
+                    flat.extend([m, str(sc)])
+                return _encode_resp(flat)
+            return _encode_resp([m for m, _ in items])
+        if cmd == "ZADD":
+            k = args[0]
+            _, cur = store.data.get(k, ("zset", {}))
+            zs = dict(cur) if isinstance(cur, dict) else {}
+            for i in range(1, len(args) - 1, 2):
+                zs[str(args[i + 1])] = float(args[i])
+            store.data[k] = ("zset", zs)
+            return _encode_resp((len(args) - 1) // 2)
+        return f"-ERR unsupported {cmd}\r\n".encode()
+
     def handle(self) -> None:
         store: _MiniRedisStore = self.server.store  # type: ignore[attr-defined]
+        tx_queue: list[tuple[str, list[str]]] | None = None
         while True:
             cmd_arr = self._read_resp()
             if not cmd_arr:
@@ -99,125 +228,24 @@ class _MiniRedisHandler(socketserver.StreamRequestHandler):
             cmd = str(cmd_arr[0]).upper()
             args = cmd_arr[1:]
             with store.lock:
-                if cmd in ("AUTH", "CLIENT", "COMMAND", "HELLO"):
-                    if cmd == "HELLO":
-                        self.wfile.write(b"-ERR unknown command 'HELLO'\r\n")
-                    else:
-                        self.wfile.write(b"+OK\r\n")
-                elif cmd == "SELECT":
+                if cmd == "MULTI":
+                    tx_queue = []
                     self.wfile.write(b"+OK\r\n")
-                elif cmd == "PING":
-                    self.wfile.write(b"+PONG\r\n")
-                elif cmd == "DBSIZE":
-                    self.wfile.write(_encode_resp(len(store.data)))
-                elif cmd == "INFO":
-                    info_txt = (
-                        "# Server\r\nredis_version:7.2.4\r\nredis_mode:standalone\r\nos:Darwin\r\nuptime_in_days:12\r\n"
-                        "# Clients\r\nconnected_clients:4\r\n"
-                        "# Memory\r\nused_memory_human:2.45M\r\nused_memory_peak_human:4.10M\r\n"
-                        "# Stats\r\nkeyspace_hits:900\r\nkeyspace_misses:100\r\ninstantaneous_ops_per_sec:35\r\n"
-                        f"# Keyspace\r\ndb0:keys={len(store.data)},expires=1,avg_ttl=3600\r\n"
-                    )
-                    self.wfile.write(_encode_resp(info_txt))
-                elif cmd == "SCAN":
-                    pat = "*"
-                    for i, a in enumerate(args):
-                        if str(a).upper() == "MATCH" and i + 1 < len(args):
-                            pat = str(args[i + 1])
-                    import fnmatch
-                    matched = [k for k in store.data.keys() if fnmatch.fnmatch(k, pat)]
-                    self.wfile.write(_encode_resp(["0", matched]))
-                elif cmd == "EXISTS":
-                    self.wfile.write(_encode_resp(1 if args[0] in store.data else 0))
-                elif cmd == "TYPE":
-                    t = store.data.get(args[0], ("none", None))[0]
-                    self.wfile.write(f"+{t}\r\n".encode())
-                elif cmd == "TTL":
-                    k = args[0]
-                    self.wfile.write(_encode_resp(-2 if k not in store.data else store.ttls.get(k, -1)))
-                elif cmd == "EXPIRE":
-                    store.ttls[args[0]] = int(args[1])
-                    self.wfile.write(_encode_resp(1))
-                elif cmd == "PERSIST":
-                    store.ttls.pop(args[0], None)
-                    self.wfile.write(_encode_resp(1))
-                elif cmd == "GET":
-                    t, v = store.data.get(args[0], ("none", None))
-                    self.wfile.write(_encode_resp(v if t == "string" else None))
-                elif cmd == "SET":
-                    store.data[args[0]] = ("string", str(args[1]))
+                elif cmd == "DISCARD":
+                    tx_queue = None
                     self.wfile.write(b"+OK\r\n")
-                elif cmd == "DEL":
-                    removed = sum(1 for k in args if store.data.pop(k, None) is not None)
-                    for k in args:
-                        store.ttls.pop(k, None)
-                    self.wfile.write(_encode_resp(removed))
-                elif cmd == "HGETALL":
-                    _, d = store.data.get(args[0], ("hash", {}))
-                    flat = []
-                    for fk, fv in dict(d).items():
-                        flat.extend([fk, fv])
-                    self.wfile.write(_encode_resp(flat))
-                elif cmd == "HLEN":
-                    _, d = store.data.get(args[0], ("hash", {}))
-                    self.wfile.write(_encode_resp(len(dict(d))))
-                elif cmd == "HSET":
-                    k = args[0]
-                    _, cur = store.data.get(k, ("hash", {}))
-                    d = dict(cur) if isinstance(cur, dict) else {}
-                    for i in range(1, len(args) - 1, 2):
-                        d[str(args[i])] = str(args[i + 1])
-                    store.data[k] = ("hash", d)
-                    self.wfile.write(_encode_resp(len(args) // 2))
-                elif cmd == "LLEN":
-                    _, arr = store.data.get(args[0], ("list", []))
-                    self.wfile.write(_encode_resp(len(list(arr))))
-                elif cmd == "LRANGE":
-                    _, arr = store.data.get(args[0], ("list", []))
-                    self.wfile.write(_encode_resp(list(arr)))
-                elif cmd == "RPUSH":
-                    k = args[0]
-                    _, cur = store.data.get(k, ("list", []))
-                    arr = list(cur) if isinstance(cur, list) else []
-                    arr.extend(str(x) for x in args[1:])
-                    store.data[k] = ("list", arr)
-                    self.wfile.write(_encode_resp(len(arr)))
-                elif cmd == "SCARD":
-                    _, st = store.data.get(args[0], ("set", set()))
-                    self.wfile.write(_encode_resp(len(st)))
-                elif cmd == "SMEMBERS":
-                    _, st = store.data.get(args[0], ("set", set()))
-                    self.wfile.write(_encode_resp(sorted(st)))
-                elif cmd == "SADD":
-                    k = args[0]
-                    _, cur = store.data.get(k, ("set", set()))
-                    st = set(cur) if isinstance(cur, set) else set()
-                    st.update(str(x) for x in args[1:])
-                    store.data[k] = ("set", st)
-                    self.wfile.write(_encode_resp(len(args) - 1))
-                elif cmd == "ZCARD":
-                    _, zs = store.data.get(args[0], ("zset", {}))
-                    self.wfile.write(_encode_resp(len(dict(zs))))
-                elif cmd == "ZRANGE":
-                    _, zs = store.data.get(args[0], ("zset", {}))
-                    items = sorted(dict(zs).items(), key=lambda kv: kv[1])
-                    if any(str(a).upper() == "WITHSCORES" for a in args):
-                        flat = []
-                        for m, sc in items:
-                            flat.extend([m, str(sc)])
-                        self.wfile.write(_encode_resp(flat))
+                elif cmd == "EXEC":
+                    if tx_queue is None:
+                        self.wfile.write(b"-ERR EXEC without MULTI\r\n")
                     else:
-                        self.wfile.write(_encode_resp([m for m, _ in items]))
-                elif cmd == "ZADD":
-                    k = args[0]
-                    _, cur = store.data.get(k, ("zset", {}))
-                    zs = dict(cur) if isinstance(cur, dict) else {}
-                    for i in range(1, len(args) - 1, 2):
-                        zs[str(args[i + 1])] = float(args[i])
-                    store.data[k] = ("zset", zs)
-                    self.wfile.write(_encode_resp((len(args) - 1) // 2))
+                        replies = [self._exec_cmd(store, c, a) for c, a in tx_queue]
+                        tx_queue = None
+                        self.wfile.write(f"*{len(replies)}\r\n".encode() + b"".join(replies))
+                elif tx_queue is not None:
+                    tx_queue.append((cmd, args))
+                    self.wfile.write(b"+QUEUED\r\n")
                 else:
-                    self.wfile.write(f"-ERR unsupported {cmd}\r\n".encode())
+                    self.wfile.write(self._exec_cmd(store, cmd, args))
             self.wfile.flush()
 
 

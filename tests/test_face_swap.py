@@ -328,10 +328,14 @@ def test_local_mjpeg_stream_server_and_ffmpeg_live_pusher_commands() -> None:
     url = srv.start()
     try:
         base = url.rsplit("/", 1)[0]
+        token = url.split("token=", 1)[1] if "token=" in url else ""
+        assert token, "MJPEG stream URL should include per-session token"
         with httpx.Client(timeout=5.0) as client:
-            r_html = client.get(f"{base}/")
+            # 未携带 token 应被拒绝 (403)
+            assert client.get(f"{base}/").status_code == 403
+            r_html = client.get(f"{base}/?token={token}")
             assert r_html.status_code == 200 and "/stream.mjpg" in r_html.text
-            r_health = client.get(f"{base}/health")
+            r_health = client.get(f"{base}/health?token={token}")
             assert r_health.status_code == 200 and r_health.json()["ok"] is True
 
             jpg = encode_frame_jpeg_bytes(np.full((120, 160, 3), (40, 120, 200), dtype=np.uint8))

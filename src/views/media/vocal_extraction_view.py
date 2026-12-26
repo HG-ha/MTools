@@ -722,6 +722,8 @@ class VocalExtractionView(ModelToolView):
 
                 # 处理每个文件
                 total_files = len(files_to_process)
+                success_count = 0
+                fail_count = 0
                 for i, file_path in enumerate(files_to_process):
                     if not self.is_processing:
                         break
@@ -776,23 +778,31 @@ class VocalExtractionView(ModelToolView):
                         if not output_instrumental and instrumental_path.exists():
                             instrumental_path.unlink()
 
+                        success_count += 1
+
                     except Exception as e:
                         import traceback
                         error_detail = traceback.format_exc()
                         logger.error(f"处理文件失败: {file_path.name}")
                         logger.error(error_detail)
+                        fail_count += 1
                         self._pending_process_snackbar = (f"处理 {file_path.name} 失败: {e}", ft.Colors.ERROR)
                         continue
 
+                return success_count, fail_count
+
             except Exception as e:
                 self._pending_process_snackbar = (f"处理失败: {e}", ft.Colors.ERROR)
+                return 0, len(files_to_process)
 
         poll_task = asyncio.create_task(_poll_progress())
         try:
-            await asyncio.to_thread(_do_process)
+            result_counts = await asyncio.to_thread(_do_process)
         finally:
             self._process_finished = True
             await poll_task
+
+        success_count, fail_count = result_counts if result_counts else (0, len(files_to_process))
 
         # 在事件循环中刷新剩余的待更新状态
         if self._pending_model_status is not None:
@@ -806,8 +816,16 @@ class VocalExtractionView(ModelToolView):
 
         # 处理完成
         if self.is_processing:
-            self._update_progress("处理完成!", 1.0)
-            self._show_snackbar(f"成功处理 {len(files_to_process)} 个文件", ft.Colors.GREEN)
+            if fail_count == 0 and success_count > 0:
+                self._update_progress("处理完成!", 1.0)
+                self._show_snackbar(f"成功处理 {success_count} 个文件", ft.Colors.GREEN)
+            elif success_count > 0:
+                self._update_progress(f"处理完成: 成功 {success_count}，失败 {fail_count}", 1.0)
+                self._show_snackbar(f"处理完成：成功 {success_count} 个，失败 {fail_count} 个", ft.Colors.ORANGE)
+            else:
+                self._update_progress("处理失败", 0.0)
+                if fail_count > 0 and self._pending_process_snackbar is None:
+                    self._show_snackbar(f"全部 {fail_count} 个文件处理失败", ft.Colors.ERROR)
 
         self._reset_ui()
     
@@ -865,22 +883,22 @@ class VocalExtractionView(ModelToolView):
     def _update_model_status(self, status: str, message: str) -> None:
         """更新模型状态图标和按钮显示。"""
         if status == "loading":
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
+            self.model_status_icon.icon = ft.Icons.HOURGLASS_EMPTY
             self.model_status_icon.color = ft.Colors.BLUE
         elif status == "ready":
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
         elif status == "unloaded":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
+            self.model_status_icon.icon = ft.Icons.DOWNLOAD_DONE
             self.model_status_icon.color = ft.Colors.GREY
         elif status == "need_download":
-            self.model_status_icon.name = ft.Icons.WARNING
+            self.model_status_icon.icon = ft.Icons.WARNING
             self.model_status_icon.color = ft.Colors.ORANGE
         elif status == "error":
-            self.model_status_icon.name = ft.Icons.ERROR
+            self.model_status_icon.icon = ft.Icons.ERROR
             self.model_status_icon.color = ft.Colors.RED
         else:
-            self.model_status_icon.name = ft.Icons.HELP_OUTLINE
+            self.model_status_icon.icon = ft.Icons.HELP_OUTLINE
             self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
 
         self.model_status_text.value = message

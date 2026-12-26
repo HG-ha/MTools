@@ -426,28 +426,40 @@ class RemoteManagerService:
         def _flush() -> None:
             if not current_aliases:
                 return
+            is_wildcard_block = any(a == "*" for a in current_aliases)
+            if is_wildcard_block:
+                for dk, dv in current_opts.items():
+                    if dk == "_identity_files":
+                        global_defaults.setdefault("_identity_files", []).extend(dv)
+                    else:
+                        global_defaults.setdefault(dk, dv)
             for alias in current_aliases:
                 clean_alias = _strip_quotes(alias)
                 if not clean_alias or any(ch in clean_alias for ch in ("*", "?", "!")):
                     continue
-                hostname = _strip_quotes(str(current_opts.get("hostname") or clean_alias))
+                eff_opts = dict(global_defaults)
+                eff_id_files = list(current_opts.get("_identity_files") or []) + list(global_defaults.get("_identity_files") or [])
+                eff_opts.update(current_opts)
+                hostname = _strip_quotes(str(eff_opts.get("hostname") or clean_alias))
                 try:
-                    port = int(str(current_opts.get("port", "22")).strip())
+                    port = int(str(eff_opts.get("port", "22")).strip())
                 except ValueError:
                     port = 22
-                id_files = list(current_opts.get("_identity_files") or [])
                 hosts.append({
                     "name": clean_alias,
                     "protocol": "ssh",
                     "group": "SSH Config",
                     "host": hostname,
                     "port": port,
-                    "username": _strip_quotes(str(current_opts.get("user", ""))),
-                    "key_path": _resolve_identity_file(id_files),
-                    "proxy_jump": _strip_quotes(str(current_opts.get("proxyjump", ""))),
-                    "extra_args": "-A" if str(current_opts.get("forwardagent", "")).lower() == "yes" else "",
+                    "username": _strip_quotes(str(eff_opts.get("user", ""))),
+                    "key_path": _resolve_identity_file(eff_id_files),
+                    "proxy_jump": _strip_quotes(str(eff_opts.get("proxyjump", ""))),
+                    "extra_args": "-A" if str(eff_opts.get("forwardagent", "")).lower() == "yes" else "",
                     "notes": f"来自 SSH Config ({clean_alias})",
                 })
+
+        global_defaults: dict[str, Any] = {}
+        posix_split = os.name != "nt"
 
         for raw_line in text.splitlines():
             line = raw_line.strip()
@@ -460,15 +472,12 @@ class RemoteManagerService:
                 continue
             key, val = parts[0].lower(), parts[1].strip()
             if key == "include":
-                _flush()
-                current_aliases = []
-                current_opts = {}
                 try:
-                    inc_patterns = shlex.split(val)
+                    inc_patterns = shlex.split(val, posix=posix_split)
                 except ValueError:
                     inc_patterns = val.split()
                 for pat in inc_patterns:
-                    exp_pat = Path(pat).expanduser()
+                    exp_pat = Path(_strip_quotes(pat)).expanduser()
                     if exp_pat.is_absolute():
                         matches = sorted(Path(exp_pat.anchor).glob(str(exp_pat.relative_to(exp_pat.anchor))))
                     else:
@@ -497,7 +506,7 @@ class RemoteManagerService:
             elif key == "host":
                 _flush()
                 try:
-                    current_aliases = [a for a in shlex.split(val) if a]
+                    current_aliases = [a for a in shlex.split(val, posix=posix_split) if a]
                 except ValueError:
                     current_aliases = [a for a in val.split() if a]
                 current_opts = {}
@@ -656,8 +665,11 @@ class RemoteManagerService:
             except ValueError:
                 cmd.extend(extra.split())
         user = str(host_item.get("username") or "").strip()
-        target = f"{user}@{host_item['host']}" if user else str(host_item["host"])
-        cmd.append(target)
+        host = str(host_item["host"]).strip()
+        if host.startswith("-") or user.startswith("-"):
+            raise ValueError("SSH 主机名或用户名不能以 '-' 开头")
+        target = f"{user}@{host}" if user else host
+        cmd.extend(["--", target])
         if remote_command:
             cmd.append(remote_command)
         return cmd
@@ -682,8 +694,11 @@ class RemoteManagerService:
         if port != 22:
             cmd.extend(["-p", str(port)])
         user = str(host_item.get("username") or "").strip()
-        target = f"{user}@{host_item['host']}" if user else str(host_item["host"])
-        cmd.append(target)
+        host = str(host_item["host"]).strip()
+        if host.startswith("-") or user.startswith("-"):
+            raise ValueError("SSH 主机名或用户名不能以 '-' 开头")
+        target = f"{user}@{host}" if user else host
+        cmd.extend(["--", target])
         return shlex.join(cmd)
 
     def launch_ssh_terminal(self, host_item: dict[str, Any], preferred_terminal: str = "auto") -> tuple[bool, str]:
@@ -736,9 +751,10 @@ class RemoteManagerService:
                     subprocess.Popen(["wt", "new-tab", "--title", host_item.get("name", "SSH"), *argv])
                     return True, f"已在 Windows Terminal 中打开: {cmd_str}"
                 if shutil.which("powershell"):
-                    subprocess.Popen(["powershell", "-NoExit", "-Command", cmd_str], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                    ps_cmd = "& " + " ".join("'" + a.replace("'", "''") + "'" for a in argv)
+                    subprocess.Popen(["powershell", "-NoExit", "-Command", ps_cmd], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
                     return True, f"已在 PowerShell 中打开: {cmd_str}"
-                subprocess.Popen(["cmd", "/k", cmd_str], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
+                subprocess.Popen(argv, creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
                 return True, f"已在命令行窗口打开: {cmd_str}"
             except Exception as ex:
                 return False, f"拉起终端失败: {ex}"
@@ -781,7 +797,7 @@ class RemoteManagerService:
             ("tilix", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
             ("mate-terminal", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
             ("lxterminal", ["-e", f"sh -c {shlex.quote(cmd_str + '; exec sh')}"]),
-            ("xterm", ["-e", cmd_str]),
+            ("xterm", ["-e", *self.build_ssh_command(host_item)]),
         ):
             if shutil.which(term):
                 try:
@@ -901,8 +917,12 @@ class RemoteManagerService:
                 text=True,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            time.sleep(0.45)
-            rc = proc.poll()
+            rc = None
+            for _ in range(9):
+                rc = proc.poll()
+                if rc is not None:
+                    break
+                time.sleep(0.05)
             if rc is not None:
                 err = ""
                 try:
@@ -1002,15 +1022,18 @@ class RemoteManagerService:
 
     @staticmethod
     def generate_rdp_content(host_item: dict[str, Any]) -> str:
+        def _clean(val: Any) -> str:
+            return re.sub(r"[\r\n\x00]+", "", str(val or "")).strip()
+
         opts = host_item.get("rdp_options") or {}
-        host = host_item["host"]
+        host = _clean(host_item["host"])
         port = int(host_item.get("port") or 3389)
         address = f"{host}:{port}" if port != 3389 else host
         fullscreen = bool(opts.get("fullscreen", True))
         width = int(opts.get("width") or 1920)
         height = int(opts.get("height") or 1080)
-        user = str(host_item.get("username") or "").strip()
-        domain = str(opts.get("domain") or "").strip()
+        user = _clean(host_item.get("username"))
+        domain = _clean(opts.get("domain"))
         full_user = f"{domain}\\{user}" if (domain and user and "\\" not in user) else user
         lines = [
             f"full address:s:{address}",
@@ -1027,7 +1050,7 @@ class RemoteManagerService:
             lines.append(f"username:s:{full_user}")
         if opts.get("drives"):
             lines.append("drivestoredirect:s:*")
-        gateway = str(opts.get("gateway") or "").strip()
+        gateway = _clean(opts.get("gateway"))
         if gateway:
             lines.append(f"gatewayhostname:s:{gateway}")
             lines.append("gatewayusagemethod:i:1")
@@ -1089,18 +1112,7 @@ class RemoteManagerService:
 
         if sys.platform == "win32":
             try:
-                if host_item.get("username") and host_item.get("password"):
-                    subprocess.run(
-                        [
-                            "cmdkey",
-                            f"/generic:TERMSRV/{host_item['host']}",
-                            f"/user:{host_item['username']}",
-                            f"/pass:{host_item['password']}",
-                        ],
-                        capture_output=True,
-                        timeout=5,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
+                # 不再调用 cmdkey /pass: 将明文密码暴露在命令行或持久化写入凭据库，由 mstsc 安全弹窗认证
                 subprocess.Popen(["mstsc", str(rdp_file)])
                 return True, f"已通过 mstsc 拉起 RDP 连接（配置：{rdp_file.name}）"
             except Exception as ex:
@@ -1134,11 +1146,26 @@ class RemoteManagerService:
             cmd = ["xfreerdp", f"/v:{host_item['host']}:{host_item.get('port', 3389)}"]
             if host_item.get("username"):
                 cmd.append(f"/u:{host_item['username']}")
-            if host_item.get("password"):
-                cmd.append(f"/p:{host_item['password']}")
+            pwd = str(host_item.get("password") or "")
+            if pwd:
+                cmd.append("/from-stdin")
             if opts.get("clipboard", True):
                 cmd.append("+clipboard")
-            subprocess.Popen(cmd)
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.PIPE if pwd else subprocess.DEVNULL,
+            )
+            if pwd and proc.stdin is not None:
+                try:
+                    proc.stdin.write((pwd + "\n").encode("utf-8"))
+                    proc.stdin.flush()
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        proc.stdin.close()
+                    except Exception:
+                        pass
             return True, "已通过 xfreerdp 拉起 RDP 连接"
         if shutil.which("remmina"):
             subprocess.Popen(["remmina", "-c", str(rdp_file)])
@@ -1157,14 +1184,7 @@ class RemoteManagerService:
         host = override_host or host_item["host"]
         port = int(override_port or host_item.get("port") or 5900)
         user = str(host_item.get("username") or "").strip()
-        pwd = str(host_item.get("password") or "")
-        auth = ""
-        if user and pwd:
-            auth = f"{quote(user, safe='')}:{quote(pwd, safe='')}@"
-        elif user:
-            auth = f"{quote(user, safe='')}@"
-        elif pwd:
-            auth = f":{quote(pwd, safe='')}@"
+        auth = f"{quote(user, safe='')}@" if user else ""
         return f"vnc://{auth}{host}:{port}"
 
     @staticmethod
@@ -1218,16 +1238,40 @@ class RemoteManagerService:
                     try:
                         if proc.poll() is None:
                             proc.terminate()
-                        err = (proc.stderr.read() if proc.stderr else "").strip()
+                        try:
+                            _, err_s = proc.communicate(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            _, err_s = proc.communicate(timeout=2)
+                        err = (err_s or "").strip()
                     except Exception:
                         pass
                     return False, f"VNC-over-SSH 隧道建立失败: {err or '连接超时'}"
+
+                def _drain_vnc_stream(stream: Any) -> None:
+                    try:
+                        if stream:
+                            while stream.read(4096):
+                                pass
+                    except Exception:
+                        pass
+                    finally:
+                        if stream:
+                            try:
+                                stream.close()
+                            except Exception:
+                                pass
+
+                threading.Thread(target=_drain_vnc_stream, args=(proc.stderr,), daemon=True, name=f"vnc-err-{temp_tid}").start()
+                threading.Thread(target=_drain_vnc_stream, args=(proc.stdout,), daemon=True, name=f"vnc-out-{temp_tid}").start()
                 with self._TUNNEL_LOCK:
                     self._ACTIVE_TUNNELS[temp_tid] = {
                         "proc": proc,
                         "started_at": datetime.now().strftime("%H:%M:%S"),
                         "command": shlex.join(cmd),
                     }
+                from utils.lifecycle import AppLifecycleRegistry
+                AppLifecycleRegistry.register(f"vnc_tunnel:{temp_tid}", lambda tid=temp_tid: self.stop_tunnel(tid))
                 override_host, override_port = "127.0.0.1", local_port
                 tunnel_note = f"（已通过 SSH 隧道 127.0.0.1:{local_port} 加密转发）"
             except Exception as ex:

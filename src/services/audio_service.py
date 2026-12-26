@@ -72,10 +72,12 @@ class AudioService:
             if ffmpeg_path and ffmpeg_path != "ffmpeg":
                 # 如果是完整路径，将其目录添加到PATH
                 ffmpeg_dir = str(Path(ffmpeg_path).parent)
-                if 'PATH' in os.environ:
-                    os.environ['PATH'] = ffmpeg_dir + os.pathsep + os.environ['PATH']
-                else:
-                    os.environ['PATH'] = ffmpeg_dir
+                current_path = os.environ.get('PATH', '')
+                path_parts = current_path.split(os.pathsep) if current_path else []
+                if ffmpeg_dir not in path_parts:
+                    os.environ['PATH'] = (
+                        f"{ffmpeg_dir}{os.pathsep}{current_path}" if current_path else ffmpeg_dir
+                    )
     
     def get_audio_info(self, audio_path: Path) -> dict:
         """获取音频文件信息。

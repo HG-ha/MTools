@@ -67,7 +67,8 @@ class LocalServerView(ft.Container):
             dense=True,
         )
         self.port_input = workspace_text_field(label="端口 (0=随机)", value="8080", width=120, dense=True)
-        self.cors_switch = workspace_switch(label="启用 CORS", value=True)
+        self.cors_switch = workspace_switch(label="启用 CORS", value=False)
+        self.lan_switch = workspace_switch(label="允许局域网访问", value=False)
         self.info_panel = StructuredResultPanel(
             "服务状态与访问地址",
             empty_icon=ft.Icons.DNS_OUTLINED,
@@ -98,6 +99,7 @@ class LocalServerView(ft.Container):
             controls=[
                 self.port_input,
                 ft.Row([self.cors_switch], tight=True),
+                ft.Row([self.lan_switch], tight=True),
                 self.start_btn,
                 self.stop_btn,
                 ft.OutlinedButton("浏览器打开", icon=ft.Icons.OPEN_IN_BROWSER, on_click=self._on_open_browser),
@@ -221,7 +223,8 @@ class LocalServerView(ft.Container):
             return
         try:
             port = int((self.port_input.value or "0").strip() or "0")
-            info = self.server.start(Path(raw_dir), port=port, cors=bool(self.cors_switch.value))
+            host = "0.0.0.0" if self.lan_switch.value else "127.0.0.1"
+            info = self.server.start(Path(raw_dir), host=host, port=port, cors=bool(self.cors_switch.value))
             self._server_info = info
             self._last_lan_url = info["lan_url"]
             qr_b64 = DevProService.qr_base64(info["lan_url"])

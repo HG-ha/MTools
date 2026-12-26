@@ -359,7 +359,7 @@ class FormatConvertView(ft.Container):
             self._show_snack(f"粘贴失败: {str(e)}", error=True)
     
     async def _async_paste(self):
-        text = await self._page.get_clipboard_async()
+        text = await ft.Clipboard().get()
         if text:
             self.input_text.current.value = text
             self.input_text.current.update()

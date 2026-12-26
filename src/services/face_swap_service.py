@@ -19,6 +19,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import mmap
 import os
+import re
+import secrets
 import struct
 import subprocess
 import sys
@@ -28,6 +30,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, List, Optional, Sequence, Tuple, Union
+from urllib.parse import parse_qs, urlparse
 
 import cv2
 import numpy as np
@@ -1644,6 +1647,10 @@ class FaceSwapService:
         """跨时间轴均匀抽帧扫描视频中的全部出场人物，按 ArcFace 512 维余弦相似度自动去重归并角色。"""
         cap = cv2.VideoCapture(str(video_path))
         if not cap.isOpened():
+            try:
+                cap.release()
+            except Exception:
+                pass
             raise ValueError(f"无法打开视频文件：{video_path.name}")
         try:
             total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
@@ -2297,7 +2304,13 @@ class FaceSwapService:
                     frames.append(Image.fromarray(cv2.cvtColor(out_bgr, cv2.COLOR_BGR2RGB)))
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
-            save_fmt = "WEBP" if (out_path.suffix.lower() == ".webp" or src_fmt == "WEBP") else "GIF"
+            suffix = out_path.suffix.lower()
+            if suffix == ".webp":
+                save_fmt = "WEBP"
+            elif suffix == ".gif":
+                save_fmt = "GIF"
+            else:
+                save_fmt = "WEBP" if src_fmt == "WEBP" else "GIF"
             with tempfile.TemporaryDirectory(dir=out_path.parent) as tmp:
                 pending = Path(tmp) / out_path.name
                 frames[0].save(
@@ -2443,9 +2456,11 @@ class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
 class LocalMjpegStreamServer:
     """免配置本地 HTTP-MJPEG 低延迟直播源（OBS「媒体源 / 浏览器源」或 VLC 一键直连，最小化窗口亦不黑屏）。"""
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 18790) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 18790, max_clients: int = 4) -> None:
         self.host = host
         self.port = int(port)
+        self.max_clients = max(1, int(max_clients))
+        self._token = secrets.token_urlsafe(24)
         self._cond = threading.Condition()
         self._latest_jpeg: bytes = b""
         self._seq: int = 0
@@ -2453,6 +2468,10 @@ class LocalMjpegStreamServer:
         self._clients: int = 0
         self._httpd: Optional[_ReusableThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
+
+    @property
+    def token(self) -> str:
+        return self._token
 
     @property
     def is_running(self) -> bool:
@@ -2465,18 +2484,51 @@ class LocalMjpegStreamServer:
     @property
     def stream_url(self) -> str:
         disp_host = "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
-        return f"http://{disp_host}:{self.port}/stream.mjpg"
+        return f"http://{disp_host}:{self.port}/stream.mjpg?token={self._token}"
 
     def start(self) -> str:
         self.stop()
         outer = self
+        if self.host in ("0.0.0.0", "::"):
+            logger.warning("AI 换脸 MJPEG 服务绑定到 %s（局域网可达），已启用会话令牌鉴权与并发上限", self.host)
 
         class _Handler(BaseHTTPRequestHandler):
             def log_message(self, format: str, *args) -> None:
                 return
 
+            def _is_origin_allowed(self) -> bool:
+                origin = (self.headers.get("Origin") or "").strip()
+                if not origin:
+                    return True
+                try:
+                    parsed = urlparse(origin)
+                    origin_host = (parsed.hostname or "").lower()
+                    host_hdr = (self.headers.get("Host") or "").split(":", 1)[0].strip().lower()
+                    if origin_host and host_hdr and origin_host == host_hdr:
+                        return True
+                    if outer.host in ("127.0.0.1", "::1", "localhost") and origin_host in ("127.0.0.1", "localhost", "::1"):
+                        return True
+                except Exception:
+                    return False
+                return False
+
+            def _is_token_valid(self, query: str) -> bool:
+                params = parse_qs(query)
+                candidate = (params.get("token", [""])[0] or self.headers.get("X-Stream-Token") or "").strip()
+                if not candidate:
+                    return False
+                return secrets.compare_digest(candidate, outer._token)
+
             def do_GET(self) -> None:
-                path = self.path.split("?", 1)[0]
+                if not self._is_origin_allowed():
+                    self.send_error(403, "Cross-origin request rejected")
+                    return
+                parsed_req = urlparse(self.path)
+                path = parsed_req.path
+                if not self._is_token_valid(parsed_req.query):
+                    self.send_error(403, "Missing or invalid stream token")
+                    return
+
                 if path in ("/", "/index.html"):
                     html = (
                         "<!doctype html><html><head><meta charset='utf-8'>"
@@ -2484,7 +2536,7 @@ class LocalMjpegStreamServer:
                         "<style>html,body{margin:0;padding:0;width:100%;height:100%;background:#000;overflow:hidden;"
                         "display:flex;align-items:center;justify-content:center;}"
                         "img{width:100vw;height:100vh;object-fit:contain;}</style></head>"
-                        "<body><img src='/stream.mjpg' alt='live'/></body></html>"
+                        f"<body><img src='/stream.mjpg?token={outer._token}' alt='live'/></body></html>"
                     ).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -2507,18 +2559,22 @@ class LocalMjpegStreamServer:
                     self.send_error(404)
                     return
 
-                self.send_response(200)
-                self.send_header("Age", "0")
-                self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0")
-                self.send_header("Pragma", "no-cache")
-                self.send_header("Connection", "close")
-                self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
-                self.end_headers()
-
                 with outer._cond:
+                    if outer._clients >= outer.max_clients:
+                        self.send_error(429, "Too many stream clients")
+                        return
                     outer._clients += 1
-                last_sent = -1
+
                 try:
+                    self.send_response(200)
+                    self.send_header("Age", "0")
+                    self.send_header("Cache-Control", "no-store, no-cache, must-revalidate, pre-check=0, post-check=0, max-age=0")
+                    self.send_header("Pragma", "no-cache")
+                    self.send_header("Connection", "close")
+                    self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+                    self.end_headers()
+
+                    last_sent = -1
                     while outer._running:
                         with outer._cond:
                             if outer._seq == last_sent:
@@ -2723,19 +2779,40 @@ class FFmpegLivePusher:
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
 
+    def _redact_url(self, text: str) -> str:
+        if not text:
+            return text
+        out = text
+        full = (self.target_url or "").strip()
+        if full:
+            parsed = urlparse(full)
+            base_only = f"{parsed.scheme}://{parsed.netloc}/***" if parsed.scheme and parsed.netloc else "***"
+            out = out.replace(full, base_only)
+            # Also redact trailing path segment / query token if echoed separately
+            if parsed.path and len(parsed.path.strip("/").split("/")) > 1:
+                secret_tail = parsed.path.rstrip("/").rsplit("/", 1)[-1]
+                if len(secret_tail) >= 4:
+                    out = out.replace(secret_tail, "***")
+            if parsed.query:
+                out = out.replace(parsed.query, "***")
+        return out
+
     def _read_stderr(self) -> str:
         if self._err_file is None:
             return ""
         try:
             self._err_file.seek(0)
             raw = self._err_file.read()
-            return raw.decode("utf-8", errors="replace").strip()
+            return self._redact_url(raw.decode("utf-8", errors="replace").strip())
         except Exception:
             return ""
 
     def _cleanup_proc(self) -> None:
-        proc = self._proc
-        self._proc = None
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            err_file = self._err_file
+            self._err_file = None
         if proc is not None:
             try:
                 if proc.stdin:
@@ -2751,12 +2828,11 @@ class FFmpegLivePusher:
                 proc.wait(timeout=1.5)
             except Exception:
                 pass
-        if self._err_file is not None:
+        if err_file is not None:
             try:
-                self._err_file.close()
+                err_file.close()
             except Exception:
                 pass
-            self._err_file = None
 
     def _push_loop(self) -> None:
         encoders_to_try = [self.hw_encoder, "libx264"] if (self.hw_encoder and self.hw_encoder != "libx264") else ["libx264"]
@@ -2767,15 +2843,17 @@ class FFmpegLivePusher:
                 break
             started_at = time.monotonic()
             try:
-                self._proc = self._spawn(enc)
+                proc = self._spawn(enc)
+                with self._lock:
+                    self._proc = proc
                 next_tick = time.perf_counter()
                 while not self._stop_event.is_set():
-                    if self._proc.poll() is not None:
-                        raise RuntimeError(self._read_stderr() or f"FFmpeg 退出码 {self._proc.returncode}")
+                    if proc.poll() is not None:
+                        raise RuntimeError(self._read_stderr() or f"FFmpeg 退出码 {proc.returncode}")
                     with self._lock:
                         frame = self._latest_frame
-                    if frame is not None and self._proc.stdin is not None:
-                        self._proc.stdin.write(frame.data)
+                    if frame is not None and proc.stdin is not None:
+                        proc.stdin.write(frame.data)
                     next_tick += interval
                     sleep_s = next_tick - time.perf_counter()
                     if sleep_s > 0.002:
@@ -2784,7 +2862,7 @@ class FFmpegLivePusher:
                         next_tick = time.perf_counter()
                 break
             except Exception as exc:
-                err_detail = self._read_stderr() or str(exc)
+                err_detail = self._redact_url(self._read_stderr() or str(exc))
                 self._cleanup_proc()
                 if self._stop_event.is_set():
                     break
@@ -2801,10 +2879,19 @@ class FFmpegLivePusher:
 
     def stop(self) -> None:
         self._stop_event.set()
-        self._cleanup_proc()
-        if self._thread is not None and self._thread.is_alive() and self._thread is not threading.current_thread():
-            self._thread.join(timeout=2.0)
+        # 先结束进程解除 _push_loop 可能存在的 stdin.write 阻塞，再等待线程退出后再关闭管道
+        with self._lock:
+            proc = self._proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        thread = self._thread
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
         self._thread = None
+        self._cleanup_proc()
         try:
             from utils.lifecycle import AppLifecycleRegistry
             AppLifecycleRegistry.unregister("faceswap_ffmpeg_push")
@@ -3280,8 +3367,10 @@ class LiveCamSwapRunner:
                 "mm = mmap.mmap(f.fileno(), 32 + slot_sz * 2, access=mmap.ACCESS_WRITE)\n"
                 "cap = cv2.VideoCapture(idx, cv2.CAP_AVFOUNDATION)\n"
                 "if cap is None or not cap.isOpened():\n"
+                "    if cap is not None: cap.release()\n"
                 "    cap = cv2.VideoCapture(idx)\n"
                 "if cap is None or not cap.isOpened():\n"
+                "    if cap is not None: cap.release()\n"
                 "    struct.pack_into('<QIIII', mm, 0, 0, 0, 0, 0, 2)\n"
                 "    mm.close(); f.close(); sys.exit(2)\n"
                 "cap.set(cv2.CAP_PROP_FRAME_WIDTH, float(req_w))\n"
@@ -3399,8 +3488,13 @@ class LiveCamSwapRunner:
                 cap = cv2.VideoCapture(camera_index)
 
             if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
                 cap = cv2.VideoCapture(camera_index)
             if cap is None or not cap.isOpened():
+                if cap is not None:
+                    cap.release()
+                    cap = None
                 if self.on_error:
                     self.on_error(f"无法打开摄像头 #{camera_index}，请检查系统摄像头权限或设备连接")
                 self._stop_event.set()

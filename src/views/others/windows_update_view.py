@@ -415,23 +415,25 @@ class WindowsUpdateView(ft.Container):
             
             # 创建临时注册表文件，使用动态生成的内容
             reg_content = self._generate_disable_reg_content()
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.reg', delete=False, encoding='utf-8') as f:
-                f.write(reg_content)
-                reg_file = f.name
-            
-            # 执行注册表导入（静默模式，不弹窗提示）
-            result = subprocess.run(
-                ['regedit', '/s', reg_file], 
-                capture_output=True,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            
-            # 删除临时文件
+            reg_file = None
             try:
-                Path(reg_file).unlink()
-            except Exception:
-                pass
+                with tempfile.NamedTemporaryFile(mode='w', suffix='.reg', delete=False, encoding='utf-8') as f:
+                    f.write(reg_content)
+                    reg_file = f.name
+                # 执行注册表导入（静默模式，不弹窗提示）
+                result = subprocess.run(
+                    ['regedit', '/s', reg_file],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+            finally:
+                if reg_file:
+                    try:
+                        Path(reg_file).unlink(missing_ok=True)
+                    except Exception:
+                        pass
             
             # 检查是否执行成功
             if result.returncode == 0:
@@ -459,23 +461,25 @@ class WindowsUpdateView(ft.Container):
         
         try:
             # 创建临时注册表文件
-            with tempfile.NamedTemporaryFile(mode='w', suffix='.reg', delete=False, encoding='utf-8') as f:
-                f.write(self.RESTORE_UPDATE_REG)
-                reg_file = f.name
-            
-            # 执行注册表导入（静默模式，不弹窗提示）
-            result = subprocess.run(
-                ['regedit', '/s', reg_file],
-                capture_output=True,
-                text=True,
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            
-            # 删除临时文件
+            reg_file = None
             try:
-                Path(reg_file).unlink()
-            except Exception:
-                pass
+                with tempfile.NamedTemporaryFile(mode='w', suffix='.reg', delete=False, encoding='utf-8') as f:
+                    f.write(self.RESTORE_UPDATE_REG)
+                    reg_file = f.name
+                # 执行注册表导入（静默模式，不弹窗提示）
+                result = subprocess.run(
+                    ['regedit', '/s', reg_file],
+                    capture_output=True,
+                    text=True,
+                    timeout=15.0,
+                    creationflags=subprocess.CREATE_NO_WINDOW
+                )
+            finally:
+                if reg_file:
+                    try:
+                        Path(reg_file).unlink(missing_ok=True)
+                    except Exception:
+                        pass
             
             # 检查是否执行成功
             if result.returncode == 0:

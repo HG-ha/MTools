@@ -466,7 +466,7 @@ class ReminderView(ft.Container):
 
     def _refresh_queue_ui(self, *, update: bool = True) -> None:
         active_cnt = self.service.active_pending_count()
-        total_cnt = len(self.service.reminders)
+        total_cnt = len(self.service.list_reminders(filter_mode="all"))
         self.count_summary_txt.value = f"{active_cnt} 项待触发 / 共 {total_cnt} 项"
 
         if active_cnt > 0:
@@ -750,10 +750,9 @@ class ReminderView(ft.Container):
         if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
             try:
                 self._page.run_task(self._refresh_from_service_async)
-                return
             except Exception:
                 pass
-        self._refresh_queue_ui(update=True)
+            return
 
     async def _refresh_from_service_async(self) -> None:
         if self.content is not None:

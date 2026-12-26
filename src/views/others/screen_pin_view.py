@@ -282,8 +282,15 @@ class ScreenPinView(ft.Container):
         rendered = render_annotations(self._current_image, self._annotations)
         preview_dir = self.config_service.get_temp_dir() / "screen_pin_preview"
         preview_dir.mkdir(parents=True, exist_ok=True)
-        out_p = preview_dir / "current_pin_preview.png"
+        prev_p = getattr(self, "_preview_rendered_path", None)
+        import uuid as _uuid
+        out_p = preview_dir / f"pin_preview_{_uuid.uuid4().hex[:8]}.png"
         rendered.save(out_p, format="PNG")
+        if prev_p is not None and Path(prev_p).parent == preview_dir and Path(prev_p) != out_p:
+            try:
+                Path(prev_p).unlink(missing_ok=True)
+            except OSError:
+                pass
         self._preview_rendered_path = out_p
         self.preview_img.src = str(out_p)
         self.preview_img.visible = True
@@ -313,7 +320,8 @@ class ScreenPinView(ft.Container):
                 self._load_pil_image(grab, save_history=True)
             elif isinstance(grab, list) and grab and Path(str(grab[0])).is_file():
                 p = Path(str(grab[0]))
-                self._load_pil_image(Image.open(p), source_path=p, save_history=True)
+                with Image.open(p) as im:
+                    self._load_pil_image(im.copy(), source_path=p, save_history=True)
             else:
                 self._set_status("剪贴板中未检测到图片")
         except Exception as exc:
@@ -510,9 +518,10 @@ class ScreenPinView(ft.Container):
         target_dir = Path(out_dir) if out_dir else (self.config_service.get_output_dir() / "screen_pins")
         target_dir.mkdir(parents=True, exist_ok=True)
         from services.screen_overlay_service import render_annotations
+        from utils.file_utils import get_unique_path
         import time
 
-        out_path = target_dir / f"pin_annotated_{int(time.time())}.png"
+        out_path = get_unique_path(target_dir / f"pin_annotated_{int(time.time())}.png")
         render_annotations(self._current_image, self._annotations).save(out_path, format="PNG")
         self._preview_rendered_path = out_path
         self._set_status(f"已保存到 {out_path}")
@@ -583,3 +592,18 @@ class ScreenPinView(ft.Container):
     def _on_back_click(self, e=None) -> None:
         if self.on_back:
             self.on_back()
+
+    def cleanup(self) -> None:
+        prev_p = getattr(self, "_preview_rendered_path", None)
+        if prev_p is not None:
+            try:
+                p = Path(prev_p)
+                if "screen_pin_preview" in p.parts:
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            self._preview_rendered_path = None
+        self._current_image = None
+        self._annotations.clear()
+        self.on_back = None
+        self.content = None

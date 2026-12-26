@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Callable, Optional
 
 import flet as ft
@@ -213,14 +214,19 @@ class FolderWatcherView(ft.Container):
             return
         exts = [x.strip() for x in (self.exts_input.value or "").split(",") if x.strip()]
         preset_name = str(self.preset_dropdown.value or "")
-        self.service.add_rule(
-            name=self.rule_name_input.value or f"自动执行·{preset_name}",
-            watch_dir=wdir,
-            output_dir=self.out_dir_input.value or ".",
-            preset_name=preset_name,
-            extensions=exts,
-            enabled=True,
-        )
+        try:
+            self.service.add_rule(
+                name=self.rule_name_input.value or f"自动执行·{preset_name}",
+                watch_dir=wdir,
+                output_dir=self.out_dir_input.value or ".",
+                preset_name=preset_name,
+                extensions=exts,
+                enabled=True,
+            )
+        except Exception as exc:
+            self.status_text.value = f"添加规则失败：{exc}"
+            self._safe_update()
+            return
         self._refresh_rules()
 
     def _on_start(self, e=None) -> None:
@@ -234,16 +240,18 @@ class FolderWatcherView(ft.Container):
         if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
             try:
                 self._page.run_task(self._sync_logs_async)
-                return
             except Exception:
                 pass
-        self._refresh_logs()
+            return
+        # 无事件循环时避免跨线程直接操作 Flet 控件
 
     async def _sync_logs_async(self) -> None:
         self._refresh_logs()
 
     def _on_clear_logs(self, e=None) -> None:
-        if hasattr(self.service, "_logs") and hasattr(self.service._logs, "clear"):
+        if hasattr(self.service, "clear_logs"):
+            self.service.clear_logs()
+        elif hasattr(self.service, "_logs") and hasattr(self.service._logs, "clear"):
             self.service._logs.clear()
         self.log_panel.set_empty()
         self._safe_update()
@@ -256,7 +264,17 @@ class FolderWatcherView(ft.Container):
         self._refresh_logs()
 
     def _on_scan_once(self, e=None) -> None:
+        if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
+            self._page.run_task(self._scan_once_async)
+            return
         n = self.service.scan_once()
+        self.status_text.value = f"手动扫描完成，新触发处理 {n} 个文件"
+        self._refresh_logs()
+
+    async def _scan_once_async(self) -> None:
+        self.status_text.value = "正在手动扫描..."
+        self._safe_update()
+        n = await asyncio.to_thread(self.service.scan_once)
         self.status_text.value = f"手动扫描完成，新触发处理 {n} 个文件"
         self._refresh_logs()
 

@@ -38,16 +38,30 @@ ENGINE_META: dict[str, dict[str, Any]] = {
     "sqlite": {"label": "SQLite 本地文件", "default_port": 0},
 }
 
-_WRITE_KEYWORDS = re.compile(
-    r"^\s*(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|GRANT|REVOKE|RENAME|VACUUM|ATTACH|DETACH|CALL|DO|COPY|MERGE)\b",
+_READONLY_FIRST_KEYWORDS = frozenset(
+    {"SELECT", "SHOW", "DESCRIBE", "DESC", "EXPLAIN", "VALUES", "WITH"}
+)
+_WRITE_OR_DANGEROUS_KEYWORDS = re.compile(
+    r"\b(?:INSERT|UPDATE|DELETE|DROP|ALTER|TRUNCATE|CREATE|REPLACE|GRANT|REVOKE|RENAME|"
+    r"VACUUM|ATTACH|DETACH|CALL|DO|COPY|MERGE|EXEC|EXECUTE|SET|LOCK|UNLOCK|LOAD|INTO|PRAGMA)\b",
     re.IGNORECASE,
 )
+
+
+def _mask_sql_strings(sql: str) -> str:
+    return re.sub(r"'(?:''|\\.|[^'\\])*'", "''", sql or "", flags=re.DOTALL)
 
 
 def _strip_sql_comments(sql: str) -> str:
     text = re.sub(r"/\*.*?\*/", " ", sql or "", flags=re.DOTALL)
     lines = [re.sub(r"--.*$", "", ln) for ln in text.splitlines()]
     return "\n".join(lines).strip()
+
+
+def _escape_sql_literal(engine: str, text: str) -> str:
+    if engine == "mysql":
+        return str(text).replace("\\", "\\\\").replace("'", "''")
+    return str(text).replace("'", "''")
 
 
 def split_sql_statements(sql: str) -> list[str]:
@@ -64,17 +78,27 @@ def split_sql_statements(sql: str) -> list[str]:
 
 
 def is_readonly_sql(sql: str) -> bool:
-    """判断 SQL 语句（含多语句脚本）是否为只读查询（拒绝夹带任何写操作）。"""
-    stmts = split_sql_statements(sql)
+    """判断 SQL 语句（含多语句脚本）是否为严格只读查询（拒绝 /*!、INTO、PRAGMA 与 CTE 写操作）。"""
+    raw_all = sql or ""
+    if "/*!" in _mask_sql_strings(raw_all):
+        return False
+    stmts = split_sql_statements(raw_all)
     if not stmts:
         return True
     for raw_stmt in stmts:
-        stmt = _strip_sql_comments(raw_stmt)
+        masked_raw = _mask_sql_strings(raw_stmt)
+        if "/*!" in masked_raw:
+            return False
+        stmt = _strip_sql_comments(masked_raw)
         if not stmt:
             continue
-        if _WRITE_KEYWORDS.match(stmt):
+        m_first = re.match(r"^\s*\(*\s*([A-Za-z]+)\b", stmt)
+        if not m_first:
             return False
-        if re.match(r"^\s*PRAGMA\s+\w+\s*=", stmt, re.IGNORECASE):
+        first_kw = m_first.group(1).upper()
+        if first_kw not in _READONLY_FIRST_KEYWORDS:
+            return False
+        if _WRITE_OR_DANGEROUS_KEYWORDS.search(stmt):
             return False
     return True
 
@@ -130,7 +154,7 @@ def _validate_column_type(col_type: str) -> str:
     return cleaned
 
 
-def _format_sql_default(default_val: Optional[str]) -> str:
+def _format_sql_default(default_val: Optional[str], engine: str = "") -> str:
     if default_val is None:
         return ""
     s = str(default_val).strip()
@@ -145,7 +169,7 @@ def _format_sql_default(default_val: Optional[str]) -> str:
         return f"DEFAULT {s}"
     if len(s) >= 2 and s[0] == "'" and s[-1] == "'":
         s = s[1:-1]
-    escaped = s.replace("'", "''")
+    escaped = _escape_sql_literal(engine, s)
     return f"DEFAULT '{escaped}'"
 
 
@@ -361,7 +385,7 @@ class DatabaseManagerService:
             if read_only:
                 if not p.is_file():
                     raise FileNotFoundError(f"SQLite 文件不存在: {p}")
-                conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=6.0)
+                conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=6.0)
             else:
                 p.parent.mkdir(parents=True, exist_ok=True)
                 conn = sqlite3.connect(str(p), timeout=6.0)
@@ -832,10 +856,7 @@ class DatabaseManagerService:
                             switched_db = target_db
                             continue
                         elif engine == "postgres":
-                            # PostgreSQL 跨库需重连目标库；更新会话目标库供后续语句或视图同步
-                            active_db = target_db
-                            switched_db = target_db
-                            continue
+                            raise ValueError("PostgreSQL 不支持在单次脚本中使用 USE/\\c 切换数据库，请从左侧切换目标数据库后重试")
                     cur.execute(stmt)
                     if cur.description is not None:
                         has_query_result = True
@@ -905,7 +926,8 @@ class DatabaseManagerService:
         if target == "sql":
             if not columns:
                 return ""
-            col_sql = ", ".join(f'"{c}"' for c in columns)
+            qtbl = _quote_ident("sqlite", table_name)
+            col_sql = ", ".join(_quote_ident("sqlite", c) for c in columns)
             lines = []
             for r in rows:
                 vals = []
@@ -919,7 +941,7 @@ class DatabaseManagerService:
                     else:
                         s = str(v).replace("'", "''")
                         vals.append(f"'{s}'")
-                lines.append(f'INSERT INTO "{table_name}" ({col_sql}) VALUES ({", ".join(vals)});')
+                lines.append(f"INSERT INTO {qtbl} ({col_sql}) VALUES ({', '.join(vals)});")
             return "\n".join(lines)
         raise ValueError(f"不支持的导出格式: {fmt}")
 
@@ -993,9 +1015,8 @@ class DatabaseManagerService:
                     try:
                         sql = f"UPDATE {qtbl} SET {set_sql} WHERE rowid IN (SELECT rowid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
                         cur.execute(sql, [*set_params, *where_params])
-                    except sqlite3.OperationalError:
-                        sql = f"UPDATE {qtbl} SET {set_sql} WHERE {where_sql}"
-                        cur.execute(sql, [*set_params, *where_params])
+                    except sqlite3.OperationalError as exc:
+                        raise RuntimeError("当前表缺少主键且不支持 rowid，为防止误改多行已中止操作") from exc
                 elif engine == "postgres":
                     sql = f"UPDATE {qtbl} SET {set_sql} WHERE ctid IN (SELECT ctid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
                     cur.execute(sql, [*set_params, *where_params])
@@ -1056,9 +1077,8 @@ class DatabaseManagerService:
                     try:
                         sql = f"DELETE FROM {qtbl} WHERE rowid IN (SELECT rowid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
                         cur.execute(sql, where_params)
-                    except sqlite3.OperationalError:
-                        sql = f"DELETE FROM {qtbl} WHERE {where_sql}"
-                        cur.execute(sql, where_params)
+                    except sqlite3.OperationalError as exc:
+                        raise RuntimeError("当前表缺少主键且不支持 rowid，为防止误删多行已中止操作") from exc
                 elif engine == "postgres":
                     sql = f"DELETE FROM {qtbl} WHERE ctid IN (SELECT ctid FROM {qtbl} WHERE {where_sql} LIMIT 1)"
                     cur.execute(sql, where_params)
@@ -1112,7 +1132,7 @@ class DatabaseManagerService:
             is_pk = bool(c.get("pk"))
             auto_inc = bool(c.get("auto_increment")) and is_pk
             nullable = False if is_pk else bool(c.get("nullable", True))
-            dflt_clause = _format_sql_default(c.get("default"))
+            dflt_clause = _format_sql_default(c.get("default"), eng)
             comment = str(c.get("comment") or "").strip()
 
             if eng == "sqlite":
@@ -1135,7 +1155,7 @@ class DatabaseManagerService:
                 elif dflt_clause:
                     parts.append(dflt_clause)
                 if comment:
-                    esc_c = comment.replace("'", "''")
+                    esc_c = _escape_sql_literal("mysql", comment)
                     parts.append(f"COMMENT '{esc_c}'")
                 col_lines.append(" ".join(parts))
             else:
@@ -1210,7 +1230,7 @@ class DatabaseManagerService:
     ) -> dict[str, Any]:
         _check_writable(read_only)
         clean_type = _validate_column_type(col_type)
-        dflt_clause = _format_sql_default(default)
+        dflt_clause = _format_sql_default(default, str(conn_cfg.get("engine") or ""))
         clean_comment = str(comment or "").strip()
 
         with cls._connect(conn_cfg, database=database, read_only=False) as (engine, conn):
@@ -1227,7 +1247,7 @@ class DatabaseManagerService:
             if eff_dflt:
                 parts.append(eff_dflt)
             if engine == "mysql" and clean_comment:
-                esc_c = clean_comment.replace("'", "''")
+                esc_c = _escape_sql_literal("mysql", clean_comment)
                 parts.append(f"COMMENT '{esc_c}'")
             sql = " ".join(parts)
 
@@ -1274,9 +1294,9 @@ class DatabaseManagerService:
         if cur_col.get("pk"):
             eff_nullable = False
         eff_default_raw = cur_col.get("default", "") if default is None else default
-        dflt_clause = _format_sql_default(eff_default_raw)
-        eff_comment = str(cur_col.get("comment", "") if comment is None else comment).strip()
         engine = schema["engine"]
+        dflt_clause = _format_sql_default(eff_default_raw, engine)
+        eff_comment = str(cur_col.get("comment", "") if comment is None else comment).strip()
 
         if engine == "mysql":
             with cls._connect(conn_cfg, database=database, read_only=False) as (_, conn):
@@ -1290,7 +1310,7 @@ class DatabaseManagerService:
                 elif dflt_clause:
                     parts.append(dflt_clause)
                 if eff_comment:
-                    esc_c = eff_comment.replace("'", "''")
+                    esc_c = _escape_sql_literal("mysql", eff_comment)
                     parts.append(f"COMMENT '{esc_c}'")
                 sql = " ".join(parts)
                 cur = conn.cursor()

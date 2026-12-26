@@ -122,7 +122,8 @@ class ImageInfoView(ft.Container):
         def _on_preview_area_click(e: ft.ControlEvent) -> None:
             if self.image_preview.visible and self.image_preview.src:
                 from components.media_previewer import open_image_preview
-                title = self.current_file.name if getattr(self, "current_file", None) else "图片预览"
+                sel = getattr(self, "selected_file", None)
+                title = sel.name if sel else "图片预览"
                 open_image_preview(self._page, self.image_preview.src, title=title)
             else:
                 self._page.run_task(self._on_select_file, e)
@@ -252,14 +253,18 @@ class ImageInfoView(ft.Container):
             return str(path)
         with Image.open(path) as image:
             if getattr(image, "is_animated", False):
-                return base64.b64encode(path.read_bytes()).decode("ascii")
+                fmt_lower = (image.format or path.suffix.lstrip(".") or "png").lower()
+                if fmt_lower == "jpg":
+                    fmt_lower = "jpeg"
+                b64 = base64.b64encode(path.read_bytes()).decode("ascii")
+                return f"data:image/{fmt_lower};base64,{b64}"
             image = ImageOps.exif_transpose(image)
             image.thumbnail((800, 800))
             if image.mode not in ("RGB", "RGBA"):
                 image = image.convert("RGBA")
             buffer = io.BytesIO()
             image.save(buffer, format="PNG")
-            return base64.b64encode(buffer.getvalue()).decode("ascii")
+            return f"data:image/png;base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}"
     
     def _display_info(self) -> None:
         """显示图片信息。"""
@@ -1190,10 +1195,12 @@ class ImageInfoView(ft.Container):
                 )
                 
                 # 关闭进度对话框
-                self._page.pop_dialog()
+                from utils.lifecycle import close_dialog as _close_dlg
+                _close_dlg(self._page, progress_dialog)
                 
                 if success:
                     self._show_message(message, ft.Colors.GREEN)
+                    confirm_dialog: Optional[ft.AlertDialog] = None
                     
                     # 询问是否打开文件位置
                     def open_folder(e):
@@ -1204,25 +1211,40 @@ class ImageInfoView(ft.Container):
                         system = platform.system()
                         try:
                             if system == "Windows":
-                                subprocess.run(['explorer', '/select,', str(output_path)])
+                                subprocess.Popen(
+                                    ['explorer', '/select,', str(output_path)],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
                             elif system == "Darwin":  # macOS
-                                subprocess.run(['open', '-R', str(output_path)])
+                                subprocess.Popen(
+                                    ['open', '-R', str(output_path)],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
                             else:  # Linux
-                                subprocess.run(['xdg-open', str(folder_path)])
+                                subprocess.Popen(
+                                    ['xdg-open', str(folder_path)],
+                                    stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.DEVNULL,
+                                    stderr=subprocess.DEVNULL,
+                                )
                         except Exception:
                             pass
                         
-                        self._page.pop_dialog()
+                        _close_dlg(self._page, confirm_dialog)
                     
-                    def close_dialog(e):
-                        self._page.pop_dialog()
+                    def close_confirm_dialog(e):
+                        _close_dlg(self._page, confirm_dialog)
                     
                     confirm_dialog = ft.AlertDialog(
                         title=ft.Text("导出成功"),
                         content=ft.Text(f"视频已保存到:\n{output_path}"),
                         actions=[
                             ft.TextButton("打开文件位置", on_click=open_folder),
-                            ft.TextButton("关闭", on_click=close_dialog),
+                            ft.TextButton("关闭", on_click=close_confirm_dialog),
                         ],
                     )
                     self._page.show_dialog(confirm_dialog)
@@ -1231,10 +1253,8 @@ class ImageInfoView(ft.Container):
             
             except Exception as ex:
                 # 确保关闭进度对话框
-                try:
-                    self._page.pop_dialog()
-                except Exception:
-                    pass
+                from utils.lifecycle import close_dialog as _close_dlg
+                _close_dlg(self._page, progress_dialog)
                 self._show_message(f"导出失败: {str(ex)}", ft.Colors.RED)
     
     def _on_back_click(self, e: ft.ControlEvent) -> None:

@@ -69,6 +69,32 @@ def _find_ffmpeg_binary() -> Optional[str]:
     return None
 
 
+def _inline_audio_cache_dir() -> Path:
+    return Path(tempfile.gettempdir()) / "mtools_inline_audio_cache"
+
+
+def cleanup_inline_audio_cache_for_media(media_path: str | Path, *, max_entries: int = 80) -> None:
+    """删除被移除媒体文件对应的内联音频转码缓存，并限制缓存目录最大条目数。"""
+    cache_dir = _inline_audio_cache_dir()
+    if not cache_dir.is_dir():
+        return
+    try:
+        mp = Path(media_path)
+        if mp.exists():
+            st = mp.stat()
+            key = hashlib.sha1(f"{mp.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:16]
+            for suf in (".wav", ".empty"):
+                (cache_dir / f"aud_{key}{suf}").unlink(missing_ok=True)
+    except Exception:
+        pass
+    try:
+        files = sorted((p for p in cache_dir.iterdir() if p.is_file()), key=lambda x: x.stat().st_mtime)
+        for stale in files[:-max_entries]:
+            stale.unlink(missing_ok=True)
+    except Exception:
+        pass
+
+
 def _extract_cached_wav(media_path: Path) -> Optional[Path]:
     """将 NSSound/MCI 不能直接解码的音频或视频音轨转为临时缓存 24kHz WAV（无音轨时返回 None）。"""
     ffmpeg_bin = _find_ffmpeg_binary()
@@ -79,7 +105,7 @@ def _extract_cached_wav(media_path: Path) -> Optional[Path]:
         key = hashlib.sha1(f"{media_path.resolve()}:{st.st_size}:{st.st_mtime_ns}".encode("utf-8")).hexdigest()[:16]
     except OSError:
         return None
-    cache_dir = Path(tempfile.gettempdir()) / "mtools_inline_audio_cache"
+    cache_dir = _inline_audio_cache_dir()
     cache_dir.mkdir(parents=True, exist_ok=True)
     out_wav = cache_dir / f"aud_{key}.wav"
     no_aud_flag = cache_dir / f"aud_{key}.empty"
@@ -106,11 +132,18 @@ def _extract_cached_wav(media_path: Path) -> Optional[Path]:
                 "pcm_s16le",
                 str(out_wav),
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=15.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
         if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 256:
+            try:
+                files = sorted((p for p in cache_dir.iterdir() if p.is_file()), key=lambda x: x.stat().st_mtime)
+                for stale in files[:-80]:
+                    stale.unlink(missing_ok=True)
+            except Exception:
+                pass
             return out_wav
         out_wav.unlink(missing_ok=True)
         no_aud_flag.write_text("0", encoding="utf-8")
@@ -676,18 +709,20 @@ def build_inline_video_player(
         import cv2
 
         cap_probe = cv2.VideoCapture(str(vp))
-        if cap_probe.isOpened():
-            raw_fps = float(cap_probe.get(cv2.CAP_PROP_FPS) or 0.0)
-            if 1.0 <= raw_fps <= 240.0:
-                fps = raw_fps
-            total_frames = max(1, int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
-            if not first_src:
-                ok_f, bgr = cap_probe.read()
-                if ok_f and bgr is not None:
-                    ok_e, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
-                    if ok_e:
-                        first_src = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
-        cap_probe.release()
+        try:
+            if cap_probe.isOpened():
+                raw_fps = float(cap_probe.get(cv2.CAP_PROP_FPS) or 0.0)
+                if 1.0 <= raw_fps <= 240.0:
+                    fps = raw_fps
+                total_frames = max(1, int(cap_probe.get(cv2.CAP_PROP_FRAME_COUNT) or 1))
+                if not first_src:
+                    ok_f, bgr = cap_probe.read()
+                    if ok_f and bgr is not None:
+                        ok_e, buf = cv2.imencode(".jpg", bgr, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+                        if ok_e:
+                            first_src = "data:image/jpeg;base64," + base64.b64encode(buf.tobytes()).decode("ascii")
+        finally:
+            cap_probe.release()
     except Exception:
         pass
 

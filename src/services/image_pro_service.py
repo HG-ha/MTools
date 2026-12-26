@@ -101,9 +101,13 @@ class ImageProService:
         thumb.thumbnail((220, 220))
         pixels = np.asarray(thumb, dtype=np.float32).reshape(-1, 3)
 
-        k = max(2, min(int(num_colors), min(12, len(pixels))))
-        criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
-        _, labels, centers = cv2.kmeans(pixels, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
+        k = max(1, min(int(num_colors), min(12, len(pixels))))
+        if k == 1 or len(pixels) < 2:
+            labels = np.zeros((len(pixels), 1), dtype=np.int32)
+            centers = pixels.mean(axis=0, keepdims=True)
+        else:
+            criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 20, 1.0)
+            _, labels, centers = cv2.kmeans(pixels, k, None, criteria, 3, cv2.KMEANS_PP_CENTERS)
         counts = np.bincount(labels.flatten(), minlength=k)
         total = float(counts.sum()) or 1.0
 
@@ -261,7 +265,8 @@ class ImageProService:
         out_p = Path(output_path).expanduser().resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
 
-        bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+        raw_bytes = np.fromfile(str(src), dtype=np.uint8)
+        bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR) if raw_bytes.size else None
         if bgr is None:
             raise ValueError(f"无法读取图片: {src}")
         ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)
@@ -294,7 +299,11 @@ class ImageProService:
 
         ycrcb[:, :, 0] = np.clip(y_chan, 0, 255)
         out_bgr = cv2.cvtColor(ycrcb.astype(np.uint8), cv2.COLOR_YCrCb2BGR)
-        cv2.imwrite(str(out_p), out_bgr)
+        ext = out_p.suffix.lower() or ".png"
+        ok, buf = cv2.imencode(ext, out_bgr)
+        if not ok:
+            raise ValueError(f"编码盲水印图片失败: {out_p}")
+        buf.tofile(str(out_p))
         return {
             "output_path": str(out_p),
             "bits_embedded": len(bits),
@@ -305,7 +314,8 @@ class ImageProService:
     def extract_blind_watermark(cls, image_path: Path) -> dict[str, Any]:
         """从含盲水印的图片中通过多块多数投票提取隐形文本。"""
         src = Path(image_path).expanduser().resolve()
-        bgr = cv2.imread(str(src), cv2.IMREAD_COLOR)
+        raw_bytes = np.fromfile(str(src), dtype=np.uint8)
+        bgr = cv2.imdecode(raw_bytes, cv2.IMREAD_COLOR) if raw_bytes.size else None
         if bgr is None:
             raise ValueError(f"无法读取图片: {src}")
         ycrcb = cv2.cvtColor(bgr, cv2.COLOR_BGR2YCrCb).astype(np.float32)

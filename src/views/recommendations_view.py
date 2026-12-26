@@ -213,6 +213,7 @@ class RecommendationsView(ft.Container):
         pinned_ids = self._get_pinned_ids()
         recent_ids = self._get_recent_ids(set(pinned_ids), limit=6)
         freq_ids = self._get_frequent_or_default_ids(set(pinned_ids) | set(recent_ids), limit=6)
+        self._rendered_tool_ids = list(pinned_ids) + list(recent_ids) + list(freq_ids)
         self._last_state_sig = (tuple(pinned_ids), tuple(recent_ids), tuple(freq_ids))
 
         sections: list[ft.Control] = []
@@ -332,8 +333,8 @@ class RecommendationsView(ft.Container):
 
     def refresh(self) -> None:
         pinned_ids = self._get_pinned_ids()
-        recent_ids = self._get_recent_ids(set(pinned_ids), limit=8)
-        freq_ids = self._get_frequent_or_default_ids(set(pinned_ids) | set(recent_ids), limit=8)
+        recent_ids = self._get_recent_ids(set(pinned_ids), limit=6)
+        freq_ids = self._get_frequent_or_default_ids(set(pinned_ids) | set(recent_ids), limit=6)
         sig = (tuple(pinned_ids), tuple(recent_ids), tuple(freq_ids))
         if sig == self._last_state_sig:
             return
@@ -348,7 +349,7 @@ class RecommendationsView(ft.Container):
     def handle_dropped_files_at(self, files: list, x: int, y: int) -> None:
         if not files or not self.on_tool_click_handler or not self._saved_page:
             return
-        tool_ids = self._get_current_tool_ids()
+        tool_ids = list(getattr(self, "_rendered_tool_ids", None) or self._get_current_tool_ids())
         if not tool_ids:
             self._show_snackbar("暂无推荐工具")
             return
@@ -359,7 +360,8 @@ class RecommendationsView(ft.Container):
         if local_x < 0 or local_y < 0:
             self._show_snackbar("请将文件拖放到工具卡片上")
             return
-        window_width = getattr(self._saved_page.window, "width", None) or 1000
+        win_obj = getattr(self._saved_page, "window", None)
+        window_width = getattr(win_obj, "width", None) or getattr(self._saved_page, "width", None) or 1000
         content_width = window_width - nav_width - PADDING_MEDIUM * 2
         index = tool_grid_index(window_width, content_width, local_x, local_y)
         if index < 0 or index >= len(tool_ids):

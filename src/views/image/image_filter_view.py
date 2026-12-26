@@ -203,6 +203,7 @@ class ImageFilterView(ft.Container):
                     self._safe_update()
                 return
             preset = self.preset_dropdown.value or "none"
+            is_temp_preview = not save_to_output
             if save_to_output:
                 out_dir = self.output_bar.resolve_dir(src)
                 out = get_unique_path(out_dir / f"{src.stem}_{preset}.png")
@@ -213,26 +214,29 @@ class ImageFilterView(ft.Container):
                 os.close(fd)
                 out = Path(tmp_str)
 
-            await asyncio.to_thread(
-                ImageProService.apply_filter,
-                src,
-                out,
-                preset=preset,
-                brightness=float(self.bright_slider.value or 1.0),
-                contrast=float(self.contrast_slider.value or 1.0),
-                saturation=float(self.sat_slider.value or 1.0),
-                blur_radius=float(self.blur_slider.value or 0.0),
-                vignette=float(self.vignette_slider.value or 0.0),
-            )
-            b64 = base64.b64encode(out.read_bytes()).decode("ascii")
-            self.preview_panel.set_image(f"data:image/png;base64,{b64}", meta=out.name if save_to_output else f"实时预览 · {preset}")
-            if save_to_output:
-                self._last_saved_path = out
-                self.reveal_btn.visible = True
-                self.status_text.value = f"已导出至: {out}"
-            else:
-                out.unlink(missing_ok=True)
-                self.status_text.value = f"实时预览就绪（风格: {preset}），点击右上角「保存导出」落盘"
+            try:
+                await asyncio.to_thread(
+                    ImageProService.apply_filter,
+                    src,
+                    out,
+                    preset=preset,
+                    brightness=float(self.bright_slider.value or 1.0),
+                    contrast=float(self.contrast_slider.value or 1.0),
+                    saturation=float(self.sat_slider.value or 1.0),
+                    blur_radius=float(self.blur_slider.value or 0.0),
+                    vignette=float(self.vignette_slider.value or 0.0),
+                )
+                b64 = base64.b64encode(out.read_bytes()).decode("ascii")
+                self.preview_panel.set_image(f"data:image/png;base64,{b64}", meta=out.name if save_to_output else f"实时预览 · {preset}")
+                if save_to_output:
+                    self._last_saved_path = out
+                    self.reveal_btn.visible = True
+                    self.status_text.value = f"已导出至: {out}"
+                else:
+                    self.status_text.value = f"实时预览就绪（风格: {preset}），点击右上角「保存导出」落盘"
+            finally:
+                if is_temp_preview:
+                    out.unlink(missing_ok=True)
         except Exception as exc:
             self.status_text.value = f"处理失败: {exc}"
         self._safe_update()

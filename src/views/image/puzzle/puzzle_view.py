@@ -18,6 +18,7 @@ from constants import (
     PADDING_XLARGE,
 )
 from services import ConfigService, ImageService
+from utils.lifecycle import is_control_mounted
 from views.image.puzzle.split_view import ImagePuzzleSplitView
 from views.image.puzzle.merge_view import ImagePuzzleMergeView
 
@@ -178,6 +179,20 @@ class ImagePuzzleView(ft.Container):
             self.parent_container.content = self
             self._safe_page_update()
     
+    def _safe_page_update(self) -> None:
+        """安全刷新页面（避免控件未挂载或页面关闭时抛出异常）。"""
+        page = getattr(self, "_page", None)
+        if page is None:
+            return
+        if not is_control_mounted(self) and not (
+            self.parent_container is not None and is_control_mounted(self.parent_container)
+        ):
+            return
+        try:
+            page.update()
+        except Exception:
+            pass
+
     def restore_state(self) -> bool:
         """恢复视图状态（从其他页面切换回来时调用）。
         

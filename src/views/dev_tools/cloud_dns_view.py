@@ -27,6 +27,7 @@ from services.cloud_dns_service import (
 )
 from services.config_service import ConfigService
 from utils.file_utils import save_file
+from utils.lifecycle import close_dialog
 
 
 _TYPE_COLORS = {
@@ -648,10 +649,27 @@ class CloudDnsView(ft.Container):
         acc = self._current_account()
         if not acc:
             return
-        self.service.delete_account(acc["id"])
-        self._refresh_accounts(update=False)
-        self._render_records(update=True)
-        self._snack(f"已删除云账号：{acc['name']}")
+        from utils.lifecycle import close_dialog
+
+        def _do_delete(_=None) -> None:
+            close_dialog(self._page, dlg)
+            self.service.delete_account(acc["id"])
+            self._refresh_accounts(update=False)
+            self._render_records(update=True)
+            self._snack(f"已删除云账号：{acc['name']}")
+
+        dlg = workspace_dialog(
+            self._page,
+            title="确认删除云账号",
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=380,
+            content=ft.Text(f"确定要删除云 DNS 账号「{acc['name']}」吗？", size=13),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                ft.FilledButton("确认删除", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_delete),
+            ],
+        )
+        self._page.show_dialog(dlg)
 
     def _open_account_dialog(self, existing: Optional[dict]) -> None:
         is_edit = existing is not None
@@ -700,7 +718,7 @@ class CloudDnsView(ft.Container):
                     notes=notes_tf.value or "",
                     account_id=acc.get("id", ""),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._refresh_accounts(select_id=saved["id"], update=True)
                 self._snack(f"已加密保存账号：{saved['name']}")
                 self._load_zones()
@@ -723,7 +741,7 @@ class CloudDnsView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("保存并拉取域名", icon=ft.Icons.SAVE, on_click=_save),
             ],
         )
@@ -779,7 +797,7 @@ class CloudDnsView(ft.Container):
             threading.Thread(target=_w, daemon=True).start()
 
         def _submit(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._snack("正在提交 DNS 记录…")
 
             def _w():
@@ -823,7 +841,7 @@ class CloudDnsView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("保存提交", icon=ft.Icons.CLOUD_UPLOAD, on_click=_submit),
             ],
         )
@@ -836,7 +854,7 @@ class CloudDnsView(ft.Container):
             return
 
         def _confirm(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
 
             def _w():
                 try:
@@ -855,7 +873,7 @@ class CloudDnsView(ft.Container):
                 width=430,
                 content=ft.Text(f"确定删除 {rec['fqdn']} [{rec['type']}] → {rec['value']} ？", size=12.5),
                 actions=[
-                    ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                    ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                     ft.FilledButton(
                         "确认删除",
                         style=ft.ButtonStyle(bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR),
@@ -911,7 +929,7 @@ class CloudDnsView(ft.Container):
             if not parsed:
                 self._snack("未解析到有效记录")
                 return
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._snack(f"正在批量导入 {len(parsed)} 条记录到 {z['name']}…")
 
             def _w():

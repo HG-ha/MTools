@@ -274,6 +274,7 @@ class ModelManager(ft.Container):
             self.message.update()
             return
 
+        dlg_ref: list = [None]
         def delete(_):
             try:
                 removed = self.store.delete_many([spec.id for spec in eligible])
@@ -283,13 +284,14 @@ class ModelManager(ft.Container):
             except Exception as error:
                 self.message.value, self.message.color = str(error), ft.Colors.ERROR
             self.message.visible = True
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg_ref[0])
             self._signature = None
             self._inventory_signature = None
             self.refresh()
             self._page.update()
 
-        self._page.show_dialog(ft.AlertDialog(title=ft.Text(f"删除 {len(eligible)} 个模型的文件？"),
+        dlg_ref[0] = ft.AlertDialog(title=ft.Text(f"删除 {len(eligible)} 个模型的文件？"),
             content=ft.Column([
                 ft.Text("删除后需要重新下载。其他模型仍需使用的共用文件会保留。", size=13),
                 *([ft.Text(f"另有 {skipped} 个模型正在使用或下载，将保留。", size=12)] if skipped else []),
@@ -297,8 +299,9 @@ class ModelManager(ft.Container):
                                        scroll=ft.ScrollMode.AUTO, spacing=6),
                              height=min(220, len(eligible) * 26)),
             ], tight=True, width=460, spacing=12),
-            actions=[ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                     ft.TextButton("删除", on_click=delete, style=ft.ButtonStyle(color=ft.Colors.ERROR))]))
+            actions=[ft.TextButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg_ref[0])),
+                     ft.TextButton("删除", on_click=delete, style=ft.ButtonStyle(color=ft.Colors.ERROR))])
+        self._page.show_dialog(dlg_ref[0])
 
 
 def show_model_manager(page, config_service, family=None, model_id=None):
@@ -317,7 +320,8 @@ def show_model_manager(page, config_service, family=None, model_id=None):
         page.update()
 
     def close(_=None):
-        page.pop_dialog()
+        from utils.lifecycle import close_dialog
+        close_dialog(page, dlg)
         dismissed()
 
     from components.workspace_ui import workspace_dialog

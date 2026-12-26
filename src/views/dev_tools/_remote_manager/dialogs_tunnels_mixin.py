@@ -321,11 +321,28 @@ class RemoteDialogsTunnelsMixin:
         self._page.run_task(_save)
 
     def _delete_host(self, host: dict[str, Any]) -> None:
-        self.service.delete_host(host["id"])
-        if self._selected_host_id == host["id"]:
-            self._selected_host_id = None
-        self._refresh_hosts(update=True)
-        self._snack(f"已删除主机：{host['name']}")
+        from utils.lifecycle import close_dialog
+
+        def _do_delete(_=None) -> None:
+            close_dialog(self._page, dlg)
+            self.service.delete_host(host["id"])
+            if self._selected_host_id == host["id"]:
+                self._selected_host_id = None
+            self._refresh_hosts(update=True)
+            self._snack(f"已删除主机：{host['name']}")
+
+        dlg = workspace_dialog(
+            self._page,
+            title="确认删除主机",
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=380,
+            content=ft.Text(f"确定要删除主机「{host['name']}」吗？", size=13),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                ft.FilledButton("确认删除", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_delete),
+            ],
+        )
+        self._page.show_dialog(dlg)
 
     def _open_host_dialog(self, existing: Optional[dict[str, Any]]) -> None:
         is_edit = existing is not None
@@ -465,8 +482,8 @@ class RemoteDialogsTunnelsMixin:
             expand=True,
         )
         ipmi_tls_sw = workspace_switch(
-            label="校验 Redfish HTTPS 证书（自签名 BMC 建议关闭）",
-            value=bool(ipmi_opts.get("verify_tls", False)),
+            label="校验 Redfish HTTPS 证书（自签名 BMC 可按需关闭）",
+            value=bool(ipmi_opts.get("verify_tls", True)),
         )
         ipmi_box = ft.Column(
             [

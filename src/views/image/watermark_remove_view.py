@@ -28,6 +28,7 @@ from constants import (
 from services import ConfigService
 from services.subtitle_remove_service import SubtitleRemoveService
 from utils import format_file_size, logger, get_unique_path
+from utils.lifecycle import close_dialog
 from utils.file_utils import pick_files, get_directory_path
 
 class ImageWatermarkRemoveView(ModelToolView):
@@ -397,12 +398,14 @@ class ImageWatermarkRemoveView(ModelToolView):
     
     def _show_color_picker(self, e: ft.ControlEvent) -> None:
         """显示颜色选择器。"""
+        dialog: Optional[ft.AlertDialog] = None
+
         def on_color_selected(color: str):
             self.mask_color = color
             self.config_service.set_config_value("image_watermark_mask_color", color)
             # 更新颜色预览
             self.mask_color_btn.content.controls[0].bgcolor = color
-            self._page.pop_dialog()
+            close_dialog(self._page, dialog)
         
         # 预设颜色
         colors = [
@@ -446,7 +449,7 @@ class ImageWatermarkRemoveView(ModelToolView):
     
     def _close_dialog(self, dialog: ft.AlertDialog) -> None:
         """关闭对话框。"""
-        self._page.pop_dialog()
+        close_dialog(self._page, dialog)
     
     async def _on_select_files(self, e: ft.ControlEvent = None) -> None:
         """选择文件按钮点击事件。"""
@@ -683,7 +686,20 @@ class ImageWatermarkRemoveView(ModelToolView):
         # 状态变量
         current_image = [img.copy()]
         update_counter = [0]
-        
+        created_previews: list[Path] = []
+        if not hasattr(self, "_temp_preview_files"):
+            self._temp_preview_files = []
+
+        def _cleanup_region_previews():
+            for p in created_previews:
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if p in self._temp_preview_files:
+                    self._temp_preview_files.remove(p)
+            created_previews.clear()
+
         def save_preview_with_regions():
             """保存带区域标注的预览图，返回新路径"""
             update_counter[0] += 1
@@ -702,9 +718,21 @@ class ImageWatermarkRemoveView(ModelToolView):
                 cv2.rectangle(overlay, (r['left'], r['top']), (r['right'], r['bottom']), (0, 255, 0), -1)
                 cv2.addWeighted(overlay, 0.2, preview_img, 0.8, 0, preview_img)
             
-            # 缩放并保存
+            # 缩放并保存（支持 Unicode/中文路径并检查返回值）
             img_resized = cv2.resize(preview_img, (display_width, display_height))
-            cv2.imwrite(str(new_path), img_resized)
+            if not self._save_image_unicode(img_resized, new_path):
+                raise RuntimeError(f"保存区域预览图失败: {new_path}")
+            created_previews.append(new_path)
+            self._temp_preview_files.append(new_path)
+            # 只保留最新 2 张预览，避免堆积
+            while len(created_previews) > 2:
+                old_p = created_previews.pop(0)
+                try:
+                    old_p.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                if old_p in self._temp_preview_files:
+                    self._temp_preview_files.remove(old_p)
             return str(new_path)
         
         # 初始保存预览
@@ -866,8 +894,14 @@ class ImageWatermarkRemoveView(ModelToolView):
             on_pan_end=on_pan_end,
         )
         
-        def close_dialog(e):
-            self._page.pop_dialog()
+        dialog: Optional[ft.AlertDialog] = None
+
+        def _close_and_clean():
+            _cleanup_region_previews()
+            close_dialog(self._page, dialog)
+
+        def close_dialog_handler(e):
+            _close_and_clean()
         
         def on_confirm(e):
             if regions_list:
@@ -875,7 +909,7 @@ class ImageWatermarkRemoveView(ModelToolView):
             elif str(file_path) in self.file_regions:
                 del self.file_regions[str(file_path)]
             
-            self._page.pop_dialog()
+            _close_and_clean()
             self._update_file_list()
             logger.info(f"已保存 {file_path.name} 的 {len(regions_list)} 个区域")
         
@@ -898,7 +932,7 @@ class ImageWatermarkRemoveView(ModelToolView):
                     self.file_regions[str(other_file)] = [r.copy() for r in regions_list]
                     applied_count += 1
             
-            self._page.pop_dialog()
+            _close_and_clean()
             self._update_file_list()
             self._show_snackbar(f"已将区域设置应用到所有 {applied_count + 1} 个文件", ft.Colors.GREEN)
             logger.info(f"已将 {len(regions_list)} 个区域应用到 {applied_count + 1} 个文件")
@@ -982,7 +1016,7 @@ class ImageWatermarkRemoveView(ModelToolView):
                 height=display_height + 100,  # 多留空间避免底部被遮挡
             ),
             actions=[
-                ft.TextButton("取消", on_click=close_dialog),
+                ft.TextButton("取消", on_click=close_dialog_handler),
                 ft.OutlinedButton(
                     "应用到所有文件", 
                     icon=ft.Icons.COPY_ALL, 
@@ -992,6 +1026,7 @@ class ImageWatermarkRemoveView(ModelToolView):
                 ft.Button("保存", icon=ft.Icons.SAVE, on_click=on_confirm),
             ],
             actions_alignment=ft.MainAxisAlignment.END,
+            on_dismiss=lambda _e: _cleanup_region_previews(),
         )
         
         self._page.show_dialog(dialog)
@@ -1120,12 +1155,13 @@ class ImageWatermarkRemoveView(ModelToolView):
             comp = cv2.resize(comp, (width, split_h))
             comp = cv2.cvtColor(np.array(comp).astype(np.uint8), cv2.COLOR_BGR2RGB)
             
-            # 合成到原图
+            # 合成到原图（mask 归一化至 [0, 1] 浮点权重避免 uint8 溢出变纯黑）
             mask_area = mask_3d[from_H:to_H, :]
+            sub_mask = mask_area.astype(np.float32) / 255.0
             result[from_H:to_H, :, :] = (
-                mask_area * comp +
-                (1 - mask_area) * result[from_H:to_H, :, :]
-            )
+                sub_mask * comp.astype(np.float32)
+                + (1.0 - sub_mask) * result[from_H:to_H, :, :].astype(np.float32)
+            ).clip(0, 255).astype(np.uint8)
         
         return result
     
@@ -1221,11 +1257,13 @@ class ImageWatermarkRemoveView(ModelToolView):
                         if pad_len:
                             comps = comps[:-pad_len]
                         for offset, comp in enumerate(comps):
-                            comp_resized = cv2.resize(comp, (width, crop_h))
+                            comp_resized = cv2.resize(np.array(comp).astype(np.uint8), (width, crop_h))
+                            comp_resized = cv2.cvtColor(comp_resized, cv2.COLOR_RGB2BGR)
                             orig_crop = out_bgrs[start + offset][from_h:to_h, :, :]
                             out_bgrs[start + offset][from_h:to_h, :, :] = (
-                                sub_mask * comp_resized + (1.0 - sub_mask) * orig_crop
-                            ).astype(np.uint8)
+                                sub_mask * comp_resized.astype(np.float32)
+                                + (1.0 - sub_mask) * orig_crop.astype(np.float32)
+                            ).clip(0, 255).astype(np.uint8)
             for res_bgr in out_bgrs:
                 out_pil_frames.append(_PilImage.fromarray(cv2.cvtColor(res_bgr, cv2.COLOR_BGR2RGB)))
 
@@ -1278,73 +1316,82 @@ class ImageWatermarkRemoveView(ModelToolView):
                         self._pending_progress = None
                     await asyncio.sleep(0.3)
             
-            def _do_process():
-                total = len(self.selected_files)
-                success_count = 0
-                oom_error_count = 0
-                
-                for idx, file_path in enumerate(self.selected_files):
-                    try:
-                        # 更新进度
-                        self._pending_progress = (
-                            f"处理中: {file_path.name} ({idx + 1}/{total})",
-                            idx / total
-                        )
-                        
-                        # 确定输出路径
-                        if output_dir:
-                            output_path = output_dir / f"{file_path.stem}_no_watermark{file_path.suffix}"
-                        else:
-                            output_path = file_path.parent / f"{file_path.stem}_no_watermark{file_path.suffix}"
-                        
-                        # 根据全局设置决定是否添加序号
-                        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                        output_path = get_unique_path(output_path, add_sequence=add_sequence)
+            files_snapshot = list(self.selected_files)
+            regions_snapshot = {k: [r.copy() for r in v] for k, v in self.file_regions.items()}
+            saved_regions = self.file_regions
 
-                        if file_path.suffix.lower() == ".gif":
-                            if self._process_gif_file(file_path, output_path):
-                                logger.info(f"已保存 GIF: {output_path}")
+            def _do_process():
+                self.file_regions = regions_snapshot
+                try:
+                    total = len(files_snapshot)
+                    success_count = 0
+                    oom_error_count = 0
+                    
+                    for idx, file_path in enumerate(files_snapshot):
+                        try:
+                            # 更新进度
+                            self._pending_progress = (
+                                f"处理中: {file_path.name} ({idx + 1}/{total})",
+                                idx / max(1, total)
+                            )
+                            
+                            # 确定输出路径
+                            if output_dir:
+                                output_path = output_dir / f"{file_path.stem}_no_watermark{file_path.suffix}"
+                            else:
+                                output_path = file_path.parent / f"{file_path.stem}_no_watermark{file_path.suffix}"
+                            
+                            # 根据全局设置决定是否添加序号
+                            add_sequence = self.config_service.get_config_value("output_add_sequence", False)
+                            output_path = get_unique_path(output_path, add_sequence=add_sequence)
+
+                            if file_path.suffix.lower() == ".gif":
+                                if self._process_gif_file(file_path, output_path):
+                                    logger.info(f"已保存 GIF: {output_path}")
+                                    success_count += 1
+                                else:
+                                    logger.error(f"GIF 保存失败: {output_path}")
+                                continue
+                            
+                            # 读取图片（支持中文路径）
+                            image = self._read_image_unicode(file_path)
+                            if image is None:
+                                continue
+                            
+                            height, width = image.shape[:2]
+                            
+                            # 创建遮罩
+                            mask = self._create_mask(height, width, file_path)
+                            
+                            # 根据模式处理图片
+                            if self.process_mode == "mask":
+                                result = self._process_single_image_mask(image, mask)
+                            else:
+                                result = self._process_single_image(image, mask)
+                            
+                            # 保存结果（支持中文路径）
+                            if self._save_image_unicode(result, output_path):
+                                logger.info(f"已保存: {output_path}")
                                 success_count += 1
                             else:
-                                logger.error(f"GIF 保存失败: {output_path}")
-                            continue
+                                logger.error(f"保存失败: {output_path}")
                         
-                        # 读取图片（支持中文路径）
-                        image = self._read_image_unicode(file_path)
-                        if image is None:
-                            continue
-                        
-                        height, width = image.shape[:2]
-                        
-                        # 创建遮罩
-                        mask = self._create_mask(height, width, file_path)
-                        
-                        # 根据模式处理图片
-                        if self.process_mode == "mask":
-                            result = self._process_single_image_mask(image, mask)
-                        else:
-                            result = self._process_single_image(image, mask)
-                        
-                        # 保存结果（支持中文路径）
-                        if self._save_image_unicode(result, output_path):
-                            logger.info(f"已保存: {output_path}")
-                            success_count += 1
-                        else:
-                            logger.error(f"保存失败: {output_path}")
-                    
-                    except Exception as ex:
-                        error_msg = str(ex)
-                        logger.error(f"处理失败 {file_path.name}: {error_msg}")
-                        
-                        # 检测显存不足错误
-                        if any(keyword in error_msg.lower() for keyword in [
-                            "available memory", "out of memory", "显存不足"
-                        ]):
-                            oom_error_count += 1
-                            self._pending_progress = (
-                                f"⚠️ GPU 显存不足: {file_path.name}", None
-                            )
+                        except Exception as ex:
+                            error_msg = str(ex)
+                            logger.error(f"处理失败 {file_path.name}: {error_msg}")
+                            
+                            # 检测显存不足错误
+                            if any(keyword in error_msg.lower() for keyword in [
+                                "available memory", "out of memory", "显存不足"
+                            ]):
+                                oom_error_count += 1
+                                self._pending_progress = (
+                                    f"⚠️ GPU 显存不足: {file_path.name}", None
+                                )
                 
+                finally:
+                    self.file_regions = saved_regions
+
                 return total, success_count, oom_error_count
             
             total = 0
@@ -1452,9 +1499,18 @@ class ImageWatermarkRemoveView(ModelToolView):
             if self.selected_files:
                 self.selected_files.clear()
             
-            # 3. 清空区域数据
+            # 3. 清空区域数据与临时预览文件
             if hasattr(self, 'mask_regions'):
                 self.mask_regions.clear()
+            if hasattr(self, 'file_regions'):
+                self.file_regions.clear()
+            if hasattr(self, '_temp_preview_files'):
+                for p in list(self._temp_preview_files):
+                    try:
+                        p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                self._temp_preview_files.clear()
             
             # 4. 清除回调引用，打破循环引用
             self.on_back = None

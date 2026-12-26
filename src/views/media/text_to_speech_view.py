@@ -531,15 +531,15 @@ class TextToSpeechView(ModelToolView):
             return
 
         if self.tts_service.is_loaded() and self.tts_service.current_model == key:
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已加载"
         elif self._check_model_downloaded(key):
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 (~{info.size_mb}MB)"
         else:
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.model_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
 
@@ -832,10 +832,17 @@ class TextToSpeechView(ModelToolView):
                 if total > 0:
                     now = time.monotonic()
                     if current >= total or now - last_ui_update[0] > 0.5:
-                        self.progress_bar.value = current / total
-                        self.progress_text.value = f"合成中: {current}/{total} 段"
-                        self._page.update()
                         last_ui_update[0] = now
+
+                        async def _update_ui(c=current, t=total) -> None:
+                            self.progress_bar.value = c / t
+                            self.progress_text.value = f"合成中: {c}/{t} 段"
+                            self._page.update()
+
+                        try:
+                            self._page.run_task(_update_ui)
+                        except Exception:
+                            pass
 
             await asyncio.to_thread(
                 self.tts_service.generate_to_file,

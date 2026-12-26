@@ -677,23 +677,35 @@ class AudioFormatView(ft.Container):
             await poll
 
         # 更新进度和按钮状态
-        self.progress_bar.value = 1.0
-        self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}"
+        fail_count = total_files - success_count
+        self.progress_bar.value = 1.0 if success_count > 0 else 0.0
+        if fail_count == 0 and success_count > 0:
+            self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}"
+            if output_dir:
+                self._show_snackbar(
+                    f"转换完成! 成功处理 {success_count} 个文件，保存到: {output_dir}",
+                    ft.Colors.GREEN
+                )
+            else:
+                self._show_snackbar(
+                    f"转换完成! 成功处理 {success_count} 个文件，保存在原文件旁边",
+                    ft.Colors.GREEN
+                )
+        elif success_count > 0:
+            self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}，失败: {fail_count}"
+            self._show_snackbar(
+                f"转换完成：成功 {success_count} 个，失败 {fail_count} 个",
+                ft.Colors.ORANGE
+            )
+        else:
+            self.progress_text.value = f"转换失败! 成功: 0/{total_files}"
+            self._show_snackbar(
+                f"转换失败：全部 {fail_count} 个文件处理失败",
+                ft.Colors.ERROR
+            )
         button = self.process_button.content
         button.disabled = False
         self._page.update()
-
-        # 显示成功消息
-        if output_dir:
-            self._show_snackbar(
-                f"转换完成! 成功处理 {success_count} 个文件，保存到: {output_dir}",
-                ft.Colors.GREEN
-            )
-        else:
-            self._show_snackbar(
-                f"转换完成! 成功处理 {success_count} 个文件，保存在原文件旁边",
-                ft.Colors.GREEN
-            )
     
     def _show_snackbar(self, message: str, color: str) -> None:
         """显示提示消息。

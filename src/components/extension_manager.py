@@ -291,7 +291,7 @@ class ExtensionManager(ft.Container):
             modal=True,
             title=ft.Text(f'{spec.name} · 选择版本', size=16, weight=ft.FontWeight.W_600),
             content=ft.Container(body_col, width=520, height=340),
-            actions=[ft.TextButton('关闭', on_click=lambda _: self._page.pop_dialog())],
+            actions=[ft.TextButton('关闭', on_click=lambda _: __import__('utils.lifecycle', fromlist=['close_dialog']).close_dialog(self._page, dlg))],
         )
         self._page.show_dialog(dlg)
 
@@ -328,7 +328,7 @@ class ExtensionManager(ft.Container):
                                         ft.OutlinedButton(
                                             '当前版本' if is_cur else '切换至此版',
                                             disabled=is_cur,
-                                            on_click=lambda _, t=tag: (self._page.pop_dialog(), self.start(key, target_tag=t)),
+                                            on_click=lambda _, t=tag: (__import__('utils.lifecycle', fromlist=['close_dialog']).close_dialog(self._page, dlg), self.start(key, target_tag=t)),
                                         ),
                                     ],
                                     spacing=8,
@@ -389,8 +389,10 @@ class ExtensionManager(ft.Container):
         self._page.run_task(refresh)
 
     def confirm_delete(self, key):
+        dlg_ref: list = [None]
         async def remove(_):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg_ref[0])
             try:
                 await asyncio.to_thread(self.store.delete, key)
                 self.message.visible = False
@@ -399,14 +401,15 @@ class ExtensionManager(ft.Container):
             await self._scan()
             self.render()
             self.update()
-        self._page.show_dialog(ft.AlertDialog(
+        dlg_ref[0] = ft.AlertDialog(
             title=ft.Text(f'卸载 {EXTENSIONS[key].name}？'),
             content=ft.Text(f'依赖它的功能需要重新安装后才能使用。\n{self.store.root / key}'),
             actions=[
-                ft.TextButton('取消', on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton('取消', on_click=lambda _: __import__('utils.lifecycle', fromlist=['close_dialog']).close_dialog(self._page, dlg_ref[0])),
                 ft.FilledButton('卸载', on_click=remove),
             ],
-        ))
+        )
+        self._page.show_dialog(dlg_ref[0])
 
     def _open_folder(self, _):
         self.store.root.mkdir(parents=True, exist_ok=True)
@@ -428,7 +431,8 @@ def show_extension_manager(page, config, focus=None, on_close=None):
                 pass
 
     def close(_=None):
-        page.pop_dialog()
+        from utils.lifecycle import close_dialog
+        close_dialog(page, dlg)
         dismissed()
 
     from components.workspace_ui import workspace_dialog

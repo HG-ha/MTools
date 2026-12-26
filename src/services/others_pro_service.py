@@ -80,7 +80,24 @@ class SnippetVault:
             return []
 
     def _save(self, items: list[dict[str, Any]]) -> None:
-        self.storage_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        self.storage_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self.storage_path.with_name(
+            f".{self.storage_path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        )
+        try:
+            tmp_path.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp_path, self.storage_path)
+            try:
+                os.chmod(self.storage_path, 0o600)
+            except OSError:
+                pass
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
 
     def list_snippets(self, query: str = "", tag: str = "") -> list[dict[str, Any]]:
         items = self._load()
@@ -286,6 +303,19 @@ class OthersProService:
     @classmethod
     def _iter_7z_entries(cls, archive_path: Path, password: str = ""):
         """按行流式解析 7z / bsdtar 目录输出，避免百万条目压缩包一次性撑满内存。"""
+        def _drain_stderr(pipe, chunks: list[str]) -> None:
+            if pipe is None:
+                return
+            try:
+                while True:
+                    buf = pipe.read(8192)
+                    if not buf:
+                        break
+                    if sum(len(x) for x in chunks) < 65536:
+                        chunks.append(buf)
+            except Exception:
+                pass
+
         seven_z = cls._find_7z_cli()
         if seven_z:
             cmd = [seven_z, "l", "-slt", f"-p{password}", "-y", str(archive_path)]
@@ -297,43 +327,56 @@ class OthersProService:
                 encoding="utf-8",
                 errors="replace",
             )
-            kv: dict[str, str] = {}
-            assert proc.stdout is not None
-            for raw_ln in proc.stdout:
-                ln = raw_ln.rstrip("\r\n")
-                if not ln.strip():
-                    if "Path" in kv and kv.get("Path") != str(archive_path):
-                        is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
-                        sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
-                        csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
-                        yield {
-                            "name": kv["Path"],
-                            "raw_name": kv["Path"],
-                            "garbled": False,
-                            "size": sz,
-                            "compressed_size": csz,
-                            "is_dir": is_dir,
-                        }
-                    kv.clear()
-                elif " = " in ln:
-                    k, v = ln.split(" = ", 1)
-                    kv[k.strip()] = v.strip()
-            if "Path" in kv and kv.get("Path") != str(archive_path):
-                is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
-                sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
-                csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
-                yield {
-                    "name": kv["Path"],
-                    "raw_name": kv["Path"],
-                    "garbled": False,
-                    "size": sz,
-                    "compressed_size": csz,
-                    "is_dir": is_dir,
-                }
-            stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
-            ret = proc.wait()
-            if ret != 0:
-                err = (stderr_txt or "").strip()
+            err_chunks: list[str] = []
+            err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr, err_chunks), daemon=True)
+            err_thread.start()
+            completed = False
+            try:
+                kv: dict[str, str] = {}
+                assert proc.stdout is not None
+                for raw_ln in proc.stdout:
+                    ln = raw_ln.rstrip("\r\n")
+                    if not ln.strip():
+                        if "Path" in kv and kv.get("Path") != str(archive_path):
+                            is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
+                            sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
+                            csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
+                            yield {
+                                "name": kv["Path"],
+                                "raw_name": kv["Path"],
+                                "garbled": False,
+                                "size": sz,
+                                "compressed_size": csz,
+                                "is_dir": is_dir,
+                            }
+                        kv.clear()
+                    elif " = " in ln:
+                        k, v = ln.split(" = ", 1)
+                        kv[k.strip()] = v.strip()
+                if "Path" in kv and kv.get("Path") != str(archive_path):
+                    is_dir = kv.get("Folder") == "+" or kv.get("Attributes", "").startswith("D")
+                    sz = int(kv.get("Size") or 0) if (kv.get("Size") or "").isdigit() else 0
+                    csz = int(kv.get("Packed Size") or 0) if (kv.get("Packed Size") or "").isdigit() else sz
+                    yield {
+                        "name": kv["Path"],
+                        "raw_name": kv["Path"],
+                        "garbled": False,
+                        "size": sz,
+                        "compressed_size": csz,
+                        "is_dir": is_dir,
+                    }
+                completed = True
+            finally:
+                if not completed and proc.poll() is None:
+                    proc.terminate()
+                try:
+                    ret = proc.wait(timeout=5.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    ret = proc.wait(timeout=2.0)
+                err_thread.join(timeout=2.0)
+            if completed and ret != 0:
+                err = "".join(err_chunks).strip()
                 raise ValueError(f"读取 7z 失败: {err[:240]}")
             return
 
@@ -348,31 +391,44 @@ class OthersProService:
             encoding="utf-8",
             errors="replace",
         )
-        assert proc.stdout is not None
-        for raw_ln in proc.stdout:
-            s = raw_ln.strip()
-            if not s:
-                continue
-            is_dir = s.startswith("d")
-            parts = s.split(None, 8)
-            if len(parts) >= 9:
-                sz = int(parts[4]) if parts[4].isdigit() else 0
-                name = parts[8]
-            else:
-                sz = 0
-                name = parts[-1]
-            yield {
-                "name": name,
-                "raw_name": name,
-                "garbled": False,
-                "size": sz,
-                "compressed_size": sz,
-                "is_dir": is_dir or name.endswith("/"),
-            }
-        stderr_txt = proc.stderr.read() if proc.stderr is not None else ""
-        ret = proc.wait()
-        if ret != 0:
-            err = (stderr_txt or "").strip()
+        err_chunks = []
+        err_thread = threading.Thread(target=_drain_stderr, args=(proc.stderr, err_chunks), daemon=True)
+        err_thread.start()
+        completed = False
+        try:
+            assert proc.stdout is not None
+            for raw_ln in proc.stdout:
+                s = raw_ln.strip()
+                if not s:
+                    continue
+                is_dir = s.startswith("d")
+                parts = s.split(None, 8)
+                if len(parts) >= 9:
+                    sz = int(parts[4]) if parts[4].isdigit() else 0
+                    name = parts[8]
+                else:
+                    sz = 0
+                    name = parts[-1]
+                yield {
+                    "name": name,
+                    "raw_name": name,
+                    "garbled": False,
+                    "size": sz,
+                    "compressed_size": sz,
+                    "is_dir": is_dir or name.endswith("/"),
+                }
+            completed = True
+        finally:
+            if not completed and proc.poll() is None:
+                proc.terminate()
+            try:
+                ret = proc.wait(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                ret = proc.wait(timeout=2.0)
+            err_thread.join(timeout=2.0)
+        if completed and ret != 0:
+            err = "".join(err_chunks).strip()
             if "encrypted" in err.lower() or "password" in err.lower():
                 raise ValueError("该 7z 压缩包已加密，请安装 7-Zip 以支持带密码解压")
             raise ValueError(f"读取 7z 失败: {err[:240]}")
@@ -480,9 +536,20 @@ class OthersProService:
                 with tempfile.TemporaryDirectory(prefix=".mt_pack7z_", dir=str(stage_parent)) as stage_str:
                     stage = Path(stage_str)
                     names: list[str] = []
+                    used_names: set[str] = set()
                     used_symlinks = False
                     for p in resolved:
-                        dst = stage / p.name
+                        cand_name = p.name
+                        if cand_name in used_names:
+                            seq = 1
+                            while True:
+                                alt = f"{p.stem}_{seq}{p.suffix}" if not p.is_dir() else f"{p.name}_{seq}"
+                                if alt not in used_names:
+                                    cand_name = alt
+                                    break
+                                seq += 1
+                        used_names.add(cand_name)
+                        dst = stage / cand_name
                         try:
                             dst.symlink_to(p, target_is_directory=p.is_dir())
                             used_symlinks = True
@@ -491,7 +558,7 @@ class OthersProService:
                                 shutil.copytree(p, dst)
                             elif p.is_file():
                                 shutil.copy2(p, dst)
-                        names.append(p.name)
+                        names.append(cand_name)
                     cmd = [
                         tar_bin,
                         *(["-L"] if used_symlinks else []),
@@ -582,6 +649,13 @@ class OthersProService:
             return target
 
         if cls._is_7z_file(p):
+            # 预检 7z 声明的解压总大小与路径穿越，防御解压炸弹撑爆磁盘
+            declared_total = 0
+            for item in cls._iter_7z_entries(p, password=password):
+                declared_total += max(0, int(item.get("size") or 0))
+                if max_safe_bytes > 0 and declared_total > max_safe_bytes:
+                    raise ValueError("解压中止：7z 声明解压体积超出目标磁盘剩余可用空间（疑似超大归档或压缩炸弹）")
+                _safe_target(str(item.get("name") or ""))
             stage_parent = cls._staging_parent_for(out_root)
             with tempfile.TemporaryDirectory(prefix=".mt_ext7z_", dir=str(stage_parent)) as stage_str:
                 stage = Path(stage_str)
@@ -738,9 +812,23 @@ class OthersProService:
             raise ValueError(f"源目录不存在: {s_root}")
         if not d_root.is_dir():
             raise ValueError(f"目标目录不存在: {d_root}")
+        if s_root == d_root:
+            raise ValueError("源目录与目标目录不能相同")
+        if s_root in d_root.parents:
+            raise ValueError("目标目录不能位于源目录内部（避免递归同步）")
+        if d_root in s_root.parents:
+            raise ValueError("源目录不能位于目标目录内部（避免误删源数据）")
 
-        src_files = {str(p.relative_to(s_root)): p for p in s_root.rglob("*") if p.is_file()}
-        dst_files = {str(p.relative_to(d_root)): p for p in d_root.rglob("*") if p.is_file()}
+        src_files = {
+            str(p.relative_to(s_root)): p
+            for p in s_root.rglob("*")
+            if p.is_file() and not p.is_symlink() and s_root in p.resolve().parents
+        }
+        dst_files = {
+            str(p.relative_to(d_root)): p
+            for p in d_root.rglob("*")
+            if p.is_file() and not p.is_symlink() and d_root in p.resolve().parents
+        }
 
         only_in_src = sorted(set(src_files) - set(dst_files))
         only_in_dst = sorted(set(dst_files) - set(src_files))
@@ -792,15 +880,22 @@ class OthersProService:
         deleted = 0
         if not dry_run:
             for rel in to_copy:
-                src_p = s_root / rel
-                dst_p = d_root / rel
+                src_p = (s_root / rel)
+                dst_p = (d_root / rel).resolve()
+                if d_root not in dst_p.parents or src_p.is_symlink():
+                    continue
                 dst_p.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src_p, dst_p)
                 copied += 1
             for rel in to_delete:
                 dst_p = d_root / rel
-                if dst_p.exists():
-                    dst_p.unlink()
+                if dst_p.is_symlink():
+                    continue
+                resolved_dst = dst_p.resolve()
+                if d_root not in resolved_dst.parents:
+                    continue
+                if resolved_dst.exists():
+                    resolved_dst.unlink()
                     deleted += 1
 
         return {

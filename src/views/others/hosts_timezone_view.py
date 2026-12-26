@@ -227,7 +227,28 @@ class HostsTimezoneView(ft.Container):
                 "Asia/Tokyo": "TYO",
                 "America/Los_Angeles": "LA",
             }
+            from datetime import date as _date, timedelta as _td
+            base_date = _date.fromisoformat(plan["date"])
             base_mmdd = plan["date"][5:]
+
+            def _day_delta(mmdd_str: str) -> int:
+                if not mmdd_str or mmdd_str == base_mmdd:
+                    return 0
+                try:
+                    m, d = (int(x) for x in mmdd_str.split("-"))
+                except Exception:
+                    return 0
+                # 跨年比较：优先取距 base_date 最近的一年 (-1/0/+1)
+                for y_off in (0, 1, -1):
+                    try:
+                        cand = _date(base_date.year + y_off, m, d)
+                    except ValueError:
+                        continue
+                    diff_days = (cand - base_date).days
+                    if abs(diff_days) <= 7:
+                        return diff_days
+                return 0
+
             short = [code_map.get(z, z.split("/")[-1][:4]) for z in tzs]
             lines = [
                 f"=== 工作日 ({diff['start']} → {diff['end']}) ===",
@@ -245,7 +266,8 @@ class HostsTimezoneView(ft.Container):
                     c = slot["cities"][z]
                     parts = c["time"].split()
                     mmdd, hhmm = (parts[0], parts[1]) if len(parts) == 2 else (base_mmdd, c["time"])
-                    day_tag = "+" if mmdd > base_mmdd else ("-" if mmdd < base_mmdd else " ")
+                    dd = _day_delta(mmdd)
+                    day_tag = "+" if dd > 0 else ("-" if dd < 0 else " ")
                     mark = "●" if c["working"] else " "
                     cols.append(f"{mark}{hhmm}{day_tag}")
                 star = "★" if slot["all_working"] else ""
@@ -273,7 +295,8 @@ class HostsTimezoneView(ft.Container):
                         work_cnt += 1
                     parts = c["time"].split()
                     mmdd, hhmm = (parts[0], parts[1]) if len(parts) == 2 else (base_mmdd, c["time"])
-                    day_tag = "(+1)" if mmdd > base_mmdd else ("(-1)" if mmdd < base_mmdd else "")
+                    dd = _day_delta(mmdd)
+                    day_tag = f"(+{dd})" if dd > 0 else (f"({dd})" if dd < 0 else "")
                     dot = "●" if c["working"] else "○"
                     city_parts.append(f"{dot} {s_code} {hhmm}{day_tag}")
                 is_gold = bool(slot["all_working"])

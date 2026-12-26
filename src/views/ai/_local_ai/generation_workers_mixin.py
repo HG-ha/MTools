@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import threading
 import time
+import uuid
 from typing import Any, Optional
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
@@ -84,6 +85,11 @@ class LocalAiGenerationWorkersMixin:
             return
         if not text and not self._pending_images and not self._pending_audios and not self._pending_docs:
             return
+        if cap not in ("image_gen", "video_gen"):
+            from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+            if self.gen_queue.has_active_tasks() or LocalAiGenQueueService.has_any_active_task():
+                self._toast("后台生图/生视频队列尚有排队或运行中的任务，请先在右上角「任务队列」暂停或中止后再发起对话或语音", error=True)
+                return
 
         ref_imgs_for_run = list(self._pending_ref_images) if cap in ("image_gen", "video_gen") else []
         end_img_for_run = self._pending_end_image if (cap == "video_gen" and ref_pol.get("supports_end_image")) else ""
@@ -138,6 +144,131 @@ class LocalAiGenerationWorkersMixin:
             session["title"] = raw_title[:18]
         session["updated_at"] = time.strftime("%H:%M")
         session["messages"].append(user_msg)
+        clean_name = _friendly_model_name(str(rec.get("title") or ""))
+
+        def _parse_aligned_dim(raw_s: str, fallback: int, max_dim: int) -> int:
+            try:
+                v = int(float((raw_s or "").strip()))
+            except ValueError:
+                v = fallback
+            return max(128, min(max_dim, int(round(v / 16.0)) * 16))
+
+        # 生图 / 生视频走本地串行任务队列：支持连续提交不同提示词与参数，不锁死输入框与模型切换
+        if cap in ("image_gen", "video_gen"):
+            task_id = uuid.uuid4().hex[:12]
+            if cap == "image_gen":
+                res_sel = img_res_sel_for_run
+                if res_sel == "auto":
+                    img_w, img_h = 0, 0
+                elif res_sel == "custom":
+                    img_w = _parse_aligned_dim(self.img_custom_w_tf.value, 1024, 2560)
+                    img_h = _parse_aligned_dim(self.img_custom_h_tf.value, 1024, 2560)
+                else:
+                    w_str, h_str = res_sel.split("x", 1)
+                    img_w, img_h = int(w_str), int(h_str)
+                st_sel = str(self.steps_dropdown.value or "8").strip()
+                if st_sel == "custom":
+                    try:
+                        steps_val = max(1, min(150, int((self.img_custom_steps_tf.value or "25").strip())))
+                    except ValueError:
+                        steps_val = 25
+                else:
+                    steps_val = int(st_sel)
+                try:
+                    strength_val = max(0.05, min(1.0, float(self.img_strength_dropdown.value or "0.72")))
+                except ValueError:
+                    strength_val = 0.72
+                img_fmt_val = str(self.img_format_dropdown.value or "png").strip().lower()
+                task_params: dict[str, Any] = {
+                    "width": img_w,
+                    "height": img_h,
+                    "steps": steps_val,
+                    "strength": strength_val,
+                    "output_format": img_fmt_val,
+                    "ref_images": list(ref_imgs_for_run),
+                }
+            else:
+                vres_sel = vid_res_sel_for_run
+                strict_vid_src = False
+                if vres_sel == "auto":
+                    vid_w, vid_h = 0, 0
+                elif vres_sel == "match_source":
+                    vid_w, vid_h = 0, 0
+                    strict_vid_src = True
+                elif vres_sel == "custom":
+                    vid_w = _parse_aligned_dim(self.vid_custom_w_tf.value, 832, 1920)
+                    vid_h = _parse_aligned_dim(self.vid_custom_h_tf.value, 480, 1920)
+                else:
+                    vw_str, vh_str = vres_sel.split("x", 1)
+                    vid_w, vid_h = int(vw_str), int(vh_str)
+                dur_sel = vid_dur_sel_for_run
+                if dur_sel == "auto":
+                    v_sec, v_frames = 0.0, 0
+                elif dur_sel == "custom":
+                    try:
+                        v_sec = min(max(float((self.video_custom_sec_tf.value or "2.0").strip()), 0.3), 12.0)
+                    except ValueError:
+                        v_sec = 2.0
+                    v_frames = 0
+                else:
+                    try:
+                        num_v = float(dur_sel)
+                    except ValueError:
+                        num_v = 1.0
+                    if "." in dur_sel or num_v <= 8.0:
+                        v_sec, v_frames = max(0.3, num_v), 0
+                    else:
+                        v_sec, v_frames = 0.0, int(num_v)
+                v_steps = int(self.video_steps_dropdown.value or "15")
+                vid_fmt_val = str(self.video_format_dropdown.value or "mp4").strip().lower()
+                task_params = {
+                    "width": vid_w,
+                    "height": vid_h,
+                    "duration_seconds": v_sec,
+                    "video_frames": v_frames,
+                    "steps": v_steps,
+                    "strict_source_size": strict_vid_src,
+                    "output_format": vid_fmt_val,
+                    "ref_images": list(ref_imgs_for_run),
+                    "end_image": end_img_for_run,
+                    "ref_videos": list(ref_vids_for_run),
+                    "ref_audios": list(ref_auds_for_run),
+                    "v_mode": str(ref_pol.get("mode") or ""),
+                }
+
+            was_busy = self.gen_queue.has_active_tasks()
+            placeholder_msg: dict[str, Any] = {
+                "role": "assistant",
+                "model": clean_name,
+                "content": "",
+                "queue_task_id": task_id,
+                "queue_kind": cap,
+                "queue_state": "queued",
+                "queue_prompt": text,
+            }
+            session["messages"].append(placeholder_msg)
+            self.engine_service.save_sessions(self._sessions)
+            self.gen_queue.enqueue(
+                task_id=task_id,
+                kind=cap,
+                session_id=str(session["id"]),
+                model_id=str(rec["id"]),
+                model_title=str(rec.get("title") or ""),
+                prompt=text,
+                params=task_params,
+            )
+            self._conv_render_sig = None
+            self._refresh_session_list()
+            self._render_current_conversation()
+            self._safe_update()
+            self._scroll_messages_to_bottom(animate=True, settle=True, force=True)
+            if was_busy:
+                q_pos = self.gen_queue.get_queue_position(task_id)
+                label = "生图" if cap == "image_gen" else "生视频"
+                pos_tip = f"（当前排队第 {q_pos} 位）" if q_pos > 0 else ""
+                self._toast(f"已加入{label}任务队列{pos_tip}")
+            return
+
         self._refresh_session_list()
         self._render_current_conversation()
 
@@ -145,7 +276,6 @@ class LocalAiGenerationWorkersMixin:
         self._gen_cancel_event = cancel_ev
         self._set_generating_ui(True)
 
-        clean_name = _friendly_model_name(str(rec.get("title") or ""))
         loaded_now = self.engine_service.loaded_model
         is_warm_chat = (
             cap not in ("image_gen", "video_gen", "tts", "music_gen")
@@ -247,91 +377,7 @@ class LocalAiGenerationWorkersMixin:
         self._safe_update()
         self._scroll_messages_to_bottom(animate=True, settle=True, force=True)
 
-        def _parse_aligned_dim(raw_s: str, fallback: int, max_dim: int) -> int:
-            try:
-                v = int(float((raw_s or "").strip()))
-            except ValueError:
-                v = fallback
-            return max(128, min(max_dim, int(round(v / 16.0)) * 16))
-
-        if cap == "image_gen":
-            res_sel = img_res_sel_for_run
-            if res_sel == "auto":
-                img_w, img_h = 0, 0
-            elif res_sel == "custom":
-                img_w = _parse_aligned_dim(self.img_custom_w_tf.value, 1024, 2560)
-                img_h = _parse_aligned_dim(self.img_custom_h_tf.value, 1024, 2560)
-            else:
-                w_str, h_str = res_sel.split("x", 1)
-                img_w, img_h = int(w_str), int(h_str)
-            st_sel = str(self.steps_dropdown.value or "8").strip()
-            if st_sel == "custom":
-                try:
-                    steps_val = max(1, min(150, int((self.img_custom_steps_tf.value or "25").strip())))
-                except ValueError:
-                    steps_val = 25
-            else:
-                steps_val = int(st_sel)
-            try:
-                strength_val = max(0.05, min(1.0, float(self.img_strength_dropdown.value or "0.72")))
-            except ValueError:
-                strength_val = 0.72
-            img_fmt_val = str(self.img_format_dropdown.value or "png").strip().lower()
-            threading.Thread(
-                target=self._run_image_gen_worker,
-                args=(rec, session, text, img_w, img_h, steps_val, ref_imgs_for_run, strength_val, cancel_ev, live_status_txt, live_prog, img_fmt_val),
-                daemon=True,
-                name="local-ai-imggen",
-            ).start()
-        elif cap == "video_gen":
-            vres_sel = vid_res_sel_for_run
-            strict_vid_src = False
-            if vres_sel == "auto":
-                vid_w, vid_h = 0, 0
-            elif vres_sel == "match_source":
-                vid_w, vid_h = 0, 0
-                strict_vid_src = True
-            elif vres_sel == "custom":
-                vid_w = _parse_aligned_dim(self.vid_custom_w_tf.value, 832, 1920)
-                vid_h = _parse_aligned_dim(self.vid_custom_h_tf.value, 480, 1920)
-            else:
-                vw_str, vh_str = vres_sel.split("x", 1)
-                vid_w, vid_h = int(vw_str), int(vh_str)
-            dur_sel = vid_dur_sel_for_run
-            if dur_sel == "auto":
-                v_sec = 0.0
-                v_frames = 0
-            elif dur_sel == "custom":
-                try:
-                    v_sec = min(max(float((self.video_custom_sec_tf.value or "2.0").strip()), 0.3), 12.0)
-                except ValueError:
-                    v_sec = 2.0
-                v_frames = 0
-            else:
-                try:
-                    num_v = float(dur_sel)
-                except ValueError:
-                    num_v = 1.0
-                # 兼容按秒数 (<=8.0 或含小数点) 与旧版按帧数 (>=9 且无小数点) 两种格式
-                if "." in dur_sel or num_v <= 8.0:
-                    v_sec = max(0.3, num_v)
-                    v_frames = 0
-                else:
-                    v_sec = 0.0
-                    v_frames = int(num_v)
-            v_steps = int(self.video_steps_dropdown.value or "15")
-            vid_fmt_val = str(self.video_format_dropdown.value or "mp4").strip().lower()
-            threading.Thread(
-                target=self._run_video_gen_worker,
-                args=(
-                    rec, session, text, vid_w, vid_h, v_sec, v_frames, v_steps,
-                    ref_imgs_for_run, end_img_for_run, ref_vids_for_run, ref_auds_for_run,
-                    cancel_ev, live_status_txt, live_prog, strict_vid_src, vid_fmt_val,
-                ),
-                daemon=True,
-                name="local-ai-vidgen",
-            ).start()
-        elif cap in ("tts", "music_gen"):
+        if cap in ("tts", "music_gen"):
             sel_voice_key = str(self.tts_voice_dropdown.value or "").strip() if cap == "tts" else ""
             raw_tf_voice = (self.tts_voice_tf.value or "").strip()
             if sel_voice_key == "__custom__":
@@ -749,158 +795,28 @@ class LocalAiGenerationWorkersMixin:
                 "model": _friendly_model_name(rec["title"]),
                 "content": "当前模型版本较新，正在为你打开组件更新页面，点击「更新」后即可正常使用。",
             })
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
             if self._saved_page:
-                show_extension_manager(self._saved_page, self.config_service, focus="llama_cpp")
+                run_ui = getattr(self, "_run_on_ui", None)
+                if callable(run_ui):
+                    run_ui(lambda: show_extension_manager(self._saved_page, self.config_service, focus="llama_cpp"))
+                else:
+                    show_extension_manager(self._saved_page, self.config_service, focus="llama_cpp")
         except InterruptedError:
             session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": "*(已停止)*"})
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
         except Exception as exc:
             session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": f"生成未能完成：{exc}"})
-        finally:
-            self._active_live_state = None
-            self._set_generating_ui(False)
-            self._refresh_top_status()
-            self._render_current_conversation()
-            self._safe_update()
-            self._scroll_messages_to_bottom(animate=False, settle=True)
-
-    def _run_image_gen_worker(
-        self,
-        rec: dict[str, Any],
-        session: dict[str, Any],
-        prompt: str,
-        width: int,
-        height: int,
-        steps: int,
-        ref_imgs: list[str],
-        strength: float,
-        cancel_ev: threading.Event,
-        live_status_txt: ft.Text,
-        live_prog: ft.ProgressBar,
-        output_format: str = "png",
-    ) -> None:
-        try:
-            def _on_prog(ratio: float, msg_txt: str) -> None:
-                live_prog.value = ratio
-                live_status_txt.value = msg_txt
-                self._safe_update(self.messages_col)
-
-            self._ensure_engine_installed_blocking("sd_cpp", on_status=_on_prog, cancel_event=cancel_ev)
-            live_prog.value = 0.08
-            live_status_txt.value = "正在规整参考素材并绘制画面…" if ref_imgs else "正在绘制画面…"
-            self._safe_update(self.messages_col)
-
-            def _on_draw_prog(ratio: float, raw_msg: str) -> None:
-                pct = int(max(2.0, min(98.0, ratio * 100.0)))
-                live_prog.value = ratio
-                live_status_txt.value = (raw_msg or "").strip() or f"正在绘制画面（{pct}%）…"
-                self._safe_update(self.messages_col)
-
-            res = self.engine_service.generate_image(
-                rec,
-                prompt,
-                width=width,
-                height=height,
-                steps=steps,
-                seed=-1,
-                init_image=Path(ref_imgs[0]) if len(ref_imgs) == 1 else None,
-                ref_images=[Path(p) for p in ref_imgs] if ref_imgs else None,
-                strength=strength,
-                output_format=output_format,
-                cancel_event=cancel_ev,
-                on_progress=_on_draw_prog,
-            )
-            out_img_fmt = str(res.get("format") or Path(res["image_path"]).suffix.lstrip(".") or "png").upper()
-            session["messages"].append({
-                "role": "assistant",
-                "model": _friendly_model_name(rec["title"]),
-                "content": "",
-                "image_path": res["image_path"],
-                "metrics": f"用时 {res['elapsed_s']} 秒 · {res['width']}×{res['height']} · {res['steps']}步 · {out_img_fmt}",
-            })
-            self.engine_service.save_sessions(self._sessions)
-        except InterruptedError:
-            session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": "*(已取消绘画)*"})
-        except Exception as exc:
-            session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": f"绘画未能完成：{exc}"})
-        finally:
-            self._active_live_state = None
-            self._set_generating_ui(False)
-            self._refresh_top_status()
-            self._render_current_conversation()
-            self._safe_update()
-            self._scroll_messages_to_bottom(animate=False, settle=True)
-
-    def _run_video_gen_worker(
-        self,
-        rec: dict[str, Any],
-        session: dict[str, Any],
-        prompt: str,
-        width: int,
-        height: int,
-        duration_sec: float,
-        frames: int,
-        steps: int,
-        ref_imgs: list[str],
-        end_img: str,
-        ref_vids: list[str],
-        ref_auds: list[str],
-        cancel_ev: threading.Event,
-        live_status_txt: ft.Text,
-        live_prog: ft.ProgressBar,
-        strict_source_size: bool = False,
-        output_format: str = "mp4",
-    ) -> None:
-        try:
-            def _on_prog(ratio: float, msg_txt: str) -> None:
-                live_prog.value = ratio
-                live_status_txt.value = msg_txt
-                self._safe_update(self.messages_col)
-
-            self._ensure_engine_installed_blocking("sd_cpp", on_status=_on_prog, cancel_event=cancel_ev)
-            live_prog.value = 0.08
-            live_status_txt.value = "正在规整参考素材并合成动态视频画面（运算量较大，请稍候）…"
-            self._safe_update(self.messages_col)
-
-            pol = self._active_reference_policy(rec)
-            v_mode = str(pol.get("mode") or "")
-            res = self.engine_service.generate_video(
-                rec,
-                prompt,
-                width=width,
-                height=height,
-                duration_seconds=duration_sec,
-                video_frames=frames,
-                steps=steps,
-                init_image=(Path(ref_imgs[0]) if (ref_imgs and v_mode != "ref2va") else None),
-                end_image=(Path(end_img) if end_img else None),
-                ref_images=([Path(p) for p in ref_imgs] if (ref_imgs and v_mode == "ref2va") else None),
-                ref_videos=([Path(p) for p in ref_vids] if (ref_vids and v_mode == "ref2va") else None),
-                ref_audios=([Path(p) for p in ref_auds] if (ref_auds and v_mode == "ref2va") else None),
-                driving_audio=(Path(ref_auds[0]) if (ref_auds and v_mode == "speech_to_video") else None),
-                control_video=(Path(ref_vids[0]) if (ref_vids and v_mode == "control_video") else None),
-                strict_source_size=strict_source_size,
-                output_format=output_format,
-                cancel_event=cancel_ev,
-                on_progress=_on_prog,
-            )
-            out_dur = res.get("duration_s") or round(int(res.get("frames", 17)) / 16.0, 1)
-            out_frames = res.get("frames", frames or 17)
-            out_fps = res.get("fps", 16)
-            out_w = res.get("width", width)
-            out_h = res.get("height", height)
-            out_vid_fmt = str(res.get("format") or Path(res["video_path"]).suffix.lstrip(".") or "mp4").upper()
-            session["messages"].append({
-                "role": "assistant",
-                "model": _friendly_model_name(rec["title"]),
-                "content": "",
-                "video_path": res["video_path"],
-                "metrics": f"用时 {res['elapsed_s']} 秒 · {out_w}×{out_h} · {out_dur}秒 ({out_frames}帧·{out_fps}fps) · {out_vid_fmt}",
-            })
-            self.engine_service.save_sessions(self._sessions)
-        except InterruptedError:
-            session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": "*(已取消视频生成)*"})
-        except Exception as exc:
-            session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": f"视频生成未完成：{exc}"})
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
         finally:
             self._active_live_state = None
             self._set_generating_ui(False)
@@ -977,20 +893,46 @@ class LocalAiGenerationWorkersMixin:
                 "model": _friendly_model_name(rec["title"]),
                 "content": "当前语音/音乐模型需要更新本地加速组件，正在为你打开更新窗口。",
             })
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
             if self._saved_page:
-                show_extension_manager(self._saved_page, self.config_service, focus=getattr(exc, "ext_key", "llama_cpp"))
+                focus_key = getattr(exc, "ext_key", "llama_cpp")
+                run_ui = getattr(self, "_run_on_ui", None)
+                if callable(run_ui):
+                    run_ui(lambda fk=focus_key: show_extension_manager(self._saved_page, self.config_service, focus=fk))
+                else:
+                    show_extension_manager(self._saved_page, self.config_service, focus=focus_key)
         except EngineNotInstalledError as exc:
             session["messages"].append({
                 "role": "assistant",
                 "model": _friendly_model_name(rec["title"]),
                 "content": str(exc),
             })
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
             if self._saved_page:
-                show_extension_manager(self._saved_page, self.config_service, focus=getattr(exc, "ext_key", "ffmpeg"))
+                focus_key = getattr(exc, "ext_key", "ffmpeg")
+                run_ui = getattr(self, "_run_on_ui", None)
+                if callable(run_ui):
+                    run_ui(lambda fk=focus_key: show_extension_manager(self._saved_page, self.config_service, focus=fk))
+                else:
+                    show_extension_manager(self._saved_page, self.config_service, focus=focus_key)
         except InterruptedError:
             session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": "*(已取消音频生成)*"})
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
         except Exception as exc:
             session["messages"].append({"role": "assistant", "model": _friendly_model_name(rec["title"]), "content": f"音频生成未完成：{exc}"})
+            try:
+                self.engine_service.save_sessions(self._sessions)
+            except Exception:
+                pass
         finally:
             self._active_live_state = None
             self._set_generating_ui(False)

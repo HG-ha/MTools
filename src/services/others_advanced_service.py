@@ -210,10 +210,12 @@ class OthersAdvancedService:
         changed: list[dict[str, Any]] = []
         total_replacements = 0
 
-        for dirpath, dirnames, filenames in os.walk(root):
-            dirnames[:] = [d for d in dirnames if d not in cls.IGNORE_DIRS]
+        for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in cls.IGNORE_DIRS and not (Path(dirpath) / d).is_symlink()]
             for fn in filenames:
                 fp = Path(dirpath) / fn
+                if fp.is_symlink():
+                    continue
                 ext = fp.suffix.lower()
                 if ext_filter:
                     if ext not in ext_filter:
@@ -223,7 +225,8 @@ class OthersAdvancedService:
                 try:
                     if fp.stat().st_size > 5 * 1024 * 1024:
                         continue
-                    orig = fp.read_text(encoding="utf-8")
+                    with fp.open("r", encoding="utf-8", newline="") as rf:
+                        orig = rf.read()
                 except Exception:
                     continue
                 new_text, n = pattern.subn(replacement, orig)
@@ -231,7 +234,8 @@ class OthersAdvancedService:
                     total_replacements += n
                     changed.append({"file": str(fp.relative_to(root)), "replacements": n})
                     if not dry_run:
-                        fp.write_text(new_text, encoding="utf-8")
+                        with fp.open("w", encoding="utf-8", newline="") as wf:
+                            wf.write(new_text)
 
         return {
             "dry_run": dry_run,
@@ -457,6 +461,7 @@ class OthersAdvancedService:
         """从至少 K 份 Shamir 分片中离线拉格朗日插值还原原始密钥。"""
         parsed = []
         expected_k = None
+        expected_n = None
         for line in shares:
             s = line.strip()
             if not s:
@@ -464,11 +469,24 @@ class OthersAdvancedService:
             parts = s.split(":")
             if len(parts) != 4 or parts[0] != "MTOOLS-SSS-v1":
                 raise ValueError(f"无效的分片格式: {s[:40]}")
-            k_str, _ = parts[1].split("/")
-            k = int(k_str)
+            kn_parts = parts[1].split("/")
+            if len(kn_parts) != 2:
+                raise ValueError(f"无效的门限参数: {parts[1]}")
+            try:
+                k = int(kn_parts[0])
+                n = int(kn_parts[1])
+                x = int(parts[2])
+            except ValueError as exc:
+                raise ValueError(f"分片序号或门限必须为整数: {s[:40]}") from exc
+            if not (2 <= k <= n <= 20):
+                raise ValueError(f"无效的门限参数 {k}/{n}，需满足 2 <= K <= N <= 20")
+            if not (1 <= x <= 255):
+                raise ValueError(f"无效的分片序号 x={x}，需满足 1 <= x <= 255")
             if expected_k is None:
                 expected_k = k
-            x = int(parts[2])
+                expected_n = n
+            elif k != expected_k or n != expected_n:
+                raise ValueError("分片门限参数 (K/N) 不一致，无法合并不同秘密的分片")
             pad = "=" * (-len(parts[3]) % 4)
             y_bytes = base64.urlsafe_b64decode(parts[3] + pad)
             parsed.append((x, y_bytes))

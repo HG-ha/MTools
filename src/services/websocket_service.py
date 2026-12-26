@@ -119,6 +119,9 @@ class WebSocketService:
                     self.on_error_callback(f"接收消息错误: {str(e)}")
                 except Exception as e:
                     logger.error(f"错误回调错误: {e}")
+        finally:
+            self.is_connected = False
+            self.websocket = None
     
     async def send_message(self, message: str) -> tuple[bool, str]:
         """发送消息。
@@ -173,6 +176,9 @@ class WebSocketService:
         except Exception as e:
             logger.error(f"断开连接错误: {e}")
             return False, f"断开失败: {str(e)}"
+        finally:
+            self.is_connected = False
+            self.websocket = None
     
     def validate_json(self, text: str) -> tuple[bool, str]:
         """验证 JSON 格式。

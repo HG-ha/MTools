@@ -28,6 +28,7 @@ except ImportError:
 
 from .update_service import UpdateService, UpdateInfo, UpdateStatus
 from utils import logger
+from utils.file_utils import safe_extract_zip
 from utils.patch_builder import (
     PATCH_ARCHIVE_SUFFIX,
     PATCH_META_FILENAME,
@@ -296,21 +297,15 @@ class AutoUpdater:
         try:
             if archive_path.suffix in (".zip", PATCH_ARCHIVE_SUFFIX):
                 with zipfile.ZipFile(archive_path, "r") as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                    safe_extract_zip(zip_ref, extract_dir)
             elif archive_path.name.endswith(".tar.gz"):
                 import tarfile
                 with tarfile.open(archive_path, "r:gz") as tar_ref:
-                    try:
-                        tar_ref.extractall(extract_dir, filter="data")
-                    except TypeError:
-                        tar_ref.extractall(extract_dir)
+                    self._safe_extract_tar(tar_ref, extract_dir)
             elif archive_path.name.endswith(".tar.xz"):
                 import tarfile
                 with tarfile.open(archive_path, "r:xz") as tar_ref:
-                    try:
-                        tar_ref.extractall(extract_dir, filter="data")
-                    except TypeError:
-                        tar_ref.extractall(extract_dir)
+                    self._safe_extract_tar(tar_ref, extract_dir)
             else:
                 raise Exception(f"不支持的压缩格式: {archive_path.suffix}")
 
@@ -343,6 +338,38 @@ class AutoUpdater:
         except Exception as e:
             raise Exception(f"解压更新包失败: {str(e)}")
     
+    @staticmethod
+    def _safe_extract_tar(tar_ref, extract_dir: Path) -> None:
+        """安全解压 tar 归档：优先使用 data 过滤器，不支持时手工逐成员校验路径并禁止越界/特殊文件。"""
+        import tarfile
+
+        if hasattr(tarfile, "data_filter"):
+            tar_ref.extractall(extract_dir, filter="data")
+            return
+        dest_root = Path(extract_dir).resolve()
+        for member in tar_ref.getmembers():
+            raw_name = member.name or ""
+            if "\x00" in raw_name:
+                raise ValueError("压缩包包含非法空字符路径")
+            norm = raw_name.replace("\\", "/")
+            if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+                raise ValueError(f"压缩包包含越界绝对路径: {raw_name}")
+            parts = [seg for seg in norm.split("/") if seg and seg != "."]
+            if any(seg == ".." for seg in parts):
+                raise ValueError(f"压缩包包含目录穿越路径: {raw_name}")
+            if not parts:
+                continue
+            if member.isdev() or member.ischr() or member.isblk() or member.isfifo():
+                raise ValueError(f"压缩包包含非法设备文件: {raw_name}")
+            target = (dest_root / Path(*parts)).resolve()
+            if target != dest_root and dest_root not in target.parents:
+                raise ValueError(f"压缩包路径逃逸目标目录: {raw_name}")
+            if member.issym() or member.islnk():
+                link_target = (target.parent / member.linkname).resolve() if not member.islnk() else (dest_root / member.linkname).resolve()
+                if link_target != dest_root and dest_root not in link_target.parents:
+                    raise ValueError(f"压缩包符号链接逃逸目标目录: {raw_name}")
+            tar_ref.extract(member, dest_root)
+
     @staticmethod
     def _ps_quote(value: str) -> str:
         """将字符串安全转义为 PowerShell 单引号字面量。"""

@@ -59,6 +59,8 @@ async def read_mqtt_packet(reader: asyncio.StreamReader) -> tuple[int, bytes]:
         multiplier *= 128
     else:
         raise ValueError("MQTT Remaining Length 格式损坏")
+    if rem_len > 16 * 1024 * 1024:
+        raise ValueError("MQTT 报文长度超过 16MB 上限")
     body = await reader.readexactly(rem_len) if rem_len > 0 else b""
     return header_byte, body
 

@@ -81,8 +81,13 @@ class SogouSearchService:
         token = str(uuid.uuid4())
         url = f"{self.UPLOAD_URL}?uuid={upload_uuid}"
         
-        with open(image_path, "rb") as f:
-            files = {"pic_path": (image_path, f, "image/jpeg")}
+        import mimetypes
+        from pathlib import Path
+
+        p = Path(image_path)
+        mime_type = mimetypes.guess_type(p.name)[0] or "application/octet-stream"
+        with open(p, "rb") as f:
+            files = {"pic_path": (p.name, f, mime_type)}
             data = {"token": token}
             
             resp = await client.post(url, files=files, data=data)
@@ -159,13 +164,12 @@ class SogouSearchService:
         
         data = resp.json()
         payload = data.get("data") if isinstance(data, dict) else None
-        items = payload.get("items", []) if isinstance(payload, dict) else []
-        
+        raw_items = payload.get("items", []) if isinstance(payload, dict) else []
+        if not isinstance(raw_items, list):
+            raw_items = []
+        has_more = len(raw_items) > page_size
         # 限制返回数量
-        items = items[:page_size]
-        
-        # 检查是否还有更多结果
-        has_more = len(items) >= page_size
+        items = raw_items[:page_size]
         
         return {
             "status": 0,

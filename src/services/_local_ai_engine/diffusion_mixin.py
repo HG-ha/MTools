@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections import deque
 from pathlib import Path
+import queue
 import random
 import re
 import shutil
@@ -12,6 +13,8 @@ import sys
 import tempfile
 import threading
 import time
+import uuid
+import wave
 from typing import Any, Callable, Optional, Sequence
 from PIL import Image, ImageOps
 from ._compat import subprocess, extract_reference_video_audio_wav
@@ -36,6 +39,158 @@ from .web_and_runtime_utils import (
 
 _IMAGE_OUTPUT_FORMATS = ("png", "jpg", "webp")
 _VIDEO_OUTPUT_FORMATS = ("mp4", "mov", "mkv", "webm", "gif", "webp")
+_HYPER_DISTILLED_RE = re.compile(r"(?:^|[-_ /])hyper(?:[-_ /]|$)")
+_WAN_MODEL_RE = re.compile(r"(?:^|[-_ /])wan(?:[-_ /.]|\d|$)")
+
+
+def _run_ffmpeg_cancelable(
+    cmd: list[str],
+    *,
+    cancel_event: Optional[threading.Event] = None,
+    timeout: float = 180.0,
+    err_label: str = "FFmpeg",
+) -> tuple[int, str]:
+    """使用 Popen + 后台排空 stderr 线程执行 FFmpeg，支持取消与超时并防止管道死锁。"""
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError(f"已取消{err_label}")
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.PIPE,
+        "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    }
+    if sys.platform != "win32":
+        popen_kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    err_tail: deque[str] = deque(maxlen=60)
+
+    def _drain_err() -> None:
+        stream = proc.stderr
+        try:
+            if stream is not None:
+                for raw in iter(stream.readline, b""):
+                    txt = raw.decode("utf-8", errors="replace").strip()
+                    if txt:
+                        err_tail.append(txt)
+        except Exception:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+    reader_t = threading.Thread(target=_drain_err, daemon=True, name="sd-ffmpeg-stderr")
+    reader_t.start()
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                _terminate_proc_tree(proc)
+                raise InterruptedError(f"已取消{err_label}")
+            if time.monotonic() >= deadline:
+                _terminate_proc_tree(proc)
+                raise TimeoutError(f"{err_label}超时（超过 {int(timeout)} 秒）")
+            time.sleep(0.1)
+        rc = int(proc.returncode or 0)
+    finally:
+        if proc.poll() is None:
+            _terminate_proc_tree(proc)
+        reader_t.join(timeout=1.5)
+    return rc, "\n".join(err_tail)
+
+
+def _run_popen_with_line_reader(
+    cmd: list[str],
+    popen_kwargs: dict[str, Any],
+    *,
+    cancel_event: Optional[threading.Event],
+    on_line: Callable[[str], None],
+    cancel_msg: str,
+    timeout: float,
+    on_proc_set: Callable[[Optional[subprocess.Popen]], None],
+) -> int:
+    """非阻塞读取子进程 stdout，定期轮询 cancel_event 与超时，并在 reader 线程 finally 中安全关管道。"""
+    if cancel_event and cancel_event.is_set():
+        raise InterruptedError(cancel_msg)
+    proc = subprocess.Popen(cmd, **popen_kwargs)
+    on_proc_set(proc)
+    chunk_q: queue.Queue[Optional[bytes]] = queue.Queue()
+
+    def _drain_stdout() -> None:
+        stream = proc.stdout
+        try:
+            if stream is not None:
+                while True:
+                    data = stream.read(256)
+                    if not data:
+                        break
+                    chunk_q.put(data)
+        except Exception:
+            pass
+        finally:
+            if stream is not None:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+            chunk_q.put(None)
+
+    reader_t: Optional[threading.Thread] = None
+    if proc.stdout is not None:
+        reader_t = threading.Thread(target=_drain_stdout, daemon=True, name="sd-cli-stdout")
+        reader_t.start()
+    eof_seen = proc.stdout is None
+    buf = ""
+    deadline = time.monotonic() + float(timeout)
+    try:
+        while not eof_seen or proc.poll() is None:
+            if cancel_event and cancel_event.is_set():
+                _terminate_proc_tree(proc)
+                raise InterruptedError(cancel_msg)
+            if time.monotonic() >= deadline:
+                _terminate_proc_tree(proc)
+                raise TimeoutError(f"推理执行超时（超过 {int(timeout)} 秒），已自动终止")
+            if eof_seen:
+                time.sleep(0.05)
+                continue
+            try:
+                chunk = chunk_q.get(timeout=0.1)
+            except queue.Empty:
+                continue
+            if chunk is None:
+                if buf.strip():
+                    on_line(buf)
+                    buf = ""
+                eof_seen = True
+                continue
+            buf += chunk.decode("utf-8", errors="replace")
+            if "\n" in buf or "\r" in buf:
+                parts = re.split(r"[\r\n]+", buf)
+                buf = parts[-1]
+                for seg in parts[:-1]:
+                    on_line(seg)
+        rc = proc.wait(timeout=10.0)
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError(cancel_msg)
+        return int(rc or 0)
+    finally:
+        on_proc_set(None)
+        if proc.poll() is None:
+            _terminate_proc_tree(proc)
+        if reader_t is not None and reader_t.is_alive():
+            reader_t.join(timeout=1.5)
+
+
+def _write_silent_wav(dst_path: Path, duration_s: float = 1.0, sample_rate: int = 32000, channels: int = 2) -> Path:
+    n_frames = max(1, int(round(max(0.1, float(duration_s or 1.0)) * sample_rate)))
+    with wave.open(str(dst_path), "wb") as wf:
+        wf.setnchannels(channels)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00" * (n_frames * channels * 2))
+    return dst_path
 
 
 class DiffusionRuntimeMixin:
@@ -50,18 +205,24 @@ class DiffusionRuntimeMixin:
 
     @staticmethod
     def _normalize_video_format(raw: str) -> str:
-        fmt = str(raw or "mp4").strip().lower().lstrip(".")
-        return fmt if fmt in _VIDEO_OUTPUT_FORMATS else "mp4"
+        fmt = str(raw or "").strip().lower().lstrip(".")
+        if not fmt:
+            return "mp4"
+        if fmt not in _VIDEO_OUTPUT_FORMATS:
+            raise ValueError(f"不支持的视频输出格式: {fmt}（支持: {', '.join(_VIDEO_OUTPUT_FORMATS)}）")
+        return fmt
 
     @staticmethod
     def _is_h3_native_tiled_video_vae(
         model_record: dict[str, Any],
         meta: Optional[dict[str, Any]] = None,
         model_path: Optional[Path] = None,
+        *,
+        vae_path: str = "",
     ) -> bool:
         """MiniMax-H3 原版 ViT 视频 VAE 默认内置 256×256（16×16 latent）分块与对应 RoPE 归一化；
         强行覆盖 --vae-tile-size 512x512 会导致网格/小方块接缝伪影。仅对 Sol-H3-VAE 例外。"""
-        vae_low = str(model_record.get("vae_path") or "").lower()
+        vae_low = str(vae_path or model_record.get("vae_path") or "").lower()
         if "minimax_h3_sol_vae" in vae_low:
             return False
         m = meta if meta is not None else _enrich_record_gguf_meta(model_record)
@@ -81,23 +242,28 @@ class DiffusionRuntimeMixin:
         if target_fmt == "png":
             return src_path
         dst_path = src_path.with_suffix(f".{target_fmt}")
-        with Image.open(src_path) as im:
-            if target_fmt == "jpg":
-                if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                    bg = Image.new("RGB", im.size, (255, 255, 255))
-                    rgba = im.convert("RGBA")
-                    bg.paste(rgba, mask=rgba.split()[3])
-                    save_im = bg
+        try:
+            with Image.open(src_path) as im:
+                if target_fmt == "jpg":
+                    if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
+                        bg = Image.new("RGB", im.size, (255, 255, 255))
+                        rgba = im.convert("RGBA")
+                        bg.paste(rgba, mask=rgba.split()[3])
+                        save_im = bg
+                    else:
+                        save_im = im.convert("RGB")
+                    save_im.save(dst_path, format="JPEG", quality=95, optimize=True)
                 else:
-                    save_im = im.convert("RGB")
-                save_im.save(dst_path, format="JPEG", quality=95, optimize=True)
-            else:
-                save_im = im.convert("RGBA") if im.mode in ("RGBA", "LA", "P") else im.convert("RGB")
-                save_im.save(dst_path, format="WEBP", quality=95)
-        if dst_path.is_file() and dst_path.stat().st_size > 0:
-            src_path.unlink(missing_ok=True)
-            return dst_path
-        raise RuntimeError(f"图片格式转换失败: {target_fmt.upper()}")
+                    save_im = im.convert("RGBA") if im.mode in ("RGBA", "LA", "PA", "P") else im.convert("RGB")
+                    save_im.save(dst_path, format="WEBP", quality=95)
+            if dst_path.is_file() and dst_path.stat().st_size > 0:
+                src_path.unlink(missing_ok=True)
+                return dst_path
+            dst_path.unlink(missing_ok=True)
+            raise RuntimeError(f"图片格式转换失败: {target_fmt.upper()}")
+        except Exception:
+            dst_path.unlink(missing_ok=True)
+            raise
 
     @staticmethod
     def _convert_video_output_format(
@@ -106,6 +272,7 @@ class DiffusionRuntimeMixin:
         ffmpeg_bin: Optional[Path],
         *,
         fps: int = 16,
+        cancel_event: Optional[threading.Event] = None,
     ) -> Path:
         target_fmt = DiffusionRuntimeMixin._normalize_video_format(fmt)
         if src_path.suffix.lower().lstrip(".") == target_fmt:
@@ -115,129 +282,135 @@ class DiffusionRuntimeMixin:
                 "ffmpeg",
                 f"导出 {target_fmt.upper()} 视频格式需要本地 FFmpeg 组件支持，请在「扩展管理」中安装 FFmpeg",
             )
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("已取消视频格式转换")
         dst_path = src_path.with_suffix(f".{target_fmt}")
-        if target_fmt in ("mov", "mkv"):
-            copy_cmd = [str(ffmpeg_bin), "-y", "-i", str(src_path), "-c", "copy"]
-            if target_fmt == "mov":
-                copy_cmd.extend(["-movflags", "+faststart"])
-            copy_cmd.append(str(dst_path))
-            cp = subprocess.run(
-                copy_cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-            if cp.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
-                fb_cmd = [
-                    str(ffmpeg_bin), "-y", "-i", str(src_path),
-                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
-                    "-c:a", "aac", "-b:a", "192k",
-                ]
+        try:
+            if target_fmt in ("mov", "mkv"):
+                copy_cmd = [str(ffmpeg_bin), "-y", "-i", str(src_path), "-c", "copy"]
                 if target_fmt == "mov":
-                    fb_cmd.extend(["-movflags", "+faststart"])
-                fb_cmd.append(str(dst_path))
-                cp_fb = subprocess.run(
-                    fb_cmd,
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    check=False,
+                    copy_cmd.extend(["-movflags", "+faststart"])
+                copy_cmd.append(str(dst_path))
+                rc, _ = _run_ffmpeg_cancelable(
+                    copy_cmd, cancel_event=cancel_event, timeout=180.0, err_label=f"视频转封装 {target_fmt.upper()}"
                 )
-                if cp_fb.returncode != 0:
-                    err = (cp_fb.stderr or b"").decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"视频转封装 {target_fmt.upper()} 失败: {err[-300:]}")
-        elif target_fmt == "webm":
-            cmd = [
-                str(ffmpeg_bin), "-y", "-i", str(src_path),
-                "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-pix_fmt", "yuv420p",
-                "-c:a", "libopus", "-b:a", "128k",
-                str(dst_path),
-            ]
-            cp = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-            if cp.returncode != 0:
-                err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"视频转码 WebM 失败: {err[-300:]}")
-        elif target_fmt == "gif":
-            eff_gif_fps = max(5, min(24, int(fps or 16)))
-            vf = (
-                f"fps={eff_gif_fps},scale=iw:-1:flags=lanczos,"
-                "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
-            )
-            cmd = [
-                str(ffmpeg_bin), "-y", "-i", str(src_path),
-                "-vf", vf, "-loop", "0",
-                str(dst_path),
-            ]
-            cp = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-            if cp.returncode != 0:
-                err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
-                raise RuntimeError(f"视频转码 GIF 失败: {err[-300:]}")
-        elif target_fmt == "webp":
-            eff_wp_fps = max(5, min(24, int(fps or 16)))
-            cmd = [
-                str(ffmpeg_bin), "-y", "-i", str(src_path),
-                "-vcodec", "libwebp", "-filter:v", f"fps={eff_wp_fps}",
-                "-lossless", "0", "-q:v", "85", "-loop", "0", "-an",
-                str(dst_path),
-            ]
-            cp = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                check=False,
-            )
-            if cp.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
-                # 部分精简 FFmpeg 构建未内置 libwebp 编码器，回退至 cv2 + Pillow 合成动态 WebP
-                try:
-                    import cv2
-
-                    cap = cv2.VideoCapture(str(src_path))
-                    frames_pil: list[Image.Image] = []
-                    src_fps = float(cap.get(cv2.CAP_PROP_FPS) or eff_wp_fps)
-                    step = max(1, int(round(src_fps / float(eff_wp_fps))))
-                    idx_f = 0
-                    while True:
-                        ok_f, bgr = cap.read()
-                        if not ok_f or bgr is None:
-                            break
-                        if idx_f % step == 0:
-                            frames_pil.append(Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
-                        idx_f += 1
-                    cap.release()
-                    if not frames_pil:
-                        raise RuntimeError("未能读取视频帧")
-                    dur_ms = max(20, int(round(1000.0 / float(eff_wp_fps))))
-                    frames_pil[0].save(
-                        dst_path,
-                        format="WEBP",
-                        save_all=True,
-                        append_images=frames_pil[1:],
-                        duration=dur_ms,
-                        loop=0,
-                        quality=85,
+                if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+                    dst_path.unlink(missing_ok=True)
+                    fb_cmd = [
+                        str(ffmpeg_bin), "-y", "-i", str(src_path),
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+                        "-c:a", "aac", "-b:a", "192k",
+                    ]
+                    if target_fmt == "mov":
+                        fb_cmd.extend(["-movflags", "+faststart"])
+                    fb_cmd.append(str(dst_path))
+                    rc_fb, err_fb = _run_ffmpeg_cancelable(
+                        fb_cmd, cancel_event=cancel_event, timeout=300.0, err_label=f"视频转码 {target_fmt.upper()}"
                     )
-                except Exception as wp_exc:
-                    err = (cp.stderr or b"").decode("utf-8", errors="replace").strip()
-                    raise RuntimeError(f"视频转码 WebP 失败: {wp_exc} | {err[-200:]}") from wp_exc
+                    if rc_fb != 0:
+                        raise RuntimeError(f"视频转封装 {target_fmt.upper()} 失败: {err_fb[-300:]}")
+            elif target_fmt == "webm":
+                cmd = [
+                    str(ffmpeg_bin), "-y", "-i", str(src_path),
+                    "-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-pix_fmt", "yuv420p",
+                    "-c:a", "libopus", "-b:a", "128k",
+                    str(dst_path),
+                ]
+                rc, err = _run_ffmpeg_cancelable(
+                    cmd, cancel_event=cancel_event, timeout=300.0, err_label="视频转码 WebM"
+                )
+                if rc != 0:
+                    raise RuntimeError(f"视频转码 WebM 失败: {err[-300:]}")
+            elif target_fmt == "gif":
+                eff_gif_fps = max(5, min(24, int(fps or 16)))
+                vf = (
+                    f"fps={eff_gif_fps},scale=iw:-1:flags=lanczos,"
+                    "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse"
+                )
+                cmd = [
+                    str(ffmpeg_bin), "-y", "-i", str(src_path),
+                    "-vf", vf, "-loop", "0",
+                    str(dst_path),
+                ]
+                rc, err = _run_ffmpeg_cancelable(
+                    cmd, cancel_event=cancel_event, timeout=180.0, err_label="视频转码 GIF"
+                )
+                if rc != 0:
+                    raise RuntimeError(f"视频转码 GIF 失败: {err[-300:]}")
+            elif target_fmt == "webp":
+                eff_wp_fps = max(5, min(24, int(fps or 16)))
+                cmd = [
+                    str(ffmpeg_bin), "-y", "-i", str(src_path),
+                    "-vcodec", "libwebp", "-filter:v", f"fps={eff_wp_fps}",
+                    "-lossless", "0", "-q:v", "85", "-loop", "0", "-an",
+                    str(dst_path),
+                ]
+                rc, err = _run_ffmpeg_cancelable(
+                    cmd, cancel_event=cancel_event, timeout=180.0, err_label="视频转码 WebP"
+                )
+                if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
+                    dst_path.unlink(missing_ok=True)
+                    # 部分精简 FFmpeg 构建未内置 libwebp 编码器，回退至 cv2 + Pillow 合成动态 WebP（带帧数/像素上限与浮点步长）
+                    try:
+                        import cv2
 
-        if dst_path.is_file() and dst_path.stat().st_size > 0:
-            src_path.unlink(missing_ok=True)
-            return dst_path
-        raise RuntimeError(f"视频格式转换失败: {target_fmt.upper()}")
+                        cap = cv2.VideoCapture(str(src_path))
+                        frames_pil: list[Image.Image] = []
+                        max_frames = 300
+                        max_pixels = 1280 * 720
+                        try:
+                            src_fps = float(cap.get(cv2.CAP_PROP_FPS) or eff_wp_fps)
+                            if src_fps <= 0.5 or src_fps > 240.0:
+                                src_fps = float(eff_wp_fps)
+                            step = max(1.0, src_fps / float(eff_wp_fps))
+                            next_pick = 0.0
+                            idx_f = 0
+                            while len(frames_pil) < max_frames:
+                                if cancel_event and cancel_event.is_set():
+                                    raise InterruptedError("已取消 WebP 转换")
+                                ok_f, bgr = cap.read()
+                                if not ok_f or bgr is None:
+                                    break
+                                if idx_f + 1e-6 >= next_pick:
+                                    pil_im = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+                                    pw, ph = pil_im.size
+                                    if pw * ph > max_pixels:
+                                        sc = (max_pixels / float(pw * ph)) ** 0.5
+                                        pil_im = pil_im.resize(
+                                            (max(2, int(round(pw * sc))), max(2, int(round(ph * sc)))),
+                                            Image.Resampling.LANCZOS,
+                                        )
+                                    frames_pil.append(pil_im)
+                                    next_pick += step
+                                idx_f += 1
+                        finally:
+                            cap.release()
+                        if not frames_pil:
+                            raise RuntimeError("未能读取视频帧")
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("已取消 WebP 转换")
+                        dur_ms = max(20, int(round(1000.0 / float(eff_wp_fps))))
+                        frames_pil[0].save(
+                            dst_path,
+                            format="WEBP",
+                            save_all=True,
+                            append_images=frames_pil[1:],
+                            duration=dur_ms,
+                            loop=0,
+                            quality=85,
+                        )
+                    except InterruptedError:
+                        raise
+                    except Exception as wp_exc:
+                        raise RuntimeError(f"视频转码 WebP 失败: {wp_exc} | {err[-200:]}") from wp_exc
+
+            if dst_path.is_file() and dst_path.stat().st_size > 0:
+                src_path.unlink(missing_ok=True)
+                return dst_path
+            raise RuntimeError(f"视频格式转换失败: {target_fmt.upper()}")
+        except Exception:
+            dst_path.unlink(missing_ok=True)
+            raise
 
     def generate_image(
         self,
@@ -292,7 +465,7 @@ class DiffusionRuntimeMixin:
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         actual_seed = seed if seed >= 0 else random.randint(1, 2_147_483_647)
-        out_path = out_dir / f"gen_{int(time.time())}_{actual_seed}.png"
+        out_path = out_dir / f"gen_{int(time.time())}_{actual_seed}_{uuid.uuid4().hex[:6]}.png"
 
         has_any_ref = bool(raw_imgs)
         try:
@@ -347,7 +520,7 @@ class DiffusionRuntimeMixin:
             for p in (vae_path, te_path, llm_vis_path, connectors_path, clip_l_path, clip_g_path)
         )
         if has_split_aux or layout == "standalone_dit" or is_h3_image:
-            self.unload_model()
+            self.unload_model(force=False)
 
         if layout == "bundled" and not has_split_aux:
             model_flag = "-m"
@@ -363,8 +536,8 @@ class DiffusionRuntimeMixin:
 
         is_distilled_name = any(
             k in low_name
-            for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "z-image-turbo", "z_image_turbo", "-turbo", "_turbo", "schnell", "lcm", "lightning", "hyper")
-        )
+            for k in ("sd_turbo", "sd-turbo", "sdxl-turbo", "sdxl_turbo", "z-image-turbo", "z_image_turbo", "-turbo", "_turbo", "schnell", "lcm", "lightning")
+        ) or bool(_HYPER_DISTILLED_RE.search(low_name))
         if cfg_scale is None or float(cfg_scale) <= 0:
             if meta.get("has_guidance_embed") or arch in ("flux", "flux2", "chroma") or is_distilled_name or is_h3_image:
                 eff_cfg = 1.0
@@ -418,6 +591,8 @@ class DiffusionRuntimeMixin:
                     > 0.06
                 )
                 for r_idx, rp in enumerate(raw_imgs):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消生图任务")
                     norm_imgs.append(
                         prepare_reference_image_for_sd(
                             rp,
@@ -518,6 +693,10 @@ class DiffusionRuntimeMixin:
             while idx_a < len(attempts):
                 m_flag, force_off = attempts[idx_a]
                 idx_a += 1
+                if cancel_event and cancel_event.is_set():
+                    out_path.unlink(missing_ok=True)
+                    raise InterruptedError("已取消生图任务")
+                out_path.unlink(missing_ok=True)
                 cmd = _build_cmd(m_flag, force_offload=force_off)
                 popen_kwargs: dict[str, Any] = {
                     "stdin": subprocess.DEVNULL,
@@ -529,49 +708,41 @@ class DiffusionRuntimeMixin:
                 if sys.platform != "win32":
                     popen_kwargs["start_new_session"] = True
 
-                proc = subprocess.Popen(cmd, **popen_kwargs)
-                with self._lock:
-                    self._sd_proc = proc
-
                 tail_logs: deque[str] = deque(maxlen=60)
-                try:
-                    if proc.stdout is not None:
-                        buf = ""
 
-                        def _consume_sd_line(line_s: str) -> None:
-                            s = line_s.strip()
-                            if not s:
-                                return
-                            tail_logs.append(s)
-                            ms = step_re.search(s)
-                            if ms and on_progress:
-                                cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                                if tot_s <= max(steps * 2, 100):
-                                    on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
+                def _consume_sd_line(line_s: str) -> None:
+                    s = line_s.strip()
+                    if not s:
+                        return
+                    tail_logs.append(s)
+                    ms = step_re.search(s)
+                    if ms and on_progress:
+                        cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                        if tot_s <= max(eff_steps * 2, 100):
+                            on_progress(min(0.96, cur_s / tot_s), f"正在采样生成 {cur_s}/{tot_s} 步…")
 
-                        while True:
-                            if cancel_event and cancel_event.is_set():
-                                _terminate_proc_tree(proc)
-                                raise InterruptedError("已取消生图任务")
-                            ch = proc.stdout.read(128)
-                            if not ch:
-                                if buf.strip():
-                                    _consume_sd_line(buf)
-                                break
-                            buf += ch.decode("utf-8", errors="replace")
-                            if "\n" in buf or "\r" in buf:
-                                parts = re.split(r"[\r\n]+", buf)
-                                buf = parts[-1]
-                                for seg in parts[:-1]:
-                                    _consume_sd_line(seg)
-                    proc.wait(timeout=5.0)
-                finally:
+                def _set_sd_proc(p_obj: Optional[subprocess.Popen]) -> None:
                     with self._lock:
-                        if self._sd_proc is proc:
-                            self._sd_proc = None
-                    _terminate_proc_tree(proc)
+                        self._sd_proc = p_obj
 
-                if out_path.is_file() and out_path.stat().st_size > 0:
+                try:
+                    rc = _run_popen_with_line_reader(
+                        cmd,
+                        popen_kwargs,
+                        cancel_event=cancel_event,
+                        on_line=_consume_sd_line,
+                        cancel_msg="已取消生图任务",
+                        timeout=600.0,
+                        on_proc_set=_set_sd_proc,
+                    )
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    raise
+
+                if rc == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    if cancel_event and cancel_event.is_set():
+                        out_path.unlink(missing_ok=True)
+                        raise InterruptedError("已取消生图任务")
                     final_w, final_h = int(width), int(height)
                     if exact_restore_wh is not None:
                         orig_w, orig_h = exact_restore_wh
@@ -588,18 +759,26 @@ class DiffusionRuntimeMixin:
                                 pass
                         else:
                             final_w, final_h = orig_w, orig_h
+                    if cancel_event and cancel_event.is_set():
+                        out_path.unlink(missing_ok=True)
+                        raise InterruptedError("已取消生图任务")
                     if out_fmt != "png":
-                        out_path = self._convert_image_output_format(out_path, out_fmt)
+                        try:
+                            out_path = self._convert_image_output_format(out_path, out_fmt)
+                        except Exception:
+                            out_path.unlink(missing_ok=True)
+                            raise
                     elapsed_s = round(time.perf_counter() - t0, 2)
                     return {
                         "image_path": str(out_path),
                         "width": final_w,
                         "height": final_h,
-                        "steps": steps,
+                        "steps": eff_steps,
                         "seed": actual_seed,
                         "format": out_fmt,
                         "elapsed_s": elapsed_s,
                     }
+                out_path.unlink(missing_ok=True)
                 if comp["sd_use_gpu"] and (not oom_retried) and self._is_vram_oom_log(list(tail_logs)):
                     oom_retried = True
                     if on_progress:
@@ -776,6 +955,26 @@ class DiffusionRuntimeMixin:
         if not model_path.is_file():
             raise FileNotFoundError(f"视频模型文件不存在: {model_path}")
 
+        orig_vae_path = str(model_record.get("vae_path") or "").strip()
+        has_any_visual_ref = bool(
+            (init_image and Path(init_image).is_file())
+            or (end_image and Path(end_image).is_file())
+            or any(p and Path(p).is_file() for p in (ref_images or []))
+            or any(p and (Path(p).is_file() or Path(p).is_dir()) for p in (ref_videos or []))
+            or (control_video and (Path(control_video).is_file() or Path(control_video).is_dir()))
+        )
+        try:
+            model_record = GgufModelService.instance(self.config_service).ensure_diffusion_companions(
+                model_record,
+                need_vision=has_any_visual_ref,
+                on_progress=on_progress,
+                cancel_event=cancel_event,
+            )
+        except InterruptedError:
+            raise
+        except Exception as comp_exc:
+            raise RuntimeError(str(comp_exc)) from comp_exc
+
         meta = _enrich_record_gguf_meta(model_record)
         low_vid_name = f"{model_record.get('id', '')} {model_record.get('repo_id', '')} {model_path.name}".lower()
         is_h3_av = (
@@ -783,7 +982,9 @@ class DiffusionRuntimeMixin:
             or meta.get("tensor_family") == "minimax_h3_av"
             or any(k in low_vid_name for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
         )
-        is_h3_native_tiled = self._is_h3_native_tiled_video_vae(model_record, meta=meta, model_path=model_path)
+        is_h3_native_tiled = self._is_h3_native_tiled_video_vae(
+            model_record, meta=meta, model_path=model_path, vae_path=orig_vae_path
+        )
         spatial_grid = 32 if is_h3_av else 16
         auto_vid_dims = int(width or 0) <= 0 or int(height or 0) <= 0
         if not auto_vid_dims:
@@ -829,6 +1030,8 @@ class DiffusionRuntimeMixin:
         if has_end and not ref_policy.get("supports_end_image"):
             raise ValueError(f"当前模型（{title_for_err}）不支持尾帧图（--end-img），仅首尾帧变体（FLF2V / FL2VA）支持。")
         if v_mode != "ref2va" and len(in_ref_imgs) > (1 if not has_init else 0):
+            if ref_policy.get("supports_end_image"):
+                raise ValueError(f"当前模型（{title_for_err}）最多支持 1 张首帧图（尾帧请放入尾帧槽位）。")
             raise ValueError(f"当前模型（{title_for_err}）最多支持 {max_v_imgs} 张参考图片。")
         if v_mode == "ref2va" and len(in_ref_imgs) > max_v_imgs:
             raise ValueError(f"当前模型最多支持 {max_v_imgs} 张参考图片（当前传入 {len(in_ref_imgs)} 张）。")
@@ -840,19 +1043,6 @@ class DiffusionRuntimeMixin:
             raise ValueError(f"当前模型（{title_for_err}）不支持音频参考输入（仅 Ref2VA 或 S2V 音频驱动变体支持）。")
         if len(in_ref_auds) > max_v_auds:
             raise ValueError(f"当前模型最多支持 {max_v_auds} 段参考音频（当前传入 {len(in_ref_auds)} 段）。")
-
-        has_any_visual_ref = bool(has_init or has_end or in_ref_imgs or in_ref_vids)
-        try:
-            model_record = GgufModelService.instance(self.config_service).ensure_diffusion_companions(
-                model_record,
-                need_vision=has_any_visual_ref,
-                on_progress=on_progress,
-                cancel_event=cancel_event,
-            )
-        except InterruptedError:
-            raise
-        except Exception as comp_exc:
-            raise RuntimeError(str(comp_exc)) from comp_exc
 
         if auto_vid_dims:
             width, height, _ = resolve_adaptive_media_dimensions(
@@ -898,7 +1088,7 @@ class DiffusionRuntimeMixin:
             fps=fps,
         )
 
-        self.unload_model()
+        self.unload_model(force=False)
 
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -908,8 +1098,8 @@ class DiffusionRuntimeMixin:
         has_ffmpeg = ff_bin is not None
         explicit_fmt_raw = str(output_format or "").strip().lower().lstrip(".")
         if explicit_fmt_raw and explicit_fmt_raw not in _VIDEO_OUTPUT_FORMATS:
-            explicit_fmt_raw = ""
-        if explicit_fmt_raw in ("mov", "mkv", "webm", "gif") and not has_ffmpeg:
+            raise ValueError(f"不支持的视频输出格式: {explicit_fmt_raw}（支持: {', '.join(_VIDEO_OUTPUT_FORMATS)}）")
+        if explicit_fmt_raw in ("mp4", "mov", "mkv", "webm", "gif") and not has_ffmpeg:
             raise EngineNotInstalledError(
                 "ffmpeg",
                 f"导出 {explicit_fmt_raw.upper()} 视频格式需要本地 FFmpeg 组件支持，请在「扩展管理」中安装 FFmpeg，或改用 WebP 输出",
@@ -923,7 +1113,7 @@ class DiffusionRuntimeMixin:
         else:
             target_vid_fmt = "webp"
             sd_out_ext = ".webp"
-        out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}{sd_out_ext}"
+        out_path = out_dir / f"vid_{int(time.time())}_{actual_seed}_{uuid.uuid4().hex[:6]}{sd_out_ext}"
 
         vae_path = str(model_record.get("vae_path") or "").strip()
         audio_vae_path = str(model_record.get("audio_vae_path") or "").strip()
@@ -975,7 +1165,7 @@ class DiffusionRuntimeMixin:
                 cmd.extend(["--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"])
             if is_h3_av:
                 cmd.append("--diffusion-fa")
-            elif arch == "wan" or "wan" in model_path.name.lower():
+            elif arch == "wan" or _WAN_MODEL_RE.search(model_path.name.lower()):
                 cmd.extend(["--flow-shift", "3.0"])
             if vae_path and Path(vae_path).is_file():
                 cmd.extend(["--vae", vae_path])
@@ -1005,13 +1195,18 @@ class DiffusionRuntimeMixin:
 
             if v_mode == "ref2va":
                 for idx_i, rp in enumerate(in_ref_imgs):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_i = prepare_reference_image_for_sd(
                         rp, ref_tmp_dir, role="ref_images",
                         max_side=int(ref_policy.get("max_image_side") or 1280), idx=idx_i,
                     )
                     cmd.extend(["-r", str(norm_i)])
                 max_v_dur = float(ref_policy.get("max_video_duration_s") or 10.0)
+                paired_vid_auds: list[Optional[Path]] = []
                 for idx_v, vp in enumerate(in_ref_vids):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_v = prepare_reference_video_for_sd(
                         vp, ref_tmp_dir, role="ref_videos",
                         target_fps=int(ref_policy.get("target_video_fps") or 24),
@@ -1022,9 +1217,16 @@ class DiffusionRuntimeMixin:
                     vid_aud = extract_reference_video_audio_wav(
                         vp, ref_tmp_dir, max_duration_s=max_v_dur, ffmpeg_bin=ff_bin, idx=idx_v,
                     )
-                    if vid_aud is not None:
+                    paired_vid_auds.append(vid_aud)
+                if any(a is not None for a in paired_vid_auds):
+                    for idx_v, vid_aud in enumerate(paired_vid_auds):
+                        if vid_aud is None:
+                            dur_pad = min(max_v_dur, max(0.5, probe_video_duration_seconds(in_ref_vids[idx_v]) or 1.0))
+                            vid_aud = _write_silent_wav(ref_tmp_dir / f"norm_refvid_aud_pad_{idx_v}.wav", duration_s=dur_pad)
                         cmd.extend(["--ref-video-audio", str(vid_aud)])
                 for idx_a, ap in enumerate(in_ref_auds):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_a, _, _ = prepare_reference_audio(
                         ap, ref_tmp_dir, role="ref_audios",
                         min_duration_s=float(ref_policy.get("min_audio_duration_s") or 0.5),
@@ -1035,18 +1237,24 @@ class DiffusionRuntimeMixin:
             else:
                 eff_first = Path(init_image) if has_init else (in_ref_imgs[0] if in_ref_imgs else None)
                 if eff_first is not None:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_first = prepare_reference_image_for_sd(
                         eff_first, ref_tmp_dir, role="first_frame",
                         target_w=width, target_h=height, idx=0,
                     )
                     cmd.extend(["-i", str(norm_first)])
                 if has_end and end_image is not None:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_end = prepare_reference_image_for_sd(
                         Path(end_image), ref_tmp_dir, role="end_frame",
                         target_w=width, target_h=height, idx=1,
                     )
                     cmd.extend(["--end-img", str(norm_end)])
                 if has_ctrl_vid and control_video is not None:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_cv = prepare_reference_video_for_sd(
                         Path(control_video), ref_tmp_dir, role="control_video",
                         target_w=width, target_h=height, target_fps=eff_fps,
@@ -1055,6 +1263,8 @@ class DiffusionRuntimeMixin:
                     )
                     cmd.extend(["--control-video", str(norm_cv)])
                 if has_drv_aud and driving_audio is not None:
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消视频生成")
                     norm_da, _, _ = prepare_reference_audio(
                         Path(driving_audio), ref_tmp_dir, role="driving_audio",
                         min_duration_s=float(ref_policy.get("min_audio_duration_s") or 0.5),
@@ -1085,61 +1295,61 @@ class DiffusionRuntimeMixin:
             tail_logs: deque[str] = deque(maxlen=60)
             while vid_cmds_to_run:
                 run_cmd_v = vid_cmds_to_run.pop(0)
+                if cancel_event and cancel_event.is_set():
+                    out_path.unlink(missing_ok=True)
+                    raise InterruptedError("已取消视频生成")
+                out_path.unlink(missing_ok=True)
                 tail_logs.clear()
                 sampling_done = False
-                proc = subprocess.Popen(run_cmd_v, **popen_kwargs)
-                with self._lock:
-                    self._sd_proc = proc
+
+                def _consume_vid_line(line_s: str) -> None:
+                    nonlocal sampling_done
+                    s = line_s.strip()
+                    if not s:
+                        return
+                    tail_logs.append(s)
+                    ms = step_re.search(s)
+                    if ms and on_progress:
+                        cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
+                        if not sampling_done and tot_s == int(eff_steps):
+                            on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
+                            if cur_s >= tot_s:
+                                sampling_done = True
+                        elif sampling_done and tot_s <= 64:
+                            on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
+
+                def _set_sd_proc_v(p_obj: Optional[subprocess.Popen]) -> None:
+                    with self._lock:
+                        self._sd_proc = p_obj
 
                 try:
-                    if proc.stdout is not None:
-                        buf = ""
+                    rc_v = _run_popen_with_line_reader(
+                        run_cmd_v,
+                        popen_kwargs,
+                        cancel_event=cancel_event,
+                        on_line=_consume_vid_line,
+                        cancel_msg="已取消视频生成",
+                        timeout=1800.0,
+                        on_proc_set=_set_sd_proc_v,
+                    )
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    raise
 
-                        def _consume_vid_line(line_s: str) -> None:
-                            nonlocal sampling_done
-                            s = line_s.strip()
-                            if not s:
-                                return
-                            tail_logs.append(s)
-                            ms = step_re.search(s)
-                            if ms and on_progress:
-                                cur_s, tot_s = int(ms.group(1)), max(1, int(ms.group(2)))
-                                if not sampling_done and tot_s == int(steps):
-                                    on_progress(min(0.76, 0.05 + 0.71 * (cur_s / tot_s)), f"正在合成视频潜空间（第 {cur_s}/{tot_s} 步）…")
-                                    if cur_s >= tot_s:
-                                        sampling_done = True
-                                elif sampling_done and tot_s <= 64:
-                                    on_progress(min(0.97, 0.78 + 0.19 * (cur_s / tot_s)), f"正在解码视频画面（分块 {cur_s}/{tot_s}）…")
-
-                        while True:
-                            if cancel_event and cancel_event.is_set():
-                                _terminate_proc_tree(proc)
-                                raise InterruptedError("已取消视频生成")
-                            ch = proc.stdout.read(128)
-                            if not ch:
-                                if buf.strip():
-                                    _consume_vid_line(buf)
-                                break
-                            buf += ch.decode("utf-8", errors="replace")
-                            if "\n" in buf or "\r" in buf:
-                                parts = re.split(r"[\r\n]+", buf)
-                                buf = parts[-1]
-                                for seg in parts[:-1]:
-                                    _consume_vid_line(seg)
-                    proc.wait(timeout=10.0)
-                finally:
-                    with self._lock:
-                        if self._sd_proc is proc:
-                            self._sd_proc = None
-                    _terminate_proc_tree(proc)
-
-                if out_path.is_file() and out_path.stat().st_size > 0:
+                if rc_v == 0 and out_path.is_file() and out_path.stat().st_size > 0:
+                    if cancel_event and cancel_event.is_set():
+                        out_path.unlink(missing_ok=True)
+                        raise InterruptedError("已取消视频生成")
                     if target_vid_fmt != out_path.suffix.lower().lstrip("."):
                         if on_progress:
                             on_progress(0.97, f"正在封装/转码为 {target_vid_fmt.upper()} 格式…")
-                        out_path = self._convert_video_output_format(
-                            out_path, target_vid_fmt, ff_bin, fps=int(eff_fps)
-                        )
+                        try:
+                            out_path = self._convert_video_output_format(
+                                out_path, target_vid_fmt, ff_bin, fps=int(eff_fps), cancel_event=cancel_event
+                            )
+                        except Exception:
+                            out_path.unlink(missing_ok=True)
+                            raise
                     return {
                         "video_path": str(out_path),
                         "width": width,
@@ -1151,6 +1361,7 @@ class DiffusionRuntimeMixin:
                         "duration_s": actual_duration_s,
                         "elapsed_s": round(time.perf_counter() - t0, 1),
                     }
+                out_path.unlink(missing_ok=True)
                 if comp["sd_use_gpu"] and (not vid_oom_retried) and self._is_vram_oom_log(list(tail_logs)):
                     vid_oom_retried = True
                     if on_progress:

@@ -63,6 +63,45 @@ def is_control_mounted(ctrl) -> bool:
         return False
 
 
+def close_dialog(page, dialog=None) -> bool:
+    """安全关闭指定弹窗（或栈顶非 SnackBar 弹窗），避免 Flet 1.0.5 中 pop_dialog() 误关顶层 SnackBar。"""
+    if page is None:
+        return False
+    try:
+        import flet as ft
+
+        if dialog is not None:
+            if getattr(dialog, "open", False):
+                dialog.open = False
+                try:
+                    dialog.update()
+                except Exception:
+                    pass
+                return True
+            return False
+
+        dialogs_ctrl = getattr(page, "_dialogs", None)
+        controls = getattr(dialogs_ctrl, "controls", None)
+        if controls:
+            for dlg in reversed(controls):
+                if getattr(dlg, "open", False) and not isinstance(dlg, ft.SnackBar):
+                    dlg.open = False
+                    try:
+                        dlg.update()
+                    except Exception:
+                        pass
+                    return True
+            return False
+
+        # Fallback for mock pages without _dialogs stack
+        pop_fn = getattr(page, "pop_dialog", None)
+        if callable(pop_fn):
+            return pop_fn() is not None
+    except Exception:
+        pass
+    return False
+
+
 def reap_orphan_macos_flet_clients() -> int:
     """清理 macOS 开发模式下因后端进程强制终止而遗留的孤儿 Flet.app 窗口进程。"""
     import os

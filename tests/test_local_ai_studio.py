@@ -2556,19 +2556,27 @@ def test_api_gateway_custom_params_docs_and_model_introspection(tmp_path):
 
     base_v1 = srv.start(port=0)
     gateway_root = base_v1[:-3]
+    api_key = srv.get_config()["api_key"]
+    assert api_key, "网关默认启动应自动生成随机 API Key"
+    auth_headers = {"Authorization": f"Bearer {api_key}"}
     try:
-        with httpx.Client(timeout=10.0) as client:
-            # 1. /docs 与 /openapi.json 可离线访问且内嵌全部已装模型
+        with httpx.Client(timeout=10.0, headers=auth_headers) as client:
+            # 1. /docs 与 /openapi.json 可离线访问且内嵌全部已装模型（不含明文 Key）
             r_docs = client.get(f"{gateway_root}/docs")
             assert r_docs.status_code == 200
             assert "Flux-Dev" in r_docs.text and "Kokoro-TTS" in r_docs.text and "YuE2-3B" in r_docs.text
+            assert api_key not in r_docs.text
 
             r_oa = client.get(f"{gateway_root}/openapi.json")
             assert r_oa.status_code == 200
             assert "demo/flux-dev:Q4_K_M" in r_oa.json()["x-installed-models"]
 
-            # 2. /v1/models/{id} 与 /api/show 按模型动态返回专属参数与 GGUF 特征
+            # 未携带 Bearer Token 的 API 请求应被拒绝 (401)
             enc_flux = quote("demo/flux-dev:Q4_K_M", safe="")
+            with httpx.Client(timeout=10.0) as anon_client:
+                assert anon_client.get(f"{base_v1}/models/{enc_flux}").status_code == 401
+
+            # 2. /v1/models/{id} 与 /api/show 按模型动态返回专属参数与 GGUF 特征
             r_flux_spec = client.get(f"{base_v1}/models/{enc_flux}")
             assert r_flux_spec.status_code == 200
             flux_spec = r_flux_spec.json()

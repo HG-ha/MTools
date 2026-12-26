@@ -244,12 +244,6 @@ class VideoToGifView(ft.Container):
         self.file_count_text.value = f"已选择 {len(self.selected_files)} 个视频" if self.selected_files else "未选择视频"
         self.process_button.disabled = (not self.selected_files) or self.is_processing
 
-    async def _on_browse_dir(self, e=None) -> None:
-        directory = await get_directory_path(self._page, dialog_title="选择输出目录")
-        if directory:
-            self.output_dir_input.value = directory
-            self._safe_update()
-
     async def _on_process_click(self, e=None) -> None:
         if self.is_processing or not self.selected_files:
             return

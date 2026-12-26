@@ -25,6 +25,7 @@ import posixpath
 import re
 import socket
 import ssl
+import stat
 import struct
 import threading
 import time
@@ -51,6 +52,15 @@ def detect_lan_ip() -> str:
     except Exception:
         pass
     return "127.0.0.1"
+
+
+def default_ftp_share_dir() -> Path:
+    """默认专用共享目录，避免将用户主目录暴露给 FTP/TFTP。"""
+    return Path.home() / "MTools_Share"
+
+
+def _has_crlf(value: str) -> bool:
+    return any(ch in value for ch in ("\r", "\n", "\x00"))
 
 
 def _fmt_bytes(num: float) -> str:
@@ -126,6 +136,8 @@ class FtpClientSession:
                 pass
 
     def _encode_arg(self, s: str) -> str:
+        if _has_crlf(s):
+            raise ValueError("FTP 参数包含非法控制字符")
         return s.encode(self._wire_enc, errors="replace").decode("latin-1")
 
     def _decode_wire(self, raw_latin1: str) -> str:
@@ -158,8 +170,10 @@ class FtpClientSession:
             try:
                 if use_tls:
                     ctx = ssl.create_default_context()
-                    ctx.check_hostname = False
-                    ctx.verify_mode = ssl.CERT_NONE
+                    allow_insecure = bool(opts.get("allow_insecure_tls", False)) or (opts.get("verify_tls") is False)
+                    if allow_insecure:
+                        ctx.check_hostname = False
+                        ctx.verify_mode = ssl.CERT_NONE
                     client: ftplib.FTP = _Latin1BridgeFTP_TLS(context=ctx, timeout=timeout)
                 else:
                     client = _Latin1BridgeFTP(timeout=timeout)
@@ -419,7 +433,7 @@ class FtpClientSession:
     def download_file(self, remote_path: str, local_path: Path) -> int:
         dst = Path(local_path).expanduser().resolve()
         dst.parent.mkdir(parents=True, exist_ok=True)
-        tmp_dst = dst.with_suffix(dst.suffix + ".part")
+        tmp_dst = dst.parent / f".{dst.name}.{uuid.uuid4().hex}.part"
         total = 0
         with self._lock:
             ftp = self._ensure_client_locked()
@@ -494,10 +508,10 @@ class LocalFtpServer:
         self._accept_thread: Optional[threading.Thread] = None
         self._client_socks: set[socket.socket] = set()
         self._running = False
-        self.bind_host = "0.0.0.0"
+        self.bind_host = "127.0.0.1"
         self.port = 0
-        self.root_dir: Path = Path.home()
-        self.allow_anonymous = True
+        self.root_dir: Path = default_ftp_share_dir()
+        self.allow_anonymous = False
         self.username = "admin"
         self.password = ""
         self.writable = False
@@ -564,17 +578,21 @@ class LocalFtpServer:
         self,
         root_dir: Path,
         *,
-        bind_host: str = "0.0.0.0",
+        bind_host: str = "127.0.0.1",
         port: int = 2121,
-        allow_anonymous: bool = True,
+        allow_anonymous: bool = False,
         username: str = "admin",
         password: str = "",
         writable: bool = False,
     ) -> dict[str, Any]:
         self.stop()
+        default_dir = default_ftp_share_dir().expanduser().resolve()
         resolved_root = Path(root_dir).expanduser().resolve()
+        if resolved_root == default_dir and not resolved_root.exists():
+            resolved_root.mkdir(parents=True, exist_ok=True)
         if not resolved_root.is_dir():
             raise FileNotFoundError(f"共享目录不存在: {resolved_root}")
+        bind_host = (bind_host or "127.0.0.1").strip()
 
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -788,7 +806,7 @@ class LocalFtpServer:
                     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
                     local_ip = conn.getsockname()[0]
-                    ls.bind(("0.0.0.0", 0))
+                    ls.bind((self.bind_host, 0))
                     ls.listen(1)
                     pasv_listener = ls
                     dp = int(ls.getsockname()[1])
@@ -801,7 +819,7 @@ class LocalFtpServer:
                     _close_pasv()
                     ls = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                     ls.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-                    ls.bind(("0.0.0.0", 0))
+                    ls.bind((self.bind_host, 0))
                     ls.listen(1)
                     pasv_listener = ls
                     dp = int(ls.getsockname()[1])
@@ -809,11 +827,14 @@ class LocalFtpServer:
                     continue
                 if cmd == "PORT":
                     nums = [p.strip() for p in arg.split(",")]
-                    if len(nums) == 6 and all(p.isdigit() for p in nums):
+                    if len(nums) == 6 and all(p.isdigit() and 0 <= int(p) <= 255 for p in nums):
                         h_ip = ".".join(nums[:4])
                         p_no = (int(nums[4]) << 8) + int(nums[5])
-                        port_target = (h_ip, p_no)
-                        _send(200, "PORT command successful")
+                        if h_ip == client_ip and p_no >= 1024:
+                            port_target = (h_ip, p_no)
+                            _send(200, "PORT command successful")
+                        else:
+                            _send(500, "PORT target rejected")
                     else:
                         _send(501, "Invalid PORT parameters")
                     continue
@@ -853,8 +874,12 @@ class LocalFtpServer:
                         with _open_data_sock() as ds:
                             out_lines: list[str] = []
                             for it in items:
-                                st = it.stat()
-                                is_d = it.is_dir()
+                                try:
+                                    st = it.stat()
+                                    is_d = stat.S_ISDIR(st.st_mode)
+                                except OSError:
+                                    st = it.lstat()
+                                    is_d = False
                                 if cmd == "NLST":
                                     out_lines.append(f"{it.name}\r\n")
                                 elif cmd == "MLSD":
@@ -1005,8 +1030,11 @@ class LocalFtpServer:
                     try:
                         sub_parts = arg.split(None, 2)
                         mode_s, path_s = sub_parts[1], sub_parts[2]
+                        if not re.fullmatch(r"[0-7]{3,4}", mode_s):
+                            _send(501, "Invalid mode")
+                            continue
                         _, rp = _resolve_sandboxed_path(self.root_dir, virt_cwd, path_s)
-                        os.chmod(rp, int(mode_s, 8))
+                        os.chmod(rp, int(mode_s, 8) & 0o777)
                         _send(200, "SITE CHMOD command ok")
                     except Exception:
                         _send(550, "SITE CHMOD failed")
@@ -1040,16 +1068,19 @@ class LocalTftpServer:
     OP_ACK = 4
     OP_ERROR = 5
     OP_OACK = 6
+    MAX_UPLOAD_BYTES = 256 * 1024 * 1024
+    MAX_CONCURRENT_TRANSFERS = 16
 
     def __init__(self, on_event: Optional[Callable[[], None]] = None) -> None:
         self.on_event = on_event
         self._lock = threading.RLock()
+        self._transfer_sem = threading.BoundedSemaphore(self.MAX_CONCURRENT_TRANSFERS)
         self._sock: Optional[socket.socket] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
-        self.bind_host = "0.0.0.0"
+        self.bind_host = "127.0.0.1"
         self.port = 0
-        self.root_dir: Path = Path.home()
+        self.root_dir: Path = default_ftp_share_dir()
         self.writable = False
         self._logs: deque[dict[str, Any]] = deque(maxlen=250)
         self._bytes_sent = 0
@@ -1109,14 +1140,18 @@ class LocalTftpServer:
         self,
         root_dir: Path,
         *,
-        bind_host: str = "0.0.0.0",
+        bind_host: str = "127.0.0.1",
         port: int = 6969,
         writable: bool = False,
     ) -> dict[str, Any]:
         self.stop()
+        default_dir = default_ftp_share_dir().expanduser().resolve()
         resolved_root = Path(root_dir).expanduser().resolve()
+        if resolved_root == default_dir and not resolved_root.exists():
+            resolved_root.mkdir(parents=True, exist_ok=True)
         if not resolved_root.is_dir():
             raise FileNotFoundError(f"TFTP 根目录不存在: {resolved_root}")
+        bind_host = (bind_host or "127.0.0.1").strip()
 
         usock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         usock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -1193,6 +1228,9 @@ class LocalTftpServer:
                 continue
             opcode = struct.unpack("!H", pkt[:2])[0]
             if opcode in (self.OP_RRQ, self.OP_WRQ):
+                if not self._transfer_sem.acquire(blocking=False):
+                    self._send_error(usock, client_addr, 0, "Too many concurrent transfers")
+                    continue
                 with self._lock:
                     self._total_transfers += 1
                 threading.Thread(
@@ -1204,7 +1242,8 @@ class LocalTftpServer:
     def _handle_transfer(self, opcode: int, req_body: bytes, client_addr: tuple[str, int]) -> None:
         client_ip = client_addr[0]
         tsock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        tsock.bind(("0.0.0.0", 0))
+        tsock.bind((self.bind_host, 0))
+        nv = ""
         try:
             filename, _mode, req_opts = self._parse_req_options(req_body)
             nv, real_path = _resolve_sandboxed_path(self.root_dir, "/", filename)
@@ -1212,10 +1251,12 @@ class LocalTftpServer:
             self._send_error(tsock, client_addr, 2, "Access violation")
             self._emit_log(client_ip, "DENY", "拦截越界路径请求", ok=False)
             tsock.close()
+            self._transfer_sem.release()
             return
         except Exception as exc:
             self._send_error(tsock, client_addr, 4, str(exc))
             tsock.close()
+            self._transfer_sem.release()
             return
 
         blksize = 512
@@ -1264,9 +1305,12 @@ class LocalTftpServer:
                     self._emit_log(client_ip, "WRQ_DENY", f"只读模式拒绝上传: {nv}", ok=False)
                     return
                 if "tsize" in req_opts and req_opts["tsize"].isdigit():
+                    if int(req_opts["tsize"]) > self.MAX_UPLOAD_BYTES:
+                        self._send_error(tsock, client_addr, 3, "File exceeds upload limit")
+                        return
                     ack_opts["tsize"] = req_opts["tsize"]
                 real_path.parent.mkdir(parents=True, exist_ok=True)
-                tmp_p = real_path.with_suffix(real_path.suffix + ".tftp_part")
+                tmp_p = real_path.parent / f".{real_path.name}.{uuid.uuid4().hex}.tftp_part"
 
                 if ack_opts:
                     oack_pkt = struct.pack("!H", self.OP_OACK) + b"".join(
@@ -1285,8 +1329,11 @@ class LocalTftpServer:
                             if raddr != client_addr:
                                 continue
                             chunk = dpkt[4:]
-                            wf.write(chunk)
                             rcvd_total += len(chunk)
+                            if rcvd_total > self.MAX_UPLOAD_BYTES:
+                                self._send_error(tsock, client_addr, 3, "File exceeds upload limit")
+                                raise ValueError("Upload exceeds maximum size")
+                            wf.write(chunk)
                             tsock.sendto(struct.pack("!HH", self.OP_ACK, expected_blk & 0xFFFF), client_addr)
                             if len(chunk) < blksize:
                                 break
@@ -1302,6 +1349,7 @@ class LocalTftpServer:
             self._emit_log(client_ip, "TFTP_ERR", f"{nv}: {exc}", ok=False)
         finally:
             tsock.close()
+            self._transfer_sem.release()
 
     def _negotiate_oack(
         self,

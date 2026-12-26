@@ -19,6 +19,7 @@ import sys
 import threading
 import time
 import wave
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -250,6 +251,7 @@ def list_audio_input_devices(ffmpeg_path: Optional[str] = None) -> List[Dict[str
         if sys.platform == "darwin":
             proc = subprocess.run(
                 [ff, "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=8,
                 check=False,
@@ -274,6 +276,7 @@ def list_audio_input_devices(ffmpeg_path: Optional[str] = None) -> List[Dict[str
         elif sys.platform == "win32":
             proc = subprocess.run(
                 [ff, "-list_devices", "true", "-f", "dshow", "-i", "dummy"],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=8,
                 check=False,
@@ -302,6 +305,7 @@ def list_audio_input_devices(ffmpeg_path: Optional[str] = None) -> List[Dict[str
             try:
                 proc = subprocess.run(
                     ["pactl", "list", "short", "sources"],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     timeout=5,
                     check=False,
@@ -316,6 +320,7 @@ def list_audio_input_devices(ffmpeg_path: Optional[str] = None) -> List[Dict[str
                 try:
                     proc = subprocess.run(
                         ["arecord", "-l"],
+                        stdin=subprocess.DEVNULL,
                         capture_output=True,
                         timeout=5,
                         check=False,
@@ -373,7 +378,9 @@ class LiveTranscribeService:
         self._lock = threading.RLock()
         self._proc: Optional[subprocess.Popen] = None
         self._capture_thread: Optional[threading.Thread] = None
+        self._stderr_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
+        self._stderr_tail: deque[str] = deque(maxlen=100)
         self._chunk_queue: queue.Queue = queue.Queue()
         self._stop_event = threading.Event()
         self._running = False
@@ -573,6 +580,18 @@ class LiveTranscribeService:
             finally:
                 self._chunk_queue.task_done()
 
+    def _drain_stderr_loop(self, proc: subprocess.Popen) -> None:
+        pipe = proc.stderr
+        if pipe is None:
+            return
+        try:
+            for raw_line in iter(pipe.readline, b""):
+                line = _decode_bytes(raw_line).strip()
+                if line:
+                    self._stderr_tail.append(line)
+        except Exception:
+            pass
+
     def _capture_loop(self, proc: subprocess.Popen) -> None:
         # 每次读取约 100ms 的 16kHz s16le 音频 = 3200 bytes
         read_size = max(640, int(self.sample_rate * 0.1) * 2)
@@ -591,7 +610,10 @@ class LiveTranscribeService:
         finally:
             rc = proc.poll()
             if rc not in (None, 0) and not self._stop_event.is_set():
-                err_txt = _decode_bytes(proc.stderr.read() if proc.stderr else b"").strip()
+                err_th = self._stderr_thread
+                if err_th is not None and err_th is not threading.current_thread():
+                    err_th.join(timeout=0.5)
+                err_txt = "\n".join(self._stderr_tail).strip()
                 self._emit_error(err_txt or f"FFmpeg 采集进程退出（代码 {rc}）")
 
     def start(
@@ -628,9 +650,11 @@ class LiveTranscribeService:
 
             cmd = self._build_ffmpeg_cmd(device_id, backend=backend)
             cflags = subprocess.CREATE_NO_WINDOW if hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+            self._stderr_tail.clear()
             try:
                 proc = subprocess.Popen(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     bufsize=0,
@@ -651,10 +675,14 @@ class LiveTranscribeService:
             self._worker_thread = threading.Thread(
                 target=self._worker_loop, name="LiveTranscribeWorker", daemon=True
             )
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr_loop, args=(proc,), name="LiveTranscribeStderr", daemon=True
+            )
             self._capture_thread = threading.Thread(
                 target=self._capture_loop, args=(proc,), name="LiveTranscribeCapture", daemon=True
             )
             self._worker_thread.start()
+            self._stderr_thread.start()
             self._capture_thread.start()
 
             AppLifecycleRegistry.register(self._lifecycle_key, self.stop)
@@ -686,7 +714,7 @@ class LiveTranscribeService:
             self._stop_event.clear()
         else:
             end_ts = time.monotonic() + max(0.2, float(timeout_sec))
-            while not self._chunk_queue.empty() and time.monotonic() < end_ts:
+            while (not self._chunk_queue.empty() or self._chunk_queue.unfinished_tasks > 0) and time.monotonic() < end_ts:
                 time.sleep(0.05)
         return self.segments
 
@@ -695,10 +723,12 @@ class LiveTranscribeService:
         with self._lock:
             proc = self._proc
             cap_th = self._capture_thread
+            err_th = self._stderr_thread
             wrk_th = self._worker_thread
             wav_w = self._wav_writer
             self._proc = None
             self._capture_thread = None
+            self._stderr_thread = None
             self._worker_thread = None
             self._wav_writer = None
             self._running = False
@@ -715,17 +745,26 @@ class LiveTranscribeService:
             except Exception:
                 try:
                     proc.kill()
+                    proc.wait(timeout=2.0)
                 except Exception:
                     pass
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    try:
-                        pipe.close()
-                    except Exception:
-                        pass
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
 
         if cap_th is not None and cap_th is not threading.current_thread():
             cap_th.join(timeout=2.0)
+
+        if err_th is not None and err_th is not threading.current_thread():
+            err_th.join(timeout=1.0)
+
+        if proc is not None and proc.stderr is not None:
+            try:
+                proc.stderr.close()
+            except Exception:
+                pass
 
         if wrk_th is not None and wrk_th is not threading.current_thread():
             self._chunk_queue.put(None)

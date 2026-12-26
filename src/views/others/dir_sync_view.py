@@ -95,6 +95,23 @@ class DirSyncView(ft.Container):
             self._safe_update()
 
     def _run(self, dry_run: bool) -> None:
+        if not dry_run and bool(self.del_cb.value) and self._page and hasattr(self._page, "show_dialog"):
+            from utils.lifecycle import close_dialog
+
+            dlg = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("确认执行同步并删除多余文件"),
+                content=ft.Text("已勾选「同步时删除目标多余文件」，目标目录中源目录不存在的文件将被永久删除且不可恢复。是否继续？"),
+                actions=[
+                    ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                    ft.FilledButton(
+                        "确认同步",
+                        on_click=lambda _: (close_dialog(self._page, dlg), self._page.run_task(self._run_async, False)),
+                    ),
+                ],
+            )
+            self._page.show_dialog(dlg)
+            return
         if self._page and hasattr(self._page, "run_task"):
             self._page.run_task(self._run_async, dry_run)
 

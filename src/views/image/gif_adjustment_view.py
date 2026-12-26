@@ -77,6 +77,9 @@ class GifAdjustmentView(ft.Container):
         self.is_live_photo: bool = False  # 标记是否为实况图
         self.live_photo_info: Optional[dict] = None  # 实况图信息
         self.temp_video_path: Optional[Path] = None  # 实况图临时视频路径（用于预览）
+        self._temp_live_dir: Optional[Path] = None
+        self._temp_preview_files: list[Path] = []
+        self._path_env_lock = threading.Lock()
         self.video_duration: float = 0.0  # 实况图视频时长（秒）
         
         # 封面预览防抖定时器
@@ -278,6 +281,7 @@ class GifAdjustmentView(ft.Container):
             self._show_snackbar("所选文件不是动态 GIF", ft.Colors.ORANGE)
             return False
         self._clear_preview_tasks()
+        self._cleanup_temp_live_dir()
         self.selected_file = file_path
         import time
         self.current_file_id = f"{file_path}_{time.time()}"
@@ -387,6 +391,7 @@ class GifAdjustmentView(ft.Container):
                         return (False, "此实况图不包含视频数据", ft.Colors.ORANGE)
                     
                     # 提取视频到临时文件
+                    import shutil
                     import tempfile
                     temp_dir = Path(tempfile.mkdtemp())
                     temp_video = temp_dir / "live_photo_video.mp4"
@@ -396,9 +401,12 @@ class GifAdjustmentView(ft.Container):
                     )
                     
                     if not success:
+                        shutil.rmtree(temp_dir, ignore_errors=True)
                         return (False, f"提取视频失败: {message}", ft.Colors.RED)
                     
-                    # 保存临时视频路径，用于封面预览
+                    # 保存临时目录与视频路径，切换文件/退出时统一清理
+                    self._cleanup_temp_live_dir()
+                    self._temp_live_dir = temp_dir
                     self.temp_video_path = temp_video
                     
                     # 获取视频信息（使用 ffmpeg-python）
@@ -534,19 +542,24 @@ class GifAdjustmentView(ft.Container):
         self.reverse_checkbox.disabled = False
     
     def _setup_ffmpeg_env(self) -> None:
-        """设置 ffmpeg 环境变量，使 ffmpeg-python 可以找到我们的 ffmpeg。"""
+        """设置 ffmpeg 环境变量，使 ffmpeg-python 可以找到我们的 ffmpeg（线程安全加锁）。"""
         import os
         
         ffmpeg_path = self.ffmpeg_service.get_ffmpeg_path()
         if ffmpeg_path and ffmpeg_path != "ffmpeg":
-            # 如果是完整路径，将其目录添加到PATH
             ffmpeg_dir = str(Path(ffmpeg_path).parent)
-            if 'PATH' in os.environ:
-                # 只在PATH中还没有这个目录时添加
-                if ffmpeg_dir not in os.environ['PATH']:
-                    os.environ['PATH'] = ffmpeg_dir + os.pathsep + os.environ['PATH']
+            lock = getattr(self, "_path_env_lock", None)
+            if lock is not None:
+                with lock:
+                    path_val = os.environ.get("PATH", "")
+                    parts = path_val.split(os.pathsep) if path_val else []
+                    if ffmpeg_dir not in parts:
+                        os.environ["PATH"] = f"{ffmpeg_dir}{os.pathsep}{path_val}" if path_val else ffmpeg_dir
             else:
-                os.environ['PATH'] = ffmpeg_dir
+                path_val = os.environ.get("PATH", "")
+                parts = path_val.split(os.pathsep) if path_val else []
+                if ffmpeg_dir not in parts:
+                    os.environ["PATH"] = f"{ffmpeg_dir}{os.pathsep}{path_val}" if path_val else ffmpeg_dir
     
     def _update_format_options(self, is_live_photo: bool) -> None:
         """更新输出格式选项。
@@ -802,7 +815,10 @@ class GifAdjustmentView(ft.Container):
                             options
                         )
             
-            success, message = await asyncio.to_thread(_do_process)
+            try:
+                success, message = await asyncio.to_thread(_do_process)
+            except Exception as ex:
+                success, message = False, f"处理异常: {ex}"
             self._on_process_complete(success, message, output_path)
         
         self._page.run_task(process_task_async)
@@ -902,9 +918,16 @@ class GifAdjustmentView(ft.Container):
                 if not frames:
                     return False, "跳帧设置导致没有可用的帧"
                 
-                # 6. 应用封面帧设置
+                # 6. 应用封面帧设置（根据 trim/drop/reverse 映射回处理后的帧索引）
                 if options.cover_frame_index is not None and frames:
-                    cover_idx = max(0, min(len(frames) - 1, options.cover_frame_index))
+                    cover_idx = options.cover_frame_index
+                    if options.trim_start is not None:
+                        cover_idx -= max(0, options.trim_start)
+                    if options.drop_every_n > 1:
+                        cover_idx = cover_idx // options.drop_every_n
+                    if options.reverse_order:
+                        cover_idx = (len(frames) - 1) - cover_idx
+                    cover_idx = max(0, min(len(frames) - 1, cover_idx))
                     if cover_idx != 0:
                         frames = frames[cover_idx:] + frames[:cover_idx]
                 
@@ -1008,19 +1031,21 @@ class GifAdjustmentView(ft.Container):
                         stream = ffmpeg.filter(stream, 'select', f'not(mod(n,{options.drop_every_n}))')
                         stream = ffmpeg.filter(stream, 'setpts', 'N/FRAME_RATE/TB')
                     
-                    # 尝试使用GPU加速编码器
+                    # 尝试使用GPU加速编码器，仅对支持的编码器传 preset/crf
                     vcodec = 'libx264'
-                    preset = 'medium'
+                    out_kwargs = {}
                     gpu_encoder = self.ffmpeg_service.get_preferred_gpu_encoder()
                     if gpu_encoder:
                         vcodec = gpu_encoder
-                        # GPU编码器可能需要不同的预设
-                        if gpu_encoder.startswith("h264_nvenc") or gpu_encoder.startswith("hevc_nvenc"):
-                            preset = "p4"  # NVIDIA的平衡预设
-                        elif gpu_encoder.startswith("h264_amf") or gpu_encoder.startswith("hevc_amf"):
-                            preset = "balanced"  # AMD的平衡预设
+                        if gpu_encoder.startswith(("h264_nvenc", "hevc_nvenc")):
+                            out_kwargs["preset"] = "p4"
+                        elif gpu_encoder.startswith(("h264_amf", "hevc_amf")):
+                            out_kwargs["quality"] = "balanced"
+                    else:
+                        out_kwargs["preset"] = "medium"
+                        out_kwargs["crf"] = 23
                     
-                    stream = ffmpeg.output(stream, str(output_path), vcodec=vcodec, preset=preset, crf=23)
+                    stream = ffmpeg.output(stream, str(output_path), vcodec=vcodec, **out_kwargs)
                     ffmpeg.run(stream, overwrite_output=True, capture_stdout=True, capture_stderr=True)
                 except ffmpeg.Error as e:
                     return False, f"处理视频失败: {e.stderr.decode('utf-8', errors='replace') if e.stderr else str(e)}"
@@ -1188,26 +1213,28 @@ class GifAdjustmentView(ft.Container):
                     # 使用 ffmpeg-python 转换 GIF 为 MP4
                     stream = ffmpeg.input(str(temp_gif))
                     stream = ffmpeg.filter(stream, 'scale', 'trunc(iw/2)*2:trunc(ih/2)*2')  # 确保宽高为偶数
-                    # 尝试使用GPU加速编码器
+                    # 尝试使用GPU加速编码器，仅对支持的编码器传 preset/crf
                     vcodec = 'libx264'
-                    preset = 'medium'
+                    out_kwargs = {
+                        "movflags": "faststart",
+                        "pix_fmt": "yuv420p",
+                    }
                     gpu_encoder = self.ffmpeg_service.get_preferred_gpu_encoder()
                     if gpu_encoder:
                         vcodec = gpu_encoder
-                        # GPU编码器可能需要不同的预设
-                        if gpu_encoder.startswith("h264_nvenc") or gpu_encoder.startswith("hevc_nvenc"):
-                            preset = "p4"  # NVIDIA的平衡预设
-                        elif gpu_encoder.startswith("h264_amf") or gpu_encoder.startswith("hevc_amf"):
-                            preset = "balanced"  # AMD的平衡预设
+                        if gpu_encoder.startswith(("h264_nvenc", "hevc_nvenc")):
+                            out_kwargs["preset"] = "p4"
+                        elif gpu_encoder.startswith(("h264_amf", "hevc_amf")):
+                            out_kwargs["quality"] = "balanced"
+                    else:
+                        out_kwargs["preset"] = "medium"
+                        out_kwargs["crf"] = 23
                     
                     stream = ffmpeg.output(
-                        stream, 
-                        str(output_path), 
-                        movflags='faststart',
-                        pix_fmt='yuv420p',
+                        stream,
+                        str(output_path),
                         vcodec=vcodec,
-                        preset=preset,
-                        crf=23
+                        **out_kwargs,
                     )
                     ffmpeg.run(stream, overwrite_output=True, capture_stdout=True, capture_stderr=True)
                 except ffmpeg.Error as e:
@@ -1497,11 +1524,12 @@ class GifAdjustmentView(ft.Container):
                 # 转换为 RGB（避免透明度问题）
                 frame = img.convert('RGB')
                 
-                # 保存到临时文件（使用唯一文件名避免缓存冲突）
+                # 保存到临时文件（使用唯一文件名并登记以便自动清理）
                 import time
                 unique_id = str(int(time.time() * 1000))  # 毫秒级时间戳
                 temp_file = Path(tempfile.gettempdir()) / f"cover_preview_{unique_id}_{frame_index}.png"
                 frame.save(temp_file, 'PNG')
+                self._track_preview_file(temp_file)
                 
                 # 最后一次检查
                 if file_id and file_id != self.current_file_id:
@@ -1585,6 +1613,7 @@ class GifAdjustmentView(ft.Container):
                 return
             
             if temp_file.exists():
+                self._track_preview_file(temp_file)
                 # 更新UI
                 async def update_preview():
                     # UI 更新时最后检查一次
@@ -1628,9 +1657,37 @@ class GifAdjustmentView(ft.Container):
         
         self._show_snackbar("GIF编辑工具不支持该格式", ft.Colors.ORANGE)
     
+    def _track_preview_file(self, path: Path) -> None:
+        if not hasattr(self, "_temp_preview_files"):
+            self._temp_preview_files = []
+        self._temp_preview_files.append(path)
+        while len(self._temp_preview_files) > 3:
+            old = self._temp_preview_files.pop(0)
+            try:
+                old.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _cleanup_temp_live_dir(self) -> None:
+        import shutil
+        d = getattr(self, "_temp_live_dir", None)
+        self._temp_live_dir = None
+        if d is not None:
+            shutil.rmtree(d, ignore_errors=True)
+        self.temp_video_path = None
+
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
+        self._clear_preview_tasks()
+        self._cleanup_temp_live_dir()
+        for p in list(getattr(self, "_temp_preview_files", [])):
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        if hasattr(self, "_temp_preview_files"):
+            self._temp_preview_files.clear()
         if hasattr(self, 'selected_files'):
             self.selected_files.clear()
         # 清除回调引用，打破循环引用

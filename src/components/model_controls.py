@@ -7,6 +7,7 @@ import flet as ft
 
 from constants import model_config
 from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
+from utils.lifecycle import close_dialog, is_control_mounted
 
 
 def _first(view, *names):
@@ -100,8 +101,11 @@ def model_action(process):
                 raise
         except Exception as exc:
             view.release_models()
-            if not view._left_tool:
-                view._page.show_dialog(ft.SnackBar(ft.Text(f"处理失败：{exc}")))
+            if not view._left_tool and is_control_mounted(view):
+                try:
+                    view._page.show_dialog(ft.SnackBar(ft.Text(f"处理失败：{exc}")))
+                except Exception:
+                    pass
         finally:
             view._task_ids = set()
             view._model_task_active = False
@@ -185,7 +189,7 @@ class ModelToolView(ft.Container):
         async def choose(event):
             if not answer.done():
                 answer.set_result(event.control.data is True)
-            self._page.pop_dialog()
+            close_dialog(self._page, dialog)
 
         def dismissed(_):
             if not answer.done():
@@ -199,11 +203,13 @@ class ModelToolView(ft.Container):
             on_dismiss=dismissed,
         )
         self._download_answer = answer
+        self._download_dialog = dialog
         self._page.show_dialog(dialog)
         try:
             return await answer
         finally:
             self._download_answer = None
+            self._download_dialog = None
 
     async def prepare_models(self):
         """Some tools already initialize their service inside the inference worker."""
@@ -228,10 +234,7 @@ class ModelToolView(ft.Container):
         answer = getattr(self, "_download_answer", None)
         if answer is not None and not answer.done():
             answer.set_result(False)
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, getattr(self, "_download_dialog", None))
         if not self._model_task_active:
             self.release_models()
 
@@ -241,10 +244,7 @@ class ModelToolView(ft.Container):
         answer = getattr(self, "_download_answer", None)
         if answer is not None and not answer.done():
             answer.set_result(False)
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, getattr(self, "_download_dialog", None))
         if self._model_task_active:
             self._dispose_pending = True
             if hasattr(self, "should_cancel"):

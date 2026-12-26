@@ -405,68 +405,69 @@ class VocalSeparationService:
         else:
             original_sr = None
         
-        # 保存结果
-        if progress_callback:
-            progress_callback("正在保存文件...", 0.9)
-        
-        # 生成输出文件名
-        stem = audio_path.stem
-        vocals_path = output_dir / f"{stem}_vocals.{output_format}"
-        instrumental_path = output_dir / f"{stem}_instrumental.{output_format}"
-        
-        # 处理比特率/质量设置
-        final_mp3_bitrate = mp3_bitrate
-        final_ogg_quality = ogg_quality
-        
-        if mp3_bitrate == "original" and original_bitrate:
-            # 将原始比特率转换为最接近的标准MP3比特率
-            bitrate_kbps = original_bitrate // 1000
-            if bitrate_kbps >= 280:
-                final_mp3_bitrate = "320k"
-            elif bitrate_kbps >= 224:
-                final_mp3_bitrate = "256k"
-            elif bitrate_kbps >= 160:
-                final_mp3_bitrate = "192k"
-            else:
-                final_mp3_bitrate = "128k"
-        elif mp3_bitrate == "original":
-            final_mp3_bitrate = "320k"  # 默认最高质量
-        
-        if ogg_quality == "original" and original_bitrate:
-            # 将原始比特率转换为OGG质量等级
-            bitrate_kbps = original_bitrate // 1000
-            if bitrate_kbps >= 224:
-                final_ogg_quality = 10
-            elif bitrate_kbps >= 192:
-                final_ogg_quality = 8
-            elif bitrate_kbps >= 160:
-                final_ogg_quality = 6
-            else:
-                final_ogg_quality = 4
-        elif ogg_quality == "original":
-            final_ogg_quality = 10  # 默认最高质量
-        
-        # 保存人声
-        self._save_audio_ffmpeg(
-            vocals, 
-            vocals_path, 
-            output_format=output_format,
-            mp3_bitrate=final_mp3_bitrate,
-            ogg_quality=final_ogg_quality
-        )
-        
-        # 保存伴奏
-        self._save_audio_ffmpeg(
-            instrumentals, 
-            instrumental_path, 
-            output_format=output_format,
-            mp3_bitrate=final_mp3_bitrate,
-            ogg_quality=final_ogg_quality
-        )
-        
-        # 恢复原始采样率
-        if original_sr is not None:
-            self.sample_rate = original_sr
+        # 恢复原始采样率（确保即使保存失败也不污染实例状态）
+        try:
+            # 保存结果
+            if progress_callback:
+                progress_callback("正在保存文件...", 0.9)
+            
+            # 生成输出文件名
+            stem = audio_path.stem
+            vocals_path = output_dir / f"{stem}_vocals.{output_format}"
+            instrumental_path = output_dir / f"{stem}_instrumental.{output_format}"
+            
+            # 处理比特率/质量设置
+            final_mp3_bitrate = mp3_bitrate
+            final_ogg_quality = ogg_quality
+            
+            if mp3_bitrate == "original" and original_bitrate:
+                # 将原始比特率转换为最接近的标准MP3比特率
+                bitrate_kbps = original_bitrate // 1000
+                if bitrate_kbps >= 280:
+                    final_mp3_bitrate = "320k"
+                elif bitrate_kbps >= 224:
+                    final_mp3_bitrate = "256k"
+                elif bitrate_kbps >= 160:
+                    final_mp3_bitrate = "192k"
+                else:
+                    final_mp3_bitrate = "128k"
+            elif mp3_bitrate == "original":
+                final_mp3_bitrate = "320k"  # 默认最高质量
+            
+            if ogg_quality == "original" and original_bitrate:
+                # 将原始比特率转换为OGG质量等级
+                bitrate_kbps = original_bitrate // 1000
+                if bitrate_kbps >= 224:
+                    final_ogg_quality = 10
+                elif bitrate_kbps >= 192:
+                    final_ogg_quality = 8
+                elif bitrate_kbps >= 160:
+                    final_ogg_quality = 6
+                else:
+                    final_ogg_quality = 4
+            elif ogg_quality == "original":
+                final_ogg_quality = 10  # 默认最高质量
+            
+            # 保存人声
+            self._save_audio_ffmpeg(
+                vocals, 
+                vocals_path, 
+                output_format=output_format,
+                mp3_bitrate=final_mp3_bitrate,
+                ogg_quality=final_ogg_quality
+            )
+            
+            # 保存伴奏
+            self._save_audio_ffmpeg(
+                instrumentals, 
+                instrumental_path, 
+                output_format=output_format,
+                mp3_bitrate=final_mp3_bitrate,
+                ogg_quality=final_ogg_quality
+            )
+        finally:
+            if original_sr is not None:
+                self.sample_rate = original_sr
         
         if progress_callback:
             progress_callback("完成!", 1.0)

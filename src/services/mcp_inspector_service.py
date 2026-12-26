@@ -124,7 +124,7 @@ class McpInspectorService:
     # ── 配置与 JSON Schema 解析辅助 ──
 
     @staticmethod
-    def parse_key_value_text(raw: str) -> dict[str, str]:
+    def parse_key_value_text(raw: str, *, prefer_colon: bool = False) -> dict[str, str]:
         text = (raw or "").strip()
         if not text:
             return {}
@@ -138,7 +138,10 @@ class McpInspectorService:
             line = line.strip()
             if not line or line.startswith("#"):
                 continue
-            sep = "=" if "=" in line else (":" if ":" in line else None)
+            if prefer_colon:
+                sep = ":" if ":" in line else ("=" if "=" in line else None)
+            else:
+                sep = "=" if "=" in line else (":" if ":" in line else None)
             if not sep:
                 continue
             k, v = line.split(sep, 1)
@@ -153,6 +156,11 @@ class McpInspectorService:
         if not raw:
             raise ValueError("请输入 Stdio 启动命令，例如 python server.py 或 uvx mcp-server-fetch")
         parts = shlex.split(raw, posix=(os.name != "nt"))
+        if os.name == "nt":
+            parts = [
+                p[1:-1] if len(p) >= 2 and p[0] == p[-1] and p[0] in ('"', "'") else p
+                for p in parts
+            ]
         if not parts:
             raise ValueError("启动命令不能为空")
         return parts[0], parts[1:]
@@ -279,7 +287,7 @@ class McpInspectorService:
             headers = (
                 config["headers"]
                 if isinstance(config.get("headers"), dict)
-                else self.parse_key_value_text(str(config.get("headers_text") or ""))
+                else self.parse_key_value_text(str(config.get("headers_text") or ""), prefer_colon=True)
             )
             async with sse_client(url, headers=headers or None) as streams:
                 read_stream, write_stream = streams[0], streams[1]
@@ -293,7 +301,7 @@ class McpInspectorService:
             headers = (
                 config["headers"]
                 if isinstance(config.get("headers"), dict)
-                else self.parse_key_value_text(str(config.get("headers_text") or ""))
+                else self.parse_key_value_text(str(config.get("headers_text") or ""), prefer_colon=True)
             )
             async with create_mcp_http_client(headers=headers or None) as http_client:
                 async with streamable_http_client(url, http_client=http_client) as streams:

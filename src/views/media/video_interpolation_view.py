@@ -32,6 +32,7 @@ from services.frame_interpolation_service import FrameInterpolationService
 from services.video_frames import process_video_frames
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
+from utils.lifecycle import close_dialog
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
 class VideoInterpolationView(ModelToolView):
@@ -1162,15 +1163,17 @@ class VideoInterpolationView(ModelToolView):
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""
         if self.is_processing:
+            dialog = None
+
             # 显示确认对话框
             def confirm_exit(confirm_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dialog)
                 self.cleanup()
                 if self.on_back:
                     self.on_back()
             
             def cancel_exit(cancel_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dialog)
             
             dialog = ft.AlertDialog(
                 title=ft.Text("确认退出"),

@@ -24,7 +24,8 @@ from components.workspace_ui import (
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.platform_productivity_service import ClipboardHistoryService
-from utils.lifecycle import is_control_mounted
+from utils.file_utils import pick_files, save_file
+from utils.lifecycle import close_dialog, is_control_mounted
 from utils.tool_handoff import send_to_tool
 
 
@@ -527,7 +528,7 @@ class ClipboardHistoryView(ft.Container):
             self.hotkey_badge.content.value = (
                 f"全局呼出: {self._hotkey_display()}" + ("" if en_sw.value else " (已关闭)")
             )
-            self._page.pop_dialog()
+            close_dialog(self._page, dlg)
             self._page.show_dialog(ft.SnackBar(ft.Text(f"剪贴板快捷键已保存为 {self._hotkey_display()}"), duration=2200))
             self._safe_update()
 
@@ -557,7 +558,7 @@ class ClipboardHistoryView(ft.Container):
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
                 ft.FilledButton("保存并生效", icon=ft.Icons.CHECK, on_click=_save),
             ],
         )
@@ -590,9 +591,10 @@ class ClipboardHistoryView(ft.Container):
 
     async def _pick_image_async(self) -> None:
         try:
-            files = await ft.FilePicker().pick_files(
+            files = await pick_files(
+                self._page,
+                dialog_title="导入图片到剪贴板历史",
                 allow_multiple=True,
-                file_type=ft.FilePickerFileType.CUSTOM,
                 allowed_extensions=["png", "jpg", "jpeg", "webp", "bmp", "gif"],
             )
             if files:
@@ -612,9 +614,10 @@ class ClipboardHistoryView(ft.Container):
         if not src.is_file():
             return
         try:
-            save_path = await ft.FilePicker().save_file(
+            save_path = await save_file(
+                self._page,
+                dialog_title="保存剪贴板图片",
                 file_name=f"clipboard_{self._selected.get('id', 'image')}.png",
-                file_type=ft.FilePickerFileType.CUSTOM,
                 allowed_extensions=["png"],
             )
             if save_path:

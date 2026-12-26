@@ -34,7 +34,10 @@ def extract_document_text(file_path: Path, *, max_chars: int = 18000) -> str:
             res = mammoth.extract_raw_text(fh)
             text = res.value or ""
     else:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        max_bytes = max(max_chars * 8, 512 * 1024)
+        with p.open("rb") as fh:
+            raw = fh.read(max_bytes)
+        text = raw.decode("utf-8", errors="replace")
 
     clean = text.strip()
     if len(clean) > max_chars:
@@ -104,7 +107,9 @@ def search_web_context(query: str, *, max_results: int = 5) -> list[dict[str, st
                     title = str(it.get("title") or "").strip()
                     if not title:
                         continue
-                    url = f"https://zh.wikipedia.org/wiki/{title}"
+                    from urllib.parse import quote
+
+                    url = f"https://zh.wikipedia.org/wiki/{quote(title.replace(' ', '_'), safe='')}"
                     snippet = _strip_html_to_text(str(it.get("snippet") or ""), max_chars=260)
                     results.append({"title": title, "url": url, "snippet": snippet})
         except Exception:
@@ -158,7 +163,7 @@ def _build_lib_env(bin_path: Path) -> dict[str, str]:
     return env
 
 
-def _terminate_proc_tree(proc: Optional[subprocess.Popen]) -> None:
+def _terminate_proc_tree(proc: Optional[subprocess.Popen], *, close_streams: bool = False) -> None:
     if proc is None:
         return
     try:
@@ -179,16 +184,38 @@ def _terminate_proc_tree(proc: Optional[subprocess.Popen]) -> None:
                     except Exception:
                         proc.kill()
                 else:
-                    proc.kill()
+                    try:
+                        subprocess.run(
+                            ["taskkill", "/T", "/F", "/PID", str(proc.pid)],
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            timeout=3.0,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            check=False,
+                        )
+                    except Exception:
+                        proc.kill()
+                try:
+                    proc.wait(timeout=2.0)
+                except Exception:
+                    pass
     except Exception:
         pass
     finally:
-        for stream in (proc.stdin, proc.stdout, proc.stderr):
-            if stream is not None:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
+        if proc.stdin is not None:
+            try:
+                proc.stdin.close()
+            except Exception:
+                pass
+        # 避免跨线程强关 stdout/stderr 管道（读取线程会在自身 finally 中安全关闭）
+        if close_streams and proc.poll() is not None:
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
 
 
 def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:

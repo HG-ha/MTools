@@ -263,7 +263,7 @@ class DevBinaryGitService:
             f"--pretty=format:%h{sep}%an{sep}%ad{sep}%s",
             "--date=short",
         ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=20)
         if proc.returncode != 0:
             raise RuntimeError(f"不是有效的 Git 仓库或 git 执行失败: {proc.stderr.strip()}")
 
@@ -271,6 +271,7 @@ class DevBinaryGitService:
             ["git", "-C", str(root), "rev-parse", "--abbrev-ref", "HEAD"],
             capture_output=True,
             text=True,
+            timeout=20,
         )
         branch = branch_proc.stdout.strip() if branch_proc.returncode == 0 else "HEAD"
 

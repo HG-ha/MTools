@@ -323,25 +323,18 @@ def test_github_accel_proxy_tunnel_gateway_hosts_and_url_converter() -> None:
         assert st["running"] is True
         p_port = st["port"]
 
-        # Test Mode A: HTTP CONNECT tunnel (used by git clone / curl -x / HTTPS clients)
+        # Test Mode A: CONNECT to non-443 or loopback-resolved IP is now blocked (SSRF protection)
         with socket.create_connection(("127.0.0.1", p_port), timeout=4.0) as s:
             s.sendall(f"CONNECT github.com:{up_port} HTTP/1.1\r\nHost: github.com:{up_port}\r\n\r\n".encode("ascii"))
             resp_hdr = b""
             while b"\r\n\r\n" not in resp_hdr:
-                resp_hdr += s.recv(1024)
-            assert b"200 Connection Established" in resp_hdr
-
-            # Now tunnel an HTTP GET directly through the established TCP pipe
-            s.sendall(b"GET /repo.git/info/refs HTTP/1.1\r\nHost: github.com\r\nConnection: close\r\n\r\n")
-            tunneled = b""
-            while True:
-                chunk = s.recv(4096)
+                chunk = s.recv(1024)
                 if not chunk:
                     break
-                tunneled += chunk
-            assert b"MTOOLS_GATEWAY_OK:/repo.git/info/refs" in tunneled
+                resp_hdr += chunk
+            assert b"403" in resp_hdr
 
-        # Test Mode B: Local URL prefix gateway (GET /http://127.0.0.1:<up_port>/release.zip)
+        # Test Mode B: Local URL prefix gateway rejects loopback/non-GitHub SSRF targets
         with socket.create_connection(("127.0.0.1", p_port), timeout=4.0) as s2:
             s2.sendall(
                 f"GET /http://127.0.0.1:{up_port}/release.zip HTTP/1.1\r\nHost: 127.0.0.1:{p_port}\r\nConnection: close\r\n\r\n".encode(
@@ -354,14 +347,8 @@ def test_github_accel_proxy_tunnel_gateway_hosts_and_url_converter() -> None:
                 if not chunk:
                     break
                 gw_resp += chunk
-            assert b"200 OK" in gw_resp
-            assert b"MTOOLS_GATEWAY_OK:/release.zip" in gw_resp
-
-        time.sleep(0.05)
-        stats_after = proxy.get_stats()
-        assert stats_after["total_requests"] >= 2
-        assert stats_after["bytes_down"] > 0
-        assert len(proxy.get_logs()) >= 2
+            assert b"403" in gw_resp
+            assert b"MTOOLS_GATEWAY_OK" not in gw_resp
     finally:
         proxy.stop()
         upstream.shutdown()

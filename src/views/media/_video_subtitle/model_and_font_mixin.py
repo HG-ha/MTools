@@ -24,6 +24,7 @@ from constants import (
     WhisperModelInfo,
 )
 from utils import format_file_size, logger, get_unique_path
+from utils.lifecycle import close_dialog
 from ._compat import pick_files
 
 
@@ -114,17 +115,17 @@ class VideoSubtitleModelFontMixin:
         
         if all_exist:
             if self.model_loaded:
-                self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+                self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
                 self.model_status_icon.color = ft.Colors.GREEN
                 self.model_status_text.value = "模型已加载"
                 self.model_status_text.color = ft.Colors.GREEN
             else:
-                self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
+                self.model_status_icon.icon = ft.Icons.DOWNLOAD_DONE
                 self.model_status_icon.color = ft.Colors.ON_SURFACE_VARIANT
                 self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
                 self.model_status_text.color = ft.Colors.ON_SURFACE_VARIANT
         else:
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.model_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = f"模型未下载 ({self.current_model.size_mb}MB)"
             self.model_status_text.color = ft.Colors.ORANGE
@@ -144,16 +145,16 @@ class VideoSubtitleModelFontMixin:
         
         if model_path.exists():
             if self.vad_loaded:
-                self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
+                self.vad_status_icon.icon = ft.Icons.CHECK_CIRCLE
                 self.vad_status_icon.color = ft.Colors.GREEN
                 self.vad_status_text.value = "已加载"
             else:
-                self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
+                self.vad_status_icon.icon = ft.Icons.CHECK_CIRCLE
                 self.vad_status_icon.color = ft.Colors.GREEN
                 self.vad_status_text.value = "已下载"
                 
         else:
-            self.vad_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.vad_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.vad_status_icon.color = ft.Colors.ORANGE
             self.vad_status_text.value = f"未下载 ({vad_model_info.size_mb}MB)"
 
@@ -164,16 +165,16 @@ class VideoSubtitleModelFontMixin:
         
         if model_path.exists():
             if self.vocal_loaded:
-                self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
+                self.vocal_status_icon.icon = ft.Icons.CHECK_CIRCLE
                 self.vocal_status_icon.color = ft.Colors.GREEN
                 self.vocal_status_text.value = "已加载"
             else:
-                self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
+                self.vocal_status_icon.icon = ft.Icons.CHECK_CIRCLE
                 self.vocal_status_icon.color = ft.Colors.GREEN
                 self.vocal_status_text.value = "已下载"
                 
         else:
-            self.vocal_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.vocal_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.vocal_status_icon.color = ft.Colors.ORANGE
             self.vocal_status_text.value = f"未下载 ({vocal_model_info.size_mb}MB)"
 
@@ -273,7 +274,7 @@ class VideoSubtitleModelFontMixin:
             
             self.vad_loaded = True
             self.speech_service.set_use_vad(True)
-            self.vad_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.vad_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.vad_status_icon.color = ft.Colors.GREEN
             self.vad_status_text.value = "已加载"
             self._page.update()
@@ -299,7 +300,7 @@ class VideoSubtitleModelFontMixin:
             await asyncio.to_thread(_do_load)
             
             self.vocal_loaded = True
-            self.vocal_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.vocal_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.vocal_status_icon.color = ft.Colors.GREEN
             self.vocal_status_text.value = "已加载"
             self._page.update()
@@ -433,7 +434,7 @@ class VideoSubtitleModelFontMixin:
     def _close_font_selector_dialog(self) -> None:
         """关闭字体选择对话框。"""
         if hasattr(self, 'font_selector_dialog'):
-            self._page.pop_dialog()
+            close_dialog(self._page, self.font_selector_dialog)
 
     def _filter_font_list(self, e: ft.ControlEvent) -> None:
         """筛选字体列表。"""

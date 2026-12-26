@@ -469,12 +469,11 @@ class ICPService:
         return "\n".join(lines)
 
     def __del__(self):
-        if self.session and not self.session.is_closed:
+        if getattr(self, "session", None) and not self.session.is_closed:
             try:
-                loop = asyncio.get_event_loop()
-                if loop.is_running():
-                    loop.create_task(self.session.aclose())
-                else:
-                    loop.run_until_complete(self.session.aclose())
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.session.aclose())
+            except RuntimeError:
+                pass
             except Exception:
                 pass

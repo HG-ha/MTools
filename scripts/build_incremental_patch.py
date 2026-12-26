@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
@@ -37,7 +38,26 @@ _spec.loader.exec_module(_pb)
 
 UPDATE_MANIFEST_FILENAME = _pb.UPDATE_MANIFEST_FILENAME
 aggregate_release_manifest = _pb.aggregate_release_manifest
+sha256_file = _pb.sha256_file
 stamp_and_build_patch = _pb.stamp_and_build_patch
+
+_FULL_PACKAGE_SUFFIXES = (".zip", ".tar.gz", ".tar.xz")
+
+
+def _collect_full_packages(artifacts_dir: Path) -> dict[str, dict[str, object]]:
+    """计算 artifacts 目录下全部完整发布包的 SHA-256 与文件大小。"""
+    result: dict[str, dict[str, object]] = {}
+    if not artifacts_dir.is_dir():
+        return result
+    for p in sorted(artifacts_dir.rglob("*")):
+        if not p.is_file():
+            continue
+        if p.name.endswith(_FULL_PACKAGE_SUFFIXES):
+            result[p.name] = {
+                "sha256": sha256_file(p),
+                "size": int(p.stat().st_size),
+            }
+    return result
 
 
 def _strip_mtools_prefix(artifact_name: str) -> str:
@@ -80,14 +100,19 @@ def main() -> int:
         return 0
 
     if args.cmd == "aggregate":
+        artifacts_dir = Path(args.artifacts_dir)
+        out_path = Path(args.out)
         manifest = aggregate_release_manifest(
-            artifacts_dir=Path(args.artifacts_dir),
+            artifacts_dir=artifacts_dir,
             version=args.version,
-            out_path=Path(args.out),
+            out_path=out_path,
         )
+        full_packages = _collect_full_packages(artifacts_dir)
+        manifest["full_packages"] = full_packages
+        out_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
         print(
             f"[manifest] Wrote {args.out} for v{manifest['version']} "
-            f"({len(manifest['platforms'])} platform variants)"
+            f"({len(manifest['platforms'])} platform variants, {len(full_packages)} full packages)"
         )
         return 0
 

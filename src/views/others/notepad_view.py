@@ -638,10 +638,11 @@ class NotepadView(ft.Container):
             if gh is not None:
                 gh.restart()
 
+            from utils.lifecycle import close_dialog
             self.hotkey_badge.content.value = (
                 f"全局呼出: {self._hotkey_display()}" + ("" if en_sw.value else " (已关闭)")
             )
-            self._page.pop_dialog()
+            close_dialog(self._page, dlg)
             self._snack(f"记事本全局快捷键已更新为 {self._hotkey_display()}")
             self._safe_update()
 
@@ -671,7 +672,7 @@ class NotepadView(ft.Container):
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
                 ft.FilledButton("保存并生效", icon=ft.Icons.CHECK, on_click=_save),
             ],
         )

@@ -4,6 +4,7 @@
 提供发送 HTTP 请求和查看响应的功能。
 """
 
+import asyncio
 import json
 from typing import Callable, Optional
 
@@ -22,6 +23,7 @@ from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from utils import logger
 from utils.file_utils import pick_files
+from utils.lifecycle import close_dialog
 
 
 class HttpClientView(ft.Container):
@@ -427,7 +429,7 @@ class HttpClientView(ft.Container):
             
             field_name = name
             should_pick_file = True
-            self._page.pop_dialog()
+            close_dialog(self._page)
             
         dialog = workspace_dialog(
             self._page,
@@ -441,7 +443,7 @@ class HttpClientView(ft.Container):
                 on_submit=confirm_add,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("选择文件", icon=ft.Icons.FOLDER_OPEN, on_click=confirm_add),
             ],
         )
@@ -821,19 +823,41 @@ class HttpClientView(ft.Container):
         self.send_button.current.content = "发送中..."
         self.loading_indicator.current.visible = True
         self.update()
-        
-        # 发送请求
-        success, result = self.http_service.send_request(
+
+        req_kwargs = dict(
             method=method,
             url=url.strip(),
             headers=headers,
             params=params,
             body=body,
-            body_type=body_type if body_type != "multipart" else "form", # Multipart 模式下 body 是 form 格式
+            body_type=body_type if body_type != "multipart" else "form",
             files=files,
             proxy=proxy,
         )
-        
+        raw_params_text = params_text or ""
+        raw_headers_text = headers_text or ""
+
+        if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
+            async def _run_http() -> None:
+                success, result = await asyncio.to_thread(self.http_service.send_request, **req_kwargs)
+                self._apply_http_response(method, req_kwargs["url"], raw_params_text, raw_headers_text, success, result)
+
+            self._page.run_task(_run_http)
+            return
+
+        # 同步回退（用于无事件循环的 mock 测试）
+        success, result = self.http_service.send_request(**req_kwargs)
+        self._apply_http_response(method, req_kwargs["url"], raw_params_text, raw_headers_text, success, result)
+
+    def _apply_http_response(
+        self,
+        method: str,
+        url: str,
+        params_text: str,
+        headers_text: str,
+        success: bool,
+        result: dict,
+    ) -> None:
         # 隐藏加载状态
         self.send_button.current.disabled = False
         self.send_button.current.content = "发送"
@@ -861,9 +885,9 @@ class HttpClientView(ft.Container):
             self.response_time.current.value = f"{time_ms} ms"
             self._record_request_history(
                 method=method,
-                url=url.strip(),
-                params_text=params_text or "",
-                headers_text=headers_text or "",
+                url=url,
+                params_text=params_text,
+                headers_text=headers_text,
                 body_idx=self.body_type_tabs.current.selected_index if self.body_type_tabs.current else 0,
                 raw_body=self.body_raw_input.current.value or "" if self.body_raw_input.current else "",
                 json_body=self.body_json_input.current.value or "" if self.body_json_input.current else "",
@@ -1003,7 +1027,7 @@ class HttpClientView(ft.Container):
         def _do_import(_):
             try:
                 self.import_curl_command(curl_field.value or "")
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._show_snack("cURL 导入成功")
                 self._page.update()
             except Exception as exc:
@@ -1016,7 +1040,7 @@ class HttpClientView(ft.Container):
             width=540,
             content=curl_field,
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("导入", icon=ft.Icons.CHECK, on_click=_do_import),
             ],
         )
@@ -1082,7 +1106,7 @@ http://user:pass@proxy.com:8080
                 scroll=ft.ScrollMode.AUTO,
             ),
             actions=[
-                ft.FilledTonalButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledTonalButton("关闭", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         

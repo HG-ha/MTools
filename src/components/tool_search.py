@@ -488,11 +488,10 @@ class ToolSearchDialog(ft.AlertDialog):
             self._update_results()
 
     def _close_dialog(self) -> None:
+        dlg = getattr(self, "dialog", None)
         self._clear_dialog_ref()
-        try:
-            self._page.pop_dialog()
-        except Exception:
-            pass
+        from utils.lifecycle import close_dialog
+        close_dialog(self._page, dlg)
 
     def _on_close(self, e: ft.ControlEvent) -> None:
         self._close_dialog()

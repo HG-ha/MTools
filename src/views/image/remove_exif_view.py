@@ -340,26 +340,41 @@ class ImageRemoveExifView(ft.Container):
         self._page.update()
         
         try:
+            from PIL import ImageOps
+            from utils import logger
+
+            files_snapshot = list(self.selected_files)
             success_count = 0
-            total = len(self.selected_files)
+            fail_count = 0
+            total = len(files_snapshot)
             
-            for idx, file_path in enumerate(self.selected_files):
+            for idx, file_path in enumerate(files_snapshot):
                 if not file_path.exists():
+                    fail_count += 1
                     continue
                 
                 # 更新进度
                 self.progress_text.value = f"正在删除EXIF: {file_path.name} ({idx + 1}/{total})"
-                self.progress_bar.value = idx / total
+                self.progress_bar.value = idx / max(1, total)
                 self._page.update()
                 
                 try:
-                    # 读取图片（不包含EXIF）
-                    img = Image.open(file_path)
-                    
-                    # 获取图片数据（不包含EXIF）
-                    data = list(img.getdata())
-                    image_without_exif = Image.new(img.mode, img.size)
-                    image_without_exif.putdata(data)
+                    # 读取图片并保留调色板/透明度和方向信息，同时剥离 EXIF 等元数据
+                    with Image.open(file_path) as raw_img:
+                        img_format = raw_img.format
+                        img = ImageOps.exif_transpose(raw_img)
+                        # 保存副本并仅保留必要参数（调色板/透明度），去掉 exif/icc 等元数据
+                        image_without_exif = img.copy()
+                        save_kwargs = {}
+                        if img_format:
+                            save_kwargs["format"] = img_format
+                        if image_without_exif.mode == "P":
+                            transparency = raw_img.info.get("transparency")
+                            if transparency is not None:
+                                save_kwargs["transparency"] = transparency
+                        # 明确剥离 info 中的元数据字典键，防止 Pillow 透传 EXIF
+                        for meta_key in ("exif", "xmp", "iptc", "photoshop", "icc_profile", "comment", "dpi"):
+                            image_without_exif.info.pop(meta_key, None)
                     
                     # 确定输出路径
                     do_overwrite = bool(self.output_options.is_overwrite or self.overwrite_checkbox.value)
@@ -371,23 +386,39 @@ class ImageRemoveExifView(ft.Container):
                         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
                         output_path = get_unique_path(out_dir / f"{file_path.stem}_no_exif{ext}", add_sequence=add_sequence)
                     
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    ext_upper = output_path.suffix.lower().lstrip(".").upper()
+                    fmt_map = {"JPG": "JPEG", "JFIF": "JPEG", "TIF": "TIFF"}
+                    if ext_upper in fmt_map:
+                        save_kwargs["format"] = fmt_map[ext_upper]
+                    if save_kwargs.get("format") == "JPEG" and image_without_exif.mode in ("RGBA", "LA", "PA", "P"):
+                        rgba = image_without_exif.convert("RGBA")
+                        bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        image_without_exif = bg
                     # 保存（不包含EXIF）
-                    image_without_exif.save(output_path)
+                    image_without_exif.save(output_path, **save_kwargs)
                     self.output_options.set_last_output(output_path)
                     success_count += 1
                 
                 except Exception as ex:
+                    fail_count += 1
+                    logger.error(f"删除 EXIF 失败 {file_path.name}: {ex}")
                     continue
             
             # 完成进度显示
-            self.progress_text.value = f"处理完成：成功 {success_count}/{total} 个文件"
+            self.progress_text.value = (
+                f"处理完成：成功 {success_count}/{total} 个文件"
+                + (f"，失败 {fail_count} 个" if fail_count else "")
+            )
             self.progress_bar.value = 1.0
             self.progress_bar.visible = False
             self._page.update()
             
             self._show_message(
-                f"处理完成！成功处理 {success_count}/{total} 个文件",
-                ft.Colors.GREEN if success_count == total else ft.Colors.ORANGE,
+                f"处理完成！成功处理 {success_count}/{total} 个文件"
+                + (f"（失败 {fail_count} 个）" if fail_count else ""),
+                ft.Colors.GREEN if fail_count == 0 and success_count == total else ft.Colors.ORANGE,
             )
         
         except Exception as ex:

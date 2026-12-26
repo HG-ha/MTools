@@ -555,6 +555,18 @@ class SettingsHotkeyPermissionsMixin:
             target_pane = target_pane or "accessibility"
 
         def _on_helper_closed() -> None:
+            async def _refresh_ui() -> None:
+                try:
+                    self._refresh_macos_permissions_rows(update=True, notify=False)
+                except Exception:
+                    pass
+            page = getattr(self, "_page", None)
+            if page is not None and hasattr(page, "run_task"):
+                try:
+                    page.run_task(_refresh_ui)
+                    return
+                except Exception:
+                    pass
             try:
                 self._refresh_macos_permissions_rows(update=True, notify=False)
             except Exception:
@@ -692,6 +704,16 @@ class SettingsHotkeyPermissionsMixin:
             else:
                 msg = f"已为您打开 macOS「{title}」系统设置"
                 col = ft.Colors.BLUE
+            async def _apply_result() -> None:
+                self._refresh_macos_permissions_rows(update=True, notify=False)
+                self._show_snackbar(msg, col)
+            page = getattr(self, "_page", None)
+            if page is not None and hasattr(page, "run_task"):
+                try:
+                    page.run_task(_apply_result)
+                    return
+                except Exception:
+                    pass
             self._refresh_macos_permissions_rows(update=True, notify=False)
             self._show_snackbar(msg, col)
 

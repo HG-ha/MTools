@@ -32,6 +32,7 @@ from services.image_service import ImageEnhancer
 from services.video_frames import process_video_frames
 from utils import format_file_size, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
+from utils.lifecycle import close_dialog
 from views.media.ffmpeg_install_view import FFmpegInstallView
 
 DEFAULT_VIDEO_ENHANCE_MODEL_KEY = "realesr-general-x4v3"
@@ -522,9 +523,11 @@ class VideoEnhanceView(ModelToolView):
         """返回按钮点击事件。"""
         # 检查是否有任务正在运行
         if self.is_processing:
+            dialog = None
+
             # 显示确认对话框
             def confirm_exit(confirm_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dialog)
                 
                 # 清理资源并取消任务
                 self.cleanup()
@@ -534,7 +537,7 @@ class VideoEnhanceView(ModelToolView):
                     self.on_back()
             
             def cancel_exit(cancel_e: ft.ControlEvent) -> None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dialog)
             
             dialog = ft.AlertDialog(
                 modal=True,

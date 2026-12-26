@@ -606,8 +606,11 @@ class _AskpassGuard:
             pass
         self._dir = d
         if sys.platform == "win32":
-            script = d / "askpass.bat"
-            script.write_text("@echo off\r\necho %MTOOLS_SSH_SECRET%\r\n", encoding="ascii")
+            script = d / "askpass.cmd"
+            script.write_text(
+                '@echo off\r\npowershell -NoProfile -NonInteractive -Command "[Console]::WriteLine($env:MTOOLS_SSH_SECRET)"\r\n',
+                encoding="ascii",
+            )
         else:
             script = d / "askpass.sh"
             script.write_text('#!/bin/sh\nprintf "%s\\n" "$MTOOLS_SSH_SECRET"\n', encoding="utf-8")
@@ -690,8 +693,11 @@ def _build_ssh_base_argv(host_item: dict[str, Any], *, interactive_tty: bool = F
         except ValueError:
             cmd.extend(extra.split())
     user = str(host_item.get("username") or "").strip()
-    target = f"{user}@{host_item['host']}" if user else str(host_item["host"])
-    cmd.append(target)
+    host = str(host_item["host"]).strip()
+    if host.startswith("-") or user.startswith("-"):
+        raise ValueError("SSH 主机名或用户名不能以 '-' 开头")
+    target = f"{user}@{host}" if user else host
+    cmd.extend(["--", target])
     return cmd
 
 
@@ -806,25 +812,49 @@ class SshPtySession:
             if sys.platform != "win32":
                 master_fd, slave_fd = pty.openpty()
                 try:
-                    winsz = struct.pack("HHHH", self.screen.rows, self.screen.cols, 0, 0)
-                    fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
+                    try:
+                        winsz = struct.pack("HHHH", self.screen.rows, self.screen.cols, 0, 0)
+                        fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, winsz)
+                    except Exception:
+                        pass
+                    try:
+                        proc = subprocess.Popen(
+                            argv,
+                            stdin=slave_fd,
+                            stdout=slave_fd,
+                            stderr=slave_fd,
+                            env=env,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                    finally:
+                        os.close(slave_fd)
+                    os.set_blocking(master_fd, False)
                 except Exception:
-                    pass
-                try:
-                    proc = subprocess.Popen(
-                        argv,
-                        stdin=slave_fd,
-                        stdout=slave_fd,
-                        stderr=slave_fd,
-                        env=env,
-                        start_new_session=True,
-                        close_fds=True,
-                    )
-                finally:
-                    os.close(slave_fd)
-                os.set_blocking(master_fd, False)
-                self._master_fd = master_fd
-                self._proc = proc
+                    try:
+                        os.close(master_fd)
+                    except OSError:
+                        pass
+                    raise
+                with self._lock:
+                    if self._closed:
+                        try:
+                            os.close(master_fd)
+                        except OSError:
+                            pass
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        return
+                    self._master_fd = master_fd
+                    self._proc = proc
+                    self._running = True
+                    self.started_at = time.strftime("%H:%M:%S")
             else:
                 proc = subprocess.Popen(
                     argv,
@@ -835,10 +865,20 @@ class SshPtySession:
                     bufsize=0,
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                 )
-                self._proc = proc
-
-            self._running = True
-            self.started_at = time.strftime("%H:%M:%S")
+                with self._lock:
+                    if self._closed:
+                        try:
+                            proc.terminate()
+                            proc.wait(timeout=1.5)
+                        except Exception:
+                            try:
+                                proc.kill()
+                            except Exception:
+                                pass
+                        return
+                    self._proc = proc
+                    self._running = True
+                    self.started_at = time.strftime("%H:%M:%S")
             AppLifecycleRegistry.register(f"ssh_pty:{self.session_id}", self.close)
 
             # 12 秒后自动清理一次性 askpass 脚本，绝不残留临时文件
@@ -1183,6 +1223,8 @@ class SshRemoteFileService:
         tmp_dst = dst.with_suffix(dst.suffix + ".part")
         total = 0
         proc: Optional[subprocess.Popen] = None
+        err_chunks: list[bytes] = []
+        err_thread: Optional[threading.Thread] = None
         try:
             proc = subprocess.Popen(
                 argv,
@@ -1192,6 +1234,23 @@ class SshRemoteFileService:
                 env=env,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
+
+            def _drain_dl_err() -> None:
+                size = 0
+                try:
+                    if proc and proc.stderr:
+                        while True:
+                            b = proc.stderr.read(4096)
+                            if not b:
+                                break
+                            if size < 65536:
+                                err_chunks.append(b)
+                                size += len(b)
+                except Exception:
+                    pass
+
+            err_thread = threading.Thread(target=_drain_dl_err, daemon=True)
+            err_thread.start()
             with tmp_dst.open("wb") as wf:
                 assert proc.stdout is not None
                 while True:
@@ -1200,9 +1259,20 @@ class SshRemoteFileService:
                         break
                     wf.write(chunk)
                     total += len(chunk)
-            rc = proc.wait(timeout=timeout)
+            try:
+                rc = proc.wait(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=2)
+                except Exception:
+                    pass
+                tmp_dst.unlink(missing_ok=True)
+                raise TimeoutError(f"下载超时 ({timeout}s)")
+            if err_thread is not None:
+                err_thread.join(timeout=1.0)
             if rc != 0:
-                err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+                err = b"".join(err_chunks).decode("utf-8", errors="replace").strip()
                 tmp_dst.unlink(missing_ok=True)
                 raise RuntimeError(err or f"下载失败 (退出码 {rc})")
             os.replace(tmp_dst, dst)
@@ -1250,9 +1320,18 @@ class SshRemoteFileService:
                     total += len(chunk)
             proc.stdin.close()
             proc.stdin = None
-            rc = proc.wait(timeout=timeout)
+            try:
+                _, err_b = proc.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.communicate(timeout=2)
+                except Exception:
+                    pass
+                raise TimeoutError(f"上传超时 ({timeout}s)")
+            rc = proc.returncode
             if rc != 0:
-                err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+                err = (err_b.decode("utf-8", errors="replace") if err_b else "").strip()
                 raise RuntimeError(err or f"上传失败 (退出码 {rc})")
             return total
         finally:

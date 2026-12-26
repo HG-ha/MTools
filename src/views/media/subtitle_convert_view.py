@@ -554,23 +554,27 @@ class SubtitleConvertView(ft.Container):
             return success_count, fail_count
         
         poll = asyncio.create_task(_poll())
+        success_count, fail_count = 0, 0
+        completed = False
         try:
             success_count, fail_count = await asyncio.to_thread(_do_convert)
+            completed = True
+        except Exception as e:
+            logger.error(f"字幕转换任务异常: {e}", exc_info=True)
+            self.progress_bar.value = 0.0
+            self.progress_text.value = f"转换失败: {e}"
         finally:
             self._task_finished = True
             await poll
-        
-        # 完成
-        self.progress_bar.value = 1.0
-        
-        if fail_count == 0:
-            self.progress_text.value = f"✓ 成功转换 {success_count} 个文件"
-        else:
-            self.progress_text.value = f"完成：成功 {success_count} 个，失败 {fail_count} 个"
-        
-        self.is_processing = False
-        self.process_button.content.disabled = False
-        self._page.update()
+            if completed:
+                self.progress_bar.value = 1.0 if success_count > 0 else 0.0
+                if fail_count == 0:
+                    self.progress_text.value = f"✓ 成功转换 {success_count} 个文件"
+                else:
+                    self.progress_text.value = f"完成：成功 {success_count} 个，失败 {fail_count} 个"
+            self.is_processing = False
+            self.process_button.content.disabled = False
+            self._page.update()
     
     def add_files(self, files: list) -> None:
         """从拖放添加文件。

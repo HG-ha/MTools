@@ -31,9 +31,18 @@ class MediaCreativeService:
                 return str(path)
         return "ffmpeg"
 
-    def _run_ffmpeg(self, args: list[str]) -> str:
+    def _run_ffmpeg(self, args: list[str], timeout: Optional[float] = 600.0) -> str:
         cmd = [self._ffmpeg(), "-y", *args]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if proc.returncode != 0:
             raise RuntimeError(f"FFmpeg 执行失败:\n{(proc.stderr or '')[-800:]}")
         return proc.stderr or ""
@@ -185,7 +194,8 @@ class MediaCreativeService:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         ext = src.suffix or ".mp3"
-        pattern = out_dir / f"{src.stem}_seg_%03d{ext}"
+        safe_stem = src.stem.replace("%", "%%")
+        pattern = out_dir / f"{safe_stem}_seg_%03d{ext}"
         self._run_ffmpeg(["-i", str(src), "-f", "segment", "-segment_time", str(seg), "-c", "copy", str(pattern)])
         files = sorted(str(p) for p in out_dir.glob(f"{src.stem}_seg_*{ext}"))
         return {"mode": "fixed", "segment_seconds": seg, "count": len(files), "files": files}

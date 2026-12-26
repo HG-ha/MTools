@@ -85,8 +85,9 @@ class GlobalHotkeyService:
         # 回调函数
         self._callbacks: Dict[int, Callable] = {}
         
-        # OCR 区域选择锁、剪贴板浮窗锁与记事本浮窗锁，防止同时运行多个
+        # OCR 区域选择锁、录屏锁、剪贴板浮窗锁与记事本浮窗锁，防止同时运行多个
         self._ocr_lock = threading.Lock()
+        self._screen_record_lock = threading.Lock()
         self._clipboard_popup_lock = threading.Lock()
         self._notepad_popup_lock = threading.Lock()
         self._last_paste_perm_warn_ts: float = 0.0
@@ -676,7 +677,7 @@ class GlobalHotkeyService:
                 self._page._pending_notepad_id = note_id
             main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
             if main_view is not None and hasattr(main_view, "title_bar") and main_view.title_bar:
-                main_view.title_bar._show_window_from_tray()
+                self._run_on_ui(main_view.title_bar._show_window_from_tray)
             if main_view is not None and hasattr(main_view, "_open_tool_by_id"):
                 self._run_on_ui(lambda: main_view._open_tool_by_id("others.notepad"))
         except Exception as ex:
@@ -830,7 +831,7 @@ class GlobalHotkeyService:
         try:
             main_view = getattr(self._page, "_main_view", None) or getattr(self._page, "_main_view_instance", None)
             if main_view is not None and hasattr(main_view, "title_bar") and main_view.title_bar:
-                main_view.title_bar._show_window_from_tray()
+                self._run_on_ui(main_view.title_bar._show_window_from_tray)
             if main_view is not None and hasattr(main_view, "_open_tool_by_id"):
                 self._run_on_ui(lambda: main_view._open_tool_by_id("others.clipboard_history"))
         except Exception as ex:
@@ -1297,14 +1298,43 @@ class GlobalHotkeyService:
                 
                 # ── 构建 FFmpeg 流（平台差异） ─────────────────────
                 if sys.platform == 'darwin':
-                    # macOS: avfoundation 捕获整个屏幕，再用 crop 裁剪
+                    # macOS: 动态查询 avfoundation 屏幕设备索引，并按 Retina backingScaleFactor 缩放裁剪坐标
+                    screen_idx = "1"
+                    try:
+                        import re as _re
+                        list_res = subprocess.run(
+                            [str(ffmpeg_path), "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+                            capture_output=True,
+                            text=True,
+                            errors="replace",
+                            timeout=5.0,
+                        )
+                        m = _re.search(r"\[(\d+)\]\s*Capture screen 0", (list_res.stderr or "") + (list_res.stdout or ""))
+                        if m:
+                            screen_idx = m.group(1)
+                    except Exception:
+                        pass
+                    scale = 1.0
+                    try:
+                        from AppKit import NSScreen
+                        main_scr = NSScreen.mainScreen()
+                        if main_scr is not None:
+                            scale = max(1.0, float(main_scr.backingScaleFactor()))
+                    except Exception:
+                        pass
+                    cx = max(0, int(round(x * scale)))
+                    cy = max(0, int(round(y * scale)))
+                    cw = max(2, int(round(w * scale)))
+                    ch = max(2, int(round(h * scale)))
+                    cw = cw if cw % 2 == 0 else cw - 1
+                    ch = ch if ch % 2 == 0 else ch - 1
                     stream = ffmpeg.input(
-                        "1:none",
+                        f"{screen_idx}:none",
                         format="avfoundation",
                         framerate=30,
                         capture_cursor=1,
                     )
-                    stream = stream.filter("crop", w, h, x, y)
+                    stream = stream.filter("crop", cw, ch, cx, cy)
                 else:
                     # Windows: gdigrab 支持直接指定区域
                     input_kwargs = {
@@ -1374,15 +1404,25 @@ class GlobalHotkeyService:
             except Exception as ex:
                 logger.error(f"屏幕录制启动失败: {ex}", exc_info=True)
                 self._show_notification(f"录制失败: {str(ex)}")
+            finally:
+                rec_lock.release()
         
         # 检查是否正在录制
+        rec_lock = getattr(self, "_screen_record_lock", None)
+        if rec_lock is None:
+            rec_lock = threading.Lock()
+            self._screen_record_lock = rec_lock
         if hasattr(self, '_is_recording') and self._is_recording:
             # 停止录制
             self._stop_screen_record()
-        else:
-            # 开始录制
-            thread = threading.Thread(target=do_screen_record, daemon=True)
-            thread.start()
+        elif rec_lock.acquire(blocking=False):
+            # 开始录制（防止连按热键并发拉起双录屏进程）
+            try:
+                thread = threading.Thread(target=do_screen_record, daemon=True)
+                thread.start()
+            except RuntimeError:
+                rec_lock.release()
+                raise
     
     def _stop_screen_record(self) -> None:
         """停止屏幕录制。"""
@@ -1434,7 +1474,7 @@ class GlobalHotkeyService:
                 self._is_recording = False
                 
                 # 清理 stderr 输出列表，释放内存
-                if hasattr(self, '_stderr_output'):
+                if getattr(self, '_stderr_output', None) is not None:
                     self._stderr_output.clear()
                     self._stderr_output = None
                 
@@ -1598,8 +1638,6 @@ class GlobalHotkeyService:
                         snack = ft.SnackBar(content=ft.Text(message), duration=3000)
                         if hasattr(self._page, "show_dialog"):
                             self._page.show_dialog(snack)
-                        else:
-                            self._page.open(snack)
                     except Exception as e:
                         logger.debug(f"显示通知失败: {e}")
 

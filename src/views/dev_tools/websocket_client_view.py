@@ -930,8 +930,22 @@ class WebSocketClientView(ft.Container):
         self._page.show_dialog(snackbar)
     
     def cleanup(self) -> None:
-        """清理视图资源，释放内存。"""
+        """清理视图资源，断开 WebSocket 并释放内存。"""
         import gc
+        ws = getattr(self, "ws_service", None)
+        if ws is not None:
+            ws.set_callbacks(on_message=None, on_error=None, on_close=None)
+            if ws.is_connected and self._page and hasattr(self._page, "run_task"):
+                try:
+                    self._page.run_task(ws.disconnect)
+                except Exception:
+                    pass
+            elif ws.receive_task:
+                try:
+                    ws.receive_task.cancel()
+                except Exception:
+                    pass
+            ws.is_connected = False
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

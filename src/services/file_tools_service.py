@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import uuid
 from datetime import datetime
@@ -154,8 +155,16 @@ class FileToolsService:
                 new_stem = src.name if is_dir else src.stem
                 out_ext = orig_ext
 
-            dst = src.with_name(f"{new_stem}{out_ext}")
-            key = str(dst.resolve())
+            new_name = f"{new_stem}{out_ext}"
+            if "/" in new_name or "\\" in new_name or new_name in (".", "..") or "\x00" in new_name:
+                error = error or "新名称包含非法路径字符"
+                dst = src
+            else:
+                dst = src.with_name(new_name)
+                if dst.parent.resolve() != src.parent.resolve():
+                    error = error or "新名称不得跨目录"
+                    dst = src
+            key = os.path.normcase(str(dst.resolve()))
             target_counts[key] = target_counts.get(key, 0) + 1
             plan.append({
                 "src": src,
@@ -168,10 +177,10 @@ class FileToolsService:
                 "error": error,
             })
 
-        src_set = {str(item["src"].resolve()) for item in plan}
+        src_set = {os.path.normcase(str(item["src"].resolve())) for item in plan}
         for item in plan:
             dst = item["dst"]
-            key = str(dst.resolve())
+            key = os.path.normcase(str(dst.resolve()))
             if target_counts.get(key, 0) > 1:
                 item["conflict"] = True
             elif item["changed"] and dst.exists() and key not in src_set:
@@ -223,6 +232,8 @@ class FileToolsService:
                         src.rename(tmp)
                         staged.append((src, tmp, dst))
                     for orig_src, tmp, dst in staged:
+                        if dst.exists():
+                            raise FileExistsError(f"目标路径已存在（防止覆盖）: {dst}")
                         tmp.rename(dst)
                         history.append((orig_src, dst))
                         renamed_map[str(orig_src)] = dst

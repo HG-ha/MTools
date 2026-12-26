@@ -179,7 +179,8 @@ def test_rdp_generation_roundtrip_and_vnc_uri():
         override_host="127.0.0.1",
         override_port=59999,
     )
-    assert uri == "vnc://u:p%40ss%2F1@127.0.0.1:59999"
+    assert uri == "vnc://u@127.0.0.1:59999"
+    assert "p%40ss" not in uri and "p@ss" not in uri
 
 
 def test_remote_tcp_probe():

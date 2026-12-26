@@ -586,10 +586,13 @@ class TSMergeView(ft.Container):
             
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 encoding='utf-8',
-                errors='replace'
+                errors='replace',
+                timeout=600.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             
             if result.returncode != 0:

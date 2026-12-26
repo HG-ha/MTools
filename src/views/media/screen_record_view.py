@@ -1162,11 +1162,18 @@ class ScreenRecordView(ft.Container):
 
         def _worker() -> None:
             ok = request_microphone_permission(open_settings=True)
-            self._refresh_macos_perm_banner(update=True)
-            self._show_message(
-                "麦克风权限已就绪" if ok else "已请求麦克风权限并打开系统设置，勾选后点击「刷新状态」",
-                ft.Colors.GREEN if ok else ft.Colors.ORANGE,
-            )
+
+            async def _apply_ui() -> None:
+                self._refresh_macos_perm_banner(update=True)
+                self._show_message(
+                    "麦克风权限已就绪" if ok else "已请求麦克风权限并打开系统设置，勾选后点击「刷新状态」",
+                    ft.Colors.GREEN if ok else ft.Colors.ORANGE,
+                )
+
+            try:
+                self._page.run_task(_apply_ui)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True, name="sr-mac-mic-perm").start()
 
@@ -1274,11 +1281,19 @@ class ScreenRecordView(ft.Container):
                 request_microphone_permission,
             )
             if not is_microphone_granted():
+                def _request_mic() -> None:
+                    request_microphone_permission(open_settings=False)
+
+                    async def _refresh_ui() -> None:
+                        self._refresh_macos_perm_banner(update=True)
+
+                    try:
+                        self._page.run_task(_refresh_ui)
+                    except Exception:
+                        pass
+
                 threading.Thread(
-                    target=lambda: (
-                        request_microphone_permission(open_settings=False),
-                        self._refresh_macos_perm_banner(update=True),
-                    ),
+                    target=_request_mic,
                     daemon=True,
                     name="sr-mic-chk-perm",
                 ).start()
@@ -1449,9 +1464,19 @@ class ScreenRecordView(ft.Container):
             if sys.platform == 'win32':
                 os.startfile(output_path)
             elif sys.platform == 'darwin':
-                subprocess.run(['open', output_path])
+                subprocess.Popen(
+                    ['open', output_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
             else:
-                subprocess.run(['xdg-open', output_path])
+                subprocess.Popen(
+                    ['xdg-open', output_path],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
     
     def _build_ffmpeg_stream(self) -> Optional[Tuple]:
         """构建 FFmpeg 录制流。
@@ -1625,16 +1650,14 @@ class ScreenRecordView(ft.Container):
         if has_audio and len(streams) > 1:
             output_kwargs['acodec'] = 'aac'
             output_kwargs['b:a'] = '192k'
-            
-            # 如果有多个音频流（麦克风+系统音频），需要混音
-            if len(streams) > 2:
-                # Windows 多音轨混音: 使用 filter_complex
-                output_kwargs['filter_complex'] = f'[1:a][2:a]amix=inputs=2:duration=longest[aout]'
-                output_kwargs['map'] = ['0:v', '[aout]']
-        
+
         # 构建输出
         if len(streams) == 1:
             stream = ffmpeg.output(streams[0], str(self.output_file), **output_kwargs)
+        elif len(streams) > 2:
+            # Windows 多音轨混音: 使用 ffmpeg-python filter graph，避免非法 -map "['0:v', '[aout]']"
+            mixed_audio = ffmpeg.filter([streams[1], streams[2]], "amix", inputs=2, duration="longest")
+            stream = ffmpeg.output(streams[0], mixed_audio, str(self.output_file), **output_kwargs)
         else:
             stream = ffmpeg.output(*streams, str(self.output_file), **output_kwargs)
         
@@ -1751,7 +1774,7 @@ class ScreenRecordView(ft.Container):
                 # Wayland 原生录制（支持 Niri / Sway / Hyprland 等 wlroots/Smithay 合成器）
                 ext = self.format_dropdown.value or "mp4"
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-                out_dir = Path(self.output_dir_field.value)
+                out_dir = Path(self.output_path_field.value)
                 out_dir.mkdir(parents=True, exist_ok=True)
                 self.output_file = get_unique_path(out_dir / f"screen_record_{timestamp}.{ext}")
                 fps = int(self.fps_dropdown.value or 30)
@@ -1868,38 +1891,12 @@ class ScreenRecordView(ft.Container):
                 except Exception:
                     try:
                         self.recording_process.kill()
+                        self.recording_process.wait(timeout=2)
                     except Exception:
                         pass
                 self.recording_process = None
             self.is_recording = False
             self._show_message(f"启动录制失败: {ex}", ft.Colors.RED)
-    
-    def _on_pause_recording(self, e) -> None:
-        """暂停/继续录制。"""
-        # 注意：FFmpeg 的 gdigrab 不直接支持暂停
-        # 这里通过向进程发送信号来模拟暂停（仅 Unix 系统支持）
-        if self._get_platform() != 'windows':
-            if self.recording_process:
-                import signal
-                if self.is_paused:
-                    # 继续
-                    self.recording_process.send_signal(signal.SIGCONT)
-                    self.is_paused = False
-                    self.pause_duration += time.time() - self.pause_start_time
-                    self.pause_btn.text = "暂停"
-                    self.pause_btn.icon = ft.Icons.PAUSE
-                    self._show_message("录制已继续", ft.Colors.GREEN)
-                else:
-                    # 暂停
-                    self.recording_process.send_signal(signal.SIGSTOP)
-                    self.is_paused = True
-                    self.pause_start_time = time.time()
-                    self.pause_btn.text = "继续"
-                    self.pause_btn.icon = ft.Icons.PLAY_ARROW
-                    self._show_message("录制已暂停", ft.Colors.ORANGE)
-                self._page.update()
-        else:
-            self._show_message("Windows 平台暂不支持暂停功能", ft.Colors.ORANGE)
     
     def _on_stop_recording(self, e) -> None:
         """停止录制。"""

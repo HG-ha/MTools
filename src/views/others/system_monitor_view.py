@@ -472,7 +472,8 @@ class SystemMonitorView(ft.Container):
         name = proc_item["name"]
 
         def _do(force: bool) -> None:
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
             try:
                 res = self.service.terminate_process(pid, force=force)
                 self._show_snack(f"已向 {res['name']} (PID {pid}) 发送 {res['action']}")
@@ -485,7 +486,7 @@ class SystemMonitorView(ft.Container):
             title=ft.Text("确认结束进程"),
             content=ft.Text(f"确定要结束进程「{name}」(PID: {pid}) 吗？"),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
                 ft.OutlinedButton("温和退出 (SIGTERM)", on_click=lambda _: _do(False)),
                 ft.Button("强制杀死 (SIGKILL)", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=lambda _: _do(True)),
             ],

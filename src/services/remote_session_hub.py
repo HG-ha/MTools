@@ -240,7 +240,12 @@ class RdpManagedSession:
                     try:
                         if proc.poll() is None:
                             proc.terminate()
-                        err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+                        try:
+                            _, err_b = proc.communicate(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            proc.kill()
+                            _, err_b = proc.communicate(timeout=2)
+                        err = (err_b.decode("utf-8", errors="replace") if err_b else "").strip()
                     except Exception:
                         pass
                     raise RuntimeError(f"RDP SSH 跳板隧道建立失败: {err or '超时'}")

@@ -4,8 +4,8 @@
 提供单图切分（九宫格）功能的用户界面。
 """
 
+import asyncio
 import os
-import threading
 import time
 from pathlib import Path
 from typing import Callable, Optional
@@ -76,7 +76,7 @@ class ImagePuzzleSplitView(ft.Container):
         
         # 实时预览支持
         self._last_update_time: float = 0.0
-        self._update_timer: Optional[threading.Timer] = None
+        self._update_timer: Optional[asyncio.Task] = None
         self._auto_preview_enabled: bool = False  # 是否启用自动预览（默认关闭以提升性能）
         
         self.expand: bool = True
@@ -483,16 +483,24 @@ class ImagePuzzleSplitView(ft.Container):
             self._clear_preview()
     
     def _schedule_auto_preview(self) -> None:
-        """安排自动预览更新（使用防抖机制）。"""
+        """安排自动预览更新（使用事件循环防抖任务）。"""
         self._clear_preview()
-        # 取消之前的定时器
-        if self._update_timer is not None:
+        # 取消之前的任务
+        if self._update_timer is not None and not self._update_timer.done():
             self._update_timer.cancel()
-        
-        # 设置新的定时器，延迟500ms后生成预览
-        self._update_timer = threading.Timer(0.5, self._auto_generate_preview)
-        self._update_timer.daemon = True
-        self._update_timer.start()
+        page = getattr(self, "_page", None)
+        if page is None or not hasattr(page, "run_task"):
+            return
+
+        async def _debounced() -> None:
+            try:
+                await asyncio.sleep(0.5)
+                if self.content is not None and self._auto_preview_enabled and self.selected_file:
+                    self._auto_generate_preview()
+            except asyncio.CancelledError:
+                pass
+
+        self._update_timer = page.run_task(_debounced)
     
     def _auto_generate_preview(self) -> None:
         """自动生成预览（防抖后触发）。"""
@@ -541,7 +549,7 @@ class ImagePuzzleSplitView(ft.Container):
         )
         if result and len(result) > 0:
             self.bg_image_path = Path(result[0].path)
-            self.bg_image_button.text = f"背景: {self.bg_image_path.name[:15]}..."
+            self.bg_image_button.content = f"背景: {self.bg_image_path.name[:15]}..."
             try:
                 self._page.update()
             except Exception:
@@ -1339,7 +1347,7 @@ class ImagePuzzleSplitView(ft.Container):
                         output_path = output_path.with_suffix('.png')
                 
                 # 如果使用了透明度，强制使用 PNG 格式
-                if not save_as_gif and has_transparency and output_path.suffix.lower() in ['.jpg', '.jpeg']:
+                if not save_as_gif and has_transparency and output_path.suffix.lower() in ['.jpg', '.jpeg', '.jfif']:
                     output_path = output_path.with_suffix('.png')
                     self._show_snackbar("检测到透明度效果，已自动转换为 PNG 格式", ft.Colors.BLUE)
                 
@@ -1391,7 +1399,9 @@ class ImagePuzzleSplitView(ft.Container):
                 if image is None:
                     raise Exception("无法提取 GIF 帧")
             else:
-                image = Image.open(self.selected_file)
+                with Image.open(self.selected_file) as raw_img:
+                    raw_img.load()
+                    image = raw_img.copy()
             
             # 切分并重新拼接
             result, _ = self._split_and_reassemble(
@@ -1401,17 +1411,23 @@ class ImagePuzzleSplitView(ft.Container):
                 piece_opacity, bg_opacity
             )
             
-            # 保存图片 - 使用与预览相同的方式
-            if result.mode == 'RGBA' and output_path.suffix.lower() in ['.jpg', '.jpeg']:
-                # RGBA 转 JPG：创建白色背景并合成
-                rgb_image = Image.new('RGB', result.size, (255, 255, 255))
-                rgb_image.paste(result, mask=result.split()[3])
-                rgb_image.save(output_path, quality=95)
-            elif output_path.suffix.lower() in ['.jpg', '.jpeg']:
-                # RGB 保存为 JPG
-                result.save(output_path, quality=95)
+            # 保存图片 - 规范化 JFIF/JPG/TIF 与 RGBA->JPEG
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            ext = output_path.suffix.lower()
+            if ext in ['.jpg', '.jpeg', '.jfif']:
+                if result.mode in ('RGBA', 'LA', 'PA', 'P'):
+                    rgba = result.convert('RGBA')
+                    rgb_image = Image.new('RGB', rgba.size, (255, 255, 255))
+                    rgb_image.paste(rgba, mask=rgba.split()[-1])
+                    rgb_image.save(output_path, format='JPEG', quality=95)
+                else:
+                    if result.mode != 'RGB':
+                        result = result.convert('RGB')
+                    result.save(output_path, format='JPEG', quality=95)
+            elif ext in ['.tif', '.tiff']:
+                result.save(output_path, format='TIFF')
             else:
-                # PNG 格式 - 完全保留透明度信息
+                # PNG 等格式 - 完全保留透明度信息
                 result.save(output_path)
             
             self._show_snackbar(f"保存成功: {output_path.name}", ft.Colors.GREEN)
@@ -1962,6 +1978,7 @@ class ImagePuzzleSplitView(ft.Container):
         self._preview_revision += 1
         if self._update_timer is not None:
             self._update_timer.cancel()
+            self._update_timer = None
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

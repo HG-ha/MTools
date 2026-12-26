@@ -225,23 +225,28 @@ class CronToolView(ft.Container):
         
         desc = "执行规则: "
         
-        # 简单的规则识别
+        # 简单的规则识别（仅在 day/month/weekday 均为 * 时描述为每小时/每天）
+        all_date_wild = day == "*" and month == "*" and weekday == "*"
         if cron_expr == "* * * * *":
             return "执行规则: 每分钟执行一次"
-        elif minute == "0" and hour == "*":
+        elif minute == "0" and hour == "*" and all_date_wild:
             return "执行规则: 每小时整点执行"
-        elif minute == "0" and hour == "0":
+        elif minute == "0" and hour == "0" and all_date_wild:
             return "执行规则: 每天凌晨0点执行"
-        elif minute == "0" and hour == "12":
+        elif minute == "0" and hour == "12" and all_date_wild:
             return "执行规则: 每天中午12点执行"
-        elif "*/15" in minute:
+        elif "*/15" in minute and hour == "*" and all_date_wild:
             return "执行规则: 每15分钟执行一次"
-        elif weekday == "1-5" and day == "*":
+        elif weekday == "1-5" and day == "*" and month == "*":
             return f"执行规则: 每个工作日 {hour}:{minute} 执行"
-        elif weekday != "*":
+        elif weekday != "*" and day == "*" and month == "*":
             return f"执行规则: 每周{weekday} {hour}:{minute} 执行"
+        elif day != "*" and month == "*" and weekday == "*":
+            return f"执行规则: 每月{day}日 {hour}:{minute} 执行"
+        elif day != "*" and month != "*" and weekday == "*":
+            return f"执行规则: 每年{month}月{day}日 {hour}:{minute} 执行"
         else:
-            return f"执行规则: 自定义时间规则"
+            return "执行规则: 自定义时间规则"
     
     def _clear(self, e):
         self.cron_input.current.value = ""

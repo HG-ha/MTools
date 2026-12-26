@@ -20,7 +20,8 @@ from typing import Optional, Dict, List, Any, Callable
 from constants import PADDING_LARGE, PADDING_MEDIUM, PADDING_SMALL
 from services.sogou_search_service import SogouSearchService
 from utils import logger
-from utils.file_utils import pick_files
+from utils.file_utils import is_safe_http_url, pick_files
+from utils.lifecycle import close_dialog as _close_dlg
 
 
 class ImageSearchView(ft.Container):
@@ -400,6 +401,9 @@ class ImageSearchView(ft.Container):
             self._page.run_task(self._launch_url, url)
 
     async def _launch_url(self, url: str) -> None:
+        if not is_safe_http_url(url):
+            self._show_snackbar("已拦截不安全的链接协议（仅支持 http/https）", ft.Colors.ORANGE)
+            return
         await ft.UrlLauncher().launch_url(url)
     
     async def _copy_to_clipboard(self, text: str, label: str = "内容"):
@@ -453,14 +457,16 @@ class ImageSearchView(ft.Container):
         
     def _show_error(self, message: str):
         """显示错误消息"""
-        def close_dialog(e):
-            self._page.pop_dialog()
+        dialog: Optional[ft.AlertDialog] = None
+
+        def close_err_dialog(e):
+            _close_dlg(self._page, dialog)
             
         dialog = ft.AlertDialog(
             title=ft.Text("错误"),
             content=ft.Text(message),
             actions=[
-                ft.TextButton("确定", on_click=close_dialog),
+                ft.TextButton("确定", on_click=close_err_dialog),
             ],
         )
         
@@ -492,6 +498,12 @@ class ImageSearchView(ft.Container):
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
+        svc = getattr(self, "search_service", None)
+        if svc is not None and self._page is not None and hasattr(self._page, "run_task"):
+            try:
+                self._page.run_task(svc.close)
+            except Exception:
+                pass
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

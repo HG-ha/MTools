@@ -25,6 +25,7 @@ from constants import (
     WhisperModelInfo,
 )
 from utils import format_file_size, logger, get_unique_path
+from utils.lifecycle import close_dialog, is_control_mounted
 from ._compat import pick_files
 
 
@@ -122,7 +123,7 @@ class VideoSubtitlePreviewSettingsMixin:
 
         if update_ui:
             try:
-                if self.page is not None:
+                if is_control_mounted(self):
                     self.font_preview.update()
             except Exception:
                 pass
@@ -142,12 +143,13 @@ class VideoSubtitlePreviewSettingsMixin:
         try:
             # 打开视频获取第一帧
             cap = cv2.VideoCapture(str(file_path))
-            if not cap.isOpened():
-                self._show_snackbar("无法打开视频文件")
-                return
-            
-            ret, frame = cap.read()
-            cap.release()
+            try:
+                if not cap.isOpened():
+                    self._show_snackbar("无法打开视频文件")
+                    return
+                ret, frame = cap.read()
+            finally:
+                cap.release()
             
             if not ret or frame is None:
                 self._show_snackbar("无法读取视频帧")
@@ -411,7 +413,7 @@ class VideoSubtitlePreviewSettingsMixin:
 
     def _close_preview_dialog(self, dialog: ft.AlertDialog) -> None:
         """关闭预览对话框。"""
-        self._page.pop_dialog()
+        close_dialog(self._page, dialog)
 
     def _get_video_settings(self, file_path: Path) -> Dict[str, Any]:
         """获取视频的字幕设置（如果有自定义设置则使用，否则使用全局设置）。"""
@@ -447,19 +449,21 @@ class VideoSubtitlePreviewSettingsMixin:
         
         # 获取视频信息
         cap = cv2.VideoCapture(str(file_path))
-        if not cap.isOpened():
-            self._show_snackbar("无法打开视频文件")
-            return
-        
-        total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-        fps = cap.get(cv2.CAP_PROP_FPS) or 30
-        duration = total_frames / fps if fps > 0 else 0
-        video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        
-        # 读取第一帧
-        ret, first_frame = cap.read()
-        cap.release()
+        try:
+            if not cap.isOpened():
+                self._show_snackbar("无法打开视频文件")
+                return
+            
+            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+            fps = cap.get(cv2.CAP_PROP_FPS) or 30
+            duration = total_frames / fps if fps > 0 else 0
+            video_width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+            video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+            
+            # 读取第一帧
+            ret, first_frame = cap.read()
+        finally:
+            cap.release()
         
         if not ret or first_frame is None:
             self._show_snackbar("无法读取视频帧")
@@ -681,15 +685,19 @@ class VideoSubtitlePreviewSettingsMixin:
             
             # 读取对应帧
             cap = cv2.VideoCapture(str(file_path))
-            if cap.isOpened():
-                frame_num = int(seek_time * fps)
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
-                ret, frame = cap.read()
+            try:
+                if cap.isOpened():
+                    frame_num = int(seek_time * fps)
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_num)
+                    ret, frame = cap.read()
+                else:
+                    ret, frame = False, None
+            finally:
                 cap.release()
-                
-                if ret and frame is not None:
-                    current_frame[0] = frame
-                    render_preview()
+            
+            if ret and frame is not None:
+                current_frame[0] = frame
+                render_preview()
         
         def on_setting_change(e):
             """设置变化时更新预览。"""
@@ -1077,9 +1085,11 @@ class VideoSubtitlePreviewSettingsMixin:
             on_change=on_setting_change,
         )
         
+        dialog = None
+
         def cleanup_and_close():
             """清理资源并关闭对话框。"""
-            self._page.pop_dialog()
+            close_dialog(self._page, dialog)
         
         def save_settings(e):
             """保存设置。"""

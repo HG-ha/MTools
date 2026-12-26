@@ -272,9 +272,15 @@ class DepthEstimator:
             out.parent.mkdir(parents=True, exist_ok=True)
             save_format = "GIF"
             suffix = out.suffix.lower()
-            if suffix == ".webp" or source_format == "WEBP":
+            if suffix == ".webp":
                 save_format = "WEBP"
-            elif suffix in {".png", ".apng"} or source_format == "PNG":
+            elif suffix in {".png", ".apng"}:
+                save_format = "PNG"
+            elif suffix == ".gif":
+                save_format = "GIF"
+            elif source_format == "WEBP":
+                save_format = "WEBP"
+            elif source_format == "PNG":
                 save_format = "PNG"
             save_kwargs = {
                 "save_all": True,

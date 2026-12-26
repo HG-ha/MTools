@@ -235,8 +235,10 @@ class ImageDocScanView(ft.Container):
             enhance_mode = self.enhance_dropdown.value or "shadow_remove"
             last_out: Optional[Path] = None
 
-            for src in self.selected_files:
+            files_snapshot = list(self.selected_files)
+            for src in files_snapshot:
                 out_dir = self.output_options.resolve_dir(src)
+                out_dir.mkdir(parents=True, exist_ok=True)
                 out = get_unique_path(out_dir / f"{src.stem}_scan.png", add_sequence=add_seq)
                 await asyncio.to_thread(
                     self.extra_service.scan_document,
@@ -246,7 +248,7 @@ class ImageDocScanView(ft.Container):
 
             if last_out is not None:
                 self.output_options.set_last_output(last_out)
-                self.status_text.value = f"已完成 {len(self.selected_files)} 张，保存至 {last_out.parent}"
+                self.status_text.value = f"已完成 {len(files_snapshot)} 张，保存至 {last_out.parent}"
             self._show_snackbar("文档扫描处理完成", ft.Colors.GREEN)
         except Exception as exc:
             logger.error(f"文档扫描矫正失败: {exc}")
@@ -269,7 +271,8 @@ class ImageDocScanView(ft.Container):
 
     def _safe_update(self) -> None:
         try:
-            if self._page:
+            from utils.lifecycle import is_control_mounted
+            if self._page and is_control_mounted(self):
                 self._page.update()
         except Exception:
             pass

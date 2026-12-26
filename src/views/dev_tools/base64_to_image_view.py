@@ -399,13 +399,13 @@ class Base64ToImageView(ft.Container):
         try:
             content = text_file.read_text(encoding='utf-8').strip()
             self.base64_input.value = content
-            self._on_convert(None)  # 自动触发转换
+            self._on_decode(None)  # 自动触发转换
             self._show_message(f"已加载: {text_file.name}", ft.Colors.GREEN)
         except UnicodeDecodeError:
             try:
                 content = text_file.read_text(encoding='latin-1').strip()
                 self.base64_input.value = content
-                self._on_convert(None)
+                self._on_decode(None)
                 self._show_message(f"已加载: {text_file.name}", ft.Colors.GREEN)
             except Exception as e:
                 self._show_message(f"读取文件失败: {e}", ft.Colors.RED)

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import urllib.request
 from typing import Callable, Optional
 
@@ -131,9 +132,9 @@ class WebhookInspectorView(ft.Container):
                 body=self.mock_body_input.value or '{"ok": true}',
             )
             port = int((self.port_input.value or "0").strip() or "0")
-            info = self.capture.start(host="0.0.0.0", port=port)
+            info = self.capture.start(host="127.0.0.1", port=port)
             self._endpoint_url = f"http://127.0.0.1:{info['port']}/webhook"
-            self.endpoint_text.value = f"监听中 → 本机: {self._endpoint_url}  |  局域网: {info['lan_url']}"
+            self.endpoint_text.value = f"监听中（仅本机）→ {self._endpoint_url}"
             self.start_btn.disabled = True
             self.stop_btn.disabled = False
         except Exception as exc:
@@ -192,13 +193,12 @@ class WebhookInspectorView(ft.Container):
         if not rec:
             return
         url = f"http://127.0.0.1:{self.capture.port or 9090}{rec.get('path', '/webhook')}"
-        curl_parts = [f"curl -X {rec['method']} '{url}'"]
+        curl_parts = [f"curl -X {shlex.quote(str(rec['method']))} {shlex.quote(url)}"]
         for k, v in (rec.get("headers") or {}).items():
             if k.lower() not in ("host", "content-length"):
-                curl_parts.append(f"-H '{k}: {v}'")
+                curl_parts.append(f"-H {shlex.quote(f'{k}: {v}')}")
         if rec.get("body"):
-            body_esc = str(rec["body"]).replace("'", "'\\''")
-            curl_parts.append(f"-d '{body_esc}'")
+            curl_parts.append(f"-d {shlex.quote(str(rec['body']))}")
         send_to_tool(self._page, "dev.http_client", text=" ".join(curl_parts))
 
     def _on_clear(self, e=None) -> None:

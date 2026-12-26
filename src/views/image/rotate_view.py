@@ -572,6 +572,8 @@ class ImageRotateView(ft.Container):
                 )
             )
         
+        dialog: Optional[ft.AlertDialog] = None
+
         def close_dialog(apply: bool):
             if apply:
                 # 应用选择的颜色（包含透明度）
@@ -584,7 +586,8 @@ class ImageRotateView(ft.Container):
                 self._update_fill_color_display()
                 # 更新预览
                 self._update_preview()
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _close_dlg
+            _close_dlg(self._page, dialog)
         
         # 创建对话框
         dialog = ft.AlertDialog(
@@ -853,10 +856,12 @@ class ImageRotateView(ft.Container):
                 except Exception:
                     angle = 0
                 
-                # 使用当前填充颜色
+                # 使用当前填充颜色（L/1/P 等模式先转 RGBA 再填充，避免 tuple fillcolor 报错）
                 fill_color = self.current_fill_color
-                
-                preview_img = frame.rotate(angle, expand=True, fillcolor=fill_color)
+                rot_base = frame.convert("RGBA") if frame.mode not in ("RGB", "RGBA") else frame
+                if rot_base.mode == "RGB" and len(fill_color) == 4:
+                    fill_color = fill_color[:3]
+                preview_img = rot_base.rotate(angle, expand=True, fillcolor=fill_color)
             else:
                 preview_img = frame
             
@@ -927,51 +932,50 @@ class ImageRotateView(ft.Container):
                 
                 try:
                     # 读取图片
-                    img = Image.open(file_path)
-                    is_gif = getattr(img, "is_animated", False)
+                    with Image.open(file_path) as raw_img:
+                        is_gif = getattr(raw_img, "is_animated", False)
+                        
+                        if is_gif:
+                            # 处理 GIF 动图
+                            frames = []
+                            durations = []
+                            
+                            for frame in ImageSequence.Iterator(raw_img):
+                                frame = frame.copy()
+                                
+                                # 执行操作
+                                if self.current_operation == "rotate_90":
+                                    processed_frame = frame.rotate(-90, expand=True)
+                                elif self.current_operation == "rotate_180":
+                                    processed_frame = frame.rotate(180, expand=True)
+                                elif self.current_operation == "rotate_270":
+                                    processed_frame = frame.rotate(90, expand=True)
+                                elif self.current_operation == "flip_horizontal":
+                                    processed_frame = frame.transpose(Image.FLIP_LEFT_RIGHT)
+                                elif self.current_operation == "flip_vertical":
+                                    processed_frame = frame.transpose(Image.FLIP_TOP_BOTTOM)
+                                elif self.current_operation == "rotate_custom":
+                                    try:
+                                        angle = float(self.custom_angle_field.value)
+                                    except Exception:
+                                        angle = 0
+                                    fill_color = self.current_fill_color
+                                    rot_base = frame.convert("RGBA") if frame.mode not in ("RGB", "RGBA") else frame
+                                    if rot_base.mode == "RGB" and len(fill_color) == 4:
+                                        fill_color = fill_color[:3]
+                                    processed_frame = rot_base.rotate(angle, expand=True, fillcolor=fill_color)
+                                else:
+                                    processed_frame = frame
+                                
+                                frames.append(processed_frame)
+                                durations.append(frame.info.get('duration', 100))
+                            
+                            img = frames[0]
+                        else:
+                            img = raw_img.copy()
                     
-                    if is_gif:
-                        # 处理 GIF 动图
-                        frames = []
-                        durations = []
-                        
-                        for frame in ImageSequence.Iterator(img):
-                            frame = frame.copy()
-                            
-                            # 执行操作
-                            if self.current_operation == "rotate_90":
-                                processed_frame = frame.rotate(-90, expand=True)
-                            elif self.current_operation == "rotate_180":
-                                processed_frame = frame.rotate(180, expand=True)
-                            elif self.current_operation == "rotate_270":
-                                processed_frame = frame.rotate(90, expand=True)
-                            elif self.current_operation == "flip_horizontal":
-                                processed_frame = frame.transpose(Image.FLIP_LEFT_RIGHT)
-                            elif self.current_operation == "flip_vertical":
-                                processed_frame = frame.transpose(Image.FLIP_TOP_BOTTOM)
-                            elif self.current_operation == "rotate_custom":
-                                # 自定义角度旋转
-                                try:
-                                    angle = float(self.custom_angle_field.value)
-                                except Exception:
-                                    angle = 0
-                                
-                                # 使用当前填充颜色
-                                fill_color = self.current_fill_color
-                                
-                                processed_frame = frame.rotate(angle, expand=True, fillcolor=fill_color)
-                            else:
-                                processed_frame = frame
-                            
-                            frames.append(processed_frame)
-                            durations.append(frame.info.get('duration', 100))
-                        
-                        # GIF 处理完成，保存所有帧
-                        img = frames[0]  # 用于后续保存
-                        
-                    else:
+                    if not is_gif:
                         # 处理静态图片
-                        # 执行操作
                         if self.current_operation == "rotate_90":
                             img = img.rotate(-90, expand=True)
                         elif self.current_operation == "rotate_180":
@@ -983,18 +987,15 @@ class ImageRotateView(ft.Container):
                         elif self.current_operation == "flip_vertical":
                             img = img.transpose(Image.FLIP_TOP_BOTTOM)
                         elif self.current_operation == "rotate_custom":
-                            # 自定义角度旋转
                             try:
                                 angle = float(self.custom_angle_field.value)
                             except Exception:
                                 angle = 0
-                            
-                            # 使用当前填充颜色
                             fill_color = self.current_fill_color
-                            
-                            # 旋转图片
-                            # expand=True 会自动扩展画布以容纳旋转后的图片
-                            img = img.rotate(angle, expand=True, fillcolor=fill_color)
+                            rot_base = img.convert("RGBA") if img.mode not in ("RGB", "RGBA") else img
+                            if rot_base.mode == "RGB" and len(fill_color) == 4:
+                                fill_color = fill_color[:3]
+                            img = rot_base.rotate(angle, expand=True, fillcolor=fill_color)
                     
                     # 确定输出路径和格式
                     output_mode = self.output_mode_radio.value
@@ -1015,17 +1016,21 @@ class ImageRotateView(ft.Container):
                         output_dir.mkdir(parents=True, exist_ok=True)
                         output_path = output_dir / f"{file_path.stem}{ext}"
                     else:  # same
-                        # 生成新文件名
                         output_path = file_path.parent / f"{file_path.stem}_rotated{ext}"
                     
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
                     # 根据全局设置决定是否添加序号（覆盖模式除外）
                     if output_mode != "overwrite":
                         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
                         output_path = get_unique_path(output_path, add_sequence=add_sequence)
                     
+                    if output_format in ("JPG", "JFIF"):
+                        output_format = "JPEG"
+                    elif output_format == "TIF":
+                        output_format = "TIFF"
+                    
                     # 保存
                     if is_gif and output_format == "GIF":
-                        # 保存 GIF 动图
                         frames[0].save(
                             output_path,
                             format='GIF',
@@ -1036,22 +1041,21 @@ class ImageRotateView(ft.Container):
                             optimize=False,
                         )
                     else:
-                        # 处理JPEG格式的RGBA图片
-                        if output_format == "JPEG" or output_format == "JPG":
-                            if img.mode in ("RGBA", "LA", "P"):
-                                rgb_img = Image.new("RGB", img.size, (255, 255, 255))
-                                if img.mode == "P":
-                                    img = img.convert("RGBA")
-                                rgb_img.paste(img, mask=img.split()[-1] if img.mode in ("RGBA", "LA") else None)
+                        if output_format == "JPEG":
+                            if img.mode in ("RGBA", "LA", "PA", "P"):
+                                rgba = img.convert("RGBA")
+                                rgb_img = Image.new("RGB", rgba.size, (255, 255, 255))
+                                rgb_img.paste(rgba, mask=rgba.split()[-1])
                                 img = rgb_img
-                            output_format = "JPEG"
-                        
-                        # 保存静态图片
+                            elif img.mode != "RGB":
+                                img = img.convert("RGB")
                         img.save(output_path, format=output_format)
                     
                     success_count += 1
                 
                 except Exception as ex:
+                    from utils import logger
+                    logger.error(f"旋转/翻转失败 {file_path.name}: {ex}")
                     continue
             
             # 完成进度显示

@@ -470,12 +470,14 @@ class ImageFormatView(ft.Container):
         
         if result:
             folder: Path = Path(result)
-            # 获取文件夹中的所有图片
-            extensions: List[str] = [".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico"]
+            # 获取文件夹中的所有图片（去重大小写扩展名）
+            ext_set = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico"}
+            seen = set()
             self.selected_files = []
-            for ext in extensions:
-                self.selected_files.extend(folder.glob(f"*{ext}"))
-                self.selected_files.extend(folder.glob(f"*{ext.upper()}"))
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in ext_set and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             self._update_file_list()
     
     def _update_file_list(self) -> None:
@@ -789,16 +791,24 @@ class ImageFormatView(ft.Container):
                 
                 if frame_image:
                     try:
-                        # 保存提取的帧
-                        if target_format in [".jpg", ".jpeg"]:
-                            # JPG 不支持透明通道
-                            frame_image = frame_image.convert("RGB")
-                        
-                        # 保存时应用质量设置
-                        if target_format in [".jpg", ".jpeg", ".webp"]:
-                            frame_image.save(output_path, quality=quality)
-                        else:
-                            frame_image.save(output_path)
+                        output_path.parent.mkdir(parents=True, exist_ok=True)
+                        # 保存提取的帧（兼容 jfif/jpg/tif 及透明通道）
+                        fmt_map = {".jpg": "JPEG", ".jpeg": "JPEG", ".jfif": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}
+                        save_kwargs = {}
+                        if target_format.lower() in fmt_map:
+                            save_kwargs["format"] = fmt_map[target_format.lower()]
+                        if target_format.lower() in [".jpg", ".jpeg", ".jfif"]:
+                            if frame_image.mode in ("RGBA", "LA", "PA", "P"):
+                                rgba = frame_image.convert("RGBA")
+                                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                                bg.paste(rgba, mask=rgba.split()[-1])
+                                frame_image = bg
+                            elif frame_image.mode != "RGB":
+                                frame_image = frame_image.convert("RGB")
+                            save_kwargs["quality"] = quality
+                        elif target_format.lower() == ".webp":
+                            save_kwargs["quality"] = quality
+                        frame_image.save(output_path, **save_kwargs)
                         
                         success_count += 1
                     except Exception as ex:
@@ -807,6 +817,7 @@ class ImageFormatView(ft.Container):
                     logger.error(f"提取 GIF 帧失败: {input_path}")
             else:
                 # 普通转换
+                output_path.parent.mkdir(parents=True, exist_ok=True)
                 success: bool = self.image_service.convert_format(
                     input_path,
                     output_path,
@@ -824,7 +835,12 @@ class ImageFormatView(ft.Container):
         self.progress_text.value = result_message
         self.progress_text.update()
         
-        self._show_message("转换完成！", ft.Colors.GREEN)
+        if success_count == total and total > 0:
+            self._show_message("转换完成！", ft.Colors.GREEN)
+        elif success_count > 0:
+            self._show_message(f"部分转换完成 ({success_count}/{total})", ft.Colors.ORANGE)
+        else:
+            self._show_message("转换失败，请检查文件或目标格式", ft.Colors.ORANGE)
     
     def _on_back_click(self, e: ft.ControlEvent) -> None:
         """返回按钮点击事件。"""

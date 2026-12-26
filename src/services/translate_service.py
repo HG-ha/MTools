@@ -158,8 +158,9 @@ class TranslateService:
             sess = await self._get_bing_web_session(force_refresh=(attempt > 0))
             if not sess:
                 return None
-            req_idx = int(sess.get("count", 1))
-            sess["count"] = req_idx + 1
+            async with self._token_lock:
+                req_idx = int(sess.get("count", 1))
+                sess["count"] = req_idx + 1
             url = f"https://{sess['host']}/ttranslatev3"
             params = {
                 "isVertical": "1",
@@ -217,16 +218,39 @@ class TranslateService:
                 timeout=12.0,
                 headers={"User-Agent": _BROWSER_UA},
             ) as client:
-                resp = await client.get(
-                    "https://translate.googleapis.com/translate_a/single",
-                    params={
-                        "client": "gtx",
-                        "sl": sl,
-                        "tl": tl,
-                        "dt": "t",
-                        "q": text,
-                    },
-                )
+                if len(text) > 1200:
+                    resp = await client.post(
+                        "https://translate.googleapis.com/translate_a/single",
+                        params={
+                            "client": "gtx",
+                            "sl": sl,
+                            "tl": tl,
+                            "dt": "t",
+                        },
+                        data={"q": text},
+                    )
+                else:
+                    resp = await client.get(
+                        "https://translate.googleapis.com/translate_a/single",
+                        params={
+                            "client": "gtx",
+                            "sl": sl,
+                            "tl": tl,
+                            "dt": "t",
+                            "q": text,
+                        },
+                    )
+                    if resp.status_code == 414:
+                        resp = await client.post(
+                            "https://translate.googleapis.com/translate_a/single",
+                            params={
+                                "client": "gtx",
+                                "sl": sl,
+                                "tl": tl,
+                                "dt": "t",
+                            },
+                            data={"q": text},
+                        )
                 if resp.status_code != 200:
                     return None, f"HTTP {resp.status_code}"
                 data = resp.json()
@@ -316,13 +340,28 @@ class TranslateService:
                     return out
 
         results: List[str] = []
+        failed_count = 0
+        last_err = ""
         for i, item in enumerate(texts):
-            res = await self.translate(str(item), target_lang=target_lang, source_lang=source_lang)
-            results.append(str((res.get("data") or {}).get("text") or item))
+            item_s = str(item)
+            if not item_s.strip():
+                results.append(item_s)
+            else:
+                res = await self.translate(item_s, target_lang=target_lang, source_lang=source_lang)
+                if res.get("code") == 200:
+                    results.append(str((res.get("data") or {}).get("text") or item_s))
+                else:
+                    failed_count += 1
+                    last_err = str(res.get("message") or "翻译失败")
+                    results.append(item_s)
             if progress_callback:
                 progress_callback(i + 1, total)
             if i < total - 1:
                 await asyncio.sleep(0.04)
+        if failed_count and failed_count == len(non_empty_indices):
+            raise RuntimeError(f"批量翻译全部失败 ({failed_count}/{len(non_empty_indices)}): {last_err}")
+        if failed_count:
+            logger.warning(f"批量翻译部分失败 ({failed_count}/{len(non_empty_indices)}): {last_err}")
         return results
 
     @staticmethod

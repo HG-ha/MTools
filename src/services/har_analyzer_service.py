@@ -349,24 +349,56 @@ class HarAnalyzerService:
                     req["url"] = urllib.parse.urlunsplit(
                         (sp.scheme, sp.netloc, sp.path, urllib.parse.urlencode(redacted_pairs), sp.fragment)
                     )
+                def _scrub_json(obj: Any) -> Any:
+                    if isinstance(obj, dict):
+                        return {
+                            k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_PARAM_KEYS else _scrub_json(v))
+                            for k, v in obj.items()
+                        }
+                    if isinstance(obj, list):
+                        return [_scrub_json(it) for it in obj]
+                    return obj
+
                 post = req.get("postData")
                 if isinstance(post, dict):
                     _scrub_kv_list(post.get("params"))
                     txt = str(post.get("text") or "").strip()
-                    if txt.startswith("{"):
+                    mime = str(post.get("mimeType") or "").lower()
+                    if txt.startswith(("{", "[")):
                         try:
                             jobj = json.loads(txt)
-                            if isinstance(jobj, dict):
-                                for k in list(jobj.keys()):
-                                    if k.lower() in _SENSITIVE_PARAM_KEYS:
-                                        jobj[k] = "[REDACTED]"
-                                post["text"] = json.dumps(jobj, ensure_ascii=False)
+                            post["text"] = json.dumps(_scrub_json(jobj), ensure_ascii=False)
                         except Exception:
                             pass
+                    elif ("x-www-form-urlencoded" in mime or "=" in txt) and txt:
+                        q_pairs = urllib.parse.parse_qsl(txt, keep_blank_values=True)
+                        if q_pairs:
+                            redacted_pairs = [
+                                (k, "[REDACTED]" if k.lower() in _SENSITIVE_PARAM_KEYS else v)
+                                for k, v in q_pairs
+                            ]
+                            post["text"] = urllib.parse.urlencode(redacted_pairs)
 
             resp = entry.get("response")
             if isinstance(resp, dict):
                 _scrub_headers(resp.get("headers"))
                 resp["cookies"] = []
+                content = resp.get("content")
+                if isinstance(content, dict):
+                    rtxt = str(content.get("text") or "").strip()
+                    if rtxt.startswith(("{", "[")):
+                        try:
+                            def _scrub_resp_json(obj: Any) -> Any:
+                                if isinstance(obj, dict):
+                                    return {
+                                        k: ("[REDACTED]" if str(k).lower() in _SENSITIVE_PARAM_KEYS else _scrub_resp_json(v))
+                                        for k, v in obj.items()
+                                    }
+                                if isinstance(obj, list):
+                                    return [_scrub_resp_json(it) for it in obj]
+                                return obj
+                            content["text"] = json.dumps(_scrub_resp_json(json.loads(rtxt)), ensure_ascii=False)
+                        except Exception:
+                            pass
 
         return json.dumps(doc, ensure_ascii=False, indent=2)

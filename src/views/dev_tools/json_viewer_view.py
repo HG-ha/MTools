@@ -694,19 +694,15 @@ class JsonTreeNode(ft.Container):
             if page is None:
                 return
             
-            # 关闭可能存在的旧对话框
-            if hasattr(page, 'dialog') and page.dialog:
-                try:
-                    page.pop_dialog()
-                except Exception:
-                    pass
-            
             # 创建小型弹出菜单
+            dialog: Optional[ft.AlertDialog] = None
+
             def close_menu():
-                page.pop_dialog()
+                from utils.lifecycle import close_dialog
+                close_dialog(page, dialog)
             
             def copy_and_close(text):
-                self._copy_to_clipboard(page, text)
+                page.run_task(self._copy_to_clipboard, page, text)
                 close_menu()
             
             def copy_value_and_close():
@@ -714,7 +710,7 @@ class JsonTreeNode(ft.Container):
                     text = json.dumps(self.value, ensure_ascii=False, indent=2)
                 else:
                     text = str(self.value)
-                self._copy_to_clipboard(page, text)
+                page.run_task(self._copy_to_clipboard, page, text)
                 close_menu()
             
             dialog = ft.AlertDialog(
@@ -789,7 +785,7 @@ class JsonTreeNode(ft.Container):
                 text = json.dumps(self.value, ensure_ascii=False, indent=2)
             else:
                 text = str(self.value)
-            self._copy_to_clipboard(page, text)
+            page.run_task(self._copy_to_clipboard, page, text)
         except Exception as ex:
             logger.error(f"复制值失败: {ex}")
 
@@ -798,8 +794,8 @@ class JsonTreeNode(ft.Container):
         try:
             if page is None:
                 return
-            if hasattr(page, 'dialog') and page.dialog is not None:
-                page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(page)
         except Exception as ex:
             logger.error(f"关闭对话框失败: {ex}")
 

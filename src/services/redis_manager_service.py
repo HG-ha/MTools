@@ -27,7 +27,11 @@ _READONLY_REDIS_CMDS = {
     "SCARD", "SMEMBERS", "SISMEMBER", "SRANDMEMBER", "SSCAN",
     "ZCARD", "ZRANGE", "ZREVRANGE", "ZSCORE", "ZRANK", "ZCOUNT", "ZSCAN",
     "XLEN", "XRANGE", "XREVRANGE", "XINFO",
-    "SLOWLOG", "CLIENT", "MEMORY",
+}
+_READONLY_REDIS_SUBCMDS = {
+    "CLIENT": {"LIST", "INFO", "ID", "GETNAME"},
+    "MEMORY": {"USAGE", "STATS"},
+    "SLOWLOG": {"GET", "LEN"},
 }
 
 
@@ -357,39 +361,64 @@ class RedisManagerService:
         r = cls._client(conn_cfg, db_override)
         try:
             if kt == "string":
-                r.set(key, content)
+                if int(ttl) > 0:
+                    r.set(key, content, ex=int(ttl))
+                elif int(ttl) == -1:
+                    r.set(key, content)
+                else:
+                    r.set(key, content, keepttl=True)
             elif kt == "hash":
                 obj = json.loads(content)
                 if not isinstance(obj, dict) or not obj:
                     raise ValueError("Hash 内容须为非空 JSON 对象，如 {\"field\": \"value\"}")
-                r.delete(key)
-                r.hset(key, mapping={str(k): str(v) for k, v in obj.items()})
+                pipe = r.pipeline(transaction=True)
+                pipe.delete(key)
+                pipe.hset(key, mapping={str(k): str(v) for k, v in obj.items()})
+                if int(ttl) > 0:
+                    pipe.expire(key, int(ttl))
+                elif int(ttl) == -1:
+                    pipe.persist(key)
+                pipe.execute()
             elif kt == "list":
                 arr = json.loads(content)
                 if not isinstance(arr, list) or not arr:
                     raise ValueError("List 内容须为非空 JSON 数组，如 [\"a\", \"b\"]")
-                r.delete(key)
-                r.rpush(key, *[str(x) for x in arr])
+                pipe = r.pipeline(transaction=True)
+                pipe.delete(key)
+                pipe.rpush(key, *[str(x) for x in arr])
+                if int(ttl) > 0:
+                    pipe.expire(key, int(ttl))
+                elif int(ttl) == -1:
+                    pipe.persist(key)
+                pipe.execute()
             elif kt == "set":
                 arr = json.loads(content)
                 if not isinstance(arr, list) or not arr:
                     raise ValueError("Set 内容须为非空 JSON 数组，如 [\"a\", \"b\"]")
-                r.delete(key)
-                r.sadd(key, *[str(x) for x in arr])
+                pipe = r.pipeline(transaction=True)
+                pipe.delete(key)
+                pipe.sadd(key, *[str(x) for x in arr])
+                if int(ttl) > 0:
+                    pipe.expire(key, int(ttl))
+                elif int(ttl) == -1:
+                    pipe.persist(key)
+                pipe.execute()
             elif kt == "zset":
                 arr = json.loads(content)
                 if not isinstance(arr, list) or not arr:
                     raise ValueError("ZSet 内容须为 JSON 数组，如 [{\"member\": \"a\", \"score\": 1.0}]")
                 mapping = {str(it["member"]): float(it["score"]) for it in arr}
-                r.delete(key)
-                r.zadd(key, mapping)
+                pipe = r.pipeline(transaction=True)
+                pipe.delete(key)
+                pipe.zadd(key, mapping)
+                if int(ttl) > 0:
+                    pipe.expire(key, int(ttl))
+                elif int(ttl) == -1:
+                    pipe.persist(key)
+                pipe.execute()
             else:
                 raise ValueError(f"不支持写入类型: {kt}")
 
-            if int(ttl) > 0:
-                r.expire(key, int(ttl))
-            elif int(ttl) == -1:
-                r.persist(key)
             return {"ok": True, "key": key, "type": kt, "ttl": int(r.ttl(key))}
         finally:
             r.close()
@@ -424,8 +453,13 @@ class RedisManagerService:
         if not parts:
             raise ValueError("请输入 Redis 命令（如 INFO server 或 GET mykey）")
         cmd_upper = parts[0].upper()
-        if read_only and cmd_upper not in _READONLY_REDIS_CMDS:
-            raise PermissionError(f"当前处于「只读保护」模式，已拦截写/管理命令: {cmd_upper}")
+        if read_only:
+            if cmd_upper in _READONLY_REDIS_SUBCMDS:
+                sub = parts[1].upper() if len(parts) >= 2 else ""
+                if sub not in _READONLY_REDIS_SUBCMDS[cmd_upper]:
+                    raise PermissionError(f"当前处于「只读保护」模式，已拦截子命令: {cmd_upper} {sub}".strip())
+            elif cmd_upper not in _READONLY_REDIS_CMDS:
+                raise PermissionError(f"当前处于「只读保护」模式，已拦截写/管理命令: {cmd_upper}")
 
         t0 = time.perf_counter()
         r = cls._client(conn_cfg, db_override)

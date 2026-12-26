@@ -56,6 +56,7 @@ from services.face_swap_service import (
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
 from utils import format_file_size, get_unique_path, logger
+from utils.lifecycle import close_dialog
 from utils.file_utils import get_directory_path, pick_files
 
 _TRANSPARENT_1PX_PNG = (
@@ -256,6 +257,8 @@ class FaceSwapView(ModelToolView):
         self._zoom_dialog_base_img: Optional[ft.Image] = None
         self._sidebar_collapsed: bool = False
         self._prev_page_on_resized: Optional[Callable] = None
+        self._cam_restart_lock = threading.Lock()
+        self._model_mgr_dlg: Optional[ft.AlertDialog] = None
         self._resize_hooked: bool = False
         self._last_resize_ts: float = 0.0
 
@@ -1631,22 +1634,18 @@ class FaceSwapView(ModelToolView):
 
         fut = asyncio.get_running_loop().create_future()
 
+        dlg: Optional[ft.AlertDialog] = None
+
         def _accept(_e=None) -> None:
             self.config_service.set_config_value("face_swap_consent_accepted", True)
             if not fut.done():
                 fut.set_result(True)
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         def _decline(_e=None) -> None:
             if not fut.done():
                 fut.set_result(False)
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         body = ft.Column(
             controls=[
@@ -2565,6 +2564,10 @@ class FaceSwapView(ModelToolView):
                         pass
                 cap = cv2.VideoCapture(str(path))
                 if not cap.isOpened():
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
                     self._scrub_cap = None
                     self._scrub_cap_key = ""
                     self._scrub_last_pos = -999
@@ -2740,85 +2743,89 @@ class FaceSwapView(ModelToolView):
             threading.Thread(target=self._scrub_worker_loop, daemon=True, name="faceswap-scrub").start()
 
     def _scrub_worker_loop(self) -> None:
-        while not self._disposed and self._attached and not self._processing:
-            if not self._scrub_wake.wait(timeout=1.5):
+        try:
+            while not self._disposed and self._attached and not self._processing:
+                if not self._scrub_wake.wait(timeout=1.5):
+                    with self._scrub_req_lock:
+                        if self._scrub_pending_frame is None:
+                            return
+                self._scrub_wake.clear()
                 with self._scrub_req_lock:
-                    if self._scrub_pending_frame is None:
-                        self._scrub_worker_alive = False
-                        return
-            self._scrub_wake.clear()
-            with self._scrub_req_lock:
-                target_idx = self._scrub_pending_frame
-                self._scrub_pending_frame = None
-            if target_idx is None or not self.target_video_files or self.active_tab != "video":
-                continue
-
-            now = time.monotonic()
-            elapsed = now - self._last_scrub_push_ts
-            if elapsed < 0.034:
-                time.sleep(0.034 - elapsed)
-                # 睡眠期间若有更新的拖动位置到达，直接跳到最新位置避免解码过时帧
-                with self._scrub_req_lock:
-                    if self._scrub_pending_frame is not None:
-                        target_idx = self._scrub_pending_frame
-                        self._scrub_pending_frame = None
-
-            if self.active_tab != "video":
-                continue
-            idx_snap = self.active_video_idx
-            if not (0 <= idx_snap < len(self.target_video_files)):
-                continue
-            path = self.target_video_files[idx_snap]
-            frame, total, fps, sc = self._read_video_frame_cached(path, target_idx)
-            if frame is None:
-                continue
-
-            with self._scrub_cap_lock:
-                if self.active_tab != "video":
-                    if self._scrub_cap is not None:
-                        try:
-                            self._scrub_cap.release()
-                        except Exception:
-                            pass
-                        self._scrub_cap = None
-                        self._scrub_cap_key = ""
-                        self._scrub_last_pos = -999
-                    self._active_video_bgr = None
+                    target_idx = self._scrub_pending_frame
+                    self._scrub_pending_frame = None
+                files_snap = list(self.target_video_files)
+                if target_idx is None or not files_snap or self.active_tab != "video":
                     continue
-                vst = self._get_or_init_video_state(path)
-                vst.current_frame_idx = max(0, min(target_idx, max(0, total - 1))) if total > 0 else target_idx
-                vst.preview_scale = sc
-                self._active_video_bgr = frame
-                self._active_video_path_key = str(path.resolve())
 
-            url = encode_frame_jpeg_data_url(frame, quality=72, max_side=640)
-            if not url:
-                continue
-            self._last_scrub_push_ts = time.monotonic()
-            loop = self._ui_loop
-            if loop is None:
-                continue
+                now = time.monotonic()
+                elapsed = now - self._last_scrub_push_ts
+                if elapsed < 0.034:
+                    time.sleep(0.034 - elapsed)
+                    # 睡眠期间若有更新的拖动位置到达，直接跳到最新位置避免解码过时帧
+                    with self._scrub_req_lock:
+                        if self._scrub_pending_frame is not None:
+                            target_idx = self._scrub_pending_frame
+                            self._scrub_pending_frame = None
 
-            def _apply_drag_url(u: str = url) -> None:
-                if self._disposed or not self._attached or self._processing:
-                    return
-                targets: List[ft.Control] = []
-                if self._active_video_base_img is not None:
-                    self._active_video_base_img.src = u
-                    targets.append(self._active_video_base_img)
-                if self._zoom_dialog_base_img is not None:
-                    self._zoom_dialog_base_img.src = u
-                    targets.append(self._zoom_dialog_base_img)
-                if targets:
-                    self.safe_update_controls(*targets)
+                if self.active_tab != "video":
+                    continue
+                files_snap = list(self.target_video_files)
+                idx_snap = self.active_video_idx
+                if not (0 <= idx_snap < len(files_snap)):
+                    continue
+                path = files_snap[idx_snap]
+                frame, total, fps, sc = self._read_video_frame_cached(path, target_idx)
+                if frame is None:
+                    continue
 
-            try:
-                loop.call_soon_threadsafe(_apply_drag_url)
-            except Exception:
-                pass
+                with self._scrub_cap_lock:
+                    if self.active_tab != "video":
+                        if self._scrub_cap is not None:
+                            try:
+                                self._scrub_cap.release()
+                            except Exception:
+                                pass
+                            self._scrub_cap = None
+                            self._scrub_cap_key = ""
+                            self._scrub_last_pos = -999
+                        self._active_video_bgr = None
+                        continue
+                    vst = self._get_or_init_video_state(path)
+                    vst.current_frame_idx = max(0, min(target_idx, max(0, total - 1))) if total > 0 else target_idx
+                    vst.preview_scale = sc
+                    self._active_video_bgr = frame
+                    self._active_video_path_key = str(path.resolve())
 
-        with self._scrub_req_lock:
-            self._scrub_worker_alive = False
+                url = encode_frame_jpeg_data_url(frame, quality=72, max_side=640)
+                if not url:
+                    continue
+                self._last_scrub_push_ts = time.monotonic()
+                loop = self._ui_loop
+                if loop is None:
+                    continue
+
+                def _apply_drag_url(u: str = url) -> None:
+                    if self._disposed or not self._attached or self._processing:
+                        return
+                    targets: List[ft.Control] = []
+                    if self._active_video_base_img is not None:
+                        self._active_video_base_img.src = u
+                        targets.append(self._active_video_base_img)
+                    if self._zoom_dialog_base_img is not None:
+                        self._zoom_dialog_base_img.src = u
+                        targets.append(self._zoom_dialog_base_img)
+                    if targets:
+                        self.safe_update_controls(*targets)
+
+                try:
+                    loop.call_soon_threadsafe(_apply_drag_url)
+                except Exception:
+                    pass
+        except Exception as exc:
+            logger.debug("视频拖动抽帧线程异常退出: %s", exc)
+        finally:
+            with self._scrub_req_lock:
+                self._scrub_worker_alive = False
 
     def _on_video_slider_seek(self, e) -> None:
         if not self.target_video_files:
@@ -3193,13 +3200,12 @@ class FaceSwapView(ModelToolView):
         zoom_slider.on_change = _on_zoom_drag
         zoom_slider.on_change_end = _on_zoom_seek
 
+        dlg: Optional[ft.AlertDialog] = None
+
         def _close_zoom(_e=None) -> None:
             self._zoom_dialog_refresh_cb = None
             self._zoom_dialog_base_img = None
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         self._zoom_dialog_refresh_cb = _refresh_zoom
         _refresh_zoom()
@@ -3347,11 +3353,10 @@ class FaceSwapView(ModelToolView):
         *,
         on_changed: Optional[Callable[[], None]] = None,
     ) -> None:
+        dlg: Optional[ft.AlertDialog] = None
+
         def _close(_e=None) -> None:
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         def _choose_existing(ch: _BoundSourceChoice) -> None:
             _close()
@@ -3531,11 +3536,10 @@ class FaceSwapView(ModelToolView):
         *,
         on_changed: Optional[Callable[[], None]] = None,
     ) -> None:
+        dlg: Optional[ft.AlertDialog] = None
+
         def _close(_e=None) -> None:
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         def _pick_idx(p_idx: int, prof: SourceFaceProfile, av_url: str) -> None:
             _close()
@@ -3941,13 +3945,12 @@ class FaceSwapView(ModelToolView):
             actions=[ft.FilledButton("完成", on_click=lambda _: self._close_model_mgr_dialog())],
             on_close=self._close_model_mgr_dialog,
         )
+        self._model_mgr_dlg = dlg
         self._page.show_dialog(dlg)
 
     def _close_model_mgr_dialog(self) -> None:
-        try:
-            self._page.pop_dialog()
-        except Exception:
-            pass
+        close_dialog(self._page, self._model_mgr_dlg)
+        self._model_mgr_dlg = None
         self._refresh_model_badge(do_update=True)
 
     # -------------------------------------------------------------------------
@@ -4277,7 +4280,8 @@ class FaceSwapView(ModelToolView):
         self.safe_update_controls(self.live_fps_pill, self.footer_bar)
 
         def _restart_worker() -> None:
-            self.live_runner.start(camera_index=cam_idx, width=int(w_str), height=int(h_str))
+            with self._cam_restart_lock:
+                self.live_runner.start(camera_index=cam_idx, width=int(w_str), height=int(h_str))
 
         threading.Thread(target=_restart_worker, daemon=True, name="faceswap-cam-switch").start()
 
@@ -4516,8 +4520,14 @@ class FaceSwapView(ModelToolView):
         # 模式 1: 本地 HTTP-MJPEG
         port_tf = workspace_text_field(label="本地监听端口", value=saved_port, width=150, dense=True)
         lan_sw = workspace_switch(label="允许局域网其他设备访问 (0.0.0.0)", value=saved_lan)
+        lan_warn_text = ft.Text(
+            "安全提示：开启局域网访问后，局域网设备凭完整带令牌 URL 均可观看实时画面；请仅在可信网络中使用。",
+            size=11,
+            color=ft.Colors.ORANGE,
+            visible=bool(saved_lan),
+        )
         mjpeg_preview_text = ft.Text(
-            f"流地址：http://127.0.0.1:{saved_port}/stream.mjpg",
+            f"流地址：http://127.0.0.1:{saved_port}/stream.mjpg?token=<启动后自动生成>",
             size=12,
             selectable=True,
             color=ft.Colors.PRIMARY,
@@ -4525,19 +4535,23 @@ class FaceSwapView(ModelToolView):
 
         def _update_mjpeg_label(_e=None) -> None:
             p_str = (port_tf.value or "18790").strip()
-            mjpeg_preview_text.value = f"流地址：http://127.0.0.1:{p_str}/stream.mjpg"
+            lan_warn_text.visible = bool(lan_sw.value)
+            mjpeg_preview_text.value = f"流地址：http://127.0.0.1:{p_str}/stream.mjpg?token=<启动后自动生成>"
             try:
                 mjpeg_preview_text.update()
+                lan_warn_text.update()
             except Exception:
                 pass
 
         port_tf.on_change = _update_mjpeg_label
+        lan_sw.on_change = _update_mjpeg_label
         mjpeg_box = ft.Column(
             controls=[
                 ft.Row([port_tf, lan_sw], spacing=14, vertical_alignment=ft.CrossAxisAlignment.CENTER),
+                lan_warn_text,
                 mjpeg_preview_text,
                 ft.Text(
-                    "用法：在 OBS 添加「媒体源」（取消勾选“本地文件”）或「浏览器源」填入上方地址；即使 MTools 最小化也不会黑屏或被其他窗口遮挡。",
+                    "用法：启动后自动复制含随机令牌的完整地址，在 OBS 添加「媒体源」（取消勾选“本地文件”）或「浏览器源」粘贴即可；即使 MTools 最小化也不会黑屏。",
                     size=11.5,
                     color=ft.Colors.ON_SURFACE_VARIANT,
                 ),
@@ -4555,7 +4569,7 @@ class FaceSwapView(ModelToolView):
             dense=True,
         )
         key_tf = workspace_text_field(
-            label="串流密钥 / 推流码（选填，RTMP 平台粘贴推流码）",
+            label="串流密钥 / 推流码（选填，将保存至本地配置，请勿共享配置文件）",
             value=saved_key,
             password=True,
             can_reveal_password=True,
@@ -4661,11 +4675,10 @@ class FaceSwapView(ModelToolView):
             self.config_service.set_config_value("face_swap_stream_fps", str(cfg_dict["fps"]))
             return cfg_dict
 
+        dlg: Optional[ft.AlertDialog] = None
+
         def _close_dlg(_e=None) -> None:
-            try:
-                self._page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(self._page, dlg)
 
         def _save_only(_e=None) -> None:
             try:

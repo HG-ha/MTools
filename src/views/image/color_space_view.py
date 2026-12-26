@@ -4,9 +4,9 @@
 提供图片颜色空间转换功能的用户界面。
 """
 
+import asyncio
 from pathlib import Path
 from typing import Callable, List, Optional
-from concurrent.futures import ThreadPoolExecutor
 
 import flet as ft
 from components.surface import SurfaceContainer
@@ -372,13 +372,11 @@ class ColorSpaceView(ft.Container):
         
         if result:
             folder = Path(result)
-            for ext in self.SUPPORTED_EXTENSIONS:
-                for file in folder.glob(f"*{ext}"):
-                    if file not in self.selected_files:
-                        self.selected_files.append(file)
-                for file in folder.glob(f"*{ext.upper()}"):
-                    if file not in self.selected_files:
-                        self.selected_files.append(file)
+            seen = set(self.selected_files)
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in self.SUPPORTED_EXTENSIONS and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             self._update_file_list()
     
     async def _on_select_output_dir(self, e: ft.ControlEvent) -> None:
@@ -535,53 +533,68 @@ class ColorSpaceView(ft.Container):
         self.progress_bar.value = 0
         self._page.update()
         
-        # 在后台线程执行转换
-        def do_convert():
-            total = len(self.selected_files)
+        # 在事件循环内调度后台线程执行转换，并仅在事件循环更新 UI
+        files_snapshot = list(self.selected_files)
+        if self.output_mode_radio.value == "custom":
+            output_dir = Path(self.custom_output_dir.value) if self.custom_output_dir.value else None
+        else:
+            output_dir = None
+        output_format = self.output_format_dropdown.value
+        target_cs = self.target_color_space
+        binary_threshold = self.binary_threshold
+
+        async def _convert_async() -> None:
+            total = len(files_snapshot)
             success_count = 0
             error_count = 0
-            
-            # 确定输出目录
-            if self.output_mode_radio.value == "custom":
-                output_dir = Path(self.custom_output_dir.value) if self.custom_output_dir.value else None
-            else:
-                output_dir = None
-            
-            output_format = self.output_format_dropdown.value
-            
-            for i, file in enumerate(self.selected_files):
-                try:
-                    # 更新进度
+            try:
+                for i, file in enumerate(files_snapshot):
                     self.progress_text.value = f"正在处理: {file.name} ({i + 1}/{total})"
-                    self.progress_bar.value = i / total
+                    self.progress_bar.value = i / max(1, total)
+                    try:
+                        self._page.update()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.to_thread(
+                            self._convert_image,
+                            file,
+                            output_dir,
+                            output_format,
+                            target_cs,
+                            binary_threshold,
+                        )
+                        success_count += 1
+                    except Exception as ex:
+                        logger.error(f"转换失败 {file.name}: {ex}")
+                        error_count += 1
+                self.progress_bar.value = 1.0
+                self.progress_text.value = f"完成！成功: {success_count}, 失败: {error_count}"
+                snackbar = ft.SnackBar(
+                    content=ft.Text(f"颜色空间转换完成！成功: {success_count}, 失败: {error_count}"),
+                    bgcolor=ft.Colors.GREEN if error_count == 0 else ft.Colors.ORANGE,
+                )
+                try:
+                    self._page.show_dialog(snackbar)
+                except Exception:
+                    pass
+            finally:
+                self.convert_btn.disabled = False
+                try:
                     self._page.update()
-                    
-                    # 执行转换
-                    self._convert_image(file, output_dir, output_format)
-                    success_count += 1
-                    
-                except Exception as ex:
-                    logger.error(f"转换失败 {file.name}: {ex}")
-                    error_count += 1
-            
-            # 完成
-            self.progress_bar.value = 1.0
-            self.progress_text.value = f"完成！成功: {success_count}, 失败: {error_count}"
-            self.convert_btn.disabled = False
-            self._page.update()
-            
-            # 显示完成提示
-            snackbar = ft.SnackBar(
-                content=ft.Text(f"颜色空间转换完成！成功: {success_count}, 失败: {error_count}"),
-                bgcolor=ft.Colors.GREEN if error_count == 0 else ft.Colors.ORANGE,
-            )
-            self._page.show_dialog(snackbar)
-        
-        # 使用线程池执行
-        executor = ThreadPoolExecutor(max_workers=1)
-        executor.submit(do_convert)
+                except Exception:
+                    pass
+
+        self._page.run_task(_convert_async)
     
-    def _convert_image(self, file: Path, output_dir: Optional[Path], output_format: str) -> None:
+    def _convert_image(
+        self,
+        file: Path,
+        output_dir: Optional[Path],
+        output_format: str,
+        target_color_space: Optional[str] = None,
+        binary_threshold: Optional[int] = None,
+    ) -> None:
         """转换单张图片的颜色空间。
         
         Args:
@@ -589,30 +602,32 @@ class ColorSpaceView(ft.Container):
             output_dir: 输出目录（None则使用原目录）
             output_format: 输出格式
         """
+        cs = target_color_space if target_color_space is not None else self.target_color_space
+        thresh = binary_threshold if binary_threshold is not None else self.binary_threshold
+
         # 打开图片
-        img = Image.open(file)
-        
-        # 根据目标颜色空间进行转换
-        if self.target_color_space == "grayscale":
-            result = img.convert("L")
-        elif self.target_color_space == "rgba":
-            result = img.convert("RGBA")
-        elif self.target_color_space == "rgb":
-            result = img.convert("RGB")
-        elif self.target_color_space == "cmyk":
-            result = img.convert("CMYK")
-        elif self.target_color_space == "lab":
-            result = self._convert_to_lab(img)
-        elif self.target_color_space == "hsv":
-            result = self._convert_to_hsv(img)
-        elif self.target_color_space == "invert":
-            result = self._invert_colors(img)
-        elif self.target_color_space == "sepia":
-            result = self._apply_sepia(img)
-        elif self.target_color_space == "binary":
-            result = self._convert_to_binary(img, self.binary_threshold)
-        else:
-            result = img
+        with Image.open(file) as img:
+            # 根据目标颜色空间进行转换
+            if cs == "grayscale":
+                result = img.convert("L")
+            elif cs == "rgba":
+                result = img.convert("RGBA")
+            elif cs == "rgb":
+                result = img.convert("RGB")
+            elif cs == "cmyk":
+                result = img.convert("CMYK")
+            elif cs == "lab":
+                result = self._convert_to_lab(img)
+            elif cs == "hsv":
+                result = self._convert_to_hsv(img)
+            elif cs == "invert":
+                result = self._invert_colors(img)
+            elif cs == "sepia":
+                result = self._apply_sepia(img)
+            elif cs == "binary":
+                result = self._convert_to_binary(img, thresh)
+            else:
+                result = img.copy()
         
         # 确定输出路径和格式
         if output_format == "original":
@@ -626,22 +641,24 @@ class ColorSpaceView(ft.Container):
         else:
             out_path = file.parent / f"{file.stem}_converted{ext}"
         
+        out_path.parent.mkdir(parents=True, exist_ok=True)
         # 确保路径唯一
         out_path = get_unique_path(out_path)
         
         # 保存时处理格式兼容性
         save_format = ext.lstrip('.').upper()
-        if save_format == "JPG":
+        if save_format in ("JPG", "JFIF"):
             save_format = "JPEG"
+        elif save_format == "TIF":
+            save_format = "TIFF"
         
         # JPEG 不支持透明通道，需要转换
-        if save_format == "JPEG" and result.mode in ("RGBA", "LA", "P"):
-            background = Image.new("RGB", result.size, (255, 255, 255))
-            if result.mode == "P":
-                result = result.convert("RGBA")
-            background.paste(result, mask=result.split()[-1] if result.mode == "RGBA" else None)
+        if save_format == "JPEG" and result.mode in ("RGBA", "LA", "PA", "P"):
+            rgba = result.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[-1])
             result = background
-        elif save_format == "JPEG" and result.mode == "L":
+        elif save_format == "JPEG" and result.mode not in ("RGB", "CMYK"):
             result = result.convert("RGB")
         
         # CMYK 图像只能保存为 JPEG 或 TIFF

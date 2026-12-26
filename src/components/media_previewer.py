@@ -1917,7 +1917,7 @@ def open_image_preview(
         if item.get("is_svg") and not raw_src and item.get("svg_code"):
             raw_src = item["svg_code"].encode("utf-8")
         preview_img.src = raw_src
-        top_icon.name = ft.Icons.POLYLINE_ROUNDED if item.get("is_svg") else ft.Icons.IMAGE_OUTLINED
+        top_icon.icon = ft.Icons.POLYLINE_ROUNDED if item.get("is_svg") else ft.Icons.IMAGE_OUTLINED
         title_txt.value = item["title"]
         sub = item.get("subtitle") or (
             inspect_svg_meta(item["svg_code"]) if item.get("is_svg") and item.get("svg_code") else inspect_image_meta(raw_src)
@@ -2268,7 +2268,7 @@ def open_video_preview(
             pass
 
     def _set_playing_ui(is_playing: bool) -> None:
-        play_icon.name = ft.Icons.PAUSE_ROUNDED if is_playing else ft.Icons.PLAY_ARROW_ROUNDED
+        play_icon.icon = ft.Icons.PAUSE_ROUNDED if is_playing else ft.Icons.PLAY_ARROW_ROUNDED
         play_lbl.value = "暂停" if is_playing else "播放"
 
     def _read_and_show_frame(target_idx: int) -> None:

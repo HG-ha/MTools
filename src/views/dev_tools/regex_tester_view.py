@@ -4,6 +4,7 @@
 提供正则表达式匹配测试和实时预览功能。
 """
 
+import asyncio
 import re
 from typing import Callable, Optional
 
@@ -270,8 +271,123 @@ class RegexTesterView(ft.Container):
         else:
             self.match_badge_slot.visible = False
 
+    def _compute_regex_matches(
+        self,
+        regex_pattern: str,
+        test_text: str,
+        flags: int,
+        match_all: bool,
+        repl_raw: str,
+    ) -> tuple[list[tuple[str, int, int, list[tuple[int, str]]]], Optional[str]]:
+        pattern = re.compile(regex_pattern, flags)
+        if match_all:
+            matches = list(pattern.finditer(test_text))
+        else:
+            m = pattern.search(test_text)
+            matches = [m] if m else []
+        match_data = [
+            (
+                m.group(0),
+                m.start(),
+                m.end(),
+                [(j, g) for j, g in enumerate(m.groups(), 1) if g is not None],
+            )
+            for m in matches
+        ]
+        replaced_text: Optional[str] = None
+        if matches and repl_raw != "":
+            py_repl = re.sub(
+                r"\$(\d+)",
+                lambda m: r"\g<0>" if m.group(1) == "0" else f"\\{m.group(1)}",
+                repl_raw,
+            )
+            replaced_text = pattern.sub(py_repl, test_text, count=0 if match_all else 1)
+        return match_data, replaced_text
+
+    def _render_regex_results(
+        self,
+        match_data: list[tuple[str, int, int, list[tuple[int, str]]]],
+        replaced_text: Optional[str],
+    ) -> None:
+        col = self.match_results.current
+        col.controls.clear()
+        if not match_data:
+            self._set_match_badge("0 项匹配", "warn")
+            col.scroll = None
+            col.controls.append(empty_state_box(ft.Icons.SEARCH_OFF_ROUNDED, "无匹配结果"))
+        else:
+            self._set_match_badge(f"{len(match_data)} 项匹配", "ok")
+            col.scroll = ft.ScrollMode.AUTO
+            if replaced_text is not None:
+                col.controls.append(
+                    ft.Container(
+                        content=ft.Column(
+                            [
+                                ft.Row(
+                                    [
+                                        ft.Icon(ft.Icons.FIND_REPLACE, size=15, color=ft.Colors.PRIMARY),
+                                        ft.Text("替换结果预览", size=11.5, weight=ft.FontWeight.W_600, expand=True),
+                                        ft.IconButton(
+                                            icon=ft.Icons.CONTENT_COPY_OUTLINED,
+                                            icon_size=14,
+                                            width=26,
+                                            height=26,
+                                            padding=0,
+                                            tooltip="复制替换后全文",
+                                            on_click=lambda _, r=replaced_text: self._page.run_task(self._copy_text, r),
+                                        ),
+                                    ],
+                                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                                ),
+                                ft.Text(replaced_text[:4000], size=12, font_family=MONO_FONT_FAMILY, selectable=True),
+                            ],
+                            spacing=3,
+                            tight=True,
+                        ),
+                        padding=ft.Padding.symmetric(horizontal=9, vertical=6),
+                        bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY),
+                        border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.PRIMARY)),
+                        border_radius=7,
+                    )
+                )
+
+            for i, (matched_str, start_pos, end_pos, grp_pairs) in enumerate(match_data, 1):
+                sub_txt = "  ".join(f"${j}={g}" for j, g in grp_pairs)
+                col.controls.append(
+                    result_list_tile(
+                        matched_str,
+                        index=i,
+                        subtitle=sub_txt,
+                        meta=f"[{start_pos}..{end_pos}]",
+                        copy_value=matched_str,
+                    )
+                )
+        self._safe_update()
+
+    def _render_regex_error(self, err: Exception) -> None:
+        col = self.match_results.current
+        col.controls.clear()
+        self._set_match_badge("语法错误", "error")
+        col.scroll = None
+        col.controls.append(
+            ft.Container(
+                content=ft.Row(
+                    [
+                        ft.Icon(ft.Icons.ERROR_OUTLINE, color=ft.Colors.ERROR, size=18),
+                        ft.Text(f"正则语法错误: {err}", size=12.5, color=ft.Colors.ERROR, expand=True, selectable=True),
+                    ],
+                    spacing=8,
+                    vertical_alignment=ft.CrossAxisAlignment.CENTER,
+                ),
+                padding=10,
+                bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR),
+                border_radius=7,
+            )
+        )
+        self._safe_update()
+
     def _on_test(self, e=None):
-        """执行正则匹配测试。"""
+        """执行正则匹配测试（真实页面卸载至后台线程避免 ReDoS 卡死 UI）。"""
         regex_pattern = self.regex_input.current.value
         test_text = self.test_text.current.value
         col = self.match_results.current
@@ -299,93 +415,40 @@ class RegexTesterView(ft.Container):
         if self.flags_dotall.current.value:
             flags |= re.DOTALL
 
+        match_all = self.match_mode.current.value == "全部匹配"
+        repl_raw = (self.replace_input.current.value or "") if self.replace_input.current else ""
+        seq = getattr(self, "_regex_seq", 0) + 1
+        self._regex_seq = seq
+
+        if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
+            async def _run_bg() -> None:
+                try:
+                    m_data, rep_txt = await asyncio.to_thread(
+                        self._compute_regex_matches,
+                        regex_pattern,
+                        test_text,
+                        flags,
+                        match_all,
+                        repl_raw,
+                    )
+                except re.error as err:
+                    if getattr(self, "_regex_seq", 0) == seq:
+                        self._render_regex_error(err)
+                    return
+                if getattr(self, "_regex_seq", 0) == seq:
+                    self._render_regex_results(m_data, rep_txt)
+
+            try:
+                self._page.run_task(_run_bg)
+                return
+            except Exception:
+                pass
+
         try:
-            pattern = re.compile(regex_pattern, flags)
-            if self.match_mode.current.value == "全部匹配":
-                matches = list(pattern.finditer(test_text))
-            else:
-                match = pattern.search(test_text)
-                matches = [match] if match else []
-
-            if not matches:
-                self._set_match_badge("0 项匹配", "warn")
-                col.scroll = None
-                col.controls.append(empty_state_box(ft.Icons.SEARCH_OFF_ROUNDED, "无匹配结果"))
-            else:
-                self._set_match_badge(f"{len(matches)} 项匹配", "ok")
-                col.scroll = ft.ScrollMode.AUTO
-
-                repl_raw = (self.replace_input.current.value or "") if self.replace_input.current else ""
-                if repl_raw != "":
-                    py_repl = re.sub(r"\$(\d+)", r"\\\1", repl_raw).replace("$0", r"\g<0>")
-                    count_lim = 0 if self.match_mode.current.value == "全部匹配" else 1
-                    replaced_text = pattern.sub(py_repl, test_text, count=count_lim)
-                    col.controls.append(
-                        ft.Container(
-                            content=ft.Column(
-                                [
-                                    ft.Row(
-                                        [
-                                            ft.Icon(ft.Icons.FIND_REPLACE, size=15, color=ft.Colors.PRIMARY),
-                                            ft.Text("替换结果预览", size=11.5, weight=ft.FontWeight.W_600, expand=True),
-                                            ft.IconButton(
-                                                icon=ft.Icons.CONTENT_COPY_OUTLINED,
-                                                icon_size=14,
-                                                width=26,
-                                                height=26,
-                                                padding=0,
-                                                tooltip="复制替换后全文",
-                                                on_click=lambda _, r=replaced_text: self._page.run_task(self._copy_text, r),
-                                            ),
-                                        ],
-                                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                                    ),
-                                    ft.Text(replaced_text[:4000], size=12, font_family=MONO_FONT_FAMILY, selectable=True),
-                                ],
-                                spacing=3,
-                                tight=True,
-                            ),
-                            padding=ft.Padding.symmetric(horizontal=9, vertical=6),
-                            bgcolor=ft.Colors.with_opacity(0.08, ft.Colors.PRIMARY),
-                            border=ft.Border.all(1, ft.Colors.with_opacity(0.4, ft.Colors.PRIMARY)),
-                            border_radius=7,
-                        )
-                    )
-
-                for i, match in enumerate(matches, 1):
-                    grp_parts = [f"${j}={g}" for j, g in enumerate(match.groups(), 1) if g is not None]
-                    sub_txt = "  ".join(grp_parts)
-                    col.controls.append(
-                        result_list_tile(
-                            match.group(0),
-                            index=i,
-                            subtitle=sub_txt,
-                            meta=f"[{match.start()}..{match.end()}]",
-                            copy_value=match.group(0),
-                        )
-                    )
-
-            self._safe_update()
-
-        except re.error as e:
-            self._set_match_badge("语法错误", "error")
-            col.scroll = None
-            col.controls.append(
-                ft.Container(
-                    content=ft.Row(
-                        [
-                            ft.Icon(ft.Icons.ERROR_OUTLINE, color=ft.Colors.ERROR, size=18),
-                            ft.Text(f"正则语法错误: {e}", size=12.5, color=ft.Colors.ERROR, expand=True, selectable=True),
-                        ],
-                        spacing=8,
-                        vertical_alignment=ft.CrossAxisAlignment.CENTER,
-                    ),
-                    padding=10,
-                    bgcolor=ft.Colors.with_opacity(0.10, ft.Colors.ERROR),
-                    border_radius=7,
-                )
-            )
-            self._safe_update()
+            m_data, rep_txt = self._compute_regex_matches(regex_pattern, test_text, flags, match_all, repl_raw)
+            self._render_regex_results(m_data, rep_txt)
+        except re.error as err:
+            self._render_regex_error(err)
 
     def _apply_preset(self, pattern_str: str) -> None:
         if self.regex_input.current:

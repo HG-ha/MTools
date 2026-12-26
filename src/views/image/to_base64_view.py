@@ -342,7 +342,12 @@ class ImageToBase64View(ft.Container):
             if path.suffix.lower() in self.SUPPORTED_EXTENSIONS:
                 self.selected_file = path
                 self.file_text.value = path.name
-                self.file_text.update()
+                try:
+                    from utils.lifecycle import is_control_mounted
+                    if is_control_mounted(self.file_text):
+                        self.file_text.update()
+                except Exception:
+                    pass
                 self._show_message(f"已加载: {path.name}", ft.Colors.GREEN)
                 return
         
@@ -351,6 +356,7 @@ class ImageToBase64View(ft.Container):
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
+        self.base64_result = ""
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

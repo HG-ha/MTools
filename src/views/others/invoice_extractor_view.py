@@ -197,14 +197,21 @@ class InvoiceExtractorView(ft.Container):
     def _on_clear_files(self, e=None) -> None:
         self.selected_files.clear()
         self.records.clear()
+        self._last_export_path = None
+        self.open_export_btn.visible = False
         self.export_xlsx_btn.disabled = True
         self.export_csv_btn.disabled = True
+        self.status_text.value = "已清空文件和识别结果"
         self._render_files()
         self._render_records()
 
     def _render_files(self) -> None:
         rows = []
         for idx, p in enumerate(self.selected_files):
+            try:
+                size_txt = format_file_size(p.stat().st_size)
+            except OSError:
+                size_txt = "文件不可访问"
             rows.append(
                 ft.Container(
                     content=ft.Row(
@@ -213,7 +220,7 @@ class InvoiceExtractorView(ft.Container):
                             ft.Column(
                                 [
                                     ft.Text(p.name, size=12, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
-                                    ft.Text(format_file_size(p.stat().st_size), size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                                    ft.Text(size_txt, size=10.5, color=ft.Colors.ON_SURFACE_VARIANT),
                                 ],
                                 spacing=1,
                                 expand=True,
@@ -314,14 +321,14 @@ class InvoiceExtractorView(ft.Container):
                 value=str(rec.invoice_number or ""),
                 dense=True,
                 expand=True,
-                on_change=lambda e, r=rec: setattr(r, "invoice_number", e.control.value),
+                on_change=lambda e, r=rec: self._update_rec_field_and_dedup(r, "invoice_number", e.control.value),
             )
             date_tf = workspace_text_field(
                 label="日期",
                 value=str(rec.issue_date or ""),
                 dense=True,
                 width=125,
-                on_change=lambda e, r=rec: setattr(r, "issue_date", e.control.value),
+                on_change=lambda e, r=rec: self._update_rec_field_and_dedup(r, "issue_date", e.control.value),
             )
             amt_tf = workspace_text_field(
                 label="价税合计",
@@ -395,11 +402,26 @@ class InvoiceExtractorView(ft.Container):
             status_pill(f"重复 {dup_cnt} 张", tone="error" if dup_cnt else "ok"),
         ]
 
+    def _update_rec_field_and_dedup(self, rec, field_name: str, val: str) -> None:
+        setattr(rec, field_name, val)
+        try:
+            from services.invoice_extractor_service import InvoiceExtractorService
+            InvoiceExtractorService().mark_duplicates(self.records)
+        except Exception:
+            pass
+        self._refresh_summary_pills()
+        self._safe_update()
+
     def _update_rec_amount(self, rec, raw_val: str) -> None:
         try:
             rec.total_amount = float(str(raw_val or "0").replace(",", "").strip() or 0)
         except ValueError:
             return
+        try:
+            from services.invoice_extractor_service import InvoiceExtractorService
+            InvoiceExtractorService().mark_duplicates(self.records)
+        except Exception:
+            pass
         self._refresh_summary_pills()
         self._safe_update()
 
@@ -417,32 +439,50 @@ class InvoiceExtractorView(ft.Container):
         if not self.records:
             return
         from services.invoice_extractor_service import InvoiceExtractorService
+        from utils.file_utils import get_unique_path
 
-        out_dir = self._resolve_output_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"发票汇总_{int(time.time())}.xlsx"
-        await asyncio.to_thread(InvoiceExtractorService().export_to_excel, self.records, out_path)
-        self._last_export_path = out_path
-        self.open_export_btn.visible = True
-        self.status_text.value = f"已导出 Excel：{out_path}"
-        reveal_in_file_manager(out_path)
+        try:
+            svc = InvoiceExtractorService()
+            svc.mark_duplicates(self.records)
+            out_dir = self._resolve_output_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = get_unique_path(out_dir / f"发票汇总_{int(time.time())}.xlsx")
+            await asyncio.to_thread(svc.export_to_excel, self.records, out_path)
+            self._last_export_path = out_path
+            self.open_export_btn.visible = True
+            self.status_text.value = f"已导出 Excel：{out_path}"
+            reveal_in_file_manager(out_path)
+        except Exception as exc:
+            self.status_text.value = f"导出 Excel 失败：{exc}"
         self._safe_update()
 
     async def _on_export_csv(self, e=None) -> None:
         if not self.records:
             return
         from services.invoice_extractor_service import InvoiceExtractorService
+        from utils.file_utils import get_unique_path
 
-        out_dir = self._resolve_output_dir()
-        out_dir.mkdir(parents=True, exist_ok=True)
-        out_path = out_dir / f"发票汇总_{int(time.time())}.csv"
-        await asyncio.to_thread(InvoiceExtractorService().export_to_csv, self.records, out_path)
-        self._last_export_path = out_path
-        self.open_export_btn.visible = True
-        self.status_text.value = f"已导出 CSV：{out_path}"
-        reveal_in_file_manager(out_path)
+        try:
+            svc = InvoiceExtractorService()
+            svc.mark_duplicates(self.records)
+            out_dir = self._resolve_output_dir()
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out_path = get_unique_path(out_dir / f"发票汇总_{int(time.time())}.csv")
+            await asyncio.to_thread(svc.export_to_csv, self.records, out_path)
+            self._last_export_path = out_path
+            self.open_export_btn.visible = True
+            self.status_text.value = f"已导出 CSV：{out_path}"
+            reveal_in_file_manager(out_path)
+        except Exception as exc:
+            self.status_text.value = f"导出 CSV 失败：{exc}"
         self._safe_update()
 
     def _on_back_click(self, e=None) -> None:
         if self.on_back:
             self.on_back()
+
+    def cleanup(self) -> None:
+        self.selected_files.clear()
+        self.records.clear()
+        self.on_back = None
+        self.content = None

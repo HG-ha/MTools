@@ -28,6 +28,7 @@ from components.workspace_ui import (
 )
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
+from utils.lifecycle import close_dialog
 from services.redis_manager_service import (
     RedisManagerService,
     _READONLY_REDIS_CMDS as _READONLY_SKIP_RESCAN,
@@ -424,18 +425,35 @@ class RedisManagerView(ft.Container):
         if not conn:
             self._snack("请先选择一个 Redis 连接")
             return
-        self.service.delete_connection(conn["id"])
-        self._keys = []
-        self._prefixes = {}
-        self._selected_key = ""
-        self._refresh_conn_dropdown(select_id="")
-        self.key_count_txt.value = "未连接实例"
-        self.prefix_row.controls.clear()
-        self.kv_empty.visible = True
-        self.kv_editor_col.visible = False
-        self.info_panel.set_empty()
-        self._render_keys()
-        self._safe_update()
+        from utils.lifecycle import close_dialog
+
+        def _do_delete(_=None) -> None:
+            close_dialog(self._page, dlg)
+            self.service.delete_connection(conn["id"])
+            self._keys = []
+            self._prefixes = {}
+            self._selected_key = ""
+            self._refresh_conn_dropdown(select_id="")
+            self.key_count_txt.value = "未连接实例"
+            self.prefix_row.controls.clear()
+            self.kv_empty.visible = True
+            self.kv_editor_col.visible = False
+            self.info_panel.set_empty()
+            self._render_keys()
+            self._safe_update()
+
+        dlg = workspace_dialog(
+            self._page,
+            title="确认删除连接",
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=380,
+            content=ft.Text(f"确定要删除 Redis 连接「{conn['name']}」吗？", size=13),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                ft.FilledButton("确认删除", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_delete),
+            ],
+        )
+        self._page.show_dialog(dlg)
 
     def _on_conn_selected(self) -> None:
         conn = self._current_conn()
@@ -721,8 +739,29 @@ class RedisManagerView(ft.Container):
             self._snack(f"保存失败: {exc}")
 
     def _on_delete_key(self, e=None) -> None:
-        if self._page and hasattr(self._page, "run_task"):
-            self._page.run_task(self._delete_key_async)
+        conn = self._current_conn()
+        k = (self.key_name_tf.value or "").strip()
+        if not conn or not k:
+            return
+        from utils.lifecycle import close_dialog
+
+        def _do_delete(_=None) -> None:
+            close_dialog(self._page, dlg)
+            if self._page and hasattr(self._page, "run_task"):
+                self._page.run_task(self._delete_key_async)
+
+        dlg = workspace_dialog(
+            self._page,
+            title="确认删除 Key",
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=380,
+            content=ft.Text(f"确定要删除 Key「{k}」吗？此操作不可撤销。", size=13),
+            actions=[
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                ft.FilledButton("确认删除", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_delete),
+            ],
+        )
+        self._page.show_dialog(dlg)
 
     async def _delete_key_async(self) -> None:
         conn = self._current_conn()
@@ -984,7 +1023,7 @@ class RedisManagerView(ft.Container):
         def _save(_e=None):
             try:
                 saved = self.service.upsert_connection(_payload())
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._refresh_conn_dropdown(select_id=saved["id"])
                 self._on_conn_selected()
             except Exception as exc:
@@ -1011,7 +1050,7 @@ class RedisManagerView(ft.Container):
             ),
             actions=[
                 ft.OutlinedButton("测试连接", icon=ft.Icons.BOLT, on_click=lambda _: self._page.run_task(_test_async)),
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("保存并连接", icon=ft.Icons.CHECK, on_click=_save),
             ],
         )

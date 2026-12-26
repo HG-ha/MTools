@@ -26,6 +26,7 @@ from components.workspace_ui import (
 from constants import PADDING_MEDIUM
 from services.har_analyzer_service import HarAnalyzerService
 from utils.file_utils import pick_files, save_file
+from utils.lifecycle import close_dialog
 from utils.tool_handoff import send_to_tool
 
 
@@ -288,7 +289,7 @@ class HarAnalyzerView(ft.Container):
 
         def _confirm(_e=None) -> None:
             val = (tf.value or "").strip()
-            self._page.pop_dialog()
+            close_dialog(self._page)
             if val:
                 self._load_har_from_source(val)
 
@@ -297,7 +298,7 @@ class HarAnalyzerView(ft.Container):
             title=ft.Text("粘贴 HAR JSON"),
             content=ft.Container(content=tf, width=520),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.Button("解析", on_click=_confirm),
             ],
         )

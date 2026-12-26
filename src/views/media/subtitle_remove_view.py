@@ -31,6 +31,7 @@ from services.video_frames import process_video_frames
 from views.media.ffmpeg_install_view import FFmpegInstallView
 from utils import format_file_size, logger, get_unique_path
 from utils.file_utils import pick_files, get_directory_path
+from utils.lifecycle import close_dialog as _safe_close_dialog
 
 class SubtitleRemoveView(ModelToolView):
     
@@ -421,12 +422,14 @@ class SubtitleRemoveView(ModelToolView):
     
     def _show_color_picker(self, e: ft.ControlEvent) -> None:
         """显示颜色选择器。"""
+        dialog = None
+
         def on_color_selected(color: str):
             self.mask_color = color
             self.config_service.set_config_value("video_subtitle_mask_color", color)
             # 更新颜色预览
             self.mask_color_btn.content.controls[0].bgcolor = color
-            self._page.pop_dialog()
+            _safe_close_dialog(self._page, dialog)
         
         # 预设颜色
         colors = [
@@ -470,7 +473,7 @@ class SubtitleRemoveView(ModelToolView):
     
     def _close_dialog(self, dialog: ft.AlertDialog) -> None:
         """关闭对话框。"""
-        self._page.pop_dialog()
+        _safe_close_dialog(self._page, dialog)
     
     async def _on_select_files(self, e: ft.ControlEvent = None) -> None:
         """选择文件。"""
@@ -583,19 +586,21 @@ class SubtitleRemoveView(ModelToolView):
         """
         try:
             cap = cv2.VideoCapture(str(file_path))
-            if not cap.isOpened():
-                logger.error(f"无法打开视频: {file_path}")
-                self._show_snackbar(f"无法打开视频: {file_path.name}")
-                return
-            
-            # 获取视频信息
-            total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-            fps = cap.get(cv2.CAP_PROP_FPS)
-            duration = total_frames / fps if fps > 0 else 0
-            
-            # 读取第一帧
-            ret, frame = cap.read()
-            cap.release()
+            try:
+                if not cap.isOpened():
+                    logger.error(f"无法打开视频: {file_path}")
+                    self._show_snackbar(f"无法打开视频: {file_path.name}")
+                    return
+                
+                # 获取视频信息
+                total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                fps = cap.get(cv2.CAP_PROP_FPS)
+                duration = total_frames / fps if fps > 0 else 0
+                
+                # 读取第一帧
+                ret, frame = cap.read()
+            finally:
+                cap.release()
             
             if not ret:
                 logger.error("无法读取视频帧")
@@ -921,10 +926,17 @@ class SubtitleRemoveView(ModelToolView):
             frame_idx = int(e.control.value)
             try:
                 cap = cv2.VideoCapture(str(file_path))
-                cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
-                ret, new_frame = cap.read()
-                time_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
-                cap.release()
+                try:
+                    if not cap.isOpened():
+                        status_text.value = "无法打开视频文件"
+                        status_text.color = ft.Colors.ERROR
+                        self._page.update()
+                        return
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, frame_idx)
+                    ret, new_frame = cap.read()
+                    time_sec = cap.get(cv2.CAP_PROP_POS_MSEC) / 1000
+                finally:
+                    cap.release()
                 
                 if ret:
                     if not np.isfinite(time_sec) or (frame_idx > 0 and time_sec <= 0):
@@ -941,8 +953,10 @@ class SubtitleRemoveView(ModelToolView):
             
             self._page.update()
         
+        dialog = None
+
         def close_dialog(e):
-            self._page.pop_dialog()
+            _safe_close_dialog(self._page, dialog)
         
         def on_confirm(e):
             if regions_list:
@@ -950,7 +964,7 @@ class SubtitleRemoveView(ModelToolView):
             elif str(file_path) in self.file_regions:
                 del self.file_regions[str(file_path)]
             
-            self._page.pop_dialog()
+            _safe_close_dialog(self._page, dialog)
             self._update_file_list()
             logger.info(f"已保存 {file_path.name} 的 {len(regions_list)} 个区域")
         
@@ -973,7 +987,7 @@ class SubtitleRemoveView(ModelToolView):
                     self.file_regions[str(other_file)] = [r.copy() for r in regions_list]
                     applied_count += 1
             
-            self._page.pop_dialog()
+            _safe_close_dialog(self._page, dialog)
             self._update_file_list()
             self._show_snackbar(f"已将区域设置应用到所有 {applied_count + 1} 个文件")
             logger.info(f"已将 {len(regions_list)} 个区域应用到 {applied_count + 1} 个文件")

@@ -302,7 +302,11 @@ class ICPQueryView(ft.Container):
         self._page_info_text.value = "正在查询..."
         self.prev_page_btn.disabled = True
         self.next_page_btn.disabled = True
-        self._page.update()
+        if self._page:
+            try:
+                self._page.update()
+            except Exception:
+                pass
 
         try:
             result = await self.icp_service.query_icp(
@@ -352,11 +356,15 @@ class ICPQueryView(ft.Container):
                 control.disabled = False
             if self._last_result_data is None:
                 self.result_hint.value = self._page_info_text.value + "，请重试"
-            self._page.update()
+            if self._page:
+                try:
+                    self._page.update()
+                except Exception:
+                    pass
 
     async def _on_prev_page(self, e=None):
         try:
-            cur = int(self._page_num_input.value or "1")
+            cur = int((self._page_num_input.value or "1").strip())
             if cur > 1:
                 self._page_num_input.value = str(cur - 1)
                 await self._on_query_click()
@@ -384,7 +392,11 @@ class ICPQueryView(ft.Container):
         self._page_info_text.value = "暂无数据"
         self.prev_page_btn.disabled = True
         self.next_page_btn.disabled = True
-        self._page.update()
+        if self._page:
+            try:
+                self._page.update()
+            except Exception:
+                pass
 
     def _on_back_click(self, e):
         if self.on_back:
@@ -528,7 +540,11 @@ class ICPQueryView(ft.Container):
         if url and url != "-":
             try:
                 import webbrowser
+                from utils.file_utils import is_safe_http_url
                 target = url if "://" in url else f"https://{url}"
+                if not is_safe_http_url(target):
+                    self._show_snack("已拦截不安全的链接协议", error=True)
+                    return
                 webbrowser.open(target)
             except Exception as e:
                 self._show_snack(f"打开链接失败: {e}", error=True)
@@ -575,13 +591,13 @@ class ICPQueryView(ft.Container):
             if hasattr(self, "icp_service") and self.icp_service:
                 import asyncio
                 try:
-                    loop = asyncio.get_event_loop()
-                    if loop.is_running():
-                        loop.create_task(self.icp_service.close())
-                    else:
-                        loop.run_until_complete(self.icp_service.close())
+                    loop = asyncio.get_running_loop()
+                    loop.create_task(self.icp_service.close())
                 except RuntimeError:
-                    pass
+                    try:
+                        asyncio.run(self.icp_service.close())
+                    except Exception:
+                        pass
 
             self.is_querying = False
             self.on_back = None

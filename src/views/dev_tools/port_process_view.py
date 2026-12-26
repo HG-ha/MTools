@@ -23,6 +23,7 @@ from components.workspace_ui import (
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services import ConfigService
 from services.dev_sys_service import DevSysService
+from utils.lifecycle import close_dialog
 
 
 class PortProcessView(ft.Container):
@@ -231,10 +232,10 @@ class PortProcessView(ft.Container):
             return
 
         def _close(e=None):
-            self._page.pop_dialog()
+            close_dialog(self._page)
 
         def _do_kill(e=None):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             ok, msg = self.service.terminate_process(int(pid), force=False)
             self._page.show_dialog(ft.SnackBar(ft.Text(msg), duration=2500))
             if ok:

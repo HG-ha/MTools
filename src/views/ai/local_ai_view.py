@@ -45,6 +45,7 @@ from services.local_ai_engine_service import (
     resolve_adaptive_media_dimensions,
     search_web_context,
 )
+from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
 from views.ai._local_ai.helpers import (
     CAPABILITY_META,
     _compact_ref_quota_label,
@@ -60,12 +61,14 @@ from views.ai._local_ai.helpers import (
     _fmt_size,
 )
 from utils.file_utils import pick_files, reveal_in_file_manager, save_file
+from utils.lifecycle import is_control_mounted
 from views.ai._local_ai.studio_layout_mixin import LocalAiStudioLayoutMixin
 from views.ai._local_ai.media_and_mcp_mixin import LocalAiMediaAndMcpMixin
 from views.ai._local_ai.server_and_params_mixin import LocalAiServerParamsMixin
 from views.ai._local_ai.composer_attachments_mixin import LocalAiComposerAttachmentsMixin
 from views.ai._local_ai.conversation_bubbles_mixin import LocalAiConversationBubblesMixin
 from views.ai._local_ai.generation_workers_mixin import LocalAiGenerationWorkersMixin
+from views.ai._local_ai.gen_queue_mixin import LocalAiGenQueueMixin
 from views.ai._local_ai.market_installed_mixin import LocalAiMarketInstalledMixin
 
 
@@ -76,6 +79,7 @@ class LocalAiView(
     LocalAiComposerAttachmentsMixin,
     LocalAiConversationBubblesMixin,
     LocalAiGenerationWorkersMixin,
+    LocalAiGenQueueMixin,
     LocalAiMarketInstalledMixin,
     ft.Container,
 ):
@@ -165,17 +169,59 @@ class LocalAiView(
         self._market_dl_refs: dict[str, dict[str, Any]] = {}
 
         self._build_ui()
-        self.gguf_service.add_task_listener(self._on_global_download_task_update)
+        self._bound_gen_queue: Optional[LocalAiGenQueueService] = None
+        self._bound_gguf_service: Optional[GgufModelService] = self.gguf_service
+        self._bound_gguf_service.add_task_listener(self._on_global_download_task_update)
+        self._bind_gen_queue_listeners()
         self._refresh_installed_dropdown(initial=True)
         self._refresh_top_status()
         self._refresh_session_list()
         self._render_current_conversation()
         self._sync_composer_for_capability()
+        self._refresh_send_queue_ui()
 
     @property
     def gguf_service(self) -> GgufModelService:
         """始终动态跟随设置中的当前数据存储目录。"""
         return GgufModelService.instance(self.config_service)
+
+    @property
+    def gen_queue(self) -> LocalAiGenQueueService:
+        """始终动态跟随当前数据目录的本地生图/生视频串行任务队列。"""
+        return LocalAiGenQueueService.instance(self.config_service, self.engine_service)
+
+    def _run_on_ui(self, fn) -> None:
+        """确保跨线程回调在 Flet asyncio 事件循环上执行（测试 mock 页面无 loop 时直接同步执行）。"""
+        try:
+            sess = getattr(self._saved_page, "session", None)
+            conn = getattr(sess, "connection", None) if sess is not None else None
+            loop = getattr(conn, "loop", None) if conn is not None else None
+            if loop is not None and loop.is_running():
+                import asyncio
+
+                try:
+                    running_loop = asyncio.get_running_loop()
+                except RuntimeError:
+                    running_loop = None
+                if running_loop is loop:
+                    fn()
+                else:
+                    loop.call_soon_threadsafe(fn)
+                return
+        except Exception:
+            pass
+        fn()
+
+    def _bind_gen_queue_listeners(self) -> None:
+        """切换 data_dir 时先解绑旧队列监听，再绑定至当前目录实例，避免重复回调与引用泄漏。"""
+        old_q = getattr(self, "_bound_gen_queue", None)
+        cur_q = self.gen_queue
+        if old_q is not None and old_q is not cur_q:
+            old_q.remove_listener(self._on_gen_queue_snapshot)
+            old_q.remove_complete_listener(self._on_gen_queue_task_complete)
+        cur_q.add_listener(self._on_gen_queue_snapshot)
+        cur_q.add_complete_listener(self._on_gen_queue_task_complete)
+        self._bound_gen_queue = cur_q
 
     @property
     def ext_store(self):
@@ -186,6 +232,18 @@ class LocalAiView(
         cur_dir = Path(self.config_service.get_data_dir()).resolve()
         if cur_dir == self._last_data_dir:
             return
+        old_q = getattr(self, "_bound_gen_queue", None)
+        old_gguf = getattr(self, "_bound_gguf_service", None)
+        if old_q is not None:
+            try:
+                old_q.set_paused(True)
+            except Exception:
+                pass
+        if hasattr(self, "_close_gen_queue_dialog"):
+            try:
+                self._close_gen_queue_dialog()
+            except Exception:
+                pass
         self._last_data_dir = cur_dir
         self._conv_render_sig = None
         self._market_render_sig = None
@@ -198,13 +256,42 @@ class LocalAiView(
         self._market_card_cache.clear()
         self._market_warmed_sorts.clear()
         self._market_disk_loaded = False
-        self.gguf_service.add_task_listener(self._on_global_download_task_update)
+        # 清理与旧 data_dir 绑定的队列缓存、媒体列表与待发附件
+        if hasattr(self, "_gen_queue_last_pill_sig"):
+            self._gen_queue_last_pill_sig = None
+        if hasattr(self, "_gen_queue_last_dialog_struct_sig"):
+            self._gen_queue_last_dialog_struct_sig = None
+        if isinstance(getattr(self, "_gen_queue_last_bubble_sig", None), dict):
+            self._gen_queue_last_bubble_sig.clear()
+        if isinstance(getattr(self, "_gen_queue_bubble_refs", None), dict):
+            self._gen_queue_bubble_refs.clear()
+        if hasattr(self, "_media_items"):
+            self._media_items = []
+        if hasattr(self, "_selected_media_path"):
+            self._selected_media_path = ""
+        self._pending_images.clear()
+        self._pending_audios.clear()
+        self._pending_docs.clear()
+        self._pending_ref_images.clear()
+        self._pending_end_image = ""
+        self._pending_ref_videos.clear()
+        self._pending_ref_audios.clear()
+        self._pending_speaker_audio = ""
+        self._pending_audio_durs.clear()
+        cur_gguf = self.gguf_service
+        if old_gguf is not None and old_gguf is not cur_gguf and hasattr(old_gguf, "remove_task_listener"):
+            old_gguf.remove_task_listener(self._on_global_download_task_update)
+        cur_gguf.add_task_listener(self._on_global_download_task_update)
+        self._bound_gguf_service = cur_gguf
+        self._bind_gen_queue_listeners()
         loaded_sess = self.engine_service.load_sessions()
         self._sessions = loaded_sess if loaded_sess else [self._make_new_session_dict()]
         self._current_session_id = self._sessions[0]["id"]
         self._refresh_installed_dropdown()
         self._sync_composer_for_capability()
         self._refresh_top_status()
+        if hasattr(self, "_refresh_send_queue_ui"):
+            self._refresh_send_queue_ui(do_update=False)
         self._refresh_session_list()
         if self._active_mode == "installed":
             self._render_installed_list()
@@ -260,33 +347,14 @@ class LocalAiView(
 
         def _do_patch() -> None:
             try:
-                if getattr(target, "page", None) is not None:
+                if is_control_mounted(target):
                     target.update()
-                elif getattr(self, "page", None) is not None:
+                elif is_control_mounted(self):
                     self.update()
             except Exception:
                 pass
 
-        try:
-            sess = getattr(self._saved_page, "session", None)
-            conn = getattr(sess, "connection", None) if sess is not None else None
-            loop = getattr(conn, "loop", None) if conn is not None else None
-            if loop is not None and loop.is_running():
-                import asyncio
-
-                try:
-                    running_loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    running_loop = None
-                if running_loop is loop:
-                    _do_patch()
-                else:
-                    # 关键：从后台推理线程通过 call_soon_threadsafe 唤醒 Flet asyncio 事件循环，确保流式分块即时推送到界面
-                    loop.call_soon_threadsafe(_do_patch)
-                return
-        except Exception:
-            pass
-        _do_patch()
+        self._run_on_ui(_do_patch)
 
     def _safe_update_many(self, controls: list[ft.Control]) -> None:
         """仅对指定的叶子控件（如进度文字、ProgressBar）执行局部增量刷新，绝不触发整页重绘以避免悬停按钮闪烁。"""
@@ -302,44 +370,30 @@ class LocalAiView(
         def _do_leaf_patch() -> None:
             for c in unique_ctrls:
                 try:
-                    if getattr(c, "page", None) is not None:
+                    if is_control_mounted(c):
                         c.update()
                 except Exception:
                     pass
 
-        try:
-            sess = getattr(self._saved_page, "session", None)
-            conn = getattr(sess, "connection", None) if sess is not None else None
-            loop = getattr(conn, "loop", None) if conn is not None else None
-            if loop is not None and loop.is_running():
-                import asyncio
-
-                try:
-                    running_loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    running_loop = None
-                if running_loop is loop:
-                    _do_leaf_patch()
-                else:
-                    loop.call_soon_threadsafe(_do_leaf_patch)
-                return
-        except Exception:
-            pass
-        _do_leaf_patch()
+        self._run_on_ui(_do_leaf_patch)
 
     def _toast(self, message: str, *, error: bool = False) -> None:
         if not self._saved_page:
             return
-        try:
-            self._saved_page.show_dialog(
-                ft.SnackBar(
-                    content=ft.Text(message),
-                    bgcolor=ft.Colors.ERROR if error else None,
-                    duration=2400,
+
+        def _show() -> None:
+            try:
+                self._saved_page.show_dialog(
+                    ft.SnackBar(
+                        content=ft.Text(message),
+                        bgcolor=ft.Colors.ERROR if error else None,
+                        duration=2400,
+                    )
                 )
-            )
-        except Exception:
-            pass
+            except Exception:
+                pass
+
+        self._run_on_ui(_show)
 
     @staticmethod
     def _make_new_session_dict(title: str = "新对话", model_id: str = "") -> dict[str, Any]:

@@ -1560,9 +1560,9 @@ def metric_card(
 def status_pill(text: str, *, tone: str = "neutral") -> ft.Container:
     """Small status pill badge (ok / success / warn / error / info / neutral)."""
     palette = {
-        "ok": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN),
-        "success": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN),
-        "warn": (ft.Colors.with_opacity(0.16, ft.Colors.AMBER), ft.Colors.AMBER),
+        "ok": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN_900),
+        "success": (ft.Colors.with_opacity(0.16, ft.Colors.GREEN), ft.Colors.GREEN_900),
+        "warn": (ft.Colors.with_opacity(0.18, ft.Colors.AMBER), ft.Colors.AMBER_900),
         "error": (ft.Colors.with_opacity(0.16, ft.Colors.ERROR), ft.Colors.ERROR),
         "info": (ft.Colors.PRIMARY_CONTAINER, ft.Colors.ON_PRIMARY_CONTAINER),
         "neutral": (ft.Colors.SURFACE_CONTAINER_HIGH, ft.Colors.ON_SURFACE_VARIANT),
@@ -2444,10 +2444,8 @@ def workspace_dialog(
         if callable(on_close):
             on_close()
         elif page is not None:
-            try:
-                page.pop_dialog()
-            except Exception:
-                pass
+            from utils.lifecycle import close_dialog
+            close_dialog(page)
 
     page_w = getattr(page, "width", None) or getattr(getattr(page, "window", None), "width", None) or 1080
     page_h = getattr(page, "height", None) or getattr(getattr(page, "window", None), "height", None) or 760

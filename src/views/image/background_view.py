@@ -645,6 +645,8 @@ class ImageBackgroundView(ModelToolView):
     
     def _on_gif_prev_frame(self, gif_file: Path, frame_count: int) -> None:
         """GIF 上一帧按钮点击事件。"""
+        if frame_count <= 0:
+            return
         key = str(gif_file)
         current = self.gif_frame_selection.get(key, 0)
         self.gif_frame_selection[key] = (current - 1) % frame_count
@@ -652,6 +654,8 @@ class ImageBackgroundView(ModelToolView):
     
     def _on_gif_next_frame(self, gif_file: Path, frame_count: int) -> None:
         """GIF 下一帧按钮点击事件。"""
+        if frame_count <= 0:
+            return
         key = str(gif_file)
         current = self.gif_frame_selection.get(key, 0)
         self.gif_frame_selection[key] = (current + 1) % frame_count
@@ -665,10 +669,10 @@ class ImageBackgroundView(ModelToolView):
                 self.gif_frame_selection[str(gif_file)] = frame_num - 1
                 self._update_gif_options()
             else:
-                self._show_message(f"帧号必须在 1 到 {frame_count} 之间", ft.Colors.ORANGE)
+                self._show_snackbar(f"帧号必须在 1 到 {frame_count} 之间", ft.Colors.ORANGE)
                 self._update_gif_options()
         except ValueError:
-            self._show_message("请输入有效的数字", ft.Colors.ORANGE)
+            self._show_snackbar("请输入有效的数字", ft.Colors.ORANGE)
             self._update_gif_options()
     
     def _on_output_mode_change(self, e: ft.ControlEvent) -> None:
@@ -763,17 +767,21 @@ class ImageBackgroundView(ModelToolView):
                         pass
                 await asyncio.sleep(0.3)
 
+        output_mode = self.output_mode_radio.value
+        files_snapshot = list(self.selected_files)
+        gif_sel_snapshot = dict(self.gif_frame_selection)
+
         def _do_process():
-            total_files = len(self.selected_files)
+            total_files = len(files_snapshot)
             success_count = 0
             oom_error_count = 0  # 记录显存不足错误次数
             
-            for i, file_path in enumerate(self.selected_files):
+            for i, file_path in enumerate(files_snapshot):
                 try:
                     # 检查是否是 GIF，如果是则显示帧信息
                     is_gif = GifUtils.is_animated_gif(file_path)
                     if is_gif:
-                        frame_index = self.gif_frame_selection.get(str(file_path), 0)
+                        frame_index = gif_sel_snapshot.get(str(file_path), 0)
                         progress = i / total_files
                         self._pending_process_progress = (
                             progress,
@@ -796,14 +804,13 @@ class ImageBackgroundView(ModelToolView):
                         if image is None:
                             logger.error(f"提取 GIF 帧失败: {file_path.name}")
                             continue
+                        result = self.bg_remover.remove_background(image)
                     else:
-                        image = Image.open(file_path)
-                    
-                    # 移除背景
-                    result = self.bg_remover.remove_background(image)
+                        with Image.open(file_path) as image:
+                            result = self.bg_remover.remove_background(image)
                     
                     # 生成输出文件名
-                    if self.output_mode_radio.value == "new":
+                    if output_mode == "new":
                         output_filename = f"{file_path.stem}_no_bg.png"
                         output_path = file_path.parent / output_filename
                     else:
@@ -813,6 +820,7 @@ class ImageBackgroundView(ModelToolView):
                     # 根据全局设置决定是否添加序号
                     add_sequence = self.config_service.get_config_value("output_add_sequence", False)
                     output_path = get_unique_path(output_path, add_sequence=add_sequence)
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
                     
                     # 保存为PNG格式（保留透明通道）
                     result.save(output_path, "PNG", optimize=True)

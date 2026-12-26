@@ -18,9 +18,11 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -100,12 +102,21 @@ def send_system_notification(
 
     elif sys.platform == "win32":
         # 优先发送 Windows 10/11 原生 WinRT Toast 通知（CREATE_NO_WINDOW 静默执行，零弹窗闪烁）
-        t_xml = saxutils.escape(f"{clean_title}")
-        m_xml = saxutils.escape(clean_msg)
+        # 使用 Base64 编码 UTF-8 XML 传递，彻底避免单引号/特殊字符 PowerShell 命令注入。
+        xml_illegal_re = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+        xml_entities = {"'": "&apos;", '"': "&quot;"}
+        t_xml = saxutils.escape(xml_illegal_re.sub("", clean_title), entities=xml_entities)
+        m_xml = saxutils.escape(xml_illegal_re.sub("", clean_msg), entities=xml_entities)
+        toast_xml = (
+            '<toast><visual><binding template="ToastGeneric">'
+            f"<text>{t_xml}</text><text>{m_xml}</text>"
+            "</binding></visual></toast>"
+        )
+        xml_b64 = base64.b64encode(toast_xml.encode("utf-8")).decode("ascii")
         ps_code = (
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null;"
             "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] > $null;"
-            f"$xmlStr = '<toast><visual><binding template=\"ToastGeneric\"><text>{t_xml}</text><text>{m_xml}</text></binding></visual></toast>';"
+            f"$xmlStr = [System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('{xml_b64}'));"
             "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
             "$xml.LoadXml($xmlStr);"
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"

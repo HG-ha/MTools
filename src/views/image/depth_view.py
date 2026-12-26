@@ -260,7 +260,9 @@ class ImageDepthView(ModelToolView):
         loaded = state == "loaded"
         self._update_process_button()
         try:
-            self.update()
+            from utils.lifecycle import is_control_mounted
+            if is_control_mounted(self):
+                self.update()
         except Exception:
             pass
 
@@ -369,7 +371,9 @@ class ImageDepthView(ModelToolView):
                 )
         self._update_process_button()
         try:
-            self.update()
+            from utils.lifecycle import is_control_mounted
+            if is_control_mounted(self):
+                self.update()
         except Exception:
             pass
 
@@ -568,7 +572,12 @@ class ImageDepthView(ModelToolView):
     def _on_cancel(self, e=None):
         self.should_cancel = True
         self.cancel_button.disabled = True
-        self.cancel_button.update()
+        try:
+            from utils.lifecycle import is_control_mounted
+            if is_control_mounted(self.cancel_button):
+                self.cancel_button.update()
+        except Exception:
+            pass
 
     def _release_sessions(self):
         if self.estimator is not None:

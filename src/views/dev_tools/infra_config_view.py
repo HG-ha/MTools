@@ -309,7 +309,8 @@ class InfraConfigView(ft.Container):
 
     def _safe_update(self) -> None:
         try:
-            if self.page is not None:
+            from utils.lifecycle import is_control_mounted
+            if is_control_mounted(self):
                 self.update()
         except Exception:
             pass

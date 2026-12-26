@@ -5,6 +5,7 @@
 """
 
 import json
+import shlex
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlencode
 
@@ -39,7 +40,8 @@ class HttpService:
         self,
         follow_redirects: bool = True,
         timeout: float = None,
-        proxies: Optional[Dict[str, str]] = None
+        proxies: Optional[Dict[str, str]] = None,
+        verify_tls: bool = True,
     ) -> httpx.Client:
         """获取或创建 HTTP 客户端。
         
@@ -47,6 +49,7 @@ class HttpService:
             follow_redirects: 是否跟随重定向
             timeout: 超时时间（秒）
             proxies: 代理配置字典
+            verify_tls: 是否校验 TLS 证书（默认开启）
             
         Returns:
             httpx.Client 实例
@@ -54,15 +57,20 @@ class HttpService:
         if timeout is None:
             timeout = self.timeout
         
-        client_kwargs = {
+        client_kwargs: Dict[str, Any] = {
             "follow_redirects": follow_redirects,
             "timeout": timeout,
-            "verify": False,  # 允许不验证 SSL 证书
+            "verify": bool(verify_tls),
         }
         
-        # 添加代理配置
+        # 添加代理配置（httpx >= 0.28 使用 proxy=）
         if proxies:
-            client_kwargs["proxies"] = proxies
+            if isinstance(proxies, dict):
+                proxy_url = proxies.get("https://") or proxies.get("http://") or next(iter(proxies.values()), None)
+            else:
+                proxy_url = str(proxies)
+            if proxy_url:
+                client_kwargs["proxy"] = proxy_url
         
         return httpx.Client(**client_kwargs)
     
@@ -157,6 +165,7 @@ class HttpService:
         proxy: Optional[str] = None,
         follow_redirects: bool = True,
         timeout: float = None,
+        verify_tls: bool = True,
     ) -> Tuple[bool, Dict[str, Any]]:
         """发送 HTTP 请求。
         
@@ -263,7 +272,7 @@ class HttpService:
             proxies = self.parse_proxy(proxy) if proxy else None
             
             # 创建客户端并发送请求
-            with self._get_client(follow_redirects=follow_redirects, timeout=timeout, proxies=proxies) as client:
+            with self._get_client(follow_redirects=follow_redirects, timeout=timeout, proxies=proxies, verify_tls=verify_tls) as client:
                 import time
                 start_time = time.time()
                 
@@ -346,7 +355,7 @@ class HttpService:
             url += '?' + urlencode(params)
         
         # 构建 curl 命令
-        parts = [f'curl -X {method.upper()}']
+        parts = [f'curl -X {shlex.quote(method.upper())}']
         
         # 添加请求头
         # 如果是 multipart，curl会自动处理 Content-Type，所以不需要手动添加
@@ -355,13 +364,13 @@ class HttpService:
             for key, value in headers.items():
                 if files and key.lower() == 'content-type':
                     continue
-                parts.append(f'-H "{key}: {value}"')
+                parts.append(f'-H {shlex.quote(f"{key}: {value}")}')
         
         # 处理 multipart/form-data
         if files:
             # 添加文件字段
             for field_name, file_path in files.items():
-                parts.append(f'-F "{field_name}=@{file_path}"')
+                parts.append(f'-F {shlex.quote(f"{field_name}=@{file_path}")}')
             
             # 添加表单字段
             if body:
@@ -370,7 +379,7 @@ class HttpService:
                     for line in body.strip().split('\n'):
                         if '=' in line:
                             key, value = line.split('=', 1)
-                            parts.append(f'-F "{key.strip()}={value.strip()}"')
+                            parts.append(f'-F {shlex.quote(f"{key.strip()}={value.strip()}")}')
                 except Exception:
                     pass
         
@@ -378,33 +387,27 @@ class HttpService:
         elif body and method.upper() in ["POST", "PUT", "PATCH"]:
             if body_type == "json":
                 # JSON 格式
-                # 尝试美化 JSON 用于显示
                 try:
                     json_obj = json.loads(body)
                     json_str = json.dumps(json_obj)
-                    # 转义单引号
-                    json_str = json_str.replace("'", "'\\''")
-                    parts.append(f"-d '{json_str}'")
+                    parts.append(f"-d {shlex.quote(json_str)}")
                 except Exception:
-                    parts.append(f"-d '{body}'")
+                    parts.append(f"-d {shlex.quote(body)}")
             elif body_type == "form":
-                # Form 格式：转换为 -d "key=value" 或 --data-urlencode
+                # Form 格式：转换为 --data-urlencode
                 try:
                     for line in body.strip().split('\n'):
                         if '=' in line:
                             key, value = line.split('=', 1)
-                            # 使用 --data-urlencode 自动处理编码
-                            parts.append(f'--data-urlencode "{key.strip()}={value.strip()}"')
+                            parts.append(f'--data-urlencode {shlex.quote(f"{key.strip()}={value.strip()}")}')
                 except Exception:
-                    parts.append(f"-d '{body}'")
+                    parts.append(f"-d {shlex.quote(body)}")
             else:
                 # Raw 格式
-                # 转义单引号
-                escaped_body = body.replace("'", "'\\''")
-                parts.append(f"-d '{escaped_body}'")
+                parts.append(f"-d {shlex.quote(body)}")
         
         # 添加 URL（放在最后）
-        parts.append(f'"{url}"')
+        parts.append(shlex.quote(url))
         
         return ' \\\n  '.join(parts)
     

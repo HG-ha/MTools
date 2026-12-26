@@ -39,7 +39,7 @@ class LocalStaticServer:
         self.on_event: Optional[Any] = None
         self.root_dir: Optional[Path] = None
         self.port: int = 0
-        self.cors: bool = True
+        self.cors: bool = False
 
     @property
     def is_running(self) -> bool:
@@ -53,16 +53,31 @@ class LocalStaticServer:
         with self._lock:
             self._access_logs.clear()
 
-    def start(self, directory: Path, host: str = "0.0.0.0", port: int = 0, cors: bool = True) -> dict[str, Any]:
+    def start(self, directory: Path, host: str = "127.0.0.1", port: int = 0, cors: bool = False) -> dict[str, Any]:
         self.stop()
         root = Path(directory).expanduser().resolve()
         if not root.exists() or not root.is_dir():
             raise ValueError(f"目录不存在: {root}")
 
-        enable_cors = cors
+        bind_host = (host or "127.0.0.1").strip()
+        enable_cors = bool(cors)
         parent = self
 
         class _CorsHandler(http.server.SimpleHTTPRequestHandler):
+            def _is_within_root(self, candidate: str) -> bool:
+                try:
+                    real = Path(candidate).resolve()
+                    return real == root or root in real.parents
+                except Exception:
+                    return False
+
+            def send_head(self):
+                target = self.translate_path(self.path)
+                if not self._is_within_root(target):
+                    self.send_error(403, "Forbidden")
+                    return None
+                return super().send_head()
+
             def end_headers(self) -> None:
                 if enable_cors:
                     self.send_header("Access-Control-Allow-Origin", "*")
@@ -96,7 +111,7 @@ class LocalStaticServer:
 
         handler = partial(_CorsHandler, directory=str(root))
         http.server.ThreadingHTTPServer.allow_reuse_address = True
-        srv = http.server.ThreadingHTTPServer((host, int(port)), handler)
+        srv = http.server.ThreadingHTTPServer((bind_host, int(port)), handler)
         actual_port = int(srv.server_address[1])
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -105,18 +120,21 @@ class LocalStaticServer:
         self._thread = t
         self.root_dir = root
         self.port = actual_port
-        self.cors = cors
+        self.cors = enable_cors
         from utils.lifecycle import AppLifecycleRegistry
         AppLifecycleRegistry.register(f"static_srv:{id(self)}", self.stop)
 
+        is_local_only = bind_host in ("127.0.0.1", "localhost", "::1")
         lan_ip = DevProService.get_lan_ip()
         return {
             "running": True,
             "root_dir": str(root),
+            "host": bind_host,
+            "lan_exposed": not is_local_only,
             "port": actual_port,
             "local_url": f"http://127.0.0.1:{actual_port}/",
-            "lan_url": f"http://{lan_ip}:{actual_port}/",
-            "cors": cors,
+            "lan_url": f"http://{lan_ip}:{actual_port}/" if not is_local_only else f"http://127.0.0.1:{actual_port}/",
+            "cors": enable_cors,
         }
 
     def stop(self) -> None:
@@ -171,8 +189,19 @@ class WebhookCaptureServer:
 
         class _CaptureHandler(http.server.BaseHTTPRequestHandler):
             def _handle_any(self) -> None:
-                length = int(self.headers.get("Content-Length", "0") or "0")
-                raw_body = self.rfile.read(min(length, 2 * 1024 * 1024)) if length > 0 else b""
+                raw_cl = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(raw_cl) if raw_cl not in (None, "") else 0
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                max_body = 2 * 1024 * 1024
+                if length < 0 or length > max_body:
+                    self.send_response(413 if length > max_body else 400)
+                    self.end_headers()
+                    return
+                raw_body = self.rfile.read(length) if length > 0 else b""
                 parsed = urlparse(self.path)
                 with parent._lock:
                     parent._seq += 1
@@ -195,7 +224,6 @@ class WebhookCaptureServer:
                 self.send_response(status)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(resp_bytes)))
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if self.command != "HEAD":
                     self.wfile.write(resp_bytes)
@@ -230,8 +258,9 @@ class WebhookCaptureServer:
             def log_message(self, fmt: str, *args: Any) -> None:
                 return
 
+        bind_host = (host or "127.0.0.1").strip()
         http.server.ThreadingHTTPServer.allow_reuse_address = True
-        srv = http.server.ThreadingHTTPServer((host, int(port)), _CaptureHandler)
+        srv = http.server.ThreadingHTTPServer((bind_host, int(port)), _CaptureHandler)
         actual_port = int(srv.server_address[1])
         t = threading.Thread(target=srv.serve_forever, daemon=True)
         t.start()
@@ -240,16 +269,19 @@ class WebhookCaptureServer:
         self.port = actual_port
         from utils.lifecycle import AppLifecycleRegistry
         AppLifecycleRegistry.register(f"webhook_srv:{id(self)}", self.stop)
+        is_local_only = bind_host in ("127.0.0.1", "localhost", "::1")
         return {
             "running": True,
-            "url": f"http://{host}:{actual_port}/webhook",
-            "lan_url": f"http://{DevProService.get_lan_ip()}:{actual_port}/webhook",
+            "host": bind_host,
+            "lan_exposed": not is_local_only,
+            "url": f"http://{bind_host}:{actual_port}/webhook",
+            "lan_url": f"http://{DevProService.get_lan_ip()}:{actual_port}/webhook" if not is_local_only else f"http://127.0.0.1:{actual_port}/webhook",
             "port": actual_port,
         }
 
     def stop(self) -> None:
         from utils.lifecycle import AppLifecycleRegistry
-        AppLifecycleRegistry.unregister(f"static_srv:{id(self)}")
+        AppLifecycleRegistry.unregister(f"webhook_srv:{id(self)}")
         if self._server is not None:
             try:
                 self._server.shutdown()
@@ -333,7 +365,7 @@ class DevProService:
         p = Path(db_path).expanduser().resolve()
         if not p.exists():
             raise FileNotFoundError(f"数据库文件不存在: {p}")
-        uri = f"file:{quote(str(p))}?mode=ro"
+        uri = f"{p.as_uri()}?mode=ro"
         with sqlite3.connect(uri, uri=True) as conn:
             cur = conn.cursor()
             tables_raw = cur.execute(
@@ -396,7 +428,7 @@ class DevProService:
 
         t0 = time.perf_counter()
         if read_only:
-            conn = sqlite3.connect(f"file:{quote(str(p))}?mode=ro", uri=True)
+            conn = sqlite3.connect(f"{p.as_uri()}?mode=ro", uri=True)
         else:
             conn = sqlite3.connect(str(p))
 

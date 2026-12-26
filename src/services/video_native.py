@@ -480,13 +480,14 @@ def try_native_export(source, pending, stream_index, fps, transform, *, width, h
                 transformed_frames.close()
             decoder_thread.join(timeout=5.0)
             encoder_thread.join(timeout=5.0)
-            try:
-                for _ in out.encode():
-                    pass
-                if out_audio is not None and audio_codec != "copy":
-                    for _ in out_audio.encode():
+            if not encoder_thread.is_alive():
+                try:
+                    for _ in out.encode():
                         pass
-            except Exception as exc:
-                logger.debug(f"取消或异常时排空编码器：{exc}")
+                    if out_audio is not None and audio_codec != "copy":
+                        for _ in out_audio.encode():
+                            pass
+                except Exception as exc:
+                    logger.debug(f"取消或异常时排空编码器：{exc}")
             raise
         return count

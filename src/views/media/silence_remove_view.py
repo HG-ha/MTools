@@ -271,12 +271,6 @@ class SilenceRemoveView(ModelToolView):
         self.file_count_text.value = f"已选择 {len(self.selected_files)} 个文件" if self.selected_files else "未选择文件"
         self.process_button.disabled = (not self.selected_files) or self.is_processing
 
-    async def _on_browse_dir(self, e=None) -> None:
-        directory = await get_directory_path(self._page, dialog_title="选择输出目录")
-        if directory:
-            self.output_dir_input.value = directory
-            self._safe_update()
-
     async def prepare_models(self):
         if self.detect_mode != "vad":
             return

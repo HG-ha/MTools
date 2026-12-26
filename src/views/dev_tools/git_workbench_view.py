@@ -445,7 +445,8 @@ class GitWorkbenchView(ft.Container):
 
     def _safe_update(self) -> None:
         try:
-            if self.page is not None:
+            from utils.lifecycle import close_dialog, is_control_mounted
+            if is_control_mounted(self):
                 self.update()
         except Exception:
             pass
@@ -986,7 +987,7 @@ class GitWorkbenchView(ft.Container):
                 self._show_snack("请输入分支名称")
                 return
             try:
-                self._page.pop_dialog()
+                close_dialog(self._page)
             except Exception:
                 pass
             self._set_busy(True, f"正在创建分支 {bname}...")
@@ -1006,7 +1007,7 @@ class GitWorkbenchView(ft.Container):
             width=420,
             content=ft.Column([name_tf], tight=True, spacing=8),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("创建并切换", on_click=_create),
             ],
         )
@@ -1025,7 +1026,7 @@ class GitWorkbenchView(ft.Container):
         async def _push(_ev: ft.ControlEvent) -> None:
             note = (msg_tf.value or "").strip()
             try:
-                self._page.pop_dialog()
+                close_dialog(self._page)
             except Exception:
                 pass
             self._set_busy(True, "正在创建 Stash...")
@@ -1052,7 +1053,7 @@ class GitWorkbenchView(ft.Container):
                 spacing=10,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("执行 Stash", on_click=_push),
             ],
         )
@@ -1070,7 +1071,7 @@ class GitWorkbenchView(ft.Container):
 
         async def _pop(ref: str) -> None:
             try:
-                self._page.pop_dialog()
+                close_dialog(self._page)
             except Exception:
                 pass
             self._set_busy(True, f"正在弹出 {ref}...")
@@ -1128,7 +1129,7 @@ class GitWorkbenchView(ft.Container):
             icon=ft.Icons.UNARCHIVE_OUTLINED,
             width=540,
             content=body,
-            actions=[ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog())],
+            actions=[ft.TextButton("关闭", on_click=lambda _: close_dialog(self._page))],
         )
         self._page.show_dialog(dlg)
 
@@ -1179,7 +1180,7 @@ class GitWorkbenchView(ft.Container):
 
         async def _do_discard(_ev: ft.ControlEvent) -> None:
             try:
-                self._page.pop_dialog()
+                close_dialog(self._page)
             except Exception:
                 pass
             try:
@@ -1201,7 +1202,7 @@ class GitWorkbenchView(ft.Container):
                 size=12.5,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(f"确认{action_desc}", on_click=_do_discard),
             ],
         )
@@ -1292,7 +1293,7 @@ class GitWorkbenchView(ft.Container):
             icon=ft.Icons.HEALTH_AND_SAFETY_OUTLINED,
             width=580,
             content=ft.Column(rows, spacing=6, scroll=ft.ScrollMode.AUTO, height=340),
-            actions=[ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog())],
+            actions=[ft.TextButton("关闭", on_click=lambda _: close_dialog(self._page))],
         )
         self._page.show_dialog(dlg)
 

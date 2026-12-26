@@ -340,7 +340,12 @@ class RfbVncSession:
                 try:
                     if proc.poll() is None:
                         proc.terminate()
-                    err = (proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else "").strip()
+                    try:
+                        _, err_b = proc.communicate(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        _, err_b = proc.communicate(timeout=2)
+                    err = (err_b.decode("utf-8", errors="replace") if err_b else "").strip()
                 except Exception:
                     pass
                 raise RuntimeError(f"SSH 跳板隧道建立失败: {err or '连接超时'}")
@@ -454,7 +459,11 @@ class RfbVncSession:
             name_len = struct.unpack("!I", init_hdr[20:24])[0]
             name_bytes = self._read_exact(min(name_len, 4096))
             if name_len > 4096:
-                self._read_exact(name_len - 4096)
+                remain = name_len - 4096
+                while remain > 0:
+                    step = min(remain, 65536)
+                    self._read_exact(step)
+                    remain -= step
 
             if not (1 <= fb_w <= self.MAX_DIMENSION and 1 <= fb_h <= self.MAX_DIMENSION):
                 raise RuntimeError(f"远程桌面分辨率异常: {fb_w}×{fb_h}")
@@ -527,7 +536,11 @@ class RfbVncSession:
                     _, clen = struct.unpack("!3sI", self._read_exact(7))
                     raw_clip = self._read_exact(min(clen, 1_048_576))
                     if clen > 1_048_576:
-                        self._read_exact(clen - 1_048_576)
+                        remain = clen - 1_048_576
+                        while remain > 0:
+                            step = min(remain, 65536)
+                            self._read_exact(step)
+                            remain -= step
                     self.remote_clipboard = raw_clip.decode("utf-8", errors="replace")
                 else:
                     break
@@ -572,9 +585,16 @@ class RfbVncSession:
             return
 
         if enc == 6:  # Zlib
+            expected_len = w * h * 4
+            if expected_len > self.MAX_DIMENSION * self.MAX_DIMENSION * 4:
+                raise RuntimeError("Zlib 矩形尺寸超限")
             zlen = struct.unpack("!I", self._read_exact(4))[0]
+            if zlen > 64 * 1024 * 1024:
+                raise RuntimeError("Zlib 压缩载荷超过上限")
             zdata = self._read_exact(zlen)
-            raw = self._zlib_decomp.decompress(zdata)
+            raw = self._zlib_decomp.decompress(zdata, max_length=expected_len)
+            if self._zlib_decomp.unconsumed_tail or len(raw) != expected_len:
+                raise RuntimeError("Zlib 解压数据长度异常")
             arr = np.frombuffer(raw, dtype=np.uint8).reshape((h, w, 4))[:, :, :3]
             with self._fb_lock:
                 if self._fb is not None:

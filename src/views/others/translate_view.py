@@ -392,11 +392,18 @@ class TranslateView(ft.Container):
         self.translate_btn.disabled = not has_text or self.is_translating
 
         if has_text and getattr(self, "auto_switch", None) and self.auto_switch.value:
-            # 当源语言处于“自动检测”时，若主要为中文则自动译为英文，若主要为外文则自动译为简体中文
+            # 当源语言处于“自动检测”时，结合平假名/片假名/谚文判断，避免将日韩文误判为中文
             if not self.source_lang_dropdown.value:
+                kana_hangul_cnt = sum(
+                    1 for ch in txt
+                    if ("\u3040" <= ch <= "\u30ff") or ("\u31f0" <= ch <= "\u31ff") or ("\uac00" <= ch <= "\ud7af")
+                )
                 cjk_cnt = sum(1 for ch in txt if "\u4e00" <= ch <= "\u9fff")
                 alpha_cnt = sum(1 for ch in txt if ch.isascii() and ch.isalpha())
-                if cjk_cnt >= 2 and cjk_cnt * 2 >= alpha_cnt and self.target_lang_dropdown.value == "zh-Hans":
+                if kana_hangul_cnt > 0:
+                    if self.target_lang_dropdown.value == "en":
+                        self.target_lang_dropdown.value = "zh-Hans"
+                elif cjk_cnt >= 2 and cjk_cnt * 2 >= alpha_cnt and self.target_lang_dropdown.value == "zh-Hans":
                     self.target_lang_dropdown.value = "en"
                 elif cjk_cnt == 0 and alpha_cnt >= 3 and self.target_lang_dropdown.value == "en":
                     self.target_lang_dropdown.value = "zh-Hans"
@@ -422,6 +429,7 @@ class TranslateView(ft.Container):
     
     def _on_clear(self, e) -> None:
         """清空输入和输出。"""
+        self._debounce_seq = getattr(self, "_debounce_seq", 0) + 1
         self.input_text.value = ""
         self.output_text.value = ""
         self.copy_btn.disabled = True
@@ -431,6 +439,7 @@ class TranslateView(ft.Container):
     
     async def _on_translate(self, e) -> None:
         """执行翻译。"""
+        self._debounce_seq = getattr(self, "_debounce_seq", 0) + 1
         text = self.input_text.value
         if not text or not text.strip():
             return
@@ -481,7 +490,7 @@ class TranslateView(ft.Container):
         
         finally:
             self.is_translating = False
-            self.translate_btn.disabled = False
+            self.translate_btn.disabled = not bool((self.input_text.value or "").strip())
             self.progress_ring.visible = False
             self._safe_update()
     
@@ -518,7 +527,8 @@ class TranslateView(ft.Container):
         )
 
         def _close(_e=None) -> None:
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
 
         def _save(_e=None) -> None:
             raw_val = glossary_field.value or ""
@@ -526,7 +536,8 @@ class TranslateView(ft.Container):
             self.config_service.set_config_value("translation_glossary_text", raw_val)
             self._sync_glossary_to_service()
             self.glossary_btn.content = self._get_glossary_btn_label()
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
             cnt = len(parse_glossary_text(raw_val))
             self._show_message(f"已保存术语词典（共 {cnt} 条有效规则）")
             self._safe_update()

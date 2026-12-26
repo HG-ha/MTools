@@ -1285,7 +1285,8 @@ class CustomTitleBar(ft.Container):
                 if self.config_service:
                     self.config_service.set_config_value("weather_city", city)
                 # 关闭对话框
-                self._page.pop_dialog()
+                from utils.lifecycle import close_dialog as _safe_close_dialog
+                _safe_close_dialog(self._page, dialog)
                 # 重新加载天气
                 self._page.run_task(self._load_weather_data)
             else:
@@ -1296,12 +1297,14 @@ class CustomTitleBar(ft.Container):
             # 清除城市设置，使用自动定位
             if self.config_service:
                 self.config_service.set_config_value("weather_city", "")
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _safe_close_dialog
+            _safe_close_dialog(self._page, dialog)
             # 重新加载天气
             self._page.run_task(self._load_weather_data)
         
         def close_dialog(e):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _safe_close_dialog
+            _safe_close_dialog(self._page, dialog)
         
         # 创建对话框
         dialog = ft.AlertDialog(

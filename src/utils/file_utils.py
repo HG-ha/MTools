@@ -893,3 +893,88 @@ def reveal_in_file_manager(path: str | Path) -> bool:
     except Exception:
         return False
 
+
+def is_safe_http_url(url: str) -> bool:
+    """仅允许 http/https 且含有效域名的 URL，防止 webbrowser.open 触发危险协议。"""
+    from urllib.parse import urlparse
+
+    raw = (url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return False
+    try:
+        parsed = urlparse(raw)
+        return parsed.scheme.lower() in ("http", "https") and bool(parsed.netloc)
+    except Exception:
+        return False
+
+
+def safe_extract_zip(
+    zf,
+    dest_dir: str | Path,
+    *,
+    max_total_bytes: Optional[int] = None,
+    max_members: int = 50000,
+    allow_symlinks: bool = False,
+) -> list[Path]:
+    """安全解压 ZipFile，防御 Zip Slip（含 Windows 反斜杠）、符号链接逃逸与解压炸弹。"""
+    import stat
+    import shutil
+
+    dest_root = Path(dest_dir).resolve()
+    dest_root.mkdir(parents=True, exist_ok=True)
+    infos = zf.infolist()
+    if len(infos) > max_members:
+        raise ValueError(f"压缩包内文件数量过多（{len(infos)} > {max_members}）")
+
+    if max_total_bytes is not None:
+        total_declared = sum(max(0, int(getattr(i, "file_size", 0) or 0)) for i in infos)
+        if total_declared > max_total_bytes:
+            raise ValueError(f"压缩包声明解压体积超出安全上限（{total_declared} > {max_total_bytes}）")
+
+    extracted: list[Path] = []
+    written_total = 0
+    for info in infos:
+        raw_name = info.filename or ""
+        if "\x00" in raw_name:
+            raise ValueError("压缩包包含非法空字符路径")
+        norm = raw_name.replace("\\", "/")
+        # Reject absolute paths and Windows drive letters (e.g. C:/foo)
+        if norm.startswith("/") or (len(norm) >= 2 and norm[1] == ":" and norm[0].isalpha()):
+            raise ValueError(f"压缩包包含越界绝对路径: {raw_name}")
+        parts = [seg for seg in norm.split("/") if seg and seg != "."]
+        if any(seg == ".." for seg in parts):
+            raise ValueError(f"压缩包包含目录穿越路径: {raw_name}")
+        if not parts:
+            continue
+
+        mode = (info.external_attr >> 16) & 0xFFFF
+        if stat.S_ISLNK(mode) and not allow_symlinks:
+            continue
+
+        target = (dest_root / Path(*parts)).resolve()
+        if target != dest_root and dest_root not in target.parents:
+            raise ValueError(f"压缩包路径逃逸目标目录: {raw_name}")
+
+        if info.is_dir() or norm.endswith("/"):
+            target.mkdir(parents=True, exist_ok=True)
+            continue
+
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with zf.open(info, "r") as src_fh, open(target, "wb") as dst_fh:
+            if max_total_bytes is None:
+                shutil.copyfileobj(src_fh, dst_fh, length=1024 * 1024)
+            else:
+                while True:
+                    chunk = src_fh.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    written_total += len(chunk)
+                    if written_total > max_total_bytes:
+                        dst_fh.close()
+                        target.unlink(missing_ok=True)
+                        raise ValueError("压缩包实际解压体积超出安全上限")
+                    dst_fh.write(chunk)
+        extracted.append(target)
+    return extracted
+
+

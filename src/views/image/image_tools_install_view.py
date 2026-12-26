@@ -238,11 +238,18 @@ class ImageToolsInstallView(ft.Container):
         
         # 轮询进度更新UI
         while not self._download_done:
+            if getattr(self, "_disposed", False):
+                return
             self.progress_bar.value = self._download_progress
             self.status_text.value = self._download_status
-            self._page.update()
+            try:
+                self._page.update()
+            except Exception:
+                return
             await asyncio.sleep(0.1)
         
+        if getattr(self, "_disposed", False):
+            return
         # 下载完成
         self.progress_bar.visible = False
         success, message = self._download_result
@@ -250,9 +257,14 @@ class ImageToolsInstallView(ft.Container):
         if success:
             self.status_text.value = "✅ " + message
             self.status_text.color = ft.Colors.GREEN
-            self._page.update()
+            try:
+                self._page.update()
+            except Exception:
+                return
             
             await asyncio.sleep(1)
+            if getattr(self, "_disposed", False):
+                return
             
             if self.on_installed:
                 self.on_installed()
@@ -260,4 +272,14 @@ class ImageToolsInstallView(ft.Container):
             self.status_text.value = "❌ " + message
             self.status_text.color = ft.Colors.RED
             self.install_button.disabled = False
-            self._page.update()
+            try:
+                self._page.update()
+            except Exception:
+                pass
+
+    def cleanup(self) -> None:
+        """标记视图已销毁，停止轮询并释放回调引用。"""
+        self._disposed = True
+        self.on_installed = None
+        self.on_back = None
+        self.content = None

@@ -665,7 +665,7 @@ class TextDiffView(ft.Container):
     def _paste_text(self, side: str):
         """粘贴文本。"""
         async def paste():
-            text = await self._page.get_clipboard_async()
+            text = await ft.Clipboard().get()
             if not text:
                 self._show_snack("剪贴板为空", error=True)
                 return

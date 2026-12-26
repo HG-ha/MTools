@@ -93,7 +93,7 @@ class CryptoToolView(ft.Container):
                     label="模式",
                     width=100,
                     options=[ft.dropdown.Option(m) for m in self.MODES],
-                    value="ECB",
+                    value="CBC",
                     on_select=self._on_mode_change,
                     visible=False,
                 ),
@@ -295,6 +295,8 @@ class CryptoToolView(ft.Container):
                     return
                 
                 data = text.encode('utf-8')
+                if algo in ("MD5", "SHA1"):
+                    self._show_snack(f"警告：{algo} 为弱哈希算法，不建议用于安全场景", error=True)
                 if algo == "MD5":
                     result = hashlib.md5(data).hexdigest()
                 elif algo == "SHA1":
@@ -313,45 +315,53 @@ class CryptoToolView(ft.Container):
                     self._show_snack("请输入密钥", error=True)
                     return
                 
-                # 密钥处理
+                # 密钥处理：严格校验长度，不再静默补零或截断
                 key_bytes = key.encode('utf-8')
-                
-                def fit_key(k, length):
-                    return k.ljust(length, b'\0')[:length]
-                
+                iv_bytes = (iv or "").encode('utf-8')
                 cipher = None
-                
+
+                if algo in ("DES", "RC4") or mode_str == "ECB":
+                    self._show_snack(f"安全提示：{algo}/{mode_str} 属于弱/过时加密配置，仅建议兼容测试使用", error=True)
+
                 if algo == "AES":
-                    k = fit_key(key_bytes, 16)
-                    if len(key_bytes) >= 32: k = fit_key(key_bytes, 32)
-                    elif len(key_bytes) >= 24: k = fit_key(key_bytes, 24)
-                    
+                    if len(key_bytes) not in (16, 24, 32):
+                        raise ValueError(f"AES 密钥长度必须为 16、24 或 32 字节（当前 {len(key_bytes)} 字节）")
                     if mode_str == "ECB":
-                        cipher = AES.new(k, AES.MODE_ECB)
+                        cipher = AES.new(key_bytes, AES.MODE_ECB)
                     elif mode_str == "CBC":
-                        if not iv: raise ValueError("CBC模式需要IV")
-                        i = fit_key(iv.encode('utf-8'), 16)
-                        cipher = AES.new(k, AES.MODE_CBC, i)
-                        
+                        if not iv:
+                            raise ValueError("CBC模式需要IV")
+                        if len(iv_bytes) != 16:
+                            raise ValueError(f"AES-CBC IV 长度必须为 16 字节（当前 {len(iv_bytes)} 字节）")
+                        cipher = AES.new(key_bytes, AES.MODE_CBC, iv_bytes)
+
                 elif algo == "DES":
-                    k = fit_key(key_bytes, 8)
+                    if len(key_bytes) != 8:
+                        raise ValueError(f"DES 密钥长度必须为 8 字节（当前 {len(key_bytes)} 字节）")
                     if mode_str == "ECB":
-                        cipher = DES.new(k, DES.MODE_ECB)
+                        cipher = DES.new(key_bytes, DES.MODE_ECB)
                     elif mode_str == "CBC":
-                        if not iv: raise ValueError("CBC模式需要IV")
-                        i = fit_key(iv.encode('utf-8'), 8)
-                        cipher = DES.new(k, DES.MODE_CBC, i)
-                
+                        if not iv:
+                            raise ValueError("CBC模式需要IV")
+                        if len(iv_bytes) != 8:
+                            raise ValueError(f"DES-CBC IV 长度必须为 8 字节（当前 {len(iv_bytes)} 字节）")
+                        cipher = DES.new(key_bytes, DES.MODE_CBC, iv_bytes)
+
                 elif algo == "3DES":
-                    k = fit_key(key_bytes, 24)
+                    if len(key_bytes) not in (16, 24):
+                        raise ValueError(f"3DES 密钥长度必须为 16 或 24 字节（当前 {len(key_bytes)} 字节）")
                     if mode_str == "ECB":
-                        cipher = DES3.new(k, DES3.MODE_ECB)
+                        cipher = DES3.new(key_bytes, DES3.MODE_ECB)
                     elif mode_str == "CBC":
-                        if not iv: raise ValueError("CBC模式需要IV")
-                        i = fit_key(iv.encode('utf-8'), 8)
-                        cipher = DES3.new(k, DES3.MODE_CBC, i)
-                        
+                        if not iv:
+                            raise ValueError("CBC模式需要IV")
+                        if len(iv_bytes) != 8:
+                            raise ValueError(f"3DES-CBC IV 长度必须为 8 字节（当前 {len(iv_bytes)} 字节）")
+                        cipher = DES3.new(key_bytes, DES3.MODE_CBC, iv_bytes)
+
                 elif algo == "RC4":
+                    if not (5 <= len(key_bytes) <= 256):
+                        raise ValueError(f"RC4 密钥长度须在 5~256 字节之间（当前 {len(key_bytes)} 字节）")
                     cipher = ARC4.new(key_bytes)
                 
                 if not cipher:

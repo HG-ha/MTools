@@ -516,11 +516,13 @@ class ImageBorderView(ft.Container):
         folder_path = await get_directory_path(self._page, dialog_title="选择图片文件夹")
         if folder_path:
             folder = Path(folder_path)
-            extensions = [".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".avif", ".heic", ".heif"]
+            ext_set = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".avif", ".heic", ".heif"}
+            seen = set()
             self.selected_files = []
-            for ext in extensions:
-                self.selected_files.extend(folder.glob(f"*{ext}"))
-                self.selected_files.extend(folder.glob(f"*{ext.upper()}"))
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in ext_set and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             self._update_file_list()
     
     def _on_clear_files(self, e: ft.ControlEvent) -> None:
@@ -896,7 +898,8 @@ class ImageBorderView(ft.Container):
                 self.color_hex_field.update()
                 self.color_preview.update()
             
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _close_dlg
+            _close_dlg(self._page, dialog)
         
         # 创建对话框
         dialog = ft.AlertDialog(
@@ -1036,18 +1039,18 @@ class ImageBorderView(ft.Container):
         """获取原始边框宽度值（上、下、左、右）。"""
         if self.border_mode.value == "uniform":
             try:
-                width = float(self.uniform_width_field.value or 0)
+                width = max(0.0, float(self.uniform_width_field.value or 0))
             except ValueError:
-                width = 0
+                width = 0.0
             return (width, width, width, width)
         else:
             try:
-                top = float(self.top_width_field.value or 0)
-                bottom = float(self.bottom_width_field.value or 0)
-                left = float(self.left_width_field.value or 0)
-                right = float(self.right_width_field.value or 0)
+                top = max(0.0, float(self.top_width_field.value or 0))
+                bottom = max(0.0, float(self.bottom_width_field.value or 0))
+                left = max(0.0, float(self.left_width_field.value or 0))
+                right = max(0.0, float(self.right_width_field.value or 0))
             except ValueError:
-                top = bottom = left = right = 0
+                top = bottom = left = right = 0.0
             return (top, bottom, left, right)
     
     def _calculate_border_widths(self, img_width: int, img_height: int) -> Tuple[int, int, int, int]:
@@ -1079,7 +1082,7 @@ class ImageBorderView(ft.Container):
     def _get_corner_radius(self) -> int:
         """获取圆角半径。"""
         try:
-            return int(self.corner_radius_field.value or 0)
+            return max(0, int(self.corner_radius_field.value or 0))
         except ValueError:
             return 0
     
@@ -1283,6 +1286,7 @@ class ImageBorderView(ft.Container):
                 output_path = get_unique_path(output_path, add_sequence=add_sequence)
                 
                 # 检查是否为 GIF
+                output_path.parent.mkdir(parents=True, exist_ok=True)
                 is_gif = str(file_path) in self.gif_info
                 
                 if is_gif:
@@ -1296,7 +1300,20 @@ class ImageBorderView(ft.Container):
                     # 普通图片处理
                     with Image.open(file_path) as img:
                         bordered_img = self._add_border_to_image(img, top, bottom, left, right, corner_radius)
-                        bordered_img.save(output_path)
+                        ext = output_path.suffix.lower()
+                        fmt_map = {".jpg": "JPEG", ".jpeg": "JPEG", ".jfif": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}
+                        save_kwargs = {}
+                        if ext in fmt_map:
+                            save_kwargs["format"] = fmt_map[ext]
+                        if ext in (".jpg", ".jpeg", ".jfif"):
+                            if bordered_img.mode in ("RGBA", "LA", "PA", "P"):
+                                rgba = bordered_img.convert("RGBA")
+                                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                                bg.paste(rgba, mask=rgba.split()[-1])
+                                bordered_img = bg
+                            elif bordered_img.mode != "RGB":
+                                bordered_img = bordered_img.convert("RGB")
+                        bordered_img.save(output_path, **save_kwargs)
                         result = True
                 
                 if result:
@@ -1304,7 +1321,9 @@ class ImageBorderView(ft.Container):
                 else:
                     fail_count += 1
                 
-            except Exception:
+            except Exception as ex:
+                from utils import logger
+                logger.error(f"添加边框失败 {file_path.name}: {ex}")
                 fail_count += 1
             
             # 更新进度

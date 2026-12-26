@@ -9,6 +9,7 @@ import platform
 import subprocess
 import threading
 import zipfile
+from collections import deque
 from pathlib import Path
 from typing import Callable, Optional, Tuple, Dict
 
@@ -36,6 +37,93 @@ def _decode_ffmpeg_stderr(stderr: Optional[bytes]) -> str:
         except UnicodeDecodeError:
             continue
     return stderr.decode("utf-8", errors="replace")
+
+
+def escape_ffmpeg_filter_path(path: str | Path) -> str:
+    """将文件路径转义为可安全嵌入 FFmpeg unquoted filtergraph 选项值的字符串。
+
+    遵循 FFmpeg 官方两级转义规则（先 option 级再 filtergraph 级），兼容含冒号、
+    单引号、方括号、逗号、分号、空格及 Windows 盘符/反斜杠的路径。
+    调用方应直接拼接 `ass={escaped}` / `textfile={escaped}`，不要再包裹外层单引号。
+    """
+    s = str(path).replace("\\", "/")
+    # Level 1: av_opt / filter option parser
+    for ch in ("\\", "'", ":"):
+        s = s.replace(ch, "\\" + ch)
+    # Level 2: avfilter_graph_parse2
+    for ch in ("\\", "'", ",", ";", "[", "]"):
+        s = s.replace(ch, "\\" + ch)
+    return s
+
+
+def _run_ffmpeg_with_progress(
+    stream,
+    ffmpeg_path: str,
+    *,
+    duration: float = 0.0,
+    progress_callback: Optional[Callable[[float, str, str], None]] = None,
+    speed_divisor: float = 1.0,
+) -> Tuple[int, str]:
+    """无死锁运行 ffmpeg-python stream：禁用 stdin/stdout 管道，始终在后台线程排空 stderr。"""
+    cmd = ffmpeg.compile(stream, cmd=str(ffmpeg_path), overwrite_output=True)
+    if "-nostdin" not in cmd:
+        cmd.insert(1, "-nostdin")
+
+    process = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+    stderr_tail: deque[str] = deque(maxlen=200)
+    eff_duration = (duration / speed_divisor) if (duration > 0 and speed_divisor > 0) else duration
+
+    def _drain_stderr() -> None:
+        pipe = process.stderr
+        if pipe is None:
+            return
+        try:
+            for line in iter(pipe.readline, b""):
+                try:
+                    line_str = _decode_ffmpeg_stderr(line).strip()
+                    if line_str:
+                        stderr_tail.append(line_str)
+                    if progress_callback and eff_duration > 0:
+                        time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
+                        speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
+                        if time_match:
+                            hours = int(time_match.group(1))
+                            minutes = int(time_match.group(2))
+                            seconds = int(time_match.group(3))
+                            current_time = hours * 3600 + minutes * 60 + seconds
+                            progress = min(current_time / eff_duration, 0.99)
+                            speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
+                            if speed_match and float(speed_match.group(1)) > 0:
+                                remaining_seconds = max(0.0, (eff_duration - current_time) / float(speed_match.group(1)))
+                                remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
+                            else:
+                                remaining_time_str = "计算中..."
+                            progress_callback(progress, speed_str, remaining_time_str)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+
+    stderr_thread = threading.Thread(target=_drain_stderr, daemon=True)
+    stderr_thread.start()
+    try:
+        process.wait()
+        stderr_thread.join(timeout=2.0)
+    finally:
+        if process.stderr is not None:
+            try:
+                process.stderr.close()
+            except Exception:
+                pass
+
+    return int(process.returncode or 0), "\n".join(stderr_tail)
 
 
 class FFmpegService:
@@ -512,10 +600,11 @@ class FFmpegService:
             extract_dir.mkdir(parents=True, exist_ok=True)
             
             # 根据平台使用不同的解压方法
+            from utils.file_utils import safe_extract_zip
             if system == "Darwin":
                 # macOS: 解压 zip (ffmpeg 和 ffprobe)
                 with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                    safe_extract_zip(zip_ref, extract_dir)
                 
                 # 解压 ffprobe
                 ffprobe_extract_dir = temp_dir / "ffprobe_extracted"
@@ -525,7 +614,7 @@ class FFmpegService:
                 ffprobe_extract_dir.mkdir(parents=True, exist_ok=True)
                 
                 with zipfile.ZipFile(ffprobe_path, 'r') as zip_ref:
-                    zip_ref.extractall(ffprobe_extract_dir)
+                    safe_extract_zip(zip_ref, ffprobe_extract_dir)
             elif system == "Linux":
                 # Linux: 解压 tar.xz
                 import tarfile
@@ -534,7 +623,7 @@ class FFmpegService:
             else:
                 # Windows: 解压 zip
                 with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                    safe_extract_zip(zip_ref, extract_dir)
             
             if progress_callback:
                 progress_callback(0.85, "解压完成，正在安装...")
@@ -995,71 +1084,19 @@ class FFmpegService:
                 stream = ffmpeg.output(stream, str(output_path), **output_params)
 
             # 添加全局参数以确保进度输出
-            stream = stream.global_args('-stats', '-loglevel', 'info', '-progress', 'pipe:2')
-            
-            # 使用 ffmpeg-python 的 run_async 运行
-            process = ffmpeg.run_async(
+            stream = stream.global_args('-nostdin', '-stats', '-loglevel', 'info', '-progress', 'pipe:2')
+
+            returncode, stderr_output = _run_ffmpeg_with_progress(
                 stream,
-                cmd=ffmpeg_path,
-                pipe_stderr=True,
-                pipe_stdout=True,
-                overwrite_output=True
+                ffmpeg_path,
+                duration=duration,
+                progress_callback=progress_callback,
             )
-            
-            if progress_callback and duration > 0:
-                # 实时读取 stderr 获取进度
-                import threading
-                
-                def read_stderr():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            
-                            # 解析时间进度
-                            time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
-                            speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
-                            
-                            if time_match:
-                                hours = int(time_match.group(1))
-                                minutes = int(time_match.group(2))
-                                seconds = int(time_match.group(3))
-                                current_time = hours * 3600 + minutes * 60 + seconds
-                                
-                                progress = min(current_time / duration, 0.99) if duration > 0 else 0
-                                
-                                speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
-                                
-                                if speed_match and float(speed_match.group(1)) > 0:
-                                    remaining_seconds = (duration - current_time) / float(speed_match.group(1))
-                                    remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
-                                else:
-                                    remaining_time_str = "计算中..."
-                                
-                                progress_callback(progress, speed_str, remaining_time_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-                stderr_thread.start()
-                
-                # 等待进程结束
-                process.wait()
-                stderr_thread.join(timeout=1)
-            else:
-                # 没有回调时直接等待
-                process.wait()
-            
+
             # 检查返回码
-            if process.returncode != 0:
-                stderr_output = ""
-                try:
-                    if process.stderr:
-                        stderr_output = process.stderr.read().decode('utf-8', errors='ignore')
-                except Exception:
-                    pass
-                return False, f"FFmpeg 执行失败，退出码: {process.returncode}\n{stderr_output}"
-            
+            if returncode != 0:
+                return False, f"FFmpeg 执行失败，退出码: {returncode}\n{stderr_output}"
+
             return True, "压缩成功"
 
         except ffmpeg.Error as e:
@@ -1499,73 +1536,20 @@ class FFmpegService:
                 output_stream = ffmpeg.output(video_stream, str(output_path), **output_params)
             
             # 添加全局参数
-            output_stream = output_stream.global_args('-stats', '-loglevel', 'info', '-progress', 'pipe:2')
-            
-            # 运行ffmpeg
-            process = ffmpeg.run_async(
+            output_stream = output_stream.global_args('-nostdin', '-stats', '-loglevel', 'info', '-progress', 'pipe:2')
+
+            returncode, stderr_output = _run_ffmpeg_with_progress(
                 output_stream,
-                cmd=ffmpeg_path,
-                pipe_stderr=True,
-                pipe_stdout=True,
-                overwrite_output=True
+                ffmpeg_path,
+                duration=duration,
+                progress_callback=progress_callback,
+                speed_divisor=speed,
             )
-            
-            # 实时读取进度
-            if progress_callback and duration > 0:
-                import threading
-                
-                def read_stderr():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            
-                            # 解析时间进度
-                            time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
-                            speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
-                            
-                            if time_match:
-                                hours = int(time_match.group(1))
-                                minutes = int(time_match.group(2))
-                                seconds = int(time_match.group(3))
-                                current_time = hours * 3600 + minutes * 60 + seconds
-                                
-                                # 调整后的时长
-                                adjusted_duration = duration / speed
-                                progress = min(current_time / adjusted_duration, 0.99) if adjusted_duration > 0 else 0
-                                
-                                speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
-                                
-                                if speed_match and float(speed_match.group(1)) > 0:
-                                    remaining_seconds = (adjusted_duration - current_time) / float(speed_match.group(1))
-                                    remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
-                                else:
-                                    remaining_time_str = "计算中..."
-                                
-                                progress_callback(progress, speed_str, remaining_time_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-                stderr_thread.start()
-                
-                # 等待进程结束
-                process.wait()
-                stderr_thread.join(timeout=1)
-            else:
-                # 没有回调时直接等待
-                process.wait()
-            
+
             # 检查返回码
-            if process.returncode != 0:
-                stderr_output = ""
-                try:
-                    if process.stderr:
-                        stderr_output = process.stderr.read().decode('utf-8', errors='ignore')
-                except Exception:
-                    pass
-                return False, f"FFmpeg 执行失败，退出码: {process.returncode}\n{stderr_output}"
-            
+            if returncode != 0:
+                return False, f"FFmpeg 执行失败，退出码: {returncode}\n{stderr_output}"
+
             return True, "速度调整成功"
         
         except ffmpeg.Error as e:
@@ -1656,73 +1640,20 @@ class FFmpegService:
             output_stream = ffmpeg.output(audio_stream, str(output_path), **output_params)
             
             # 添加全局参数
-            output_stream = output_stream.global_args('-stats', '-loglevel', 'info', '-progress', 'pipe:2')
-            
-            # 运行ffmpeg
-            process = ffmpeg.run_async(
+            output_stream = output_stream.global_args('-nostdin', '-stats', '-loglevel', 'info', '-progress', 'pipe:2')
+
+            returncode, stderr_output = _run_ffmpeg_with_progress(
                 output_stream,
-                cmd=ffmpeg_path,
-                pipe_stderr=True,
-                pipe_stdout=True,
-                overwrite_output=True
+                ffmpeg_path,
+                duration=duration,
+                progress_callback=progress_callback,
+                speed_divisor=speed,
             )
-            
-            # 实时读取进度
-            if progress_callback and duration > 0:
-                import threading
-                
-                def read_stderr():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            
-                            # 解析时间进度
-                            time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
-                            speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
-                            
-                            if time_match:
-                                hours = int(time_match.group(1))
-                                minutes = int(time_match.group(2))
-                                seconds = int(time_match.group(3))
-                                current_time = hours * 3600 + minutes * 60 + seconds
-                                
-                                # 调整后的时长
-                                adjusted_duration = duration / speed
-                                progress = min(current_time / adjusted_duration, 0.99) if adjusted_duration > 0 else 0
-                                
-                                speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
-                                
-                                if speed_match and float(speed_match.group(1)) > 0:
-                                    remaining_seconds = (adjusted_duration - current_time) / float(speed_match.group(1))
-                                    remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
-                                else:
-                                    remaining_time_str = "计算中..."
-                                
-                                progress_callback(progress, speed_str, remaining_time_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-                stderr_thread.start()
-                
-                # 等待进程结束
-                process.wait()
-                stderr_thread.join(timeout=1)
-            else:
-                # 没有回调时直接等待
-                process.wait()
-            
+
             # 检查返回码
-            if process.returncode != 0:
-                stderr_output = ""
-                try:
-                    if process.stderr:
-                        stderr_output = process.stderr.read().decode('utf-8', errors='ignore')
-                except Exception:
-                    pass
-                return False, f"FFmpeg 执行失败，退出码: {process.returncode}\n{stderr_output}"
-            
+            if returncode != 0:
+                return False, f"FFmpeg 执行失败，退出码: {returncode}\n{stderr_output}"
+
             return True, "速度调整成功"
         
         except ffmpeg.Error as e:
@@ -1881,76 +1812,34 @@ class FFmpegService:
                 )
             
             # 添加进度输出参数
-            stream = stream.global_args('-stats', '-loglevel', 'info', '-progress', 'pipe:2')
-            
-            # 运行ffmpeg
-            process = ffmpeg.run_async(
+            stream = stream.global_args('-nostdin', '-stats', '-loglevel', 'info', '-progress', 'pipe:2')
+
+            returncode, stderr_output = _run_ffmpeg_with_progress(
                 stream,
-                cmd=ffmpeg_path,
-                pipe_stderr=True,
-                pipe_stdout=True,
-                overwrite_output=True
+                ffmpeg_path,
+                duration=duration,
+                progress_callback=progress_callback,
             )
-            
-            # 实时读取进度
-            if progress_callback and duration > 0:
-                import threading
-                
-                def read_stderr():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            
-                            # 解析时间进度
-                            time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
-                            speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
-                            
-                            if time_match:
-                                hours = int(time_match.group(1))
-                                minutes = int(time_match.group(2))
-                                seconds = int(time_match.group(3))
-                                current_time = hours * 3600 + minutes * 60 + seconds
-                                
-                                progress = min(current_time / duration, 0.99) if duration > 0 else 0
-                                
-                                speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
-                                
-                                if speed_match and float(speed_match.group(1)) > 0:
-                                    remaining_seconds = (duration - current_time) / float(speed_match.group(1))
-                                    remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
-                                else:
-                                    remaining_time_str = "计算中..."
-                                
-                                progress_callback(progress, speed_str, remaining_time_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-                stderr_thread.start()
-                
-                # 等待进程结束
-                process.wait()
-                stderr_thread.join(timeout=1)
-            else:
-                # 没有回调时直接等待
-                process.wait()
-            
+
             # 检查返回码
-            if process.returncode != 0:
-                stderr_output = ""
-                try:
-                    if process.stderr:
-                        stderr_output = process.stderr.read().decode('utf-8', errors='ignore')
-                except Exception:
-                    pass
-                
-                # 如果是auto模式且remux失败，可以提示用户尝试重新编码模式
+            if returncode != 0:
+                # 如果是 auto 模式且 remux 失败，自动回退到 reencode
                 if repair_mode == "auto":
-                    return False, f"自动修复失败。建议尝试'重新编码'或'激进修复'模式\n详情: {stderr_output[:200]}"
-                
-                return False, f"FFmpeg 执行失败，退出码: {process.returncode}\n{stderr_output[:200]}"
-            
+                    reencode_ok, reencode_msg = self.repair_video(
+                        input_path,
+                        output_path,
+                        repair_mode="reencode",
+                        progress_callback=progress_callback,
+                    )
+                    if reencode_ok:
+                        return True, "视频修复成功（模式: auto -> reencode）"
+                    return (
+                        False,
+                        f"自动修复失败（remux 与 reencode 均失败）\nremux: {stderr_output[:200]}\nreencode: {reencode_msg[:200]}",
+                    )
+
+                return False, f"FFmpeg 执行失败，退出码: {returncode}\n{stderr_output[:200]}"
+
             return True, f"视频修复成功（模式: {repair_mode}）"
         
         except ffmpeg.Error as e:

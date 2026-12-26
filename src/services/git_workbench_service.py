@@ -371,11 +371,13 @@ class GitWorkbenchService:
         if not target.exists() or target.is_dir():
             return f"# 未跟踪目录或路径：{rel_path}\n"
         try:
-            raw = target.read_bytes()
+            with target.open("rb") as f:
+                raw = f.read(_MAX_UNTRACKED_PREVIEW_BYTES + 1)
+            total_size = target.stat().st_size
         except OSError as ex:
             return f"# 无法读取文件：{rel_path} ({ex})\n"
         if b"\x00" in raw[:4096]:
-            return f"diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file {rel_path} ({len(raw)} bytes)\n"
+            return f"diff --git a/{rel_path} b/{rel_path}\nnew file mode 100644\nBinary file {rel_path} ({total_size} bytes)\n"
         truncated = len(raw) > _MAX_UNTRACKED_PREVIEW_BYTES
         text = raw[:_MAX_UNTRACKED_PREVIEW_BYTES].decode("utf-8", errors="replace")
         lines = text.splitlines(keepends=True)

@@ -16,6 +16,7 @@ from flet_gpt_markdown import FletGptMarkdown
 
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from utils.file_utils import pick_files, get_directory_path, save_file
+from utils.lifecycle import close_dialog
 
 
 class MarkdownViewerView(ft.Container):
@@ -1195,7 +1196,7 @@ class MarkdownViewerView(ft.Container):
         display_name = self._get_tab_display_name(file_path)
         
         def save_and_close(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             if is_untitled:
                 # 未命名文件需要先选择保存位置
                 self._save_untitled_and_close(file_path)
@@ -1211,13 +1212,13 @@ class MarkdownViewerView(ft.Container):
                     self._show_snack(f"保存失败: {e}", error=True)
         
         def discard_and_close(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             # 强制关闭
             self._open_tabs[file_path]["modified"] = False
             self._close_tab(file_path)
         
         def cancel(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
         
         dialog = ft.AlertDialog(
             modal=True,
@@ -1233,7 +1234,8 @@ class MarkdownViewerView(ft.Container):
     
     def _save_untitled_and_close(self, untitled_key):
         """保存未命名文件并关闭标签页。"""
-        self._save_untitled_file(untitled_key, close_after_save=True)
+        if self._page and hasattr(self._page, "run_task"):
+            self._page.run_task(self._save_untitled_file, untitled_key, close_after_save=True)
     
     def _update_tabs_ui(self):
         """更新标签栏 UI。"""
@@ -1369,19 +1371,19 @@ class MarkdownViewerView(ft.Container):
     def _show_save_dialog(self, next_file: Optional[Path] = None):
         """显示保存确认对话框。"""
         def save_and_continue(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._save_current_file(None)
             if next_file:
                 self._load_file(next_file)
         
         def discard_and_continue(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._file_modified = False
             if next_file:
                 self._load_file(next_file)
         
         def cancel(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
         
         dialog = ft.AlertDialog(
             modal=True,
@@ -1403,7 +1405,8 @@ class MarkdownViewerView(ft.Container):
         
         # 检查是否是未命名文件
         if self._is_untitled_tab(self._current_file):
-            self._save_untitled_file(self._current_file)
+            if self._page and hasattr(self._page, "run_task"):
+                self._page.run_task(self._save_untitled_file, self._current_file)
             return
         
         content = self.markdown_input.current.value if self.markdown_input.current else ""
@@ -1516,7 +1519,7 @@ class MarkdownViewerView(ft.Container):
             
             try:
                 new_file_path.write_text(content, encoding='utf-8')
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 
                 # 移除未命名标签页
                 del self._open_tabs[untitled_key]
@@ -1548,10 +1551,10 @@ class MarkdownViewerView(ft.Container):
                 self._show_snack(f"保存失败: {ex}", error=True)
         
         def do_cancel(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
         
         async def use_system_dialog(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             # 使用系统文件保存对话框
             result = await save_file(
                 self._page,
@@ -1702,7 +1705,7 @@ class MarkdownViewerView(ft.Container):
                 default_content = f"# {new_file_path.stem}\n\n"
                 new_file_path.write_text(default_content, encoding='utf-8')
                 
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 
                 # 刷新文件列表
                 self._scan_md_files()
@@ -1716,7 +1719,7 @@ class MarkdownViewerView(ft.Container):
                 self._show_snack(f"创建文件失败: {ex}", error=True)
         
         def cancel(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
         
         dialog = ft.AlertDialog(
             modal=True,
@@ -1753,11 +1756,11 @@ class MarkdownViewerView(ft.Container):
     def _confirm_delete_file(self, file_path: Path):
         """确认删除文件对话框。"""
         def delete_file(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._delete_file(file_path)
         
         def cancel(_):
-            self._page.pop_dialog()
+            close_dialog(self._page)
         
         dialog = ft.AlertDialog(
             modal=True,
@@ -1860,7 +1863,7 @@ class MarkdownViewerView(ft.Container):
         """显示标题级别选择菜单。"""
         def insert_heading(level):
             def handler(_):
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._insert_text("#" * level + " ")
             return handler
         
@@ -1913,7 +1916,7 @@ class MarkdownViewerView(ft.Container):
                 width=280,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         self._page.show_dialog(menu_dialog)
@@ -1941,7 +1944,7 @@ class MarkdownViewerView(ft.Container):
         
         def insert_code_block(lang):
             def handler(_):
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._insert_text(f"```{lang}\n代码\n```\n")
             return handler
         
@@ -1969,7 +1972,7 @@ class MarkdownViewerView(ft.Container):
                 height=400,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         self._page.show_dialog(menu_dialog)
@@ -1987,7 +1990,7 @@ class MarkdownViewerView(ft.Container):
         """显示主题选择菜单。"""
         def apply_theme(theme_key):
             def handler(_):
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._apply_theme(theme_key)
             return handler
         
@@ -2041,7 +2044,7 @@ class MarkdownViewerView(ft.Container):
                 height=400,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         self._page.show_dialog(menu_dialog)
@@ -2317,7 +2320,7 @@ print("Hello")
                 height=450,
             ),
             actions=[
-                ft.TextButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("关闭", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         
@@ -2406,7 +2409,8 @@ print("Hello")
 
         # Ctrl+O / ⌘O: 打开文件
         if (e.ctrl or e.meta) and e.key == "O":
-            self._open_file_dialog(None)
+            if self._page and hasattr(self._page, "run_task"):
+                self._page.run_task(self._open_file_dialog, None)
             return
 
         # Ctrl+K: 切换预览
@@ -2489,9 +2493,14 @@ print("Hello")
             self._open_tabs[self._current_file]["original_content"] = content
             
             # 在主线程中更新 UI
-            if self._page:
-                self._page.run_thread_safe(self._update_tabs_ui)
-                self._page.run_thread_safe(lambda: self._show_snack(f"已自动保存: {self._current_file.name}"))
+            if self._page and hasattr(self._page, "run_task"):
+                saved_name = self._current_file.name
+
+                async def _notify_saved():
+                    self._update_tabs_ui()
+                    self._show_snack(f"已自动保存: {saved_name}")
+
+                self._page.run_task(_notify_saved)
         except Exception as e:
             # 自动保存失败时静默处理
             pass

@@ -681,9 +681,13 @@ class SettingsAppearanceWallpaperMixin:
         
         try:
             import webbrowser
+            from utils.file_utils import is_safe_http_url
             wallpaper = self.bing_wallpapers[self.current_wallpaper_index]
             url = wallpaper["url"]
             
+            if not is_safe_http_url(url):
+                self._show_snackbar("壁纸下载链接协议不安全", ft.Colors.RED)
+                return
             # 在浏览器中打开壁纸URL
             webbrowser.open(url)
             self._show_snackbar("已在浏览器中打开壁纸下载页面", ft.Colors.GREEN)
@@ -1069,7 +1073,8 @@ class SettingsAppearanceWallpaperMixin:
                     self._apply_custom_color(color_value)
             page = getattr(self, '_saved_page', self._page)
             if page:
-                page.pop_dialog()
+                from utils.lifecycle import close_dialog as _safe_close_dialog
+                _safe_close_dialog(page, getattr(self, 'color_picker_dialog', None))
         
         self.color_picker_dialog = ft.AlertDialog(
             modal=True,

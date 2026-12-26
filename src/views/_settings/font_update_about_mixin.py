@@ -21,6 +21,8 @@ from constants import (
 from services import ConfigService, UpdateService, UpdateInfo, UpdateStatus
 from services.update_service import format_package_size
 from constants import APP_DESCRIPTION, OFFICIAL_QQ_GROUP, OFFICIAL_QQ_CHANNEL_URL
+from utils.file_utils import is_safe_http_url
+from utils.lifecycle import close_dialog
 from ._compat import pick_files, get_system_fonts
 
 
@@ -344,7 +346,7 @@ class SettingsFontUpdateAboutMixin:
         self.update_size_pill_holder.visible = False
 
         if update_info.status == UpdateStatus.UP_TO_DATE:
-            self.update_status_icon.name = ft.Icons.CHECK_CIRCLE_ROUNDED
+            self.update_status_icon.icon = ft.Icons.CHECK_CIRCLE_ROUNDED
             self.update_status_icon.color = ft.Colors.GREEN
             self.update_status_text.value = f"当前已是最新版本 (v{APP_VERSION})"
             self.update_status_text.color = ft.Colors.GREEN
@@ -354,7 +356,7 @@ class SettingsFontUpdateAboutMixin:
         elif update_info.status == UpdateStatus.UPDATE_AVAILABLE:
             ver_str = (update_info.latest_version or "").lstrip("vV")
             pub_suffix = f"（发布于 {update_info.published_at}）" if getattr(update_info, "published_at", None) else ""
-            self.update_status_icon.name = ft.Icons.NEW_RELEASES_ROUNDED
+            self.update_status_icon.icon = ft.Icons.NEW_RELEASES_ROUNDED
             self.update_status_icon.color = ft.Colors.PRIMARY
             self.update_status_text.value = f"发现新版本 v{ver_str}{pub_suffix}"
             self.update_status_text.color = ft.Colors.PRIMARY
@@ -368,7 +370,7 @@ class SettingsFontUpdateAboutMixin:
             self.update_download_button.visible = True
 
         elif update_info.status == UpdateStatus.ERROR:
-            self.update_status_icon.name = ft.Icons.ERROR_OUTLINE_ROUNDED
+            self.update_status_icon.icon = ft.Icons.ERROR_OUTLINE_ROUNDED
             self.update_status_icon.color = ft.Colors.ERROR
             self.update_status_text.value = update_info.error_message or "检查更新失败"
             self.update_status_text.color = ft.Colors.ERROR
@@ -390,7 +392,8 @@ class SettingsFontUpdateAboutMixin:
             self._show_update_dialog(update_info)
         else:
             url = update_info.release_url or "https://github.com/HG-ha/MTools/releases"
-            webbrowser.open(url)
+            if is_safe_http_url(url):
+                webbrowser.open(url)
 
     def _show_update_dialog(self, update_info: UpdateInfo) -> None:
         """显示统一的软件更新弹窗。"""
@@ -481,10 +484,12 @@ class SettingsFontUpdateAboutMixin:
         Args:
             e: 控件事件对象
         """
-        # 确保文件选择器在页面overlay中
-        if hasattr(self, 'font_file_picker') and self.font_file_picker not in self._page.overlay:
-            self._page.overlay.append(self.font_file_picker)
-            self._page.update()
+        # 确保文件选择器挂载到页面 services（Flet 1.0 要求）
+        if hasattr(self, 'font_file_picker') and self.font_file_picker is not None:
+            services = getattr(self._page, 'services', None)
+            if isinstance(services, list) and self.font_file_picker not in services:
+                services.append(self.font_file_picker)
+                self._page.update()
         
         # 搜索框
         search_field = workspace_text_field(
@@ -745,7 +750,7 @@ class SettingsFontUpdateAboutMixin:
     def _close_font_selector_dialog(self) -> None:
         """关闭字体选择对话框。"""
         if hasattr(self, 'font_selector_dialog'):
-            self._page.pop_dialog()
+            close_dialog(self._page, self.font_selector_dialog)
 
     async def _pick_font_file(self) -> None:
         """打开文件选择器选择字体文件。"""
@@ -827,6 +832,7 @@ class SettingsFontUpdateAboutMixin:
             self.font_preview_text.font_family = selected_font
             self.font_preview_text.update()
             
+            from components.app_theme import apply_page_themes
             apply_page_themes(self._page, self.config_service, font_family=selected_font)
             self._page.update()
             

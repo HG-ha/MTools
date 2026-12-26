@@ -527,7 +527,7 @@ class DockerPanelService:
             if wt:
                 subprocess.Popen([wt, *argv])
                 return "已在 Windows Terminal 中打开容器终端"
-            subprocess.Popen(["cmd.exe", "/c", "start", "cmd.exe", "/k", subprocess.list2cmdline(argv)])
+            subprocess.Popen(["cmd.exe", "/k", *argv], creationflags=getattr(subprocess, "CREATE_NEW_CONSOLE", 0))
             return "已在命令提示符中打开容器终端"
         for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"), ("xterm", "-e")):
             tbin = shutil.which(term)
@@ -668,8 +668,10 @@ class DockerPanelService:
         ref = (image_ref or "").strip()
         if not ref:
             raise ValueError("镜像名称不能为空")
+        if ref.startswith("-"):
+            raise ValueError("镜像名称不能以 '-' 开头")
         cp = subprocess.run(
-            [*self._docker_cli_prefix(), "pull", ref],
+            [*self._docker_cli_prefix(), "pull", "--", ref],
             capture_output=True,
             text=True,
             encoding="utf-8",

@@ -1013,19 +1013,19 @@ class VideoVocalSeparationView(ModelToolView):
             message: 状态消息
         """
         if status == "loading":
-            self.model_status_icon.name = ft.Icons.HOURGLASS_EMPTY
+            self.model_status_icon.icon = ft.Icons.HOURGLASS_EMPTY
             self.model_status_icon.color = ft.Colors.BLUE
         elif status == "ready":
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
         elif status == "unloaded":
-            self.model_status_icon.name = ft.Icons.DOWNLOAD_DONE
+            self.model_status_icon.icon = ft.Icons.DOWNLOAD_DONE
             self.model_status_icon.color = ft.Colors.GREY
         elif status == "need_download":
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.model_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
         elif status == "error":
-            self.model_status_icon.name = ft.Icons.ERROR
+            self.model_status_icon.icon = ft.Icons.ERROR
             self.model_status_icon.color = ft.Colors.RED
         
         self.model_status_text.value = message

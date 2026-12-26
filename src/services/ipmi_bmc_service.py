@@ -1323,7 +1323,7 @@ class RedfishBmcClient:
         username: str = "",
         password: str = "",
         *,
-        verify_tls: bool = False,
+        verify_tls: bool = True,
         timeout: float = 6.0,
     ) -> None:
         self.host = host.strip()
@@ -1758,7 +1758,7 @@ class IpmiBmcSession:
         suite = str(self._opts.get("cipher_suite") or "auto").strip()
         priv = str(self._opts.get("privilege") or "admin").strip()
         rf_port = int(self._opts.get("redfish_port") or 443)
-        verify_tls = bool(self._opts.get("verify_tls", False))
+        verify_tls = bool(self._opts.get("verify_tls", True))
 
         errors: list[str] = []
 

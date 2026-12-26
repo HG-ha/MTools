@@ -389,7 +389,9 @@ class UIWorkflowTests(unittest.TestCase):
         self.page.web = True
         view = ImageInfoView(self.page, self.config, self.image_service)
         view.add_files([self.image_path])
-        preview = base64.b64decode(view.image_preview.src)
+        src = view.image_preview.src
+        assert src.startswith("data:image/") and ";base64," in src
+        preview = base64.b64decode(src.split(",", 1)[1])
         with Image.open(io.BytesIO(preview)) as image:
             self.assertEqual(image.size, (80, 60))
         self.assertTrue(view.image_preview.visible)

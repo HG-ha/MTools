@@ -788,6 +788,8 @@ class WorkflowService:
 
                 next_files: list[Path] = []
                 if batch_merge:
+                    if any("," in str(p) for p in current_files):
+                        raise ValueError("批量合并路径包含逗号 ','，当前 MCP 参数协议使用逗号分隔路径，请先重命名移除文件名中的逗号")
                     call_params = dict(base_params)
                     call_params["input_paths"] = ",".join(str(p) for p in current_files)
                     first = current_files[0]

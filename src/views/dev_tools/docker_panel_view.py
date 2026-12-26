@@ -1118,10 +1118,7 @@ class DockerPanelView(ft.Container):
             self._exec_active_reset()
         return active_tab
 
-    def _exec_active_reset(self) -> None:
-        self._active_exec_tab_id = None
-        self._exec_pty = None
-        self._exec_cid = None
+    def _clear_exec_canvas_refs(self) -> None:
         self._exec_tab_strip_box = None
         self._exec_shell_dd = None
         self._exec_txt = None
@@ -1130,6 +1127,12 @@ class DockerPanelView(ft.Container):
         self._exec_span_post = None
         self._exec_scroll_col = None
         self._term_kbd_listener = None
+
+    def _exec_active_reset(self) -> None:
+        self._active_exec_tab_id = None
+        self._exec_pty = None
+        self._exec_cid = None
+        self._clear_exec_canvas_refs()
 
     def _refresh_mounted_terminal_inplace(self, ins: dict[str, Any]) -> bool:
         """在不销毁重建终端画布与键盘监听器的前提下，0ms 原地切换活动终端标签内容。"""
@@ -1487,6 +1490,7 @@ class DockerPanelView(ft.Container):
 
     def _build_exec_terminal_view(self, ins: dict[str, Any]) -> list[ft.Control]:
         if not ins.get("running"):
+            self._clear_exec_canvas_refs()
             if self._exec_tabs:
                 return [
                     self._build_exec_tab_strip(ins),
@@ -1513,6 +1517,7 @@ class DockerPanelView(ft.Container):
             ]
 
         if self._exec_all_closed_cid == ins["id"] and not self._exec_tabs:
+            self._clear_exec_canvas_refs()
             return [
                 empty_state_box(
                     ft.Icons.TERMINAL_ROUNDED,
@@ -1535,6 +1540,7 @@ class DockerPanelView(ft.Container):
         self._ensure_exec_pty_started(ins["id"], container_name=ins.get("name", ""))
         sess = self._exec_pty
         if sess is None:
+            self._clear_exec_canvas_refs()
             return [empty_state_box(ft.Icons.ERROR_OUTLINE, "无法创建容器 PTY 会话", "请确认本机已安装 docker CLI", expand=True)]
 
         active_cid = self._exec_cid or ins["id"]
@@ -1828,6 +1834,7 @@ class DockerPanelView(ft.Container):
             self.detail_body_col.controls = self._build_exec_terminal_view(ins)
             return
 
+        self._clear_exec_canvas_refs()
         if self._detail_tab == "overview":
             action_row = ft.Row(
                 [
@@ -2050,19 +2057,54 @@ class DockerPanelView(ft.Container):
         if update_ui:
             self._safe_update()
 
-    def _on_container_action(self, container_id: str, action: str) -> None:
-        async def _do() -> None:
-            try:
-                if action in ("stop", "remove"):
-                    self._close_exec_tabs_for_container(container_id)
-                await asyncio.to_thread(self.service.container_action, container_id, action)
-                self._show_snack(f"容器 {container_id} 已执行 {action}")
-                await self._refresh_all_async()
-            except Exception as exc:
-                self._show_snack(f"操作失败：{exc}", error=True)
+    def _confirm_destructive(self, title: str, message: str, on_confirm: Callable[[], None], confirm_label: str = "确认删除") -> None:
+        from utils.lifecycle import close_dialog
 
-        if not self._is_mock_page():
-            self._page.run_task(_do)
+        dlg = None
+
+        def _do_ok(_=None) -> None:
+            close_dialog(self._page, dlg)
+            on_confirm()
+
+        def _do_cancel(_=None) -> None:
+            close_dialog(self._page, dlg)
+
+        dlg = workspace_dialog(
+            self._page,
+            title=title,
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=400,
+            content=ft.Text(message, size=13),
+            actions=[
+                ft.TextButton("取消", on_click=_do_cancel),
+                ft.FilledButton(confirm_label, bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_ok),
+            ],
+        )
+        self._page.show_dialog(dlg)
+
+    def _on_container_action(self, container_id: str, action: str) -> None:
+        def _exec() -> None:
+            async def _do() -> None:
+                try:
+                    if action in ("stop", "remove"):
+                        self._close_exec_tabs_for_container(container_id)
+                    await asyncio.to_thread(self.service.container_action, container_id, action)
+                    self._show_snack(f"容器 {container_id} 已执行 {action}")
+                    await self._refresh_all_async()
+                except Exception as exc:
+                    self._show_snack(f"操作失败：{exc}", error=True)
+
+            if not self._is_mock_page():
+                self._page.run_task(_do)
+
+        if action == "remove":
+            self._confirm_destructive(
+                "确认删除容器",
+                f"确定要删除容器 {container_id} 吗？此操作不可撤销。",
+                _exec,
+            )
+            return
+        _exec()
 
     def _open_pull_image_dialog(self, _=None) -> None:
         if not self._engine_available:
@@ -2078,7 +2120,8 @@ class DockerPanelView(ft.Container):
             ref = (ref_tf.value or "").strip()
             if not ref:
                 return
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
             self._show_snack(f"正在后台拉取镜像 {ref}...")
 
             async def _task() -> None:
@@ -2100,7 +2143,7 @@ class DockerPanelView(ft.Container):
             width=440,
             content=ref_tf,
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
                 ft.FilledButton("开始拉取", icon=ft.Icons.CLOUD_DOWNLOAD, on_click=_do_pull),
             ],
         )
@@ -2108,32 +2151,47 @@ class DockerPanelView(ft.Container):
         self._page.show_dialog(dlg)
 
     def _on_remove_image(self, image_id: str) -> None:
-        async def _do() -> None:
-            try:
-                await asyncio.to_thread(self.service.remove_image, image_id)
-                self._show_snack(f"已删除镜像 {image_id}")
-                await self._refresh_all_async()
-            except Exception as exc:
-                self._show_snack(f"删除镜像失败：{exc}", error=True)
+        def _exec() -> None:
+            async def _do() -> None:
+                try:
+                    await asyncio.to_thread(self.service.remove_image, image_id)
+                    self._show_snack(f"已删除镜像 {image_id}")
+                    await self._refresh_all_async()
+                except Exception as exc:
+                    self._show_snack(f"删除镜像失败：{exc}", error=True)
 
-        if not self._is_mock_page():
-            self._page.run_task(_do)
+            if not self._is_mock_page():
+                self._page.run_task(_do)
+
+        self._confirm_destructive(
+            "确认删除镜像",
+            f"确定要删除镜像 {image_id} 吗？",
+            _exec,
+        )
 
     def _on_prune_images(self, e=None) -> None:
         if not self._engine_available:
             self._show_snack("Docker 守护进程未运行", error=True)
             return
 
-        async def _do() -> None:
-            try:
-                res = await asyncio.to_thread(self.service.prune_dangling_images)
-                self._show_snack(f"已清理悬空镜像，释放空间：{res.get('reclaimed_human')}")
-                await self._refresh_all_async()
-            except Exception as exc:
-                self._show_snack(f"清理失败：{exc}", error=True)
+        def _exec() -> None:
+            async def _do() -> None:
+                try:
+                    res = await asyncio.to_thread(self.service.prune_dangling_images)
+                    self._show_snack(f"已清理悬空镜像，释放空间：{res.get('reclaimed_human')}")
+                    await self._refresh_all_async()
+                except Exception as exc:
+                    self._show_snack(f"清理失败：{exc}", error=True)
 
-        if not self._is_mock_page():
-            self._page.run_task(_do)
+            if not self._is_mock_page():
+                self._page.run_task(_do)
+
+        self._confirm_destructive(
+            "确认清理悬空镜像",
+            "确定要清理所有悬空（dangling）Docker 镜像吗？",
+            _exec,
+            confirm_label="确认清理",
+        )
 
     def get_keepalive_status(self) -> dict:
         alive_tabs = sum(1 for t in self._exec_tabs if t.get("pty") is not None and bool(getattr(t["pty"], "is_running", False)))

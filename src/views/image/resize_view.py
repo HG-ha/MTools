@@ -441,11 +441,13 @@ class ImageResizeView(ft.Container):
         folder_path = await get_directory_path(self._page, dialog_title="选择图片文件夹")
         if folder_path:
             folder = Path(folder_path)
-            extensions = [".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".avif", ".heic", ".heif"]
+            ext_set = {".jpg", ".jpeg", ".jfif", ".png", ".webp", ".bmp", ".gif", ".tiff", ".tif", ".ico", ".avif", ".heic", ".heif"}
+            seen = set()
             self.selected_files = []
-            for ext in extensions:
-                self.selected_files.extend(folder.glob(f"*{ext}"))
-                self.selected_files.extend(folder.glob(f"*{ext.upper()}"))
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in ext_set and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             self._update_file_list()
     
     def _on_clear_files(self, e: ft.ControlEvent) -> None:
@@ -706,6 +708,7 @@ class ImageResizeView(ft.Container):
                     output_path = file_path.parent / f"{file_path.stem}{suffix}{file_path.suffix}"
                 else:  # custom_dir
                     output_dir = Path(self.custom_output_dir.value) if self.custom_output_dir.value else file_path.parent
+                    output_dir.mkdir(parents=True, exist_ok=True)
                     output_path = output_dir / file_path.name
                 
                 # 根据全局设置决定是否添加序号（覆盖模式除外）
@@ -723,9 +726,12 @@ class ImageResizeView(ft.Container):
                         original_width = img_info['width']
                         original_height = img_info['height']
                         percentage = self.percentage_slider.value / 100
-                        width = int(original_width * percentage)
-                        height = int(original_height * percentage)
+                        width = max(1, int(original_width * percentage))
+                        height = max(1, int(original_height * percentage))
                         keep_aspect = False  # 已经计算好了宽高
+                    else:
+                        fail_count += 1
+                        continue
                 
                 # 调整尺寸
                 if is_gif:

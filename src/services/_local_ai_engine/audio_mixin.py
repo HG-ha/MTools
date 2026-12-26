@@ -7,12 +7,14 @@ from collections import deque
 import json
 import os
 from pathlib import Path
+import queue
 import random
 import shutil
 import sys
 import tempfile
 import threading
 import time
+import uuid
 import wave
 from typing import Any, Callable, Optional, Sequence
 from services.extension_store import get_extension_store
@@ -29,8 +31,8 @@ class AudioRuntimeMixin:
         exe_sfx = ".exe" if sys.platform == "win32" else ""
         try:
             info = get_extension_store(self.config_service).inspect("ffmpeg")
-            if info.executable_path:
-                ff = Path(info.executable_path)
+            if info.state in ("installed", "external") and info.path:
+                ff = Path(info.path)
                 if ff.is_file():
                     probe = ff.parent / f"ffprobe{exe_sfx}"
                     return ff, (probe if probe.is_file() else None)
@@ -166,6 +168,7 @@ class AudioRuntimeMixin:
                         "-show_streams",
                         str(audio_path),
                     ],
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=5.0,
@@ -253,7 +256,7 @@ class AudioRuntimeMixin:
         out_dir = Path(self.config_service.get_output_dir()) / "ai_studio"
         out_dir.mkdir(parents=True, exist_ok=True)
         prefix = "music" if cap == "music_gen" else ("clone" if speaker_file else "tts")
-        stem = f"{prefix}_{int(time.time())}_{random.randint(1000, 9999)}"
+        stem = f"{prefix}_{int(time.time())}_{random.randint(1000, 9999)}_{uuid.uuid4().hex[:6]}"
         out_wav = out_dir / f"{stem}.wav"
 
         final_prompt = prompt.strip()
@@ -407,56 +410,130 @@ class AudioRuntimeMixin:
         t0 = time.perf_counter()
         tail_logs: deque[str] = deque(maxlen=45)
 
-        def _run_tts_cmd_once(cmd_to_run: list[str], prog_base: float = 0.25, prog_span: float = 0.60) -> None:
+        def _run_tts_cmd_once(cmd_to_run: list[str], prog_base: float = 0.25, prog_span: float = 0.60) -> int:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消音频生成")
             tail_logs.clear()
             proc = subprocess.Popen(cmd_to_run, **popen_kwargs)
             with self._lock:
                 self._tts_proc = proc
+            line_q: queue.Queue[Optional[bytes]] = queue.Queue()
+
+            def _drain_stdout() -> None:
+                stream = proc.stdout
+                try:
+                    if stream is not None:
+                        for raw_line in iter(stream.readline, b""):
+                            line_q.put(raw_line)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        if stream is not None:
+                            stream.close()
+                    except Exception:
+                        pass
+                    line_q.put(None)
+
+            reader_t = None
+            if proc.stdout is not None:
+                reader_t = threading.Thread(target=_drain_stdout, daemon=True, name="tts-stdout-drain")
+                reader_t.start()
+            eof_seen = proc.stdout is None
+            deadline = time.monotonic() + 600.0
             try:
-                if proc.stdout is not None:
-                    for raw_line in iter(proc.stdout.readline, b""):
-                        if cancel_event and cancel_event.is_set():
-                            _terminate_proc_tree(proc)
-                            raise InterruptedError("已取消音频生成")
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if line:
-                            tail_logs.append(line)
-                            if on_progress:
-                                low_l = line.lower()
-                                if "generated " in low_l and "frames" in low_l:
-                                    on_progress(min(0.92, prog_base + prog_span * 0.90), "正在解码合成波形…")
-                                elif "embeddings required" in low_l or "prompt eval" in low_l:
-                                    on_progress(min(0.88, prog_base + prog_span * 0.55), "正在推理声学特征…")
-                                elif "threadpool init" in low_l:
-                                    on_progress(min(0.80, prog_base + prog_span * 0.25), "引擎已就绪，正在合成语音…")
-                proc.wait(timeout=10.0)
+                while not eof_seen or proc.poll() is None:
+                    if cancel_event and cancel_event.is_set():
+                        _terminate_proc_tree(proc)
+                        raise InterruptedError("已取消音频生成")
+                    if time.monotonic() >= deadline:
+                        _terminate_proc_tree(proc)
+                        raise TimeoutError("音频生成超时，已自动终止推理进程")
+                    if eof_seen:
+                        time.sleep(0.05)
+                        continue
+                    try:
+                        item = line_q.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if item is None:
+                        eof_seen = True
+                        continue
+                    line = item.decode("utf-8", errors="replace").strip()
+                    if line:
+                        tail_logs.append(line)
+                        if on_progress:
+                            low_l = line.lower()
+                            if "generated " in low_l and "frames" in low_l:
+                                on_progress(min(0.92, prog_base + prog_span * 0.90), "正在解码合成波形…")
+                            elif "embeddings required" in low_l or "prompt eval" in low_l:
+                                on_progress(min(0.88, prog_base + prog_span * 0.55), "正在推理声学特征…")
+                            elif "threadpool init" in low_l:
+                                on_progress(min(0.80, prog_base + prog_span * 0.25), "引擎已就绪，正在合成语音…")
+                rc = proc.wait(timeout=10.0)
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("已取消音频生成")
+                return int(rc or 0)
             finally:
                 with self._lock:
                     if self._tts_proc is proc:
                         self._tts_proc = None
                 _terminate_proc_tree(proc)
+                if reader_t is not None and reader_t.is_alive():
+                    reader_t.join(timeout=1.0)
+
+        def _rewrite_ngl_999(cmd_in: list[str]) -> Optional[list[str]]:
+            if ngl_tts_arg != "auto":
+                return None
+            low_out = "\n".join(tail_logs).lower()
+            if not any(
+                tok in low_out
+                for tok in ("invalid argument: auto", "invalid value 'auto'", "invalid number")
+            ):
+                return None
+            patched = list(cmd_in)
+            for i_c in range(len(patched) - 1):
+                if patched[i_c] == "-ngl" and patched[i_c + 1] == "auto":
+                    patched[i_c + 1] = "999"
+                    return patched
+            return None
 
         try:
             if kokoro_ipa_chunks:
                 if len(kokoro_ipa_chunks) == 1:
                     chunk_cmd = [*base_cmd, *opt_flags, "-p", kokoro_ipa_chunks[0], "--output", str(out_wav)]
-                    _run_tts_cmd_once(chunk_cmd)
+                    rc = _run_tts_cmd_once(chunk_cmd)
+                    if rc != 0:
+                        fb_cmd = _rewrite_ngl_999(chunk_cmd)
+                        if fb_cmd is not None:
+                            out_wav.unlink(missing_ok=True)
+                            rc = _run_tts_cmd_once(fb_cmd)
+                    if rc != 0:
+                        out_wav.unlink(missing_ok=True)
                 else:
                     chunk_dir = Path(tempfile.mkdtemp(prefix="mtools_kokoro_chunks_"))
                     chunk_wavs: list[Path] = []
                     try:
                         total_c = len(kokoro_ipa_chunks)
                         for idx, c_ipa in enumerate(kokoro_ipa_chunks):
+                            if cancel_event and cancel_event.is_set():
+                                raise InterruptedError("已取消音频生成")
                             c_wav = chunk_dir / f"seg_{idx:03d}.wav"
                             p_base = 0.20 + 0.65 * (idx / total_c)
                             p_span = 0.65 / total_c
                             if on_progress:
                                 on_progress(p_base, f"正在分段合成长语音 ({idx + 1}/{total_c})…")
                             chunk_cmd = [*base_cmd, *opt_flags, "-p", c_ipa, "--output", str(c_wav)]
-                            _run_tts_cmd_once(chunk_cmd, prog_base=p_base, prog_span=p_span)
-                            if c_wav.is_file() and c_wav.stat().st_size > 128:
+                            rc = _run_tts_cmd_once(chunk_cmd, prog_base=p_base, prog_span=p_span)
+                            if rc != 0:
+                                fb_cmd = _rewrite_ngl_999(chunk_cmd)
+                                if fb_cmd is not None:
+                                    c_wav.unlink(missing_ok=True)
+                                    rc = _run_tts_cmd_once(fb_cmd, prog_base=p_base, prog_span=p_span)
+                            if rc == 0 and c_wav.is_file() and c_wav.stat().st_size > 128:
                                 chunk_wavs.append(c_wav)
                             else:
+                                c_wav.unlink(missing_ok=True)
                                 break
                         if len(chunk_wavs) == len(kokoro_ipa_chunks):
                             concat_wav_files(chunk_wavs, out_wav)
@@ -466,13 +543,30 @@ class AudioRuntimeMixin:
                 cmd_variants = [base_cmd + opt_flags]
                 if opt_flags:
                     cmd_variants.append(base_cmd)
-                for attempt_cmd in cmd_variants:
-                    _run_tts_cmd_once(attempt_cmd)
-                    if out_wav.is_file() and out_wav.stat().st_size > 128:
+                idx_v = 0
+                ngl_retried = False
+                while idx_v < len(cmd_variants):
+                    attempt_cmd = cmd_variants[idx_v]
+                    idx_v += 1
+                    rc = _run_tts_cmd_once(attempt_cmd)
+                    if rc == 0 and out_wav.is_file() and out_wav.stat().st_size > 128:
                         break
+                    out_wav.unlink(missing_ok=True)
+                    if not ngl_retried:
+                        fb_cmd = _rewrite_ngl_999(attempt_cmd)
+                        if fb_cmd is not None:
+                            ngl_retried = True
+                            cmd_variants.insert(idx_v, fb_cmd)
+        except Exception:
+            out_wav.unlink(missing_ok=True)
+            raise
         finally:
             if speaker_tmp_dir is not None:
                 shutil.rmtree(speaker_tmp_dir, ignore_errors=True)
+
+        if cancel_event and cancel_event.is_set():
+            out_wav.unlink(missing_ok=True)
+            raise InterruptedError("已取消音频生成")
 
         if out_wav.is_file() and out_wav.stat().st_size > 128:
             native_sr, native_ch, native_dur = self._probe_audio_metadata(
@@ -491,6 +585,9 @@ class AudioRuntimeMixin:
             final_sr, final_ch, final_dur = native_sr, native_ch, native_dur
 
             if needs_post:
+                if cancel_event and cancel_event.is_set():
+                    out_wav.unlink(missing_ok=True)
+                    raise InterruptedError("已取消音频生成")
                 if on_progress:
                     on_progress(0.85, f"正在转换音频规格（{fmt.upper()}）…")
                 if ffmpeg_bin is not None:
@@ -518,15 +615,26 @@ class AudioRuntimeMixin:
                         ff_cmd.extend(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"])
                     ff_cmd.append(str(dst_path))
 
-                    ff_res = subprocess.run(
-                        ff_cmd,
-                        capture_output=True,
-                        text=True,
-                        timeout=120.0,
-                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                    )
+                    try:
+                        ff_res = subprocess.run(
+                            ff_cmd,
+                            stdin=subprocess.DEVNULL,
+                            capture_output=True,
+                            text=True,
+                            timeout=120.0,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                        )
+                    except (subprocess.TimeoutExpired, OSError) as exc:
+                        dst_path.unlink(missing_ok=True)
+                        out_wav.unlink(missing_ok=True)
+                        raise RuntimeError(f"音频后处理转码失败 ({fmt.upper()}): {exc}") from exc
+                    if cancel_event and cancel_event.is_set():
+                        dst_path.unlink(missing_ok=True)
+                        out_wav.unlink(missing_ok=True)
+                        raise InterruptedError("已取消音频生成")
                     if ff_res.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size <= 64:
                         dst_path.unlink(missing_ok=True)
+                        out_wav.unlink(missing_ok=True)
                         err_txt = (ff_res.stderr or ff_res.stdout or "").strip()[-240:]
                         raise RuntimeError(f"音频后处理转码失败 ({fmt.upper()}): {err_txt or 'FFmpeg 返回非零状态'}")
                     if fmt == "wav":
@@ -545,14 +653,19 @@ class AudioRuntimeMixin:
                     )
                 elif fmt == "wav":
                     tmp_wav = out_dir / f"{stem}_post.wav"
-                    final_sr, final_ch, final_dur = self._resample_wav_stdlib(
-                        out_wav,
-                        tmp_wav,
-                        target_sr=target_sr,
-                        target_channels=target_ch,
-                    )
-                    tmp_wav.replace(out_wav)
-                    final_path = out_wav
+                    try:
+                        final_sr, final_ch, final_dur = self._resample_wav_stdlib(
+                            out_wav,
+                            tmp_wav,
+                            target_sr=target_sr,
+                            target_channels=target_ch,
+                        )
+                        tmp_wav.replace(out_wav)
+                        final_path = out_wav
+                    except Exception:
+                        tmp_wav.unlink(missing_ok=True)
+                        out_wav.unlink(missing_ok=True)
+                        raise
 
             return {
                 "audio_path": str(final_path),
@@ -577,12 +690,24 @@ class AudioRuntimeMixin:
         p = Path(file_path)
         if not p.is_file():
             return
+
+        def _spawn_reaped(cmd: list[str]) -> None:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+            def _reap() -> None:
+                try:
+                    proc.wait()
+                except Exception:
+                    pass
+
+            threading.Thread(target=_reap, daemon=True, name="play-media-reap").start()
+
         if sys.platform == "darwin":
             if p.suffix.lower() in (".wav", ".mp3", ".flac", ".m4a", ".aac", ".caf", ".aiff"):
-                subprocess.Popen(["afplay", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _spawn_reaped(["afplay", str(p)])
             else:
-                subprocess.Popen(["open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                _spawn_reaped(["open", str(p)])
         elif sys.platform == "win32":
             os.startfile(str(p))  # type: ignore[attr-defined]
         else:
-            subprocess.Popen(["xdg-open", str(p)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            _spawn_reaped(["xdg-open", str(p)])

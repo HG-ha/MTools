@@ -21,7 +21,7 @@ from components.workspace_ui import (
 )
 from constants import PADDING_MEDIUM
 from services.config_service import ConfigService
-from services.ftp_tftp_service import FtpTftpServerHub, detect_lan_ip
+from services.ftp_tftp_service import FtpTftpServerHub, default_ftp_share_dir, detect_lan_ip
 from utils.file_utils import get_directory_path
 from utils.lifecycle import is_control_mounted
 
@@ -97,10 +97,11 @@ class FtpServerView(ft.Container):
     def _build_ui(self) -> None:
         ftp_st = self.hub.ftp.get_stats()
         tftp_st = self.hub.tftp.get_stats()
+        default_share = str(default_ftp_share_dir())
         default_dir = (
             ftp_st["root_dir"]
             if ftp_st["running"]
-            else (tftp_st["root_dir"] if tftp_st["running"] else str(self.config_service.get_config_value("ftp_srv_root_dir", str(Path.home()))))
+            else (tftp_st["root_dir"] if tftp_st["running"] else str(self.config_service.get_config_value("ftp_srv_root_dir", default_share)))
         )
 
         self.ftp_pill = status_pill("FTP 未启动", tone="neutral")
@@ -122,11 +123,35 @@ class FtpServerView(ft.Container):
             label="共享根目录（严格沙箱隔离，禁止越界访问上级路径）",
             value=default_dir,
             expand=True,
+            on_change=lambda _: self._update_security_warning(),
+        )
+        self.lan_cb = ft.Checkbox(
+            label="允许局域网访问 (0.0.0.0)",
+            value=bool(
+                (ftp_st["running"] and ftp_st["bind_host"] not in ("127.0.0.1", "localhost"))
+                or (tftp_st["running"] and tftp_st["bind_host"] not in ("127.0.0.1", "localhost"))
+            ),
+            on_change=lambda _: self._update_security_warning(),
+        )
+        self.sec_warning_banner = ft.Container(
+            visible=False,
+            padding=ft.Padding.symmetric(horizontal=10, vertical=6),
+            border_radius=6,
+            bgcolor=ft.Colors.with_opacity(0.14, ft.Colors.AMBER),
+            border=ft.Border.all(1, ft.Colors.with_opacity(0.45, ft.Colors.AMBER)),
+            content=ft.Row(
+                [
+                    ft.Icon(ft.Icons.WARNING_AMBER_ROUNDED, size=16, color=ft.Colors.AMBER),
+                    ft.Text("", size=11.5, color=ft.Colors.ON_SURFACE, expand=True),
+                ],
+                spacing=6,
+            ),
         )
         dir_row = ft.Row(
             [
                 self.root_dir_tf,
                 ft.OutlinedButton("选择目录", icon=ft.Icons.FOLDER_OPEN, on_click=self._on_pick_dir),
+                self.lan_cb,
             ],
             spacing=8,
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -140,7 +165,7 @@ class FtpServerView(ft.Container):
         )
         self.ftp_anon_cb = ft.Checkbox(
             label="允许匿名登录 (anonymous)",
-            value=bool(ftp_st["allow_anonymous"] if ftp_st["running"] else self.config_service.get_config_value("ftp_srv_anon", True)),
+            value=bool(ftp_st["allow_anonymous"] if ftp_st["running"] else self.config_service.get_config_value("ftp_srv_anon", False)),
             on_change=lambda _: self._on_anon_toggle(),
         )
         self.ftp_write_cb = ft.Checkbox(
@@ -303,6 +328,7 @@ class FtpServerView(ft.Container):
             [
                 header,
                 dir_row,
+                self.sec_warning_banner,
                 ResizableSplitRow(
                     left=left_col,
                     right=right_panel,
@@ -317,22 +343,41 @@ class FtpServerView(ft.Container):
             expand=True,
         )
 
+    def _update_security_warning(self, *, update: bool = True) -> None:
+        warnings: list[str] = []
+        raw_dir = (self.root_dir_tf.value or "").strip()
+        if raw_dir:
+            try:
+                if Path(raw_dir).expanduser().resolve() == Path.home().expanduser().resolve():
+                    warnings.append("当前共享目录为用户主目录，可能泄露敏感文件，建议改用专用子目录。")
+            except Exception:
+                pass
+        if bool(self.ftp_anon_cb.value):
+            warnings.append("已开启匿名登录，任何可访问该端口的客户端均无需密码登录。")
+        if bool(self.lan_cb.value):
+            warnings.append("已允许局域网访问 (0.0.0.0)，同网段设备可直接连接。")
+        self.sec_warning_banner.visible = bool(warnings)
+        txt_ctrl = self.sec_warning_banner.content.controls[1]
+        txt_ctrl.value = " ".join(warnings)
+        if update:
+            self._safe_update()
+
     def _on_anon_toggle(self) -> None:
         self.auth_row.visible = not bool(self.ftp_anon_cb.value)
-        self._safe_update()
+        self._update_security_warning(update=True)
 
     def add_files(self, files: list[Path]) -> None:
         if not files:
             return
         p = Path(files[0])
         self.root_dir_tf.value = str(p if p.is_dir() else p.parent)
-        self._safe_update()
+        self._update_security_warning(update=True)
 
     async def _on_pick_dir(self, _=None) -> None:
         picked = await get_directory_path(self._page, dialog_title="选择 FTP / TFTP 托管根目录")
         if picked:
             self.root_dir_tf.value = picked
-            self._safe_update()
+            self._update_security_warning(update=True)
 
     def _on_toggle_ftp(self, _=None) -> None:
         if self.hub.ftp.is_running:
@@ -352,8 +397,10 @@ class FtpServerView(ft.Container):
             if not anon and not pwd:
                 self._snack("关闭匿名登录时请设置登录密码", error=True)
                 return
+            bind_host = "0.0.0.0" if self.lan_cb.value else "127.0.0.1"
             st = self.hub.ftp.start(
                 Path(root_s),
+                bind_host=bind_host,
                 port=port,
                 allow_anonymous=anon,
                 username=user,
@@ -381,8 +428,10 @@ class FtpServerView(ft.Container):
             return
         try:
             port = int((self.tftp_port_tf.value or "6969").strip())
+            bind_host = "0.0.0.0" if self.lan_cb.value else "127.0.0.1"
             st = self.hub.tftp.start(
                 Path(root_s),
+                bind_host=bind_host,
                 port=port,
                 writable=bool(self.tftp_write_cb.value),
             )
@@ -471,6 +520,7 @@ class FtpServerView(ft.Container):
                 for r in logs
             ]
 
+        self._update_security_warning(update=False)
         if update:
             self._safe_update()
 

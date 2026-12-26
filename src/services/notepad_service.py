@@ -118,9 +118,14 @@ class NotepadService:
             "active_id": self.active_id,
             "notes": self.notes,
         }
-        tmp_path = self.store_path.with_suffix(".json.tmp")
-        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp_path, self.store_path)
+        import uuid as _uuid
+        tmp_path = self.store_path.with_name(f".{self.store_path.name}.{os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+        try:
+            tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp_path, self.store_path)
+        except Exception:
+            tmp_path.unlink(missing_ok=True)
+            raise
         self._last_mtime_ns = self._file_mtime_ns()
 
     def reload_and_notify(self) -> None:
@@ -396,6 +401,11 @@ class NotepadService:
         for raw_p in paths:
             p = Path(raw_p)
             if not p.is_file():
+                continue
+            try:
+                if p.stat().st_size > 10 * 1024 * 1024:
+                    continue
+            except OSError:
                 continue
             text = None
             for enc in ("utf-8-sig", "utf-8", "gb18030", "latin-1"):

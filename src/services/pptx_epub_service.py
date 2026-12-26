@@ -334,7 +334,9 @@ class PptxEpubService:
                     href = elem.attrib.get("href", "")
                     mtype = elem.attrib.get("media-type", "")
                     if iid and href:
-                        full_href = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else href
+                        from urllib.parse import unquote as _unquote
+                        clean_href = _unquote(href.split("#", 1)[0])
+                        full_href = posixpath.normpath(posixpath.join(opf_dir, clean_href)) if opf_dir else posixpath.normpath(clean_href)
                         manifest[iid] = (full_href, mtype)
                 elif lname == "itemref":
                     idref = elem.attrib.get("idref", "")
@@ -352,6 +354,9 @@ class PptxEpubService:
             total_chars = 0
 
             for idx, cpath in enumerate(chapter_paths, 1):
+                norm_cpath = cpath.replace("\\", "/").lstrip("/")
+                if cpath not in names_set and norm_cpath in names_set:
+                    cpath = norm_cpath
                 if cpath not in names_set:
                     continue
                 raw_html = zf.read(cpath).decode("utf-8", errors="replace")
@@ -436,11 +441,19 @@ class PptxEpubService:
                 elif not (ext in _MEDIA_EXTENSIONS or info.filename.startswith("ppt/media/")):
                     continue
 
-                base_name = posixpath.basename(info.filename) or "media.bin"
-                target = dst_dir / base_name
+                norm_name = info.filename.replace("\\", "/")
+                base_name = posixpath.basename(norm_name) or "media.bin"
+                if base_name in (".", "..") or "\x00" in base_name:
+                    continue
+                dst_root = dst_dir.resolve()
+                target = (dst_root / base_name).resolve()
+                if target.parent != dst_root:
+                    raise ValueError(f"检测到非法素材文件名穿越: {info.filename}")
                 seq = 1
                 while target.exists():
-                    target = dst_dir / f"{Path(base_name).stem}_{seq}{Path(base_name).suffix}"
+                    target = (dst_root / f"{Path(base_name).stem}_{seq}{Path(base_name).suffix}").resolve()
+                    if target.parent != dst_root:
+                        raise ValueError(f"检测到非法素材文件名穿越: {info.filename}")
                     seq += 1
                 target.write_bytes(zf.read(info.filename))
                 saved.append(str(target))
@@ -626,8 +639,9 @@ class PptxEpubService:
     @staticmethod
     def _build_slide_xml(sld: dict[str, Any]) -> str:
         is_cover = sld.get("kind") == "cover"
-        title_esc = html.escape(str(sld.get("title") or ""))
-        bullets = [html.escape(str(b)) for b in (sld.get("bullets") or []) if str(b).strip()]
+        _xml_bad = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+        title_esc = html.escape(_xml_bad.sub("", str(sld.get("title") or "")))
+        bullets = [html.escape(_xml_bad.sub("", str(b))) for b in (sld.get("bullets") or []) if str(b).strip()]
 
         if is_cover:
             title_y = "2150000"

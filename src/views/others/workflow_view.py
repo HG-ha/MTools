@@ -599,7 +599,8 @@ class VisualPipelineBuilder(ft.Column):
         ]
 
         def _pick(tid: str) -> None:
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
             self.add_or_replace_tool(tid, replace_index=replace_index)
 
         def _render_picker() -> None:
@@ -713,7 +714,7 @@ class VisualPipelineBuilder(ft.Column):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.OutlinedButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
             ],
         )
         self._page.show_dialog(dlg)
@@ -748,7 +749,8 @@ class VisualPipelineBuilder(ft.Column):
                 return
             try:
                 self.workflow_service.save_preset(pname, (desc_tf.value or "").strip(), copy.deepcopy(self.steps))
-                self._page.pop_dialog()
+                from utils.lifecycle import close_dialog
+                close_dialog(self._page, dlg)
                 self._refresh_preset_dropdown_options(selected_name=pname)
                 self._emit_toast(f"已保存工作流预设：{pname}")
                 if self._on_preset_saved:
@@ -770,7 +772,7 @@ class VisualPipelineBuilder(ft.Column):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.OutlinedButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
                 ft.FilledButton("保存", icon=ft.Icons.SAVE_OUTLINED, on_click=_do_save),
             ],
         )
@@ -801,7 +803,7 @@ def open_visual_workflow_editor_dialog(
         height=460,
         content=builder,
         actions=[
-            ft.FilledButton("完成", icon=ft.Icons.CHECK_ROUNDED, on_click=lambda _: page.pop_dialog()),
+            ft.FilledButton("完成", icon=ft.Icons.CHECK_ROUNDED, on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(page, dlg)),
         ],
     )
     page.show_dialog(dlg)

@@ -917,7 +917,8 @@ class PdfService:
         full_text = "\n\n".join(
             f"--- 第 {i + 1} 页 ---\n{t}" for i, t in enumerate(all_text_pages)
         )
-        txt_p = out_p.with_suffix(".txt")
+        from utils.file_utils import get_unique_path
+        txt_p = get_unique_path(out_p.with_suffix(".txt"))
         txt_p.write_text(full_text, encoding="utf-8")
 
         if callable(progress_callback):

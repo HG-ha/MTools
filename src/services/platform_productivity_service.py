@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -1244,18 +1245,18 @@ class ClipboardHistoryService:
         full_path = self.images_dir / f"{img_hash}.png"
         thumb_path = self.images_dir / f"{img_hash}_thumb.png"
 
-        if not full_path.is_file():
-            im.save(full_path, format="PNG", optimize=False)
-        if not thumb_path.is_file():
-            thumb = im.copy()
-            thumb.thumbnail(self.THUMB_MAX_SIZE, Image.Resampling.LANCZOS)
-            thumb.save(thumb_path, format="PNG", optimize=False)
-
-        size_bytes = int(full_path.stat().st_size)
-        human_size = _format_byte_size(size_bytes)
-        summary = f"图片 {w} × {h}  ·  {human_size}"
-
         with self._lock:
+            if not full_path.is_file():
+                im.save(full_path, format="PNG", optimize=False)
+            if not thumb_path.is_file():
+                thumb = im.copy()
+                thumb.thumbnail(self.THUMB_MAX_SIZE, Image.Resampling.LANCZOS)
+                thumb.save(thumb_path, format="PNG", optimize=False)
+
+            size_bytes = int(full_path.stat().st_size)
+            human_size = _format_byte_size(size_bytes)
+            summary = f"图片 {w} × {h}  ·  {human_size}"
+
             existing = next(
                 (it for it in self.items if it.get("kind") == "image" and it.get("image_hash") == img_hash),
                 None,
@@ -1363,7 +1364,15 @@ class FolderWatcherService:
 
     def _save_rules(self) -> None:
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
-        self.store_path.write_text(json.dumps(self.rules, ensure_ascii=False, indent=2), encoding="utf-8")
+        with self._lock:
+            snapshot = list(self.rules)
+        tmp_p = self.store_path.with_name(f".{self.store_path.name}.{os.getpid()}.tmp")
+        tmp_p.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_p, self.store_path)
+
+    def clear_logs(self) -> None:
+        with self._lock:
+            self._logs.clear()
 
     def add_rule(
         self,
@@ -1375,30 +1384,37 @@ class FolderWatcherService:
         enabled: bool = True,
         custom_steps: Optional[list[dict[str, Any]]] = None,
     ) -> dict[str, Any]:
+        w_res = Path(watch_dir.strip()).expanduser().resolve()
+        o_res = Path(output_dir.strip()).expanduser().resolve()
+        if w_res == o_res or w_res in o_res.parents:
+            raise ValueError("输出目录不能与监听目录相同或位于其内部（避免无限循环触发）")
         rule: dict[str, Any] = {
             "id": str(int(time.time() * 1000)),
             "name": name.strip() or "未命名监控规则",
-            "watch_dir": str(Path(watch_dir.strip())),
-            "output_dir": str(Path(output_dir.strip())),
+            "watch_dir": str(w_res),
+            "output_dir": str(o_res),
             "preset_name": preset_name,
             "extensions": [("." + e.lower().lstrip(".")) for e in extensions if e.strip()],
             "enabled": bool(enabled),
         }
         if custom_steps:
             rule["steps"] = list(custom_steps)
-        self.rules.append(rule)
+        with self._lock:
+            self.rules.append(rule)
         self._save_rules()
         return rule
 
     def delete_rule(self, rule_id: str) -> None:
-        self.rules = [r for r in self.rules if r["id"] != rule_id]
+        with self._lock:
+            self.rules = [r for r in self.rules if r["id"] != rule_id]
         self._save_rules()
 
     def toggle_rule(self, rule_id: str, enabled: bool) -> None:
-        for r in self.rules:
-            if r["id"] == rule_id:
-                r["enabled"] = bool(enabled)
-                break
+        with self._lock:
+            for r in self.rules:
+                if r["id"] == rule_id:
+                    r["enabled"] = bool(enabled)
+                    break
         self._save_rules()
 
     def _log(self, msg: str) -> None:
@@ -1440,19 +1456,23 @@ class FolderWatcherService:
         """扫描所有启用规则一次，处理新落盘文件并返回触发数。"""
         presets = {p["name"]: p["steps"] for p in self.workflow_service.list_presets()}
         triggered = 0
-        for rule in list(self.rules):
+        with self._lock:
+            rules_snapshot = [dict(r) for r in self.rules]
+        for rule in rules_snapshot:
             if not rule.get("enabled"):
                 continue
-            wdir = Path(rule["watch_dir"])
+            wdir = Path(rule["watch_dir"]).resolve()
             if not wdir.is_dir():
                 continue
             steps = rule.get("steps") or presets.get(rule["preset_name"])
             if not steps:
                 continue
             exts = set(rule.get("extensions") or [])
-            out_dir = Path(rule["output_dir"])
+            out_dir = Path(rule["output_dir"]).resolve()
+            if out_dir == wdir or wdir in out_dir.parents:
+                continue
             for fp in wdir.iterdir():
-                if not fp.is_file() or fp.name.startswith("."):
+                if not fp.is_file() or fp.is_symlink() or fp.name.startswith("."):
                     continue
                 if exts and fp.suffix.lower() not in exts:
                     continue
@@ -1477,6 +1497,7 @@ class FolderWatcherService:
     def start(self, interval_seconds: float = 2.0, on_log: Optional[Callable[[str], None]] = None) -> None:
         if self.is_running:
             return
+        from utils.lifecycle import AppLifecycleRegistry
         self._on_log = on_log
         self._stop_event.clear()
         self._snapshot_existing()
@@ -1489,8 +1510,11 @@ class FolderWatcherService:
 
         self._thread = threading.Thread(target=_loop, daemon=True)
         self._thread.start()
+        AppLifecycleRegistry.register(f"folder_watcher:{id(self)}", self.stop)
 
     def stop(self) -> None:
+        from utils.lifecycle import AppLifecycleRegistry
+        AppLifecycleRegistry.unregister(f"folder_watcher:{id(self)}")
         if self.is_running:
             self._stop_event.set()
             if self._thread:

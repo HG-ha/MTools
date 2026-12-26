@@ -455,10 +455,14 @@ class IDPhotoService:
         background_a = np.full((crop_size[0], crop_size[1]), 0, dtype=np.uint8)
         background = cv2.merge((background_bgr, background_bgr, background_bgr, background_a))
         
-        background[
-            temp_y_1:crop_size[0] - temp_y_2,
-            temp_x_1:crop_size[1] - temp_x_2
-        ] = img[y1:y2, x1:x2]
+        dst_y1 = max(0, min(crop_size[0], temp_y_1))
+        dst_y2 = max(dst_y1, min(crop_size[0], crop_size[0] - temp_y_2))
+        dst_x1 = max(0, min(crop_size[1], temp_x_1))
+        dst_x2 = max(dst_x1, min(crop_size[1], crop_size[1] - temp_x_2))
+        src_h = max(0, min(y2 - y1, dst_y2 - dst_y1))
+        src_w = max(0, min(x2 - x1, dst_x2 - dst_x1))
+        if src_h > 0 and src_w > 0:
+            background[dst_y1:dst_y1 + src_h, dst_x1:dst_x1 + src_w] = img[y1:y1 + src_h, x1:x1 + src_w]
         
         return background
     
@@ -599,13 +603,14 @@ class IDPhotoService:
         if x_left == 0 and x_right == 0 and status_top == 0:
             result_image = cut_image
         else:
-            result_image = self.idphoto_cut(
-                x1 + x_left,
-                y1 + cut_value_top + status_top * move_value,
-                x2 - x_right,
-                y2 - cut_value_top + status_top * move_value,
-                matting_image,
-            )
+            c2_x1 = x1 + x_left
+            c2_x2 = x2 - x_right
+            c2_y1 = y1 + cut_value_top + status_top * move_value
+            c2_y2 = y2 - cut_value_top + status_top * move_value
+            if c2_x2 <= c2_x1 or c2_y2 <= c2_y1:
+                result_image = cut_image
+            else:
+                result_image = self.idphoto_cut(c2_x1, c2_y1, c2_x2, c2_y2, matting_image)
         
         # 移动到底部
         result_image, _ = self.move_to_bottom(result_image.astype(np.uint8))
@@ -788,12 +793,15 @@ class IDPhotoService:
         # 创建白色背景
         layout = np.ones((layout_height, layout_width, 3), dtype=np.uint8) * 255
         
-        # 放置照片
+        # 放置照片（裁剪防越界）
         for r in range(rows):
             for c in range(cols):
-                x = start_x + c * (photo_width + photo_interval_w)
-                y = start_y + r * (photo_height + photo_interval_h)
-                layout[y:y + photo_height, x:x + photo_width] = image
+                x = max(0, start_x + c * (photo_width + photo_interval_w))
+                y = max(0, start_y + r * (photo_height + photo_interval_h))
+                ph = min(photo_height, layout_height - y)
+                pw = min(photo_width, layout_width - x)
+                if ph > 0 and pw > 0:
+                    layout[y:y + ph, x:x + pw] = image[:ph, :pw]
         
         return layout
     
@@ -817,47 +825,32 @@ class IDPhotoService:
         """
         height, width = matting_image.shape[:2]
         
-        # 创建背景
-        if render_mode == "solid":
-            # 纯色背景
-            background = np.zeros((height, width, 3), dtype=np.uint8)
-            background[:] = bg_color[::-1]  # RGB to BGR
-        elif render_mode == "gradient_up":
+        # 创建背景（向量化 NumPy 实现）
+        base_bgr = np.array(bg_color[::-1], dtype=np.float32)
+        if render_mode == "gradient_up":
             # 向上渐变：从下到上，颜色从深到浅
-            # 完全按照 HivisionIDPhotos 的实现
-            background = np.zeros((height, width, 3), dtype=np.uint8)
-            for i in range(height):
-                # 从 0 (底部) 到 1 (顶部)
-                ratio = i / (height - 1) if height > 1 else 0
-                # 底部深色(原色)，顶部浅色(原色*1.3)
-                color = tuple(int(min(c * (1.0 + 0.3 * ratio), 255)) for c in bg_color[::-1])
-                background[i, :] = color
+            ratios = (np.linspace(0.0, 1.0, height, dtype=np.float32) if height > 1 else np.zeros(height, dtype=np.float32))
+            factors = 1.0 + 0.3 * ratios[:, None]
+            row_colors = np.clip(base_bgr[None, :] * factors, 0, 255).astype(np.uint8)
+            background = np.broadcast_to(row_colors[:, None, :], (height, width, 3)).copy()
         elif render_mode == "gradient_down":
             # 向下渐变：从上到下，颜色从深到浅
-            # 完全按照 HivisionIDPhotos 的实现
-            background = np.zeros((height, width, 3), dtype=np.uint8)
-            for i in range(height):
-                # 从 1 (顶部) 到 0 (底部)
-                ratio = 1 - (i / (height - 1) if height > 1 else 0)
-                # 顶部深色(原色)，底部浅色(原色*1.3)
-                color = tuple(int(min(c * (1.0 + 0.3 * ratio), 255)) for c in bg_color[::-1])
-                background[i, :] = color
+            ratios = (np.linspace(1.0, 0.0, height, dtype=np.float32) if height > 1 else np.ones(height, dtype=np.float32))
+            factors = 1.0 + 0.3 * ratios[:, None]
+            row_colors = np.clip(base_bgr[None, :] * factors, 0, 255).astype(np.uint8)
+            background = np.broadcast_to(row_colors[:, None, :], (height, width, 3)).copy()
         elif render_mode == "gradient_center":
             # 中心渐变：从中心向外渐变
-            # 完全按照 HivisionIDPhotos 的实现
-            background = np.zeros((height, width, 3), dtype=np.uint8)
             center_y, center_x = height // 2, width // 2
             max_dist = math.sqrt(center_x ** 2 + center_y ** 2)
-            for i in range(height):
-                for j in range(width):
-                    dist = math.sqrt((i - center_y) ** 2 + (j - center_x) ** 2)
-                    # 中心深色，外围变浅
-                    ratio = dist / max_dist if max_dist > 0 else 0
-                    color = tuple(int(min(c * (1.0 + 0.3 * ratio), 255)) for c in bg_color[::-1])
-                    background[i, j] = color
+            yy = (np.arange(height, dtype=np.float32) - center_y)[:, None]
+            xx = (np.arange(width, dtype=np.float32) - center_x)[None, :]
+            dist = np.sqrt(yy * yy + xx * xx)
+            ratios = (dist / max_dist) if max_dist > 0 else np.zeros((height, width), dtype=np.float32)
+            background = np.clip(base_bgr[None, None, :] * (1.0 + 0.3 * ratios[:, :, None]), 0, 255).astype(np.uint8)
         else:
             # 默认纯色
-            background = np.zeros((height, width, 3), dtype=np.uint8)
+            background = np.empty((height, width, 3), dtype=np.uint8)
             background[:] = bg_color[::-1]
         
         # Alpha 混合合成

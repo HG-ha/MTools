@@ -163,6 +163,15 @@ class ExcelService:
         p = Path(path).expanduser()
         wb = openpyxl.load_workbook(p, read_only=True, data_only=True)
         try:
+            if not wb.sheetnames:
+                return {
+                    "sheet": "",
+                    "sheet_names": [],
+                    "headers": [],
+                    "rows": [],
+                    "row_count": 0,
+                    "truncated": False,
+                }
             target = sheet_name if (sheet_name and sheet_name in wb.sheetnames) else wb.sheetnames[0]
             ws = wb[target]
             all_iter = ws.iter_rows(values_only=True)
@@ -362,9 +371,16 @@ class ExcelService:
         target_dir.mkdir(parents=True, exist_ok=True)
         stem = Path(path).stem
         outputs: list[str] = []
+        used_names: set[str] = set()
         for g_val, g_rows in groups.items():
             safe_val = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", g_val)[:40] or "group"
-            fp = target_dir / f"{stem}_{safe_val}.xlsx"
+            cand_name = f"{stem}_{safe_val}.xlsx"
+            seq = 1
+            while cand_name.lower() in used_names:
+                cand_name = f"{stem}_{safe_val}_{seq}.xlsx"
+                seq += 1
+            used_names.add(cand_name.lower())
+            fp = target_dir / cand_name
             wb = openpyxl.Workbook()
             ws = wb.active
             ws.title = _safe_sheet_title(g_val, set())

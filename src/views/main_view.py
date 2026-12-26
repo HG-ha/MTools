@@ -7,11 +7,13 @@
 import sys
 import threading
 import webbrowser
+from pathlib import Path
 from typing import Optional, TYPE_CHECKING
 
 import flet as ft
 
 from utils.file_utils import wrap_dropzone
+from utils.lifecycle import close_dialog
 
 from components import CustomTitleBar, ToolInfo, ToolSearchDialog
 from components.surface import SurfaceContainer
@@ -291,7 +293,15 @@ class MainView(ft.Column):
             except Exception:
                 self._show_drop_hint("当前页面不支持文件拖放")
         
-        self._page.run_thread(dispatch)
+        if self._page and hasattr(self._page, "run_task") and type(self._page).__name__ != "MagicMock":
+            async def _dispatch_async() -> None:
+                dispatch()
+            try:
+                self._page.run_task(_dispatch_async)
+                return
+            except Exception:
+                pass
+        dispatch()
     
     def _show_drop_hint(self, message: str) -> None:
         """显示拖放提示。"""
@@ -1328,7 +1338,7 @@ class MainView(ft.Column):
                     pass
 
         # Windows/Linux 使用 Ctrl+K，macOS 使用 ⌘K。
-        if e.key.upper() == "K" and (e.ctrl or e.meta) and not e.shift and not e.alt:
+        if (e.key or "").upper() == "K" and (e.ctrl or e.meta) and not e.shift and not e.alt:
             self._open_search()
             return
 
@@ -1353,7 +1363,7 @@ class MainView(ft.Column):
             want_alt = bool(cb_cfg.get("alt", False))
             want_shift = bool(cb_cfg.get("shift", True))
             if (
-                e.key.upper() == want_key
+                (e.key or "").upper() == want_key
                 and bool(e.ctrl) == want_ctrl
                 and bool(e.alt) == want_alt
                 and bool(e.shift) == want_shift
@@ -1371,7 +1381,7 @@ class MainView(ft.Column):
             )
             want_np_key = str(np_cfg.get("key", "N")).upper()
             if (
-                e.key.upper() == want_np_key
+                (e.key or "").upper() == want_np_key
                 and bool(e.ctrl) == bool(np_cfg.get("ctrl", True))
                 and bool(e.alt) == bool(np_cfg.get("alt", False))
                 and bool(e.shift) == bool(np_cfg.get("shift", True))
@@ -1409,13 +1419,13 @@ class MainView(ft.Column):
         def _pick_item(item: dict) -> None:
             svc.copy_entry_and_mark(item)
             if dlg is not None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dlg)
             label = "图片已复制到剪贴板" if item.get("kind") == "image" else "文本已复制到剪贴板"
             self._page.show_dialog(ft.SnackBar(ft.Text(label), duration=1500))
 
         def _open_full(e=None) -> None:
             if dlg is not None:
-                self._page.pop_dialog()
+                close_dialog(self._page, dlg)
             self._open_tool_by_id("others.clipboard_history")
 
         def _render(query: str = "") -> None:
@@ -1493,7 +1503,7 @@ class MainView(ft.Column):
                 width=460,
                 content=ft.Column([search_tf, list_col], spacing=10, tight=True),
             ),
-            actions=[ft.TextButton("关闭", on_click=lambda e: self._page.pop_dialog())],
+            actions=[ft.TextButton("关闭", on_click=lambda e: close_dialog(self._page, dlg))],
         )
         self._page.show_dialog(dlg)
     

@@ -265,12 +265,16 @@ class ImageDedupView(ft.Container):
             return
         count = len(self.selected_for_delete)
 
+        dlg: Optional[ft.AlertDialog] = None
+
         async def _confirm(_):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _close_dlg
+            _close_dlg(self._page, dlg)
             await self._execute_delete_selected()
 
         def _cancel(_):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _close_dlg
+            _close_dlg(self._page, dlg)
 
         dlg = ft.AlertDialog(
             title=ft.Text("确认删除"),
@@ -307,7 +311,8 @@ class ImageDedupView(ft.Container):
 
     def _safe_update(self) -> None:
         try:
-            if self._page:
+            from utils.lifecycle import is_control_mounted
+            if self._page and is_control_mounted(self):
                 self._page.update()
         except Exception:
             pass

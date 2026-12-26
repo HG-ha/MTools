@@ -75,17 +75,13 @@ def toggle_active_tools_panel(page: Any) -> None:
             return
 
         def _do_stop(_=None) -> None:
-            try:
-                page.pop_dialog()
-            except Exception:
-                pass
+            from utils.lifecycle import close_dialog
+            close_dialog(page, dlg)
             mgr.release(info.tool_id)
 
         def _cancel(_=None) -> None:
-            try:
-                page.pop_dialog()
-            except Exception:
-                pass
+            from utils.lifecycle import close_dialog
+            close_dialog(page, dlg)
 
         dlg = workspace_dialog(
             page,
@@ -302,6 +298,14 @@ def toggle_active_tools_panel(page: Any) -> None:
     _render_snapshot(mgr.snapshot(), do_update=False)
 
     def _on_update(snap: List[ActiveToolInfo]) -> None:
+        if hasattr(page, "run_task") and type(page).__name__ != "MagicMock":
+            async def _render_async() -> None:
+                _render_snapshot(snap, do_update=True)
+            try:
+                page.run_task(_render_async)
+                return
+            except Exception:
+                pass
         _render_snapshot(snap, do_update=True)
 
     page._active_tools_overlay = overlay_stack

@@ -22,7 +22,7 @@ from PIL import Image
 
 from models import GifAdjustmentOptions
 from utils import GifUtils, logger, create_onnx_session
-from utils.file_utils import get_app_root
+from utils.file_utils import get_app_root, safe_extract_zip
 
 if TYPE_CHECKING:
     from services import ConfigService
@@ -339,13 +339,17 @@ class ImageService:
             extract_dir.mkdir(parents=True, exist_ok=True)
             
             with zipfile.ZipFile(zip_path, 'r') as zip_ref:
-                zip_ref.extractall(extract_dir)
+                safe_extract_zip(zip_ref, extract_dir)
             
             if progress_callback:
                 progress_callback(0.35, "mozjpeg 解压完成，正在安装...")
             
             # 获取解压后的目录
             system = platform.system()
+            if system != "Windows":
+                shutil.rmtree(extract_dir, ignore_errors=True)
+                zip_path.unlink(missing_ok=True)
+                return False, "当前系统不支持自动安装 mozjpeg Windows 预编译包"
             if system == "Windows":
                 # 使用数据目录
                 if self.config_service:
@@ -495,7 +499,7 @@ class ImageService:
             else:
                 # Windows: 解压 zip
                 with zipfile.ZipFile(archive_path, 'r') as zip_ref:
-                    zip_ref.extractall(extract_dir)
+                    safe_extract_zip(zip_ref, extract_dir)
             
             if progress_callback:
                 progress_val = 0.85 if system == "Windows" else 0.35
@@ -632,44 +636,51 @@ class ImageService:
                 save_kwargs = {}
                 
                 # 根据目标格式处理图片模式和参数
+                fmt_map = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.jfif': 'JPEG', '.tif': 'TIFF', '.tiff': 'TIFF'}
+                save_fmt = fmt_map.get(ext, ext.lstrip('.').upper()) if ext else None
+                if save_fmt:
+                    save_kwargs['format'] = save_fmt
                 if ext in ['.jpg', '.jpeg', '.jfif']:
                     # JPEG/JFIF 不支持透明通道
-                    if img.mode in ('RGBA', 'LA', 'P'):
-                        background = Image.new('RGB', img.size, (255, 255, 255))
-                        if img.mode == 'P':
-                            img = img.convert('RGBA')
-                        background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+                    if img.mode in ('RGBA', 'LA', 'PA', 'P'):
+                        rgba = img.convert('RGBA')
+                        background = Image.new('RGB', rgba.size, (255, 255, 255))
+                        background.paste(rgba, mask=rgba.split()[-1])
                         img = background
-                    save_kwargs = {'quality': quality, 'optimize': True, 'progressive': True}
+                    elif img.mode != 'RGB':
+                        img = img.convert('RGB')
+                    save_kwargs.update({'quality': max(1, min(100, int(quality))), 'optimize': True, 'progressive': True})
                 
                 elif ext == '.png':
-                    save_kwargs = {'optimize': True, 'compress_level': 9}
+                    save_kwargs.update({'optimize': True, 'compress_level': 9})
                 
                 elif ext == '.webp':
-                    save_kwargs = {'quality': quality, 'method': 6, 'optimize': True}
+                    save_kwargs.update({'quality': max(1, min(100, int(quality))), 'method': 6, 'optimize': True})
                 
                 elif ext == '.gif':
                     # GIF 需要调色板模式
                     if img.mode != 'P':
                         img = img.convert('P', palette=Image.Palette.ADAPTIVE, colors=256)
-                    save_kwargs = {'optimize': True, 'save_all': True}
+                    save_kwargs.update({'optimize': True, 'save_all': True})
                 
                 elif ext in ['.tiff', '.tif']:
-                    save_kwargs = {'quality': quality, 'compression': 'tiff_lzw', 'optimize': True}
+                    save_kwargs.update({'compression': 'tiff_lzw', 'optimize': True})
                 
                 elif ext == '.bmp':
                     # BMP 通常不支持压缩
-                    save_kwargs = {}
+                    if img.mode not in ('RGB', 'L', '1', 'P'):
+                        img = img.convert('RGB')
                 
                 elif ext == '.ico':
-                    save_kwargs = {}
+                    pass
                 
                 elif ext in ['.avif', '.heic', '.heif']:
-                    save_kwargs = {'quality': quality, 'optimize': True}
+                    save_kwargs.update({'quality': max(1, min(100, int(quality))), 'optimize': True})
                 
                 else:
-                    save_kwargs = {'quality': quality, 'optimize': True}
+                    save_kwargs.update({'quality': max(1, min(100, int(quality))), 'optimize': True})
                 
+                output_path.parent.mkdir(parents=True, exist_ok=True)
                 img.save(output_path, **save_kwargs)
             
             return True
@@ -695,6 +706,7 @@ class ImageService:
             (是否成功, 消息)
         """
         ext = input_path.suffix.lower()
+        quality = max(1, min(100, int(quality)))
         
         try:
             if mode == 'fast':
@@ -721,11 +733,11 @@ class ImageService:
             elif mode == 'max':
                 # 极限压缩 - 两次压缩
                 if ext in ['.jpg', '.jpeg', '.jfif'] and self._is_tool_available('mozjpeg'):
-                    return self._compress_with_mozjpeg(input_path, output_path, quality - 5)
+                    return self._compress_with_mozjpeg(input_path, output_path, max(1, quality - 5))
                 elif ext == '.png' and self._is_tool_available('pngquant'):
-                    return self._compress_with_pngquant(input_path, output_path, quality - 10)
+                    return self._compress_with_pngquant(input_path, output_path, max(1, quality - 10))
                 else:
-                    return self._compress_with_pillow(input_path, output_path, quality - 10)
+                    return self._compress_with_pillow(input_path, output_path, max(1, quality - 10))
             
             else:
                 return False, f"未知的压缩模式: {mode}"
@@ -762,20 +774,22 @@ class ImageService:
                     }
                 elif ext in ['.jpg', '.jpeg', '.jfif']:
                     save_kwargs = {
-                        'quality': quality,
+                        'format': 'JPEG',
+                        'quality': max(1, min(100, int(quality))),
                         'optimize': True,
                         'progressive': True
                     }
                     # JPEG/JFIF 不支持透明通道，需要转换
-                    if img.mode in ('RGBA', 'LA', 'P'):
-                        background = Image.new('RGB', img.size, (255, 255, 255))
-                        if img.mode == 'P':
-                            img = img.convert('RGBA')
-                        background.paste(img, mask=img.split()[-1] if img.mode in ('RGBA', 'LA') else None)
+                    if img.mode in ('RGBA', 'LA', 'PA', 'P'):
+                        rgba = img.convert('RGBA')
+                        background = Image.new('RGB', rgba.size, (255, 255, 255))
+                        background.paste(rgba, mask=rgba.split()[-1])
                         img = background
+                    elif img.mode != 'RGB':
+                        img = img.convert('RGB')
                 elif ext == '.webp':
                     save_kwargs = {
-                        'quality': quality,
+                        'quality': max(1, min(100, int(quality))),
                         'method': 6,  # 最慢但最好的压缩
                         'optimize': True
                     }
@@ -789,7 +803,7 @@ class ImageService:
                     }
                 elif ext in ['.tiff', '.tif']:
                     save_kwargs = {
-                        'quality': quality,
+                        'format': 'TIFF',
                         'compression': 'tiff_lzw',  # 使用 LZW 压缩
                         'optimize': True
                     }
@@ -799,22 +813,23 @@ class ImageService:
                 elif ext in ['.avif', '.heic', '.heif']:
                     # 现代格式，高效压缩
                     save_kwargs = {
-                        'quality': quality,
+                        'quality': max(1, min(100, int(quality))),
                         'optimize': True
                     }
                 else:
                     # 默认设置
                     save_kwargs = {
-                        'quality': quality,
+                        'quality': max(1, min(100, int(quality))),
                         'optimize': True
                     }
                 
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                original_size = input_path.stat().st_size
                 img.save(output_path, **save_kwargs)
             
             # 计算压缩率
-            original_size = input_path.stat().st_size
             compressed_size = output_path.stat().st_size
-            ratio = (1 - compressed_size / original_size) * 100
+            ratio = (1 - compressed_size / (original_size or 1)) * 100
             
             return True, f"压缩成功 (Pillow): 减小 {ratio:.1f}%"
         
@@ -838,6 +853,9 @@ class ImageService:
             (是否成功, 消息)
         """
         try:
+            quality = max(0, min(100, int(quality)))
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            original_size = input_path.stat().st_size
             # 构建命令
             cmd = [
                 str(self.mozjpeg_path),
@@ -851,9 +869,11 @@ class ImageService:
             # 执行压缩
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 encoding='utf-8',
                 errors='replace',
+                timeout=120,
                 creationflags=subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
             )
             
@@ -861,9 +881,8 @@ class ImageService:
                 return False, f"mozjpeg 执行失败: {result.stderr}"
             
             # 计算压缩率
-            original_size = input_path.stat().st_size
             compressed_size = output_path.stat().st_size
-            ratio = (1 - compressed_size / original_size) * 100
+            ratio = (1 - compressed_size / (original_size or 1)) * 100
             
             return True, f"压缩成功 (mozjpeg): 减小 {ratio:.1f}%"
         
@@ -888,8 +907,10 @@ class ImageService:
         """
         try:
             # pngquant 的质量范围
-            min_quality = max(0, quality - 15)
-            max_quality = quality
+            max_quality = max(0, min(100, int(quality)))
+            min_quality = max(0, max_quality - 15)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            original_size = input_path.stat().st_size
             
             # 构建命令
             cmd = [
@@ -904,21 +925,21 @@ class ImageService:
             # 执行压缩
             result = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 encoding='utf-8',
                 errors='replace',
+                timeout=120,
                 creationflags=subprocess.CREATE_NO_WINDOW if platform.system() == "Windows" else 0
             )
             
-            # pngquant 在质量不满足时会返回 99
-            if result.returncode not in [0, 99]:
-                # 如果失败，尝试用 Pillow 兜底
-                return self._compress_with_pillow(input_path, output_path, quality)
+            # pngquant 在质量不满足时会返回 99（不会写出 output_path），回退 Pillow 兜底
+            if result.returncode != 0 or not output_path.exists():
+                return self._compress_with_pillow(input_path, output_path, max_quality)
             
             # 计算压缩率
-            original_size = input_path.stat().st_size
             compressed_size = output_path.stat().st_size
-            ratio = (1 - compressed_size / original_size) * 100
+            ratio = (1 - compressed_size / (original_size or 1)) * 100
             
             return True, f"压缩成功 (pngquant): 减小 {ratio:.1f}%"
         
@@ -966,7 +987,26 @@ class ImageService:
                 
                 # 使用高质量重采样
                 resized = img.resize((width, height), Image.Resampling.LANCZOS)
-                resized.save(output_path, quality=95, optimize=True)
+                output_path.parent.mkdir(parents=True, exist_ok=True)
+                ext = output_path.suffix.lower()
+                fmt_map = {'.jpg': 'JPEG', '.jpeg': 'JPEG', '.jfif': 'JPEG', '.tif': 'TIFF', '.tiff': 'TIFF'}
+                save_kwargs = {}
+                if ext in fmt_map:
+                    save_kwargs['format'] = fmt_map[ext]
+                if ext in ('.jpg', '.jpeg', '.jfif'):
+                    if resized.mode in ('RGBA', 'LA', 'PA', 'P'):
+                        rgba = resized.convert('RGBA')
+                        bg = Image.new('RGB', rgba.size, (255, 255, 255))
+                        bg.paste(rgba, mask=rgba.split()[-1])
+                        resized = bg
+                    elif resized.mode != 'RGB':
+                        resized = resized.convert('RGB')
+                    save_kwargs.update({'quality': 95, 'optimize': True})
+                elif ext in ('.webp', '.avif', '.heic', '.heif'):
+                    save_kwargs.update({'quality': 95, 'optimize': True})
+                elif ext == '.png':
+                    save_kwargs.update({'optimize': True})
+                resized.save(output_path, **save_kwargs)
             
             return True
         except Exception as e:
@@ -1976,8 +2016,8 @@ class ImageService:
         GCamera:MicroVideoVersion="1"
         GCamera:MicroVideoOffset="{video_offset}"
         GCamera:MicroVideoPresentationTimestampUs="{timestamp_us}"
-        Container:Version="1"
-        Container:Directory>
+        Container:Version="1">
+      <Container:Directory>
       <rdf:Seq>
         <rdf:li rdf:parseType="Resource">
           <Container:Item
@@ -1991,6 +2031,7 @@ class ImageService:
             Item:Length="{video_offset}"/>
         </rdf:li>
       </rdf:Seq>
+      </Container:Directory>
     </rdf:Description>
   </rdf:RDF>
 </x:xmpmeta>
@@ -2288,15 +2329,15 @@ class BackgroundRemover:
             if error_info["type"] == "gpu_memory" and getattr(self, "using_gpu", False) and getattr(self, "_model_path", None) is not None and Path(self._model_path).is_file():
                 logger.warning("BackgroundRemover 推理显存不足，释放 GPU 会话并切换 CPU 重试")
                 try:
-                    self.sess = None
-                    gc.collect()
-                    self.sess = create_onnx_session(
+                    new_sess = create_onnx_session(
                         model_path=self._model_path,
                         config_service=getattr(self, "_config_service", None),
                         use_gpu=False,
                     )
+                    self.sess = new_sess
                     self.using_gpu = False
                     self.device_info = "CPUExecutionProvider"
+                    gc.collect()
                     return self.sess.run([self.output_name], {self.input_name: image_tensor})[0]
                 except Exception as retry_e:
                     retry_info = parse_onnx_error(retry_e)
@@ -2381,8 +2422,7 @@ class BackgroundRemover:
         finally:
             # 批量处理完成后进行完整的内存清理
             self._clear_memory()
-            
-            return results
+        return results
 
 
 class ImageEnhancer:
@@ -3155,13 +3195,13 @@ class ImageEnhancer:
         if sess_opts is None or not providers:
             return True
         try:
-            self.sess = None
-            gc.collect()
-            self.sess = ort.InferenceSession(
+            new_sess = ort.InferenceSession(
                 str(m_path),
                 sess_options=sess_opts,
                 providers=providers,
             )
+            self.sess = new_sess
+            gc.collect()
             return True
         except Exception as rebuild_err:
             if self._is_oom_exception(rebuild_err):
@@ -3176,9 +3216,9 @@ class ImageEnhancer:
             self._coreml_sessions.clear()
         cpu_factory = getattr(self, "_cpu_session_factory", None)
         if callable(cpu_factory):
-            self.sess = None
+            new_sess = cpu_factory()
+            self.sess = new_sess
             gc.collect()
-            self.sess = cpu_factory()
         else:
             try:
                 import onnxruntime as ort
@@ -3190,13 +3230,13 @@ class ImageEnhancer:
             sess_opts = getattr(self, "_sess_options", None)
             if sess_opts is None:
                 sess_opts = ort.SessionOptions()
-            self.sess = None
-            gc.collect()
-            self.sess = ort.InferenceSession(
+            new_sess = ort.InferenceSession(
                 str(m_path),
                 sess_options=sess_opts,
                 providers=["CPUExecutionProvider"],
             )
+            self.sess = new_sess
+            gc.collect()
         self.using_gpu = False
         self._coreml_enabled = False
         self.device_info = "CPUExecutionProvider"

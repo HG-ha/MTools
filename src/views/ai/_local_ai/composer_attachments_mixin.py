@@ -59,6 +59,7 @@ from services.local_ai_engine_service import (
     search_web_context,
 )
 from services.model_store import ACTIVE_DOWNLOAD_STATES
+from utils.lifecycle import close_dialog
 from ._compat import pick_files
 from .helpers import (
     _friendly_model_name,
@@ -94,7 +95,7 @@ class LocalAiComposerAttachmentsMixin:
             new_bg = ft.Colors.PRIMARY_CONTAINER
             new_txt = f"{cnt_prefix} · {pct}%{spd}"
             if not self.top_dl_pill_btn.visible or self.top_dl_pill_btn.bgcolor != new_bg:
-                self._top_dl_icon.name = new_icon_name
+                self._top_dl_icon.icon = new_icon_name
                 self._top_dl_icon.color = new_fg
                 self._top_dl_txt.value = new_txt
                 self._top_dl_txt.color = new_fg
@@ -102,8 +103,8 @@ class LocalAiComposerAttachmentsMixin:
                 self.top_dl_pill_btn.visible = True
                 dirty.append(self.top_dl_pill_btn)
             else:
-                if self._top_dl_icon.name != new_icon_name or self._top_dl_icon.color != new_fg:
-                    self._top_dl_icon.name = new_icon_name
+                if self._top_dl_icon.icon != new_icon_name or self._top_dl_icon.color != new_fg:
+                    self._top_dl_icon.icon = new_icon_name
                     self._top_dl_icon.color = new_fg
                     dirty.append(self._top_dl_icon)
                 if self._top_dl_txt.value != new_txt or self._top_dl_txt.color != new_fg:
@@ -120,7 +121,7 @@ class LocalAiComposerAttachmentsMixin:
                 or self.top_dl_pill_btn.bgcolor != new_bg
                 or self._top_dl_txt.value != new_txt
             ):
-                self._top_dl_icon.name = new_icon_name
+                self._top_dl_icon.icon = new_icon_name
                 self._top_dl_icon.color = new_fg
                 self._top_dl_txt.value = new_txt
                 self._top_dl_txt.color = new_fg
@@ -131,6 +132,8 @@ class LocalAiComposerAttachmentsMixin:
             if self.top_dl_pill_btn.visible:
                 self.top_dl_pill_btn.visible = False
                 dirty.append(self.top_dl_pill_btn)
+        if hasattr(self, "_refresh_gen_queue_pill"):
+            dirty.extend(self._refresh_gen_queue_pill())
         if dirty and hasattr(self, "_apply_top_bar_responsive_layout"):
             if self._apply_top_bar_responsive_layout(do_update=False):
                 dirty.append(self.mode_tabs)
@@ -566,6 +569,8 @@ class LocalAiComposerAttachmentsMixin:
             self.send_btn.icon = ft.Icons.ARROW_UPWARD_ROUNDED
 
         self._render_attachments_bar()
+        if hasattr(self, "_refresh_send_queue_ui"):
+            self._refresh_send_queue_ui(do_update=False)
 
     def _on_toggle_thinking(self, e=None) -> None:
         self._enable_thinking = not self._enable_thinking
@@ -648,7 +653,7 @@ class LocalAiComposerAttachmentsMixin:
         def _confirm(_e=None) -> None:
             try:
                 parsed = parse_max_tokens_input(tf.value, default=4096)
-                self._saved_page.pop_dialog()
+                close_dialog(self._saved_page, dlg)
                 self._apply_max_tokens_from_studio(parsed)
             except Exception as exc:
                 self._toast(str(exc), error=True)
@@ -661,7 +666,7 @@ class LocalAiComposerAttachmentsMixin:
             width=420,
             content=tf,
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("确定", on_click=_confirm),
             ],
         )
@@ -955,16 +960,88 @@ class LocalAiComposerAttachmentsMixin:
             on_click=(lambda _: on_preview()) if on_preview is not None else None,
         )
 
-    def _annotated_refs_dir(self) -> Path:
-        cfg = getattr(self, "config_service", None)
-        if cfg is not None and hasattr(cfg, "get_data_dir"):
+    def _collect_protected_cache_paths(self) -> set[Path]:
+        """收集被当前待发附件、历史对话或生图/视频队列引用的缓存文件路径，防止修剪时误删。"""
+        protected: set[Path] = set()
+
+        def _add(raw: Any) -> None:
+            if not raw:
+                return
             try:
-                return Path(cfg.get_data_dir()) / "cache" / "annotated_refs"
+                protected.add(Path(str(raw)).resolve())
             except Exception:
                 pass
-        import tempfile
 
-        return Path(tempfile.gettempdir()) / "mtools_annotated_refs"
+        for attr in (
+            "_pending_images",
+            "_pending_audios",
+            "_pending_docs",
+            "_pending_ref_images",
+            "_pending_ref_videos",
+            "_pending_ref_audios",
+        ):
+            for p_item in getattr(self, attr, None) or []:
+                _add(p_item)
+        for attr in ("_pending_end_image", "_pending_speaker_audio"):
+            _add(getattr(self, attr, ""))
+
+        for sess in getattr(self, "_sessions", None) or []:
+            if not isinstance(sess, dict):
+                continue
+            for msg in sess.get("messages") or []:
+                if not isinstance(msg, dict):
+                    continue
+                for list_k in ("images", "videos", "audios", "docs", "ref_images", "ref_videos", "ref_audios"):
+                    for p_item in msg.get(list_k) or []:
+                        _add(p_item)
+                for str_k in ("init_image", "end_image", "speaker_audio"):
+                    _add(msg.get(str_k))
+
+        gen_q = getattr(self, "gen_queue", None)
+        if gen_q is not None:
+            try:
+                for task in gen_q.list_tasks():
+                    params = task.params or {}
+                    for list_k in ("ref_images", "ref_videos", "ref_audios"):
+                        for p_item in params.get(list_k) or []:
+                            _add(p_item)
+                    _add(params.get("end_image"))
+            except Exception:
+                pass
+        return protected
+
+    def _prune_cache_dir(self, base: Path, *, keep_count: int = 80) -> None:
+        try:
+            protected = self._collect_protected_cache_paths()
+            existing = sorted(
+                (p for p in base.iterdir() if p.is_file() and not p.is_symlink()),
+                key=lambda x: x.stat().st_mtime,
+            )
+            for stale in existing[:-keep_count]:
+                try:
+                    if stale.resolve() in protected:
+                        continue
+                except Exception:
+                    continue
+                stale.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+    def _annotated_refs_dir(self) -> Path:
+        cfg = getattr(self, "config_service", None)
+        base: Optional[Path] = None
+        if cfg is not None and hasattr(cfg, "get_data_dir"):
+            try:
+                base = Path(cfg.get_data_dir()) / "cache" / "annotated_refs"
+            except Exception:
+                base = None
+        if base is None:
+            import tempfile
+
+            base = Path(tempfile.gettempdir()) / "mtools_annotated_refs"
+        base.mkdir(parents=True, exist_ok=True)
+        self._prune_cache_dir(base, keep_count=80)
+        return base
 
     def _replace_pending_ref_image(self, index: int, new_path: Path) -> None:
         p_str = str(new_path)
@@ -1208,7 +1285,7 @@ class LocalAiComposerAttachmentsMixin:
             except Exception as exc:
                 self._toast(f"保存音色失败: {exc}", error=True)
                 return
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             rec = self._active_model_record()
             ref_pol = self._active_reference_policy(rec)
             self._populate_tts_voice_dropdown(rec, ref_pol)
@@ -1239,7 +1316,7 @@ class LocalAiComposerAttachmentsMixin:
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存音色", icon=ft.Icons.BOOKMARK_ADDED_ROUNDED, on_click=_do_save),
             ],
         )
@@ -1524,15 +1601,7 @@ class LocalAiComposerAttachmentsMixin:
 
             base = Path(tempfile.gettempdir()) / "mtools_pasted_media"
         base.mkdir(parents=True, exist_ok=True)
-        try:
-            existing = sorted(
-                (p for p in base.iterdir() if p.is_file()),
-                key=lambda x: x.stat().st_mtime,
-            )
-            for stale in existing[:-80]:
-                stale.unlink(missing_ok=True)
-        except Exception:
-            pass
+        self._prune_cache_dir(base, keep_count=80)
         return base
 
     def _save_pasted_file_bytes(self, name: str, mime_type: str, raw_bytes: bytes) -> Optional[Path]:

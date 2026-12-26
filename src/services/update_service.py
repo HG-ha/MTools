@@ -4,6 +4,8 @@
 提供应用版本检测和更新功能。
 """
 
+import base64
+import os
 import platform
 import re
 import sys
@@ -11,6 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional, Tuple
 from enum import Enum
+from urllib.parse import urlparse
 
 import httpx
 
@@ -24,6 +27,73 @@ from utils.patch_builder import (
 
 # GitHub Release 资产扩展名（Linux CUDA FULL 使用 .tar.xz 以压过 2GiB 上限）
 _RELEASE_ARCHIVE_SUFFIXES = (".zip", ".tar.gz", ".tar.xz")
+
+# 官方允许的 GitHub Release / API HTTPS 域名与仓库路径
+_ALLOWED_GITHUB_DOWNLOAD_HOSTS = frozenset({
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+    "api.github.com",
+})
+_ALLOWED_GITHUB_REPO_PREFIX = "/HG-ha/MTools/"
+_ALLOWED_GITHUB_API_PREFIX = "/repos/HG-ha/MTools/"
+
+# 可选的 Ed25519 清单签名公钥（Base64 32 字节原始公钥，维护者配置后自动启用强制验签）
+# 支持通过环境变量 MTOOLS_UPDATE_ED25519_PUBKEY_B64 注入（用于测试或离线部署）。
+UPDATE_MANIFEST_ED25519_PUBKEY_B64: str = ""
+
+
+def is_allowed_github_url(url: str) -> bool:
+    """严格校验更新下载/清单 URL 仅允许官方 HTTPS GitHub 域名及本仓库路径。"""
+    raw = (url or "").strip()
+    if not raw or any(ch in raw for ch in ("\r", "\n", "\x00")):
+        return False
+    try:
+        parsed = urlparse(raw)
+    except Exception:
+        return False
+    if parsed.scheme.lower() != "https" or parsed.username or parsed.password:
+        return False
+    host = (parsed.hostname or "").lower()
+    if host not in _ALLOWED_GITHUB_DOWNLOAD_HOSTS:
+        return False
+    path = parsed.path or ""
+    if host == "github.com":
+        return path.startswith(_ALLOWED_GITHUB_REPO_PREFIX)
+    if host == "api.github.com":
+        return path.startswith(_ALLOWED_GITHUB_API_PREFIX)
+    return bool(path and path != "/")
+
+
+def verify_manifest_ed25519_signature(
+    manifest_data: Dict[str, Any],
+    *,
+    public_key_b64: Optional[str] = None,
+) -> bool:
+    """当配置了 Ed25519 公钥时验证更新清单签名；未配置公钥时返回 True（不破坏现有未签名 CI 产物）。"""
+    import json
+
+    pub_b64 = (
+        public_key_b64
+        if public_key_b64 is not None
+        else (UPDATE_MANIFEST_ED25519_PUBKEY_B64 or os.environ.get("MTOOLS_UPDATE_ED25519_PUBKEY_B64", ""))
+    ).strip()
+    if not pub_b64:
+        return True
+    sig_b64 = str(manifest_data.get("signature_ed25519") or "").strip()
+    if not sig_b64:
+        return False
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+
+        pub_bytes = base64.b64decode(pub_b64)
+        sig_bytes = base64.b64decode(sig_b64)
+        unsigned_copy = {k: v for k, v in manifest_data.items() if k != "signature_ed25519"}
+        canonical = json.dumps(unsigned_copy, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode("utf-8")
+        Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig_bytes, canonical)
+        return True
+    except Exception:
+        return False
 
 
 def _is_release_archive(name: str) -> bool:
@@ -59,6 +129,7 @@ class UpdateInfo:
     raw_full_download_url: Optional[str] = None
     full_asset_name: Optional[str] = None
     full_asset_size: int = 0
+    full_sha256: Optional[str] = None
 
 
 def format_package_size(size_bytes: int) -> str:
@@ -565,21 +636,41 @@ class UpdateService:
         except Exception:
             return False
 
+    @staticmethod
+    def _extract_asset_sha256(asset: Optional[dict]) -> Optional[str]:
+        if not isinstance(asset, dict):
+            return None
+        raw_digest = str(asset.get("digest") or "").strip()
+        if raw_digest.lower().startswith("sha256:"):
+            hex_part = raw_digest.split(":", 1)[1].strip().lower()
+            if len(hex_part) == 64 and all(c in "0123456789abcdef" for c in hex_part):
+                return hex_part
+        return None
+
     def _finalize_release_info(
         self,
         data: Dict[str, Any],
         fetch_manifest_fn: Optional[Callable[[str], Optional[Dict[str, Any]]]] = None,
     ) -> UpdateInfo:
-        """从 GitHub Release JSON 构建完整 UpdateInfo（自动识别可否走 ~5MB 增量更新并保留完整包回退信息）。"""
+        """从 GitHub Release JSON 构建完整 UpdateInfo（自动识别可否走 ~5MB 增量更新并保留完整包回退信息与 SHA-256）。"""
         latest_version = data.get("tag_name", "").lstrip("vV")
         release_notes = data.get("body", "")
         release_url = data.get("html_url", GITHUB_RELEASES_URL)
+        if not is_allowed_github_url(release_url):
+            release_url = GITHUB_RELEASES_URL
         published_at = format_release_date(data.get("published_at"))
 
         assets = data.get("assets", [])
         platform_name = self.get_platform_name()
         platform_label = self.get_friendly_platform_label(platform_name)
         raw_full_url, full_asset_name, full_asset_size = self._match_release_asset(assets, platform_name)
+        if raw_full_url and not is_allowed_github_url(raw_full_url):
+            raw_full_url = None
+            full_asset_name = None
+            full_asset_size = 0
+
+        full_asset_obj = next((a for a in assets if a.get("name") == full_asset_name), None) if full_asset_name else None
+        full_sha256: Optional[str] = self._extract_asset_sha256(full_asset_obj)
 
         comparison = self.compare_versions(self.current_version, latest_version)
         proxied_full_url = get_proxied_url(raw_full_url) if raw_full_url else None
@@ -604,15 +695,38 @@ class UpdateService:
         is_incremental = False
         patch_sha256: Optional[str] = None
 
+        manifest_asset, patch_asset = self._find_incremental_assets(assets, platform_name)
+        manifest_raw_url = (manifest_asset or {}).get("browser_download_url")
+        if manifest_raw_url and not is_allowed_github_url(manifest_raw_url):
+            manifest_raw_url = None
+        manifest_data: Optional[Dict[str, Any]] = None
+        if fetch_manifest_fn is not None and manifest_raw_url:
+            fetched_manifest = fetch_manifest_fn(manifest_raw_url)
+            if isinstance(fetched_manifest, dict) and verify_manifest_ed25519_signature(fetched_manifest):
+                manifest_data = fetched_manifest
+
+        # 从清单中交叉提取完整包 SHA-256（兼容旧版无 digest 字段的 GitHub Release API 响应）
+        if manifest_data and full_asset_name:
+            full_pkgs = manifest_data.get("full_packages")
+            if isinstance(full_pkgs, dict):
+                fp_entry = full_pkgs.get(full_asset_name)
+                if isinstance(fp_entry, dict):
+                    cand_sha = str(fp_entry.get("sha256") or "").strip().lower()
+                    if len(cand_sha) == 64 and all(c in "0123456789abcdef" for c in cand_sha):
+                        full_sha256 = cand_sha
+                elif isinstance(fp_entry, str):
+                    cand_sha = fp_entry.strip().lower()
+                    if len(cand_sha) == 64 and all(c in "0123456789abcdef" for c in cand_sha):
+                        full_sha256 = cand_sha
+
         local_base = get_local_runtime_base()
         # 正式签名的 macOS 应用跳过原地 .mpatch（避免 --sign - 覆盖 Developer ID 签名导致 TCC 授权失效）
-        if local_base and fetch_manifest_fn is not None and not self.is_macos_formally_signed():
-            manifest_asset, patch_asset = self._find_incremental_assets(assets, platform_name)
-            manifest_raw_url = (manifest_asset or {}).get("browser_download_url")
+        if local_base and manifest_data is not None and not self.is_macos_formally_signed():
             raw_patch_url = (patch_asset or {}).get("browser_download_url")
+            if raw_patch_url and not is_allowed_github_url(raw_patch_url):
+                raw_patch_url = None
             patch_name = (patch_asset or {}).get("name") or ""
-            if manifest_raw_url and raw_patch_url and patch_name:
-                manifest_data = fetch_manifest_fn(manifest_raw_url)
+            if raw_patch_url and patch_name:
                 matched_entry = self._verify_incremental_eligibility(
                     platform_name=platform_name,
                     local_base=local_base,
@@ -645,6 +759,7 @@ class UpdateService:
             raw_full_download_url=raw_full_url,
             full_asset_name=full_asset_name,
             full_asset_size=full_asset_size,
+            full_sha256=full_sha256,
         )
 
     def _build_api_candidates(self, raw_url: str) -> list[tuple[str, Optional[str]]]:
@@ -676,8 +791,8 @@ class UpdateService:
             pass
 
         if self._is_china_network is True or (proxied and proxied != raw_url):
-            cands.extend(mirror_urls)
             cands.append((raw_url, None))
+            cands.extend(mirror_urls)
         else:
             cands.append((raw_url, None))
             cands.extend(mirror_urls)
@@ -839,17 +954,15 @@ class UpdateService:
 
         try:
             manifest_cache: Optional[Dict[str, Any]] = None
-            local_base = get_local_runtime_base()
-            if local_base:
-                platform_name = self.get_platform_name()
-                manifest_asset, patch_asset = self._find_incremental_assets(
-                    data.get("assets", []), platform_name
-                )
-                raw_m_url = (manifest_asset or {}).get("browser_download_url")
-                if raw_m_url and patch_asset and self.compare_versions(
-                    self.current_version, data.get("tag_name", "").lstrip("vV")
-                ) < 0:
-                    manifest_cache = await self._fetch_manifest_async(raw_m_url)
+            platform_name = self.get_platform_name()
+            manifest_asset, _patch_asset = self._find_incremental_assets(
+                data.get("assets", []), platform_name
+            )
+            raw_m_url = (manifest_asset or {}).get("browser_download_url")
+            if raw_m_url and is_allowed_github_url(raw_m_url) and self.compare_versions(
+                self.current_version, data.get("tag_name", "").lstrip("vV")
+            ) < 0:
+                manifest_cache = await self._fetch_manifest_async(raw_m_url)
 
             return self._finalize_release_info(
                 data,

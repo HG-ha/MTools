@@ -309,14 +309,15 @@ class FileHashView(ft.Container):
         count = len(self.selected_for_delete)
 
         async def _confirm(_):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog
+            close_dialog(self._page, dlg)
             await self._execute_delete_duplicates()
 
         dlg = ft.AlertDialog(
             title=ft.Text("确认删除重复文件"),
             content=ft.Text(f"确定删除选中的 {count} 个重复文件吗？此操作不可撤销。"),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: __import__("utils.lifecycle", fromlist=["close_dialog"]).close_dialog(self._page, dlg)),
                 ft.FilledButton("确认删除", on_click=_confirm),
             ],
         )

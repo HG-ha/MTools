@@ -530,7 +530,14 @@ class TTSService:
                 str(output_path),
             ]
             result = subprocess.run(
-                cmd, capture_output=True, text=True, encoding="utf-8", errors="replace"
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=120.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if result.returncode != 0:
                 raise RuntimeError(f"FFmpeg 转码失败: {result.stderr[:200]}")

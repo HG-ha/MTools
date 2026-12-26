@@ -571,14 +571,22 @@ class ExtensionStore:
             tag = str(rel.get('tag_name') or '').strip()
             if not tag:
                 continue
+            dl_url = str(asset.get('browser_download_url') or '').strip()
+            raw_digest = str(asset.get('digest') or '').strip()
+            sha256_hex = ''
+            if raw_digest.lower().startswith('sha256:'):
+                cand_hex = raw_digest.split(':', 1)[1].strip().lower()
+                if len(cand_hex) == 64 and all(c in '0123456789abcdef' for c in cand_hex):
+                    sha256_hex = cand_hex
             pub_raw = str(rel.get('published_at') or '')[:10]
             matched.append({
                 'tag': tag,
                 'published_at': pub_raw,
                 'backend': eff_bk,
                 'asset_name': str(asset['name']),
-                'download_url': str(asset['browser_download_url']),
+                'download_url': dl_url,
                 'size_bytes': int(asset.get('size') or 0),
+                'sha256': sha256_hex,
             })
         if matched and matched[0]['tag']:
             self._latest_tags[key] = matched[0]['tag']
@@ -664,9 +672,20 @@ class ExtensionStore:
             if job and job.state in ACTIVE_DOWNLOAD_STATES:
                 job.cancel.set()
 
-    def _download_with_fallback(self, url: str, dest: Path, progress: Callable[[float, str], None], label: str) -> None:
+    def _download_with_fallback(
+        self,
+        url: str,
+        dest: Path,
+        progress: Callable[[float, str], None],
+        label: str,
+        *,
+        expected_sha256: str = '',
+    ) -> None:
+        import hashlib as _hashlib
+
         candidates = self._build_github_candidates(url, for_api=False)
         req_timeout = httpx.Timeout(connect=8.0, read=25.0, write=15.0, pool=8.0)
+        want_sha = (expected_sha256 or '').strip().lower()
 
         last_exc: Exception | None = None
         for src_tag, cand, proxy_url in candidates:
@@ -685,12 +704,15 @@ class ExtensionStore:
                         resp.raise_for_status()
                         total = 0 if resp.headers.get('content-encoding') else int(resp.headers.get('content-length') or 0)
                         received = 0
+                        hasher = _hashlib.sha256() if want_sha else None
                         t_last = time.monotonic()
                         b_last = 0
                         ema_bps = 0.0
                         with dest.open('wb') as fh:
                             for chunk in resp.iter_bytes(65536):
                                 fh.write(chunk)
+                                if hasher is not None:
+                                    hasher.update(chunk)
                                 received += len(chunk)
                                 now = time.monotonic()
                                 dt = now - t_last
@@ -708,6 +730,8 @@ class ExtensionStore:
                             raise RuntimeError('下载字节数不完整')
                         if not self._verify_archive_magic(dest):
                             raise RuntimeError(f'{src_tag} 返回了非预期的文件内容（非有效压缩包）')
+                        if hasher is not None and hasher.hexdigest().lower() != want_sha:
+                            raise RuntimeError(f'{src_tag} 下载文件 SHA-256 校验不匹配')
                         return
             except InterruptedError:
                 dest.unlink(missing_ok=True)
@@ -722,17 +746,25 @@ class ExtensionStore:
         wanted_tag = self._target_tags.pop(key, '')
         progress(0.03, f'正在定位官方版本 {wanted_tag}…' if wanted_tag else '正在查询官方最新构建版本…')
         rel = self.resolve_latest_ai_release(key, target_tag=wanted_tag)
-        asset_name = rel['asset_name']
+        asset_name = Path(str(rel['asset_name'])).name
         archive_path = staging / asset_name
-        self._download_with_fallback(rel['download_url'], archive_path, progress, rel['tag'])
+        expected_sha256 = str(rel.get('sha256') or '')
+        self._download_with_fallback(
+            rel['download_url'],
+            archive_path,
+            progress,
+            rel['tag'],
+            expected_sha256=expected_sha256,
+        )
 
         progress(0.94, '正在解压并校验引擎组件…')
         extracted = staging / 'extracted'
         extracted.mkdir(parents=True, exist_ok=True)
         lower_name = asset_name.lower()
         if lower_name.endswith('.zip'):
+            from utils.file_utils import safe_extract_zip
             with zipfile.ZipFile(archive_path) as zf:
-                zf.extractall(extracted)
+                safe_extract_zip(zf, extracted)
         else:
             with tarfile.open(archive_path) as tf:
                 # 'tar' filter preserves internal relative .dylib/.so symlinks while blocking path traversal
@@ -761,6 +793,7 @@ class ExtensionStore:
             'tag': rel['tag'],
             'backend': rel['backend'],
             'asset': asset_name,
+            'sha256': expected_sha256,
             'installed_at': time.strftime('%Y-%m-%d %H:%M:%S'),
         }
         (candidate_root / 'manifest.json').write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding='utf-8')

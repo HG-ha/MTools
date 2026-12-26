@@ -203,7 +203,7 @@ class QRCodeDecodeView(ft.Container):
             tiles: list[ft.Control] = []
             total_codes = 0
             self.results.clear()
-            for p in self.selected_files:
+            for p in list(self.selected_files):
                 items = await asyncio.to_thread(self.extra_service.decode_qrcodes, p)
                 texts = [item["text"] for item in items]
                 self.results.append({"file": p.name, "codes": texts})
@@ -263,7 +263,8 @@ class QRCodeDecodeView(ft.Container):
 
     def _safe_update(self) -> None:
         try:
-            if self._page:
+            from utils.lifecycle import is_control_mounted
+            if self._page and is_control_mounted(self):
                 self._page.update()
         except Exception:
             pass

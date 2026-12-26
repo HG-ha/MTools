@@ -420,78 +420,106 @@ class ImageCompressView(ft.Container):
         
         quality = int(self.quality_slider.value)
         output_mode = self.output_mode_radio.value
-        
-        # 压缩文件
-        total = len(self.selected_files)
-        success_count = 0
-        total_original = 0
-        total_compressed = 0
-        
-        skipped_gifs = 0
-        for i, input_path in enumerate(self.selected_files):
-            # 更新进度
-            self.progress_text.value = f"正在压缩 ({i+1}/{total}): {input_path.name}"
-            self.progress_bar.value = (i + 1) / total
-            self.progress_text.update()
-            self.progress_bar.update()
-            
-            # 检查是否为 GIF，跳过
-            if GifUtils.is_animated_gif(input_path):
-                skipped_gifs += 1
-                continue
-            
-            # 确定输出路径
-            if output_mode == "overwrite":
-                output_path = input_path
-            elif output_mode == "new":
-                suffix = self.file_suffix.value if self.file_suffix.value else "_compressed"
-                output_path = input_path.parent / f"{input_path.stem}{suffix}{input_path.suffix}"
-            else:  # custom
-                output_dir = Path(self.custom_output_dir.value)
-                output_path = output_dir / input_path.name
-            
-            # 根据全局设置决定是否添加序号（覆盖模式除外）
-            if output_mode != "overwrite":
-                add_sequence = self.config_service.get_config_value("output_add_sequence", False)
-                output_path = get_unique_path(output_path, add_sequence=add_sequence)
-            
-            # 执行压缩
-            success, message = self.image_service.compress_image(
-                input_path,
-                output_path,
-                mode=mode,
-                quality=quality
-            )
-            
-            if success:
-                success_count += 1
-                total_original += input_path.stat().st_size
-                if output_path.exists():
-                    total_compressed += output_path.stat().st_size
-        
-        # 显示结果
-        self.progress_bar.visible = False
-        self.progress_bar.update()
-        
-        if total_original > 0:
-            total_ratio = (1 - total_compressed / total_original) * 100
-            result_message = (
-                f"完成 {success_count}/{total} · "
-                f"{format_file_size(total_original)} → {format_file_size(total_compressed)} · "
-                f"减小 {total_ratio:.1f}%"
-            )
-        else:
-            result_message = f"完成 {success_count}/{total}"
-        if skipped_gifs:
-            result_message += f" · 跳过动态 GIF {skipped_gifs} 个"
+        suffix = self.file_suffix.value if self.file_suffix.value else "_compressed"
+        custom_dir_val = self.custom_output_dir.value
+        add_sequence = self.config_service.get_config_value("output_add_sequence", False)
+        files_snapshot = list(self.selected_files)
 
-        self.progress_text.value = result_message
-        self.progress_text.update()
-        
-        if success_count:
-            self._show_message("压缩完成！", ft.Colors.GREEN)
-        else:
-            self._show_message("没有图片被成功压缩，请检查文件和压缩设置", ft.Colors.ORANGE)
+        async def _compress_async() -> None:
+            import asyncio
+            from utils import logger
+
+            total = len(files_snapshot)
+            success_count = 0
+            total_original = 0
+            total_compressed = 0
+            skipped_gifs = 0
+            last_error = ""
+
+            try:
+                for i, input_path in enumerate(files_snapshot):
+                    self.progress_text.value = f"正在压缩 ({i+1}/{total}): {input_path.name}"
+                    self.progress_bar.value = i / max(1, total)
+                    try:
+                        self.progress_text.update()
+                        self.progress_bar.update()
+                    except Exception:
+                        pass
+
+                    if GifUtils.is_animated_gif(input_path):
+                        skipped_gifs += 1
+                        continue
+
+                    if output_mode == "overwrite":
+                        output_path = input_path
+                    elif output_mode == "new":
+                        output_path = input_path.parent / f"{input_path.stem}{suffix}{input_path.suffix}"
+                    else:  # custom
+                        output_dir = Path(custom_dir_val)
+                        output_dir.mkdir(parents=True, exist_ok=True)
+                        output_path = output_dir / input_path.name
+
+                    if output_mode != "overwrite":
+                        output_path = get_unique_path(output_path, add_sequence=add_sequence)
+
+                    # 覆盖模式下必须在调用 compress_image 前记录原始文件大小
+                    try:
+                        orig_size = input_path.stat().st_size
+                    except OSError as exc:
+                        last_error = str(exc)
+                        logger.error(f"读取文件大小失败 {input_path.name}: {exc}")
+                        continue
+
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    success, message = await asyncio.to_thread(
+                        self.image_service.compress_image,
+                        input_path,
+                        output_path,
+                        mode=mode,
+                        quality=quality,
+                    )
+
+                    if success:
+                        success_count += 1
+                        total_original += orig_size
+                        if output_path.exists():
+                            total_compressed += output_path.stat().st_size
+                    else:
+                        last_error = message
+                        logger.error(f"压缩失败 {input_path.name}: {message}")
+            except Exception as ex:
+                last_error = str(ex)
+                logger.error(f"批量压缩异常: {ex}")
+            finally:
+                self.progress_bar.visible = False
+                if total_original > 0:
+                    total_ratio = (1 - total_compressed / total_original) * 100
+                    result_message = (
+                        f"完成 {success_count}/{total} · "
+                        f"{format_file_size(total_original)} → {format_file_size(total_compressed)} · "
+                        f"减小 {total_ratio:.1f}%"
+                    )
+                else:
+                    result_message = f"完成 {success_count}/{total}"
+                if skipped_gifs:
+                    result_message += f" · 跳过动态 GIF {skipped_gifs} 个"
+                self.progress_text.value = result_message
+                try:
+                    self.progress_bar.update()
+                    self.progress_text.update()
+                except Exception:
+                    pass
+
+                if success_count == total - skipped_gifs and success_count > 0:
+                    self._show_message("压缩完成！", ft.Colors.GREEN)
+                elif success_count > 0:
+                    hint = f"（部分失败：{last_error}）" if last_error else ""
+                    self._show_message(f"部分压缩完成 {success_count}/{total}{hint}", ft.Colors.ORANGE)
+                else:
+                    hint = f": {last_error}" if last_error else "，请检查文件和压缩设置"
+                    self._show_message(f"没有图片被成功压缩{hint}", ft.Colors.ORANGE)
+
+        self._page.run_task(_compress_async)
     
     
     def _open_extension_manager(self, _=None):

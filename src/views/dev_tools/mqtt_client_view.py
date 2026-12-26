@@ -394,6 +394,8 @@ class MqttClientView(ft.Container):
         host = (self.host_input.value or "").strip()
         name_tf = workspace_text_field(label="档案名称", value=host or "本地 MQTT Broker", autofocus=True)
 
+        from utils.lifecycle import close_dialog
+
         def _save(_e=None) -> None:
             saved = self.service.save_profile(
                 {
@@ -407,34 +409,50 @@ class MqttClientView(ft.Container):
             )
             self.profile_dd.options = self._build_profile_options()
             self.profile_dd.value = saved["id"]
-            self._page.pop_dialog()
+            close_dialog(self._page, save_dlg)
             self._show_snack(f"已加密保存：{saved['name']}")
             self._safe_update()
 
-        self._page.show_dialog(
-            workspace_dialog(
-                self._page,
-                title="保存 Broker 档案",
-                icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
-                width=380,
-                content=name_tf,
-                actions=[
-                    ft.OutlinedButton("取消", on_click=lambda _: self._page.pop_dialog()),
-                    ft.FilledButton("保存", on_click=_save),
-                ],
-            )
+        save_dlg = workspace_dialog(
+            self._page,
+            title="保存 Broker 档案",
+            icon=ft.Icons.BOOKMARK_ADD_OUTLINED,
+            width=380,
+            content=name_tf,
+            actions=[
+                ft.OutlinedButton("取消", on_click=lambda _: close_dialog(self._page, save_dlg)),
+                ft.FilledButton("保存", on_click=_save),
+            ],
         )
+        self._page.show_dialog(save_dlg)
 
     def _on_delete_profile(self, e=None) -> None:
         pid = self.profile_dd.value
         if not pid:
             self._show_snack("请先选择一个已保存档案", error=True)
             return
-        if self.service.delete_profile(pid):
-            self.profile_dd.value = None
-            self.profile_dd.options = self._build_profile_options()
-            self._show_snack("已删除该 Broker 档案")
-            self._safe_update()
+        from utils.lifecycle import close_dialog
+
+        def _do_delete(_=None) -> None:
+            close_dialog(self._page, dlg)
+            if self.service.delete_profile(pid):
+                self.profile_dd.value = None
+                self.profile_dd.options = self._build_profile_options()
+                self._show_snack("已删除该 Broker 档案")
+                self._safe_update()
+
+        dlg = workspace_dialog(
+            self._page,
+            title="确认删除 Broker 档案",
+            icon=ft.Icons.WARNING_AMBER_ROUNDED,
+            width=380,
+            content=ft.Text("确定要删除当前选中的 MQTT Broker 档案吗？", size=13),
+            actions=[
+                ft.OutlinedButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                ft.FilledButton("确认删除", bgcolor=ft.Colors.ERROR, color=ft.Colors.ON_ERROR, on_click=_do_delete),
+            ],
+        )
+        self._page.show_dialog(dlg)
 
     def _on_toggle_connect(self, e=None) -> None:
         if type(self._page).__name__ != "MagicMock":

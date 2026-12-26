@@ -26,6 +26,7 @@ from components.workspace_ui import (
 from constants import PADDING_MEDIUM, PADDING_SMALL
 from services.config_service import ConfigService
 from services.mcp_inspector_service import McpInspectorService
+from utils.lifecycle import close_dialog
 
 
 class McpInspectorView(ft.Container):
@@ -412,7 +413,7 @@ class McpInspectorView(ft.Container):
             saved = self.service.save_profile({"name": name_tf.value or "MCP 服务", **cfg})
             self.profile_dd.options = self._build_profile_options()
             self.profile_dd.value = saved["id"]
-            self._page.pop_dialog()
+            close_dialog(self._page)
             self._show_snack(f"已保存配置：{saved['name']}")
             self._safe_update()
 
@@ -421,7 +422,7 @@ class McpInspectorView(ft.Container):
             title=ft.Text("保存 MCP 服务配置"),
             content=ft.Container(content=name_tf, width=360),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.Button("保存", on_click=_do_save),
             ],
         )

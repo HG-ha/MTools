@@ -315,19 +315,51 @@ class DocxService:
         ).encode("utf-8")
 
         cleaned_files: list[str] = []
-        with zipfile.ZipFile(path, "r") as zin, zipfile.ZipFile(out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for item in zin.infolist():
-                if item.filename == "docProps/core.xml":
-                    zout.writestr(item.filename, core_clean)
-                    cleaned_files.append(item.filename)
-                elif item.filename == "docProps/app.xml":
-                    zout.writestr(item.filename, app_clean)
-                    cleaned_files.append(item.filename)
-                elif item.filename == "docProps/custom.xml":
-                    cleaned_files.append(item.filename)
-                    continue
-                else:
-                    zout.writestr(item, zin.read(item.filename))
+        import os as _os
+        import re as _re
+        import uuid as _uuid
+
+        tmp_out = out.with_name(f".{out.name}.{_os.getpid()}.{_uuid.uuid4().hex[:8]}.tmp")
+        removed_custom = False
+        try:
+            with zipfile.ZipFile(path, "r") as zin:
+                has_custom = any(item.filename == "docProps/custom.xml" for item in zin.infolist())
+                with zipfile.ZipFile(tmp_out, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+                    for item in zin.infolist():
+                        if item.filename == "docProps/core.xml":
+                            zout.writestr(item.filename, core_clean)
+                            cleaned_files.append(item.filename)
+                        elif item.filename == "docProps/app.xml":
+                            zout.writestr(item.filename, app_clean)
+                            cleaned_files.append(item.filename)
+                        elif item.filename == "docProps/custom.xml":
+                            cleaned_files.append(item.filename)
+                            removed_custom = True
+                            continue
+                        elif has_custom and item.filename == "[Content_Types].xml":
+                            raw_xml = zin.read(item.filename).decode("utf-8", errors="replace")
+                            patched = _re.sub(
+                                r'<Override\b[^>]*PartName="/docProps/custom\.xml"[^>]*/>\s*',
+                                "",
+                                raw_xml,
+                                flags=_re.IGNORECASE,
+                            )
+                            zout.writestr(item, patched.encode("utf-8"))
+                        elif has_custom and item.filename == "_rels/.rels":
+                            raw_xml = zin.read(item.filename).decode("utf-8", errors="replace")
+                            patched = _re.sub(
+                                r'<Relationship\b[^>]*Target="/?docProps/custom\.xml"[^>]*/>\s*',
+                                "",
+                                raw_xml,
+                                flags=_re.IGNORECASE,
+                            )
+                            zout.writestr(item, patched.encode("utf-8"))
+                        else:
+                            zout.writestr(item, zin.read(item.filename))
+            _os.replace(tmp_out, out)
+        except Exception:
+            tmp_out.unlink(missing_ok=True)
+            raise
 
         return {
             "output_path": str(out),

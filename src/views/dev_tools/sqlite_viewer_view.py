@@ -29,6 +29,7 @@ from components.workspace_ui import (
 )
 from constants import PADDING_MEDIUM
 from services import ConfigService
+from utils.lifecycle import close_dialog
 from services.database_manager_service import (
     DatabaseManagerService,
     ENGINE_META,
@@ -573,7 +574,7 @@ class DatabaseManagerView(ft.Container):
             content=ft.Column(items, scroll=ft.ScrollMode.AUTO, spacing=0),
             actions=[
                 ft.OutlinedButton("复制 JSON", icon=ft.Icons.COPY, on_click=lambda _: self._page.run_task(self._copy_text, raw_json)),
-                ft.FilledTonalButton("关闭", on_click=lambda _: self._page.pop_dialog()),
+                ft.FilledTonalButton("关闭", on_click=lambda _: close_dialog(self._page)),
             ],
         )
         self._page.show_dialog(dlg)
@@ -629,7 +630,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._browse_table_async(False)
                 self._snack(f"已更新 {self._selected_table}.{col_name}")
             except Exception as exc:
@@ -675,7 +676,7 @@ class DatabaseManagerView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("保存修改", icon=ft.Icons.CHECK, on_click=lambda _: self._page.run_task(_commit_cell_async)),
             ],
         )
@@ -802,7 +803,7 @@ class DatabaseManagerView(ft.Container):
                         read_only=bool(self.readonly_sw.value),
                     )
                     msg = f"已更新 {self._selected_table} 记录"
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._refresh_tables_and_current_async()
                 self._snack(msg)
             except Exception as exc:
@@ -826,7 +827,7 @@ class DatabaseManagerView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(
                     "插入记录" if is_insert else "保存修改",
                     icon=ft.Icons.CHECK,
@@ -860,7 +861,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._refresh_tables_and_current_async()
                 self._snack(f"已从 {self._selected_table} 删除该行")
             except Exception as exc:
@@ -891,7 +892,7 @@ class DatabaseManagerView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(
                     "确认删除",
                     icon=ft.Icons.DELETE_FOREVER,
@@ -1042,7 +1043,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._selected_table = tname
                 await self._refresh_tables_and_current_async(select_table=tname)
                 self._snack(f"已创建数据表 {tname}")
@@ -1083,7 +1084,7 @@ class DatabaseManagerView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("创建数据表", icon=ft.Icons.CHECK, on_click=lambda _: self._page.run_task(_submit_create_table)),
             ],
         )
@@ -1185,7 +1186,7 @@ class DatabaseManagerView(ft.Container):
                         read_only=bool(self.readonly_sw.value),
                     )
                     msg = f"已修改字段 {cname}"
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._load_selected_table_async()
                 self._snack(msg)
             except Exception as exc:
@@ -1212,7 +1213,7 @@ class DatabaseManagerView(ft.Container):
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(
                     "添加字段" if is_add else "保存变更",
                     icon=ft.Icons.CHECK,
@@ -1240,7 +1241,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._load_selected_table_async()
                 self._snack(f"已删除字段 {col_name}")
             except Exception as exc:
@@ -1262,7 +1263,7 @@ class DatabaseManagerView(ft.Container):
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(
                     "确认删除字段",
                     icon=ft.Icons.DELETE_OUTLINE,
@@ -1294,7 +1295,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._refresh_tables_and_current_async(select_table=new_name)
                 self._snack(f"已将表 {old_tbl} 重命名为 {new_name}")
             except Exception as exc:
@@ -1310,7 +1311,7 @@ class DatabaseManagerView(ft.Container):
             width=420,
             content=ft.Column([new_tf, err_txt], spacing=10, tight=True),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("确认重命名", icon=ft.Icons.CHECK, on_click=lambda _: self._page.run_task(_submit_rename)),
             ],
         )
@@ -1336,7 +1337,7 @@ class DatabaseManagerView(ft.Container):
                     database=self._current_db(),
                     read_only=bool(self.readonly_sw.value),
                 )
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 await self._reload_tables_for_db_async()
                 self._snack(f"已删除{'视图' if is_v else '数据表'} {target_tbl}")
             except Exception as exc:
@@ -1358,7 +1359,7 @@ class DatabaseManagerView(ft.Container):
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton(
                     "永久删除",
                     icon=ft.Icons.DELETE_FOREVER,
@@ -2120,7 +2121,7 @@ class DatabaseManagerView(ft.Container):
         def _save_conn(_e=None):
             try:
                 saved = self.service.upsert_connection(_collect_payload())
-                self._page.pop_dialog()
+                close_dialog(self._page)
                 self._refresh_conn_dropdown(select_id=saved["id"])
                 self._on_conn_selected()
             except Exception as exc:
@@ -2141,7 +2142,7 @@ class DatabaseManagerView(ft.Container):
             ),
             actions=[
                 ft.OutlinedButton("测试连接", icon=ft.Icons.BOLT, on_click=lambda _: self._page.run_task(_test_conn_async)),
-                ft.TextButton("取消", on_click=lambda _: self._page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._page)),
                 ft.FilledButton("保存并连接", icon=ft.Icons.CHECK, on_click=_save_conn),
             ],
         )

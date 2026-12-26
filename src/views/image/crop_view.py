@@ -4,6 +4,7 @@
 提供可视化的图片裁剪功能，支持拖动裁剪框。
 """
 
+import asyncio
 import io
 import logging
 import os
@@ -140,10 +141,11 @@ class ImageCropView(ft.Container):
         # 创建UI组件
         self._build_ui()
 
-        # 注册键盘事件（仅当 page 可用时）
+        # 注册键盘与窗口大小变化事件（保存原有处理器以便离开时链式恢复）
+        self._prev_on_resize: Optional[Callable] = None
         if self._page:
             self._page.on_keyboard_event = self._on_keyboard
-            # 注册窗口大小变化事件
+            self._prev_on_resize = getattr(self._page, "on_resize", None)
             self._page.on_resize = self._on_window_resize
 
     def _build_ui(self) -> None:
@@ -784,10 +786,24 @@ class ImageCropView(ft.Container):
 
         return int(img_width * scale), int(img_height * scale)
 
-    def _on_back_click(self, e: ft.ControlEvent = None) -> None:
-        """返回并恢复全局键盘监听。"""
-        if self._page:
+    def _restore_page_handlers(self) -> None:
+        if not self._page:
+            return
+        if getattr(self._page, "on_keyboard_event", None) == self._on_keyboard:
             self._page.on_keyboard_event = getattr(self._page, "_global_keyboard_handler", None)
+        if getattr(self._page, "on_resize", None) == self._on_window_resize:
+            self._page.on_resize = self._prev_on_resize
+        self._prev_on_resize = None
+
+    def _on_back_click(self, e: ft.ControlEvent = None) -> None:
+        """返回并恢复全局键盘和窗口大小监听。"""
+        if self._preview_update_timer is not None:
+            try:
+                self._preview_update_timer.cancel()
+            except Exception:
+                pass
+            self._preview_update_timer = None
+        self._restore_page_handlers()
         if self.on_back:
             self.on_back()
 
@@ -850,7 +866,7 @@ class ImageCropView(ft.Container):
         
         if result:
             folder = Path(result)
-            extensions = [
+            ext_set = {
                 ".jpg",
                 ".jpeg",
                 ".jfif",
@@ -860,11 +876,13 @@ class ImageCropView(ft.Container):
                 ".gif",
                 ".tiff",
                 ".tif",
-            ]
+            }
+            seen = set()
             self.selected_files = []
-            for ext in extensions:
-                self.selected_files.extend(folder.glob(f"*{ext}"))
-                self.selected_files.extend(folder.glob(f"*{ext.upper()}"))
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in ext_set and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             self._update_file_list()
 
     def _update_file_list(self) -> None:
@@ -1548,19 +1566,27 @@ class ImageCropView(ft.Container):
         self._update_preview()
 
     def _schedule_preview_update(self) -> None:
-        """延迟更新预览,避免快速操作时出现空白。"""
-        import threading
-
-        # 取消之前的定时器(如果存在)
+        """延迟更新预览（使用可取消的 asyncio 任务）。"""
         if self._preview_update_timer is not None:
             try:
                 self._preview_update_timer.cancel()
             except Exception:
                 pass
+            self._preview_update_timer = None
 
-        # 设置新的定时器,200ms后更新预览
-        self._preview_update_timer = threading.Timer(0.2, self._update_preview)
-        self._preview_update_timer.start()
+        page = getattr(self, "_page", None)
+        if page is None or not hasattr(page, "run_task"):
+            return
+
+        async def _debounced() -> None:
+            try:
+                await asyncio.sleep(0.2)
+                if self.content is not None and self.original_image is not None:
+                    self._update_preview()
+            except asyncio.CancelledError:
+                pass
+
+        self._preview_update_timer = page.run_task(_debounced)
 
     def _update_preview(self) -> None:
         """更新预览。"""
@@ -1626,11 +1652,14 @@ class ImageCropView(ft.Container):
             if os.name == "nt":
                 os.startfile(preview_path)
             elif os.name == "posix":
-                subprocess.run(
+                subprocess.Popen(
                     [
                         "open" if os.uname().sysname == "Darwin" else "xdg-open",
                         str(preview_path),
-                    ]
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
                 )
 
     def _on_reset(self, e: ft.ControlEvent) -> None:
@@ -1639,8 +1668,8 @@ class ImageCropView(ft.Container):
             return
 
         img_w, img_h = self.original_image.width, self.original_image.height
-        self.crop_width = min(img_w // 2, 400)
-        self.crop_height = min(img_h // 2, 400)
+        self.crop_width = max(1, min(img_w // 2, 400))
+        self.crop_height = max(1, min(img_h // 2, 400))
         self.crop_x = (img_w - self.crop_width) // 2
         self.crop_y = (img_h - self.crop_height) // 2
 
@@ -1692,7 +1721,7 @@ class ImageCropView(ft.Container):
                         self.crop_y + self.crop_height,
                     )
                 )
-                cropped.save(output_path)
+                self._save_pil_image(cropped, output_path)
 
             # 显示保存成功提示
             snackbar = ft.SnackBar(
@@ -1873,7 +1902,7 @@ class ImageCropView(ft.Container):
                                     crop_y + crop_height,
                                 )
                             )
-                            cropped.save(output_path)
+                            self._save_pil_image(cropped, output_path)
 
                             success_count += 1
 
@@ -2197,6 +2226,26 @@ class ImageCropView(ft.Container):
         )
         self._page.show_dialog(snackbar)
 
+    @staticmethod
+    def _save_pil_image(img: Image.Image, output_path: Path) -> None:
+        """兼容 JFIF/JPG/TIF 与 RGBA->JPEG 的统一保存方法。"""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        ext = output_path.suffix.lower()
+        fmt_map = {".jpg": "JPEG", ".jpeg": "JPEG", ".jfif": "JPEG", ".tif": "TIFF", ".tiff": "TIFF"}
+        save_kwargs = {}
+        if ext in fmt_map:
+            save_kwargs["format"] = fmt_map[ext]
+        if ext in (".jpg", ".jpeg", ".jfif"):
+            if img.mode in ("RGBA", "LA", "PA", "P"):
+                rgba = img.convert("RGBA")
+                bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                bg.paste(rgba, mask=rgba.split()[-1])
+                img = bg
+            elif img.mode != "RGB":
+                img = img.convert("RGB")
+            save_kwargs.setdefault("quality", 95)
+        img.save(output_path, **save_kwargs)
+
     def _on_window_resize(self, e: ft.ControlEvent) -> None:
         """窗口大小变化时的处理。"""
         # 更新最大画布尺寸
@@ -2217,13 +2266,23 @@ class ImageCropView(ft.Container):
         except Exception:
             # 静默处理，避免影响用户体验
             pass
+        if callable(self._prev_on_resize):
+            try:
+                self._prev_on_resize(e)
+            except Exception:
+                pass
 
     def cleanup(self) -> None:
         """清理视图资源，释放内存。"""
         import gc
 
-        if self._page:
-            self._page.on_keyboard_event = getattr(self._page, "_global_keyboard_handler", None)
+        if self._preview_update_timer is not None:
+            try:
+                self._preview_update_timer.cancel()
+            except Exception:
+                pass
+            self._preview_update_timer = None
+        self._restore_page_handlers()
         if hasattr(self, "selected_file"):
             self.selected_file = None
         if hasattr(self, "original_image"):

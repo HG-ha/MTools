@@ -758,12 +758,10 @@ class QRCodeGeneratorView(ft.Container):
 
         if save_path:
             try:
+                import shutil
                 save_path = Path(save_path)
-
-                # 复制文件
-                with open(self.qr_image_path, "rb") as src:
-                    with open(save_path, "wb") as dst:
-                        dst.write(src.read())
+                save_path.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(self.qr_image_path, save_path)
 
                 self._show_message(f"二维码已保存到: {save_path}", ft.Colors.GREEN)
             except Exception as ex:

@@ -388,12 +388,6 @@ class VideoTrimMergeView(ft.Container):
         ready = len(self.selected_files) >= 2 if mode == "merge" else len(self.selected_files) >= 1
         self.process_button.disabled = (not ready) or self.is_processing
 
-    async def _on_browse_dir(self, e=None) -> None:
-        directory = await get_directory_path(self._page, dialog_title="选择输出目录")
-        if directory:
-            self.output_dir_input.value = directory
-            self._safe_update()
-
     async def _on_process_click(self, e=None) -> None:
         if self.is_processing or not self.selected_files:
             return

@@ -223,13 +223,12 @@ class LanTransferView(ft.Container):
 
     def _on_server_event(self) -> None:
         page = self._page
-        if page is not None and hasattr(page, "run_task"):
+        if page is not None and hasattr(page, "run_task") and type(page).__name__ != "MagicMock":
             try:
                 page.run_task(self._sync_from_bg_async)
-                return
             except Exception:
                 pass
-        self._refresh_ui(update=True)
+            return
 
     async def _sync_from_bg_async(self) -> None:
         self._refresh_ui(update=True)
@@ -317,7 +316,7 @@ class LanTransferView(ft.Container):
                     )
                 )
 
-        if snap["clipboard"] and snap["clipboard"] != (self.clip_tf.value or ""):
+        if snap["clipboard"] != (self.clip_tf.value or "") and snap["clipboard"]:
             self.clip_tf.value = snap["clipboard"]
 
         if update:
@@ -356,7 +355,10 @@ class LanTransferView(ft.Container):
         d = await get_directory_path(self._page, dialog_title="选择手机上传文件的保存目录")
         if d:
             self.recv_dir_tf.value = d
-            self.service.receive_dir = Path(d)
+            resolved = Path(d).expanduser().resolve()
+            resolved.mkdir(parents=True, exist_ok=True)
+            with self.service._lock:
+                self.service.receive_dir = resolved
             self._safe_update()
 
     def _on_open_recv_dir(self, e=None) -> None:

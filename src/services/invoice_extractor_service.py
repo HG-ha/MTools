@@ -624,25 +624,30 @@ class InvoiceExtractorService:
             cell.border = border
         ws.row_dimensions[1].height = 28
 
+        def _escape_formula(val: Any) -> Any:
+            if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + val
+            return val
+
         for row_idx, rec in enumerate(records, start=2):
             row_vals = [
-                rec.file_name,
-                rec.invoice_type,
-                rec.invoice_code,
-                rec.invoice_number,
-                rec.issue_date,
-                rec.buyer_name,
-                rec.buyer_tax_id,
-                rec.seller_name,
-                rec.seller_tax_id,
+                _escape_formula(rec.file_name),
+                _escape_formula(rec.invoice_type),
+                _escape_formula(rec.invoice_code),
+                _escape_formula(rec.invoice_number),
+                _escape_formula(rec.issue_date),
+                _escape_formula(rec.buyer_name),
+                _escape_formula(rec.buyer_tax_id),
+                _escape_formula(rec.seller_name),
+                _escape_formula(rec.seller_tax_id),
                 rec.amount_without_tax,
                 rec.tax_amount,
                 rec.total_amount,
-                rec.check_code,
+                _escape_formula(rec.check_code),
                 "重复" if rec.is_duplicate else "正常",
                 rec.confidence,
-                rec.remarks,
-                "; ".join(rec.warnings),
+                _escape_formula(rec.remarks),
+                _escape_formula("; ".join(rec.warnings)),
             ]
             ws.append(row_vals)
             row_fill = dup_fill if rec.is_duplicate else (warn_fill if rec.warnings else None)
@@ -717,12 +722,12 @@ class InvoiceExtractorService:
             cell.border = border
         for row_idx, rec in enumerate(records, start=2):
             ws_raw.append([
-                rec.file_name,
-                rec.invoice_number,
+                _escape_formula(rec.file_name),
+                _escape_formula(rec.invoice_number),
                 rec.confidence,
                 "重复" if rec.is_duplicate else "正常",
-                "; ".join(rec.warnings),
-                (rec.raw_text or "")[:32000],
+                _escape_formula("; ".join(rec.warnings)),
+                _escape_formula((rec.raw_text or "")[:32000]),
             ])
             for col_idx in range(1, len(raw_headers) + 1):
                 c = ws_raw.cell(row=row_idx, column=col_idx)
@@ -764,27 +769,32 @@ class InvoiceExtractorService:
             "备注",
             "提示/警告",
         ]
+        def _csv_safe(val: Any) -> Any:
+            if isinstance(val, str) and val and val[0] in ("=", "+", "-", "@", "\t", "\r"):
+                return "'" + val
+            return val
+
         with open(out_p, "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(headers)
             for rec in records:
                 writer.writerow([
-                    rec.file_name,
-                    rec.invoice_type,
-                    rec.invoice_code,
-                    rec.invoice_number,
-                    rec.issue_date,
-                    rec.buyer_name,
-                    rec.buyer_tax_id,
-                    rec.seller_name,
-                    rec.seller_tax_id,
+                    _csv_safe(rec.file_name),
+                    _csv_safe(rec.invoice_type),
+                    _csv_safe(rec.invoice_code),
+                    _csv_safe(rec.invoice_number),
+                    _csv_safe(rec.issue_date),
+                    _csv_safe(rec.buyer_name),
+                    _csv_safe(rec.buyer_tax_id),
+                    _csv_safe(rec.seller_name),
+                    _csv_safe(rec.seller_tax_id),
                     "" if rec.amount_without_tax is None else f"{rec.amount_without_tax:.2f}",
                     "" if rec.tax_amount is None else f"{rec.tax_amount:.2f}",
                     "" if rec.total_amount is None else f"{rec.total_amount:.2f}",
-                    rec.check_code,
+                    _csv_safe(rec.check_code),
                     "重复" if rec.is_duplicate else "正常",
                     f"{rec.confidence:.2f}",
-                    rec.remarks,
-                    "; ".join(rec.warnings),
+                    _csv_safe(rec.remarks),
+                    _csv_safe("; ".join(rec.warnings)),
                 ])
         return out_p

@@ -111,8 +111,12 @@ class ArchiveToolView(ft.Container):
     def add_files(self, files: list[Path]) -> None:
         if not files:
             return
-        self.path_input.value = ",".join(str(Path(f)) for f in files)
-        if len(files) == 1 and Path(files[0]).suffix.lower() in (".zip", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"):
+        self._selected_paths = [Path(f) for f in files]
+        if len(self._selected_paths) == 1:
+            self.path_input.value = str(self._selected_paths[0])
+        else:
+            self.path_input.value = " | ".join(str(p) for p in self._selected_paths)
+        if len(self._selected_paths) == 1 and self._selected_paths[0].suffix.lower() in (".zip", ".7z", ".tar", ".gz", ".tgz", ".bz2", ".xz"):
             self.mode_dropdown.value = "list"
             self._on_mode_change()
         self._safe_update()
@@ -136,7 +140,18 @@ class ArchiveToolView(ft.Container):
     async def _run_async(self) -> None:
         mode = self.mode_dropdown.value or "list"
         raw = (self.path_input.value or "").strip()
-        paths = [Path(p.strip()) for p in raw.split(",") if p.strip()]
+        stored = getattr(self, "_selected_paths", None)
+        if stored and (
+            (len(stored) == 1 and raw == str(stored[0]))
+            or (len(stored) > 1 and raw == " | ".join(str(p) for p in stored))
+        ):
+            paths = list(stored)
+        elif " | " in raw:
+            paths = [Path(p.strip()) for p in raw.split(" | ") if p.strip()]
+        elif raw:
+            paths = [Path(raw)]
+        else:
+            paths = []
         pwd = self.password_input.value or ""
         try:
             if not paths:

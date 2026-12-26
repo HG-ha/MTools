@@ -14,6 +14,7 @@ import http.server
 import json
 import math
 import re
+import shlex
 import socket
 import ssl
 import threading
@@ -622,6 +623,7 @@ class LocalReverseProxyServer:
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._records: list[dict[str, Any]] = []
+        self._seq: int = 0
         self._target_base: str = "https://httpbin.org"
         self.on_event: Optional[Any] = None
         self.port: int = 0
@@ -641,9 +643,30 @@ class LocalReverseProxyServer:
         class _ProxyHandler(http.server.BaseHTTPRequestHandler):
             def _proxy(self):
                 t0 = time.perf_counter()
-                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw_cl = self.headers.get("Content-Length", "0")
+                try:
+                    length = int(raw_cl) if raw_cl not in (None, "") else 0
+                except ValueError:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                max_body = 10 * 1024 * 1024
+                if length < 0 or length > max_body:
+                    self.send_response(413 if length > max_body else 400)
+                    self.end_headers()
+                    return
+                req_path = self.path or "/"
+                if not req_path.startswith("/") or req_path.startswith("//"):
+                    self.send_response(400)
+                    self.end_headers()
+                    return
+                base_netloc = urlparse(owner._target_base).netloc
+                upstream_url = f"{owner._target_base}{req_path}"
+                if urlparse(upstream_url).netloc != base_netloc:
+                    self.send_response(400)
+                    self.end_headers()
+                    return
                 req_body = self.rfile.read(length) if length > 0 else b""
-                upstream_url = f"{owner._target_base}{self.path}"
 
                 fwd_headers = {}
                 for k, v in self.headers.items():
@@ -680,18 +703,21 @@ class LocalReverseProxyServer:
                 self.end_headers()
                 self.wfile.write(resp_body)
 
-                curl_parts = [f"curl -X {self.command} '{upstream_url}'"]
+                curl_parts = [f"curl -X {shlex.quote(self.command)} {shlex.quote(upstream_url)}"]
                 for hk, hv in fwd_headers.items():
-                    curl_parts.append(f"-H '{hk}: {hv}'")
+                    curl_parts.append(f"-H {shlex.quote(f'{hk}: {hv}')}")
                 if req_body:
-                    body_txt = req_body.decode("utf-8", errors="replace")[:1000].replace("'", "'\\''")
-                    curl_parts.append(f"-d '{body_txt}'")
+                    body_txt = req_body.decode("utf-8", errors="replace")[:1000]
+                    curl_parts.append(f"-d {shlex.quote(body_txt)}")
 
+                with owner._lock:
+                    owner._seq += 1
+                    rec_id = owner._seq
                 rec = {
-                    "id": int(time.time() * 1000),
+                    "id": rec_id,
                     "time": datetime.now().strftime("%H:%M:%S"),
                     "method": self.command,
-                    "path": self.path,
+                    "path": req_path,
                     "upstream_url": upstream_url,
                     "status_code": status,
                     "elapsed_ms": elapsed_ms,
@@ -802,7 +828,11 @@ class OpenApiMockServer:
         parsed = DevAdvancedService.parse_openapi_spec(raw_spec)
         routes = []
         for ep in parsed["endpoints"]:
-            pattern_str = "^" + re.sub(r"\{[^}]+\}", r"[^/]+", ep["path"]) + "$"
+            parts = re.split(r"(\{[^}]+\})", ep["path"])
+            pattern_str = "^" + "".join(
+                r"[^/]+" if (p.startswith("{") and p.endswith("}")) else re.escape(p)
+                for p in parts
+            ) + "$"
             routes.append((ep["method"], re.compile(pattern_str), ep["response_status"], ep["response_example"]))
         with self._lock:
             self._routes = routes

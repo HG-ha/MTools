@@ -44,6 +44,7 @@ from services.local_ai_engine_service import (
     resolve_adaptive_media_dimensions,
     search_web_context,
 )
+from utils.lifecycle import close_dialog
 from .helpers import CAPABILITY_META, _friendly_model_name
 
 
@@ -72,8 +73,8 @@ class LocalAiServerParamsMixin:
             on_change=self._on_save_api_server_settings,
         )
         self.api_key_tf = workspace_text_field(
-            label="访问密钥 API Key（选填，留空免密）",
-            hint_text="设置后外部调用需携带 Bearer 密钥",
+            label="访问密钥 API Key（留空自动生成随机密钥）",
+            hint_text="外部调用需携带 Bearer 密钥",
             value=str(srv_cfg.get("api_key", "")),
             password=True,
             can_reveal_password=True,
@@ -392,7 +393,7 @@ class LocalAiServerParamsMixin:
                 controls=[
                     ft.Row(
                         [
-                            ft.Icon(ft.Icons.SLIDERS_OUTLINED if hasattr(ft.Icons, "SLIDERS_OUTLINED") else ft.Icons.TUNE_ROUNDED, size=18, color=ft.Colors.PRIMARY),
+                            ft.Icon(ft.Icons.TUNE_OUTLINED, size=18, color=ft.Colors.PRIMARY),
                             ft.Text("模型默认启动与推理参数", size=15, weight=ft.FontWeight.W_600),
                             ft.Container(expand=True),
                             ft.FilledButton(
@@ -501,6 +502,7 @@ class LocalAiServerParamsMixin:
                 key_val = (self.api_key_tf.value or "").strip()
                 self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 url = self.api_server.start(port=port_val, allow_lan=lan_val)
+                self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
                 self._toast(f"本地开放 API 服务已启动：{url}")
             self._refresh_server_pane_ui()
             self._safe_update()
@@ -516,6 +518,7 @@ class LocalAiServerParamsMixin:
             if self.api_server.is_running:
                 self.api_server.stop()
                 self.api_server.start(port=port_val, allow_lan=lan_val)
+            self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
             self._refresh_server_pane_ui()
             self._toast("已更新 API 服务配置")
             self._safe_update()
@@ -554,6 +557,7 @@ class LocalAiServerParamsMixin:
                 key_val = (self.api_key_tf.value or "").strip()
                 self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 self.api_server.start(port=port_val, allow_lan=lan_val)
+                self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
                 self._refresh_server_pane_ui()
                 self._safe_update()
             webbrowser.open(self.api_server.docs_url)
@@ -756,7 +760,7 @@ class LocalAiServerParamsMixin:
                 horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
             ),
             actions=[
-                ft.TextButton("关闭", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("关闭", on_click=lambda _: close_dialog(self._saved_page, dlg)),
             ],
         )
         self._saved_page.show_dialog(dlg)
@@ -1030,7 +1034,7 @@ class LocalAiServerParamsMixin:
                 self.engine_service.save_model_override(mid, new_ov)
                 self._refresh_max_tokens_chip_label()
                 self._render_installed_list()
-                self._saved_page.pop_dialog()
+                close_dialog(self._saved_page, dlg)
                 self._safe_update()
                 self._toast(f"已保存「{clean_title}」的模型设置")
             except Exception as exc:
@@ -1040,7 +1044,7 @@ class LocalAiServerParamsMixin:
             self.engine_service.save_model_override(mid, {})
             self._refresh_max_tokens_chip_label()
             self._render_installed_list()
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             self._safe_update()
             self._toast("已恢复为全局默认参数")
 
@@ -1063,7 +1067,7 @@ class LocalAiServerParamsMixin:
             ),
             actions=[
                 ft.TextButton("恢复默认", on_click=_reset),
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存", on_click=_save),
             ],
         )

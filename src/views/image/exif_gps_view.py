@@ -189,10 +189,20 @@ class ExifGpsView(ft.Container):
             self._page.show_dialog(ft.SnackBar(ft.Text("已复制到剪贴板"), duration=1800))
 
     def add_files(self, files: list[Path]) -> None:
-        valid = [str(Path(f)) for f in files if Path(f).is_file()]
+        valid = [Path(f) for f in files if Path(f).is_file()]
         if valid:
-            self.img_input.value = ",".join(valid)
+            self._selected_paths = valid
+            self.img_input.value = valid[0].name if len(valid) == 1 else f"已选 {len(valid)} 张照片"
             self._safe_update()
+
+    def _resolve_selected_paths(self) -> list[Path]:
+        cached = getattr(self, "_selected_paths", None)
+        if cached:
+            return list(cached)
+        raw = (self.img_input.value or "").strip()
+        if raw and Path(raw).is_file():
+            return [Path(raw)]
+        return []
 
     async def _on_pick(self, e=None) -> None:
         picked = await pick_files(
@@ -209,7 +219,7 @@ class ExifGpsView(ft.Container):
             self._page.run_task(self._shift_async)
 
     async def _shift_async(self) -> None:
-        paths = [Path(p.strip()) for p in (self.img_input.value or "").split(",") if p.strip()]
+        paths = self._resolve_selected_paths()
         if not paths:
             self.result_panel.set_message("请先选择或拖入至少一张照片", tone="info")
             self._safe_update()
@@ -245,12 +255,12 @@ class ExifGpsView(ft.Container):
 
     def _on_read_gps(self, e=None) -> None:
         try:
-            first = (self.img_input.value or "").split(",")[0].strip()
-            if not first:
+            paths = self._resolve_selected_paths()
+            if not paths:
                 self.result_panel.set_message("请先选择一张照片", tone="info")
                 self._safe_update()
                 return
-            res = ImageCreativeService.extract_gps_info(Path(first))
+            res = ImageCreativeService.extract_gps_info(paths[0])
             raw_json = json.dumps(res, ensure_ascii=False, indent=2)
             rows = [kv_row(str(k), str(v)) for k, v in res.items()]
             self.result_panel.set_sections([ft.Row([status_pill("GPS 读取完成", tone="ok" if res.get("has_gps") else "warn")]), ft.Column(rows, spacing=0)], raw_text=raw_json)

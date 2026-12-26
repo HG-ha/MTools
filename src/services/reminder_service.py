@@ -411,20 +411,25 @@ class ReminderService:
             for r in self.reminders:
                 if r.get("id") == reminder_id:
                     target_en = (not bool(r.get("enabled"))) if enabled is None else bool(enabled)
-                    r["enabled"] = target_en
                     if target_en:
-                        self._manually_paused = False
-                        # 重新开启时按当前时刻重算下一次触发时间（若是过去的具体日期单次提醒则清掉旧日期取最近一次）
-                        if r.get("schedule_type") == "once" and r.get("target_date"):
+                        cand = dict(r)
+                        cand["enabled"] = True
+                        if cand.get("schedule_type") == "once" and cand.get("target_date"):
                             try:
-                                ts = self.compute_next_fire_ts(r, now)
+                                ts = self.compute_next_fire_ts(cand, now)
                                 if ts is not None and ts <= now:
-                                    r["target_date"] = ""
+                                    cand["target_date"] = ""
                             except Exception:
-                                r["target_date"] = ""
-                        r["next_fire_ts"] = self.compute_next_fire_ts(r, now)
+                                cand["target_date"] = ""
+                        next_ts = self.compute_next_fire_ts(cand, now)
+                        # 校验并计算成功后才一次性提交内存变更，避免异常导致半修改脏状态
+                        r["target_date"] = cand.get("target_date", r.get("target_date"))
+                        r["enabled"] = True
+                        r["next_fire_ts"] = next_ts
                         r["last_status"] = "scheduled"
+                        self._manually_paused = False
                     else:
+                        r["enabled"] = False
                         r["next_fire_ts"] = None
                         r["last_status"] = "paused"
                     updated = dict(r)

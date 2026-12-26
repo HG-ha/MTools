@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from datetime import datetime
 import json
+import os
 from pathlib import Path
 import shlex
 import threading
@@ -15,6 +16,7 @@ import flet as ft
 from components.inline_media_player import (
     build_inline_audio_player,
     build_inline_video_player,
+    cleanup_inline_audio_cache_for_media,
     stop_all_inline_media_players,
 )
 from components.media_previewer import (
@@ -44,6 +46,7 @@ from services.local_ai_agent_harness import (
     detect_cua_driver_binary,
 )
 from services.local_ai_engine_service import LocalAiEngineService
+from utils.lifecycle import close_dialog
 from utils.tool_handoff import send_to_tool
 from ._compat import pick_files, reveal_in_file_manager
 from .helpers import (
@@ -74,6 +77,8 @@ def _classify_media_ext(path: Path) -> str:
     ext = path.suffix.lower()
     if ext in _MEDIA_SVG_EXTS:
         return "svg"
+    if ext in (".gif", ".webp") and name_low.startswith("vid_"):
+        return "video"
     if ext in _MEDIA_IMAGE_EXTS:
         return "image"
     if ext in _MEDIA_VIDEO_EXTS:
@@ -308,6 +313,13 @@ class LocalAiMediaAndMcpMixin:
                         parts.append(f"{sr / 1000.0:g} kHz")
                     metrics_str = " · ".join(parts)
 
+                video_path_str = str(msg.get("video_path") or "").strip()
+                video_resolved = ""
+                if video_path_str:
+                    try:
+                        video_resolved = str(Path(video_path_str).resolve())
+                    except OSError:
+                        video_resolved = ""
                 for rp in raw_paths:
                     p_obj = Path(rp)
                     if not p_obj.is_file() or not _classify_media_ext(p_obj):
@@ -322,6 +334,8 @@ class LocalAiMediaAndMcpMixin:
                         "model": _friendly_model_name(str(msg.get("model") or "")),
                         "metrics": metrics_str,
                         "audio_kind": aud_kind,
+                        "duration_s": float(dur_s or 0.0) if dur_s is not None else 0.0,
+                        "is_video": bool(video_resolved and resolved == video_resolved),
                         "svg_code": svg_code if p_obj.suffix.lower() == ".svg" else "",
                         "session_id": s_id,
                         "session_title": s_title,
@@ -353,13 +367,23 @@ class LocalAiMediaAndMcpMixin:
             except OSError:
                 continue
             meta = session_meta.get(resolved, {})
+            if meta.get("is_video"):
+                kind = "video"
             thumb_src = ""
             if kind in ("image", "svg"):
                 thumb_src = str(p_obj)
             elif kind == "video":
-                sidecar = p_obj.with_suffix(".preview.png")
-                if sidecar.is_file():
-                    thumb_src = str(sidecar)
+                if p_obj.suffix.lower() in (".gif", ".webp"):
+                    thumb_src = str(p_obj)
+                else:
+                    new_sidecar = p_obj.with_name(f"{p_obj.name}.preview.png")
+                    legacy_sidecar = p_obj.with_suffix(".preview.png")
+                    if new_sidecar.is_file():
+                        thumb_src = str(new_sidecar)
+                    elif legacy_sidecar.is_file():
+                        thumb_src = str(legacy_sidecar)
+                    else:
+                        self._schedule_media_video_thumb(p_obj, new_sidecar)
 
             svg_code_val = str(meta.get("svg_code") or "")
             if kind == "svg" and not svg_code_val:
@@ -373,6 +397,7 @@ class LocalAiMediaAndMcpMixin:
                     "path": str(p_obj),
                     "resolved": resolved,
                     "name": p_obj.name,
+                    "file_name": p_obj.name,
                     "kind": kind,
                     "size_bytes": int(st.st_size),
                     "mtime": float(st.st_mtime),
@@ -381,6 +406,7 @@ class LocalAiMediaAndMcpMixin:
                     "model": str(meta.get("model") or ""),
                     "metrics": str(meta.get("metrics") or ""),
                     "audio_kind": str(meta.get("audio_kind") or ""),
+                    "duration_s": float(meta.get("duration_s") or 0.0),
                     "svg_code": svg_code_val,
                     "session_id": str(meta.get("session_id") or ""),
                     "session_title": str(meta.get("session_title") or ""),
@@ -424,6 +450,57 @@ class LocalAiMediaAndMcpMixin:
         items.sort(key=lambda x: (x["mtime"], x["name"]), reverse=True)
         return items
 
+    def _schedule_media_video_thumb(self, vid_p: Path, thumb_p: Path) -> None:
+        in_flight = getattr(self, "_media_thumb_inflight", None)
+        if not isinstance(in_flight, set):
+            in_flight = set()
+            self._media_thumb_inflight = in_flight
+        key = str(thumb_p)
+        if key in in_flight:
+            return
+        in_flight.add(key)
+
+        def _worker() -> None:
+            try:
+                import cv2
+
+                cap = cv2.VideoCapture(str(vid_p))
+                try:
+                    if not cap.isOpened():
+                        return
+                    total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                    if total_f > 2:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, total_f // 2)
+                    ok_f, bgr = cap.read()
+                finally:
+                    cap.release()
+                if not ok_f or bgr is None:
+                    return
+                ok_e, buf = cv2.imencode(".png", bgr)
+                if not ok_e:
+                    return
+                tmp_p = thumb_p.with_name(f"{thumb_p.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                try:
+                    tmp_p.write_bytes(buf.tobytes())
+                    os.replace(tmp_p, thumb_p)
+                except Exception:
+                    tmp_p.unlink(missing_ok=True)
+                    return
+
+                def _refresh_ui() -> None:
+                    if getattr(self, "_active_mode", "") == "media":
+                        self._refresh_media_library(do_update=True)
+
+                run_ui = getattr(self, "_run_on_ui", None)
+                if callable(run_ui):
+                    run_ui(_refresh_ui)
+            except Exception:
+                pass
+            finally:
+                in_flight.discard(key)
+
+        threading.Thread(target=_worker, daemon=True, name="media-lib-thumb").start()
+
     def _filtered_media_items(self) -> list[dict[str, Any]]:
         cat = str(getattr(self, "_media_category", "all") or "all")
         kw = str(getattr(self.media_search_tf, "value", "") or "").strip().lower() if hasattr(self, "media_search_tf") else ""
@@ -432,7 +509,10 @@ class LocalAiMediaAndMcpMixin:
             if cat != "all" and it["kind"] != cat:
                 continue
             if kw:
-                hay = f"{it['name']} {it['prompt']} {it['model']} {it['metrics']}".lower()
+                hay = (
+                    f"{it['name']} {it.get('file_name', '')} {it['prompt']} "
+                    f"{it['model']} {it['metrics']} {it.get('audio_kind', '')} {it.get('session_title', '')}"
+                ).lower()
                 if kw not in hay:
                     continue
             out.append(it)
@@ -1075,7 +1155,7 @@ class LocalAiMediaAndMcpMixin:
                 self._toast("音色名称不能为空", error=True)
                 return
             if update_voice_preset(Path(self.config_service.get_data_dir()), pid, nm, (ref_tf.value or "").strip()):
-                self._saved_page.pop_dialog()
+                close_dialog(self._saved_page, dlg)
                 self._refresh_media_library(do_update=True)
                 rec = self._active_model_record()
                 if rec and str(rec.get("capability")) == "tts":
@@ -1090,7 +1170,7 @@ class LocalAiMediaAndMcpMixin:
             width=440,
             content=ft.Column([name_tf, ref_tf], spacing=12, tight=True),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存修改", on_click=_save_edit),
             ],
         )
@@ -1104,7 +1184,33 @@ class LocalAiMediaAndMcpMixin:
             self._refresh_media_library(do_update=True)
             return
 
+        def _is_referenced_by_active_queue(target_p: Path) -> bool:
+            gen_q = getattr(self, "gen_queue", None)
+            if gen_q is None:
+                return False
+            try:
+                resolved_t = target_p.resolve()
+                for tk in gen_q.list_tasks():
+                    if tk.state not in ("queued", "running"):
+                        continue
+                    params = tk.params or {}
+                    for list_k in ("ref_images", "ref_videos", "ref_audios"):
+                        for rp in params.get(list_k) or []:
+                            if rp and Path(str(rp)).resolve() == resolved_t:
+                                return True
+                    end_p = params.get("end_image")
+                    if end_p and Path(str(end_p)).resolve() == resolved_t:
+                        return True
+                    if tk.output_path and Path(str(tk.output_path)).resolve() == resolved_t:
+                        return True
+            except Exception:
+                pass
+            return False
+
         def _do_remove() -> None:
+            if not is_voice_preset and _is_referenced_by_active_queue(p_obj):
+                self._toast("该文件正被排队或运行中的生成任务使用，请先取消相关任务后再删除", error=True)
+                return
             if is_voice_preset and preset_id:
                 delete_voice_preset(Path(self.config_service.get_data_dir()), preset_id)
                 if str(self.tts_voice_dropdown.value or "") == f"preset:{preset_id}":
@@ -1115,10 +1221,21 @@ class LocalAiMediaAndMcpMixin:
                     self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
             else:
                 try:
+                    cleanup_inline_audio_cache_for_media(p_obj)
                     p_obj.unlink(missing_ok=True)
-                    sidecar = p_obj.with_suffix(".preview.png")
-                    if sidecar.is_file():
-                        sidecar.unlink(missing_ok=True)
+                    if item.get("kind") == "video":
+                        new_sidecar = p_obj.with_name(f"{p_obj.name}.preview.png")
+                        if new_sidecar.is_file():
+                            new_sidecar.unlink(missing_ok=True)
+                        legacy_sidecar = p_obj.with_suffix(".preview.png")
+                        if legacy_sidecar.is_file():
+                            other_same_stem = any(
+                                sib != p_obj and sib.stem == p_obj.stem and sib != legacy_sidecar and sib != new_sidecar
+                                for sib in p_obj.parent.iterdir()
+                                if sib.is_file()
+                            )
+                            if not other_same_stem:
+                                legacy_sidecar.unlink(missing_ok=True)
                 except OSError as exc:
                     self._toast(f"删除失败：{exc}", error=True)
                     return
@@ -1130,7 +1247,7 @@ class LocalAiMediaAndMcpMixin:
             return
 
         def _confirm(_e=None) -> None:
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             _do_remove()
 
         dlg = workspace_dialog(
@@ -1148,7 +1265,7 @@ class LocalAiMediaAndMcpMixin:
                 color=ft.Colors.ON_SURFACE_VARIANT,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("确定移除" if is_voice_preset else "确定删除", on_click=_confirm),
             ],
         )
@@ -1760,7 +1877,7 @@ class LocalAiMediaAndMcpMixin:
                 return
             try:
                 added = self._import_mcp_servers_json_text(raw_j)
-                self._saved_page.pop_dialog()
+                close_dialog(self._saved_page, dlg)
                 self._render_external_mcp_list()
                 self._toast(f"已成功导入 {added} 个外部 MCP 服务")
                 self._safe_update()
@@ -1774,7 +1891,7 @@ class LocalAiMediaAndMcpMixin:
             width=540,
             content=raw_json_tf,
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("导入服务", on_click=_do_import),
             ],
         )
@@ -1872,7 +1989,7 @@ class LocalAiMediaAndMcpMixin:
             self._selected_mcp_id = saved["id"]
             self._mcp_probed_tools.pop(saved["id"], None)
             self._mcp_probe_errors.pop(saved["id"], None)
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             self._render_external_mcp_list()
             self._toast(f"已{'更新' if is_edit else '添加'}外部 MCP 服务：{nm}")
             self._safe_update()
@@ -1893,7 +2010,7 @@ class LocalAiMediaAndMcpMixin:
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存", on_click=_do_save),
             ],
         )

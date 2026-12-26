@@ -816,17 +816,25 @@ class ImageEnhanceView(ModelToolView):
             output_filename = f"{file_path.stem}_enhanced{file_path.suffix}"
             base_out = (file_path.parent if output_mode == "new" else output_dir) / output_filename
             output_path = get_unique_path(base_out, add_sequence=add_sequence)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
             ext = output_path.suffix.lower()
 
             if ext in (".jpg", ".jpeg", ".jfif"):
-                if result_img.mode != "RGB":
+                if result_img.mode in ("RGBA", "LA", "PA", "P"):
+                    rgba = result_img.convert("RGBA")
+                    bg = Image.new("RGB", rgba.size, (255, 255, 255))
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                    result_img = bg
+                elif result_img.mode != "RGB":
                     result_img = result_img.convert("RGB")
-                result_img.save(output_path, quality=quality, subsampling=0 if quality >= 92 else -1)
+                result_img.save(output_path, format="JPEG", quality=quality, subsampling=0 if quality >= 92 else -1)
             elif ext == ".png":
                 # compress_level=3 无损保存较 level=9 + optimize 提速 15~30 倍，避免大图保存阻塞数秒
                 result_img.save(output_path, compress_level=3)
             elif ext == ".webp":
                 result_img.save(output_path, quality=quality, method=4)
+            elif ext in (".tif", ".tiff"):
+                result_img.save(output_path, format="TIFF")
             elif ext == ".bmp":
                 if result_img.mode not in ("RGB", "L"):
                     result_img = result_img.convert("RGB")
@@ -875,11 +883,14 @@ class ImageEnhanceView(ModelToolView):
                             else:
                                 next_img_future = None
 
-                            # 控制待写盘队列上限为 2 张，避免超大图堆积过多内存
+                            # 控制待写盘队列上限为 2 张，避免超大图堆积过多内存；单张落盘失败不中断整批
                             while len(pending_saves) >= 2:
                                 done_fut = pending_saves.pop(0)
-                                done_fut.result()
-                                success_count += 1
+                                try:
+                                    done_fut.result()
+                                    success_count += 1
+                                except Exception as save_ex:
+                                    logger.error(f"保存增强图片失败: {save_ex}")
 
                             result = enhancer.enhance_image(image, cancelled=_cancelled)
                             pending_saves.append(io_pool.submit(_postprocess_and_save, result, file_path))

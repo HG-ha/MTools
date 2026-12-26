@@ -34,6 +34,8 @@ from services.update_service import (
     format_package_size,
 )
 from utils import logger, request_admin_restart
+from utils.file_utils import is_safe_http_url
+from utils.lifecycle import close_dialog
 
 
 def format_eta_seconds(seconds: float) -> str:
@@ -124,7 +126,7 @@ def _show_admin_required_dialog(page: ft.Page) -> None:
             ),
         ),
         actions=[
-            ft.TextButton("取消", on_click=lambda _: page.pop_dialog()),
+            ft.TextButton("取消", on_click=lambda _: close_dialog(page, admin_dialog)),
             ft.FilledButton(
                 "以管理员身份重启",
                 icon=ft.Icons.ADMIN_PANEL_SETTINGS,
@@ -188,6 +190,7 @@ def show_update_dialog(
 
     is_incremental = bool(getattr(update_info, "is_incremental", False))
     patch_sha256 = getattr(update_info, "patch_sha256", None)
+    full_sha256 = getattr(update_info, "full_sha256", None)
     full_download_url = getattr(update_info, "full_download_url", None)
     raw_full_download_url = getattr(update_info, "raw_full_download_url", None)
     full_asset_size = int(getattr(update_info, "full_asset_size", 0) or 0)
@@ -223,17 +226,17 @@ def show_update_dialog(
         stages = [(st1_ic, st1_tx), (st2_ic, st2_tx), (st3_ic, st3_tx)]
         for idx, (ic, tx) in enumerate(stages, start=1):
             if idx < active_stage:
-                ic.name = ft.Icons.CHECK_CIRCLE_ROUNDED
+                ic.icon = ft.Icons.CHECK_CIRCLE_ROUNDED
                 ic.color = ft.Colors.GREEN
                 tx.color = ft.Colors.GREEN
                 tx.weight = ft.FontWeight.W_500
             elif idx == active_stage:
-                ic.name = ft.Icons.RADIO_BUTTON_CHECKED
+                ic.icon = ft.Icons.RADIO_BUTTON_CHECKED
                 ic.color = ft.Colors.PRIMARY
                 tx.color = ft.Colors.PRIMARY
                 tx.weight = ft.FontWeight.W_600
             else:
-                ic.name = ft.Icons.RADIO_BUTTON_UNCHECKED
+                ic.icon = ft.Icons.RADIO_BUTTON_UNCHECKED
                 ic.color = ft.Colors.OUTLINE
                 tx.color = ft.Colors.ON_SURFACE_VARIANT
                 tx.weight = ft.FontWeight.NORMAL
@@ -387,10 +390,7 @@ def show_update_dialog(
             return
         dialog_alive[0] = False
         page._mtools_update_dialog_open = False
-        try:
-            page.pop_dialog()
-        except Exception:
-            pass
+        close_dialog(page, dialog)
 
     def _on_dismiss(_=None) -> None:
         dialog_alive[0] = False
@@ -549,7 +549,7 @@ def show_update_dialog(
                         download_url,
                         raw_download_url,
                         known_size,
-                        patch_sha256 if is_incremental else None,
+                        patch_sha256 if is_incremental else full_sha256,
                     )
                 except UpdateCancelledError:
                     raise
@@ -572,7 +572,7 @@ def show_update_dialog(
                             full_download_url,
                             raw_full_download_url,
                             full_asset_size,
-                            None,
+                            full_sha256,
                         )
                     else:
                         raise
@@ -668,7 +668,7 @@ def show_update_dialog(
                                     value=release_notes,
                                     selectable=True,
                                     extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-                                    on_tap_link=lambda e: webbrowser.open(e.data),
+                                    on_tap_link=lambda e: webbrowser.open(e.data) if is_safe_http_url(e.data) else None,
                                 )
                             ],
                             padding=ft.Padding.symmetric(horizontal=12, vertical=10),

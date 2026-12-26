@@ -1020,17 +1020,13 @@ def show_smart_drop_dialog(
         file_preview += f" 等 {len(files)} 个文件"
 
     def _pick(tid: str) -> None:
-        try:
-            page.pop_dialog()
-        except Exception:
-            pass
+        from utils.lifecycle import close_dialog
+        close_dialog(page)
         on_pick_tool(tid, files)
 
     def _close(_=None) -> None:
-        try:
-            page.pop_dialog()
-        except Exception:
-            pass
+        from utils.lifecycle import close_dialog
+        close_dialog(page)
 
     tiles: list[ft.Control] = []
     for item in matches:

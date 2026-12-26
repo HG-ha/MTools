@@ -87,9 +87,10 @@ class MediaEditService:
             raise RuntimeError("FFmpeg 不可用，请先安装或配置 FFmpeg")
         return str(path)
 
-    def _run(self, cmd: list[str], timeout: Optional[float] = None) -> subprocess.CompletedProcess:
+    def _run(self, cmd: list[str], timeout: Optional[float] = 600.0) -> subprocess.CompletedProcess:
         proc = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=timeout,
             creationflags=_creationflags(),
@@ -117,6 +118,7 @@ class MediaEditService:
         for s in streams:
             ctype = s.get("codec_type")
             if ctype == "video":
+                disposition = s.get("disposition") or {}
                 video_streams.append({
                     "index": s.get("index"),
                     "codec": s.get("codec_name"),
@@ -125,6 +127,7 @@ class MediaEditService:
                     "fps": s.get("r_frame_rate"),
                     "pix_fmt": s.get("pix_fmt"),
                     "bit_rate": s.get("bit_rate"),
+                    "attached_pic": bool(disposition.get("attached_pic", 0)),
                 })
             elif ctype == "audio":
                 audio_streams.append({
@@ -183,7 +186,13 @@ class MediaEditService:
             "null",
             "-",
         ]
-        proc = subprocess.run(cmd, capture_output=True, creationflags=_creationflags())
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=300.0,
+            creationflags=_creationflags(),
+        )
         stderr = _decode_ffmpeg_stderr(proc.stderr)
         if proc.returncode != 0 and "silence_" not in stderr:
             raise RuntimeError(f"静音检测失败: {stderr[-300:]}")
@@ -259,7 +268,9 @@ class MediaEditService:
         out = Path(output_path)
         out.parent.mkdir(parents=True, exist_ok=True)
         info = self.probe_media_info(src)
-        has_video = bool(info["video_streams"])
+        non_cover_videos = [s for s in info["video_streams"] if not s.get("attached_pic")]
+        has_video = bool(non_cover_videos)
+        video_spec = f"0:{non_cover_videos[0]['index']}" if (has_video and non_cover_videos[0].get("index") is not None) else "0:v:0"
         has_audio = bool(info["audio_streams"])
         if not has_audio:
             raise ValueError("输入文件不包含音频流，无法检测静音")
@@ -286,7 +297,7 @@ class MediaEditService:
         concat_inputs: list[str] = []
         for idx, (st, en) in enumerate(segments):
             if has_video:
-                filter_parts.append(f"[0:v]trim=start={st:.3f}:end={en:.3f},setpts=PTS-STARTPTS[v{idx}]")
+                filter_parts.append(f"[{video_spec}]trim=start={st:.3f}:end={en:.3f},setpts=PTS-STARTPTS[v{idx}]")
                 filter_parts.append(f"[0:a]atrim=start={st:.3f}:end={en:.3f},asetpts=PTS-STARTPTS[a{idx}]")
                 concat_inputs.append(f"[v{idx}][a{idx}]")
             else:
@@ -387,6 +398,7 @@ class MediaEditService:
         try:
             proc = subprocess.run(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 timeout=6.0,
                 creationflags=_creationflags(),
@@ -970,7 +982,8 @@ class MediaEditService:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         ext = img_format.lower().lstrip(".") or "png"
-        pattern = out_dir / f"{src.stem}_frame_%04d.{ext}"
+        safe_stem = src.stem.replace("%", "%%")
+        pattern = out_dir / f"{safe_stem}_frame_%04d.{ext}"
 
         cmd = [
             self._ffmpeg(), "-y", "-i", str(src),
@@ -1102,7 +1115,17 @@ class MediaEditService:
 
         cmd = [self._ffmpeg(), "-y", "-i", str(src)]
         if cover_path is not None and Path(cover_path).is_file():
-            cmd.extend(["-i", str(cover_path), "-map", "0", "-map", "1", "-c", "copy", "-disposition:v:0", "attached_pic"])
+            try:
+                n_v = len(self.probe_media_info(src).get("video_streams") or [])
+            except Exception:
+                n_v = 0
+            cmd.extend([
+                "-i", str(cover_path),
+                "-map", "0",
+                "-map", "1",
+                "-c", "copy",
+                f"-disposition:v:{n_v}", "attached_pic",
+            ])
         else:
             cmd.extend(["-map", "0", "-c", "copy"])
 

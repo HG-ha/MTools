@@ -23,7 +23,7 @@ from constants import PADDING_MEDIUM
 from services.config_service import ConfigService
 from services.remote_manager_service import DEFAULT_PORTS, RemoteManagerService
 from services.remote_session_hub import RemoteSessionHub, RemoteTabEntry
-from utils.lifecycle import is_control_mounted
+from utils.lifecycle import close_dialog, is_control_mounted
 from views.dev_tools._remote_manager.common import _PROTO_COLORS, _human_size, _menu_item
 from utils.file_utils import pick_files, reveal_in_file_manager, save_file
 from views.dev_tools._remote_manager.focus_and_input_mixin import RemoteFocusInputMixin
@@ -299,7 +299,7 @@ class RemoteManagerView(
         self._page.show_dialog(dlg)
 
     def _pop_modal_dialog(self, dlg: Optional[ft.AlertDialog] = None) -> None:
-        self._page.pop_dialog()
+        close_dialog(self._page)
         cb = getattr(dlg, "data", None) if dlg is not None else None
         if callable(cb):
             cb(None)

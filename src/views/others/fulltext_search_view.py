@@ -173,6 +173,23 @@ class FulltextSearchView(ft.Container):
         self._safe_update()
 
     def _on_replace(self, dry_run: bool) -> None:
+        if not dry_run and self._page and hasattr(self._page, "show_dialog"):
+            from utils.lifecycle import close_dialog
+
+            dlg = ft.AlertDialog(
+                modal=True,
+                title=ft.Text("确认执行批量替换"),
+                content=ft.Text("该操作将直接改写磁盘上匹配的文件内容，建议先点击「预览替换 (Dry Run)」核对变更。确定继续写入吗？"),
+                actions=[
+                    ft.TextButton("取消", on_click=lambda _: close_dialog(self._page, dlg)),
+                    ft.FilledButton(
+                        "确认替换",
+                        on_click=lambda _: (close_dialog(self._page, dlg), self._page.run_task(self._replace_async, False)),
+                    ),
+                ],
+            )
+            self._page.show_dialog(dlg)
+            return
         if self._page and hasattr(self._page, "run_task"):
             self._page.run_task(self._replace_async, dry_run)
 

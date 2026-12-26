@@ -899,14 +899,17 @@ class VideoWatermarkView(ft.Container):
             margin = int(self.margin_slider.value)
             opacity = self.opacity_slider.value / 100.0
             
+            import subprocess
+
             # 构建输入
-            stream = ffmpeg.input(str(input_path))
+            input_stream = ffmpeg.input(str(input_path))
+            stream = input_stream
             
             if watermark_type == "text":
                 # 文字水印 - 使用 subprocess 直接调用 FFmpeg 解决中文编码问题
-                import subprocess
                 import tempfile
                 import os
+                from services.ffmpeg_service import escape_ffmpeg_filter_path
                 
                 text = self.watermark_text_field.value.strip()
                 if not text:
@@ -929,31 +932,28 @@ class VideoWatermarkView(ft.Container):
                 x_pos, y_pos = text_position_map[position]
                 
                 # 创建临时文件存储水印文本（UTF-8 编码，不带 BOM）
-                temp_text_file = tempfile.NamedTemporaryFile(
+                with tempfile.NamedTemporaryFile(
                     mode='w',
                     encoding='utf-8',
                     suffix='.txt',
-                    delete=False
-                )
-                temp_text_file.write(text)
-                temp_text_file.close()
-                temp_text_path = temp_text_file.name
+                    delete=False,
+                ) as temp_text_file:
+                    temp_text_path = temp_text_file.name
+                    temp_text_file.write(text)
                 
                 # 构建 drawtext 滤镜字符串
-                # 使用 Windows 原生路径格式
                 filter_parts = [f"fontsize={font_size}"]
                 filter_parts.append(f"fontcolor={color}@{opacity}")
                 filter_parts.append(f"x={x_pos}")
                 filter_parts.append(f"y={y_pos}")
                 
-                # textfile 使用 Windows 原生路径（反斜杠需要双重转义）
-                escaped_text_path = temp_text_path.replace("\\", "\\\\").replace(":", "\\:")
-                filter_parts.append(f"textfile='{escaped_text_path}'")
+                # textfile / fontfile 遵循 FFmpeg 两级转义规则（不加外层单引号）
+                escaped_text_path = escape_ffmpeg_filter_path(temp_text_path)
+                filter_parts.append(f"textfile={escaped_text_path}")
                 
                 if font_path:
-                    # fontfile 也需要转义
-                    escaped_font_path = font_path.replace("\\", "\\\\").replace(":", "\\:")
-                    filter_parts.append(f"fontfile='{escaped_font_path}'")
+                    escaped_font_path = escape_ffmpeg_filter_path(font_path)
+                    filter_parts.append(f"fontfile={escaped_font_path}")
                     logger.info(f"FFmpeg 字体路径: {escaped_font_path}")
                 else:
                     logger.warning("未指定字体路径，可能导致中文乱码")
@@ -990,8 +990,10 @@ class VideoWatermarkView(ft.Container):
                 # 使用 subprocess 执行 FFmpeg
                 result = subprocess.run(
                     cmd,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=False,  # 使用 bytes 模式
+                    timeout=600.0,
                     creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0
                 )
                 
@@ -1035,6 +1037,8 @@ class VideoWatermarkView(ft.Container):
                     # 固定宽度，高度按比例
                     try:
                         width = int(self.image_width_field.value)
+                        if width <= 0:
+                            return False, "请输入大于 0 的宽度值"
                         watermark = ffmpeg.filter(watermark, 'scale', width, -1)
                     except (ValueError, TypeError):
                         return False, "请输入有效的宽度值"
@@ -1098,21 +1102,29 @@ class VideoWatermarkView(ft.Container):
                 # 根据是否有音频流决定输出方式
                 video_stream = stream
                 if has_audio:
-                    # 有音频流：overlay 只处理视频流，音频流需要单独映射
-                    audio_stream = ffmpeg.input(str(input_path)).audio
+                    # 有音频流：overlay 只处理视频流，音频流直接复用主输入
+                    audio_stream = input_stream.audio
                     stream = ffmpeg.output(video_stream, audio_stream, str(output_path), **output_params)
                 else:
                     # 无音频流：只输出视频
                     stream = ffmpeg.output(video_stream, str(output_path), **output_params)
             
-            # 运行转换
-            ffmpeg.run(
-                stream,
-                cmd=ffmpeg_path,
-                overwrite_output=True,
-                capture_stdout=True,
-                capture_stderr=True
+            # 运行转换（禁用 stdin/stdout 管道、加超时与 CREATE_NO_WINDOW）
+            cmd = ffmpeg.compile(stream, cmd=str(ffmpeg_path), overwrite_output=True)
+            if "-nostdin" not in cmd:
+                cmd.insert(1, "-nostdin")
+            result = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                timeout=600.0,
+                creationflags=subprocess.CREATE_NO_WINDOW if hasattr(subprocess, 'CREATE_NO_WINDOW') else 0,
             )
+            if result.returncode != 0:
+                error_msg = result.stderr.decode('utf-8', errors='ignore') if result.stderr else ""
+                logger.error(f"FFmpeg错误: {error_msg}")
+                return False, f"FFmpeg错误: {error_msg}"
             
             return True, "处理成功"
             
@@ -1135,7 +1147,7 @@ class VideoWatermarkView(ft.Container):
     def _on_process(self, e: ft.ControlEvent) -> None:
         """处理按钮点击事件。"""
         if self.is_processing:
-            self._show_message("正在处理中，请稍候", ft.Colors.WARNING)
+            self._show_message("正在处理中，请稍候", ft.Colors.ORANGE)
             return
         
         if not self.selected_files:

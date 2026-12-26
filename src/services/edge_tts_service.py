@@ -230,10 +230,12 @@ class EdgeTTSService:
         creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
             cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
+            timeout=120.0,
             creationflags=creationflags,
         )
         if result.returncode != 0:

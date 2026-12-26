@@ -128,7 +128,10 @@ class ShamirSecretView(ft.Container):
             self.input_field.label = "粘贴至少 K 行分片"
             self.input_field.hint_text = "每行一条 MTOOLS-SSS-v1:... 分片"
             if self._last_shares:
-                k = int((self.thresh_input.value or "3").strip() or "3")
+                try:
+                    k = max(1, int((self.thresh_input.value or "3").strip() or "3"))
+                except ValueError:
+                    k = 3
                 self.input_field.value = "\n".join(self._last_shares[:k])
         else:
             self.input_field.label = "待检测口令（每行一个）"
@@ -144,10 +147,13 @@ class ShamirSecretView(ft.Container):
             return
         try:
             if m == "split":
-                n_val = int((self.total_input.value or "5").strip())
-                k_val = int((self.thresh_input.value or "3").strip())
+                try:
+                    n_val = int((self.total_input.value or "5").strip())
+                    k_val = int((self.thresh_input.value or "3").strip())
+                except ValueError as exc:
+                    raise ValueError("总份数 N 与门限 K 必须为整数") from exc
                 shares = OthersAdvancedService.shamir_split(
-                    raw.strip(),
+                    raw,
                     total_shares=n_val,
                     threshold=k_val,
                 )
@@ -175,18 +181,26 @@ class ShamirSecretView(ft.Container):
                 for idx, it in enumerate(items, 1):
                     if not isinstance(it, dict):
                         continue
-                    lvl = str(it.get("level") or it.get("rating") or "")
-                    tone = "ok" if any(x in lvl.lower() for x in ("strong", "高", "强")) else ("error" if any(x in lvl.lower() for x in ("weak", "低", "弱")) else "warn")
+                    grade = str(it.get("grade") or it.get("level") or it.get("rating") or "")
+                    tone = (
+                        "ok"
+                        if grade in ("A+", "A", "B") or any(x in grade.lower() for x in ("strong", "高", "强"))
+                        else ("error" if grade in ("D", "F") or any(x in grade.lower() for x in ("weak", "低", "弱")) else "warn")
+                    )
                     ent = it.get("entropy_bits", it.get("entropy", ""))
+                    crack = str(it.get("crack_time_gpu") or "").strip()
                     pwd_disp = str(it.get("masked") or it.get("password") or f"口令 #{idx}")
-                    advice = " · ".join(it.get("issues") or []) if isinstance(it.get("issues"), list) else str(it.get("advice") or "")
+                    advice_parts = list(it.get("issues") or []) if isinstance(it.get("issues"), list) else ([str(it["advice"])] if it.get("advice") else [])
+                    if crack:
+                        advice_parts.append(f"离线 GPU 破解预估: {crack}")
+                    advice = " · ".join(advice_parts)
                     tiles.append(
                         result_list_tile(
                             pwd_disp,
                             index=idx,
                             subtitle=advice,
                             meta=f"{ent} bits" if ent != "" else "",
-                            badge=lvl or "已评估",
+                            badge=grade or "已评估",
                             badge_tone=tone,
                         )
                     )

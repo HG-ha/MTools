@@ -57,7 +57,7 @@ def _load_normalized_rgb_image(image_path: Path) -> Image.Image:
     """加载本地图片并完成 EXIF 方向校正、透明通道纯白底合成与标准 RGB 转换。"""
     with Image.open(image_path) as raw_im:
         im = ImageOps.exif_transpose(raw_im)
-        if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        if im.mode in ("RGBA", "LA", "PA") or (im.mode == "P" and "transparency" in im.info):
             rgba = im.convert("RGBA")
             white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
             return Image.alpha_composite(white_bg, rgba).convert("RGB")
@@ -115,10 +115,14 @@ def encode_image_for_unlimited_svg(
             b64_part = s.split(";base64,", 1)[1]
             raw_bytes = base64.b64decode(b64_part)
         elif s.startswith("file://"):
-            from urllib.parse import unquote, urlparse
+            from urllib.parse import urlparse
+            from urllib.request import url2pathname
 
             parsed = urlparse(s)
-            src_path = Path(unquote(parsed.path))
+            path_part = parsed.path
+            if parsed.netloc and parsed.netloc.lower() != "localhost":
+                path_part = f"//{parsed.netloc}{path_part}"
+            src_path = Path(url2pathname(path_part))
         else:
             src_path = Path(s)
 
@@ -215,29 +219,33 @@ def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_s
         import cv2
 
         cap = cv2.VideoCapture(str(video_path))
-        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-        indices = (
-            [int(round(i * (total - 1) / max(1, max_frames - 1))) for i in range(min(max_frames, total))]
-            if total > 1
-            else [0]
-        )
-        for idx in indices:
-            if idx > 0:
-                cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
-            ok, bgr = cap.read()
-            if not ok or bgr is None:
-                continue
-            rgb_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-            im = Image.fromarray(rgb_arr)
-            w, h = im.size
-            if max(w, h) > max_side:
-                scale = max_side / float(max(w, h))
-                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
-            buf = io.BytesIO()
-            im.save(buf, format="JPEG", quality=85)
-            uris.append(f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}")
-            buf.close()
-        cap.release()
+        try:
+            if not cap.isOpened():
+                return uris
+            total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            indices = (
+                [int(round(i * (total - 1) / max(1, max_frames - 1))) for i in range(min(max_frames, total))]
+                if total > 1
+                else [0]
+            )
+            for idx in indices:
+                if idx > 0:
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+                ok, bgr = cap.read()
+                if not ok or bgr is None:
+                    continue
+                rgb_arr = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                im = Image.fromarray(rgb_arr)
+                w, h = im.size
+                if max(w, h) > max_side:
+                    scale = max_side / float(max(w, h))
+                    im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=85)
+                uris.append(f"data:image/jpeg;base64,{base64.b64encode(buf.getvalue()).decode('ascii')}")
+                buf.close()
+        finally:
+            cap.release()
     except Exception:
         pass
     return uris
@@ -259,20 +267,21 @@ def probe_media_dimensions(media_path: Path | str) -> Optional[tuple[int, int]]:
             import cv2
 
             cap = cv2.VideoCapture(str(p))
-            if not cap.isOpened():
+            try:
+                if not cap.isOpened():
+                    return None
+                w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
+                h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+                ori_prop = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
+                auto_prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
+                if ori_prop is not None:
+                    ori = abs(int(cap.get(ori_prop) or 0)) % 360
+                    auto_on = int(cap.get(auto_prop) or 0) if auto_prop is not None else 1
+                    if ori in (90, 270) and not auto_on:
+                        w, h = h, w
+                return (w, h) if (w >= 16 and h >= 16) else None
+            finally:
                 cap.release()
-                return None
-            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
-            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
-            ori_prop = getattr(cv2, "CAP_PROP_ORIENTATION_META", None)
-            auto_prop = getattr(cv2, "CAP_PROP_ORIENTATION_AUTO", None)
-            if ori_prop is not None:
-                ori = abs(int(cap.get(ori_prop) or 0)) % 360
-                auto_on = int(cap.get(auto_prop) or 0) if auto_prop is not None else 1
-                if ori in (90, 270) and not auto_on:
-                    w, h = h, w
-            cap.release()
-            return (w, h) if (w >= 16 and h >= 16) else None
         except Exception:
             return None
 
@@ -299,12 +308,13 @@ def probe_video_duration_seconds(video_path: Path | str) -> float:
         import cv2
 
         cap = cv2.VideoCapture(str(p))
-        if not cap.isOpened():
+        try:
+            if not cap.isOpened():
+                return 0.0
+            fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+            cnt_v = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
+        finally:
             cap.release()
-            return 0.0
-        fps_v = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
-        cnt_v = float(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0.0)
-        cap.release()
         if fps_v > 0.5 and cnt_v > 0:
             dur = cnt_v / fps_v
             if 0.1 <= dur <= 3600.0:
@@ -511,12 +521,12 @@ def resolve_adaptive_media_dimensions(
         if is_portrait:
             return 576, 1024, None
         if is_3_4:
-            return 672, 896, None
+            return _snap(672, min_side_px, max_internal), _snap(896, min_side_px, max_internal), None
         if is_landscape:
-            return 1024, 576, None
+            return _snap(1024, min_side_px, max_internal), _snap(576, min_side_px, max_internal), None
         if is_4_3:
-            return 896, 672, None
-        return 768, 768, None
+            return _snap(896, min_side_px, max_internal), _snap(672, min_side_px, max_internal), None
+        return _snap(768, min_side_px, max_internal), _snap(768, min_side_px, max_internal), None
 
     from services.gguf_model_service import detect_hardware_budget
 
@@ -619,6 +629,8 @@ def prepare_reference_video_for_sd(
 
     frames_dir = dst_dir / f"norm_{role}_frames_{idx}"
     frames_dir.mkdir(parents=True, exist_ok=True)
+    for stale_f in frames_dir.glob("frame_*.png"):
+        stale_f.unlink(missing_ok=True)
     snap_grid = 32 if role == "ref_videos" else 16
 
     # 优先使用 FFmpeg 高速抽帧为有序 PNG 目录
@@ -643,19 +655,25 @@ def prepare_reference_video_for_sd(
             "-vf", vf_chain,
             str(frames_dir / "frame_%04d.png"),
         ]
-        res = subprocess.run(
-            ff_cmd,
-            capture_output=True,
-            timeout=90.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        extracted = sorted(frames_dir.glob("frame_*.png"))
-        if res.returncode == 0 and extracted:
-            if role == "ref_videos" and len(extracted) < 5:
-                last_f = extracted[-1]
-                for pad_i in range(len(extracted) + 1, 6):
-                    shutil.copy2(last_f, frames_dir / f"frame_{pad_i:04d}.png")
-            return frames_dir
+        try:
+            res = subprocess.run(
+                ff_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=90.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            extracted = sorted(frames_dir.glob("frame_*.png"))
+            if res.returncode == 0 and extracted:
+                if role == "ref_videos" and len(extracted) < 5:
+                    last_f = extracted[-1]
+                    for pad_i in range(len(extracted) + 1, 6):
+                        shutil.copy2(last_f, frames_dir / f"frame_{pad_i:04d}.png")
+                return frames_dir
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        for stale_f in frames_dir.glob("frame_*.png"):
+            stale_f.unlink(missing_ok=True)
 
     # OpenCV 纯 Python 解码输出为有序帧目录兜底
     import cv2
@@ -731,6 +749,7 @@ def extract_reference_video_audio_wav(
     try:
         res = subprocess.run(
             ff_cmd,
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             timeout=30.0,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -774,6 +793,7 @@ def probe_audio_duration_seconds(
                     "-show_format", "-show_streams",
                     str(p),
                 ],
+                stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
                 timeout=5.0,
@@ -823,25 +843,43 @@ def prepare_reference_audio(
     was_trimmed = bool(cap_dur > 0 and in_dur > cap_dur + 0.05)
     sr_out = max(8000, int(target_sr or 24000))
 
+    ffmpeg_attempted = False
+    ffmpeg_err = ""
     if ffmpeg_bin is not None and ffmpeg_bin.is_file():
+        ffmpeg_attempted = True
         ff_cmd = [str(ffmpeg_bin), "-y", "-i", str(p)]
         if cap_dur > 0:
             ff_cmd.extend(["-t", f"{cap_dur:.2f}"])
         ff_cmd.extend(["-vn", "-ac", "1", "-ar", str(sr_out), "-c:a", "pcm_s16le", str(out_wav)])
-        res = subprocess.run(
-            ff_cmd,
-            capture_output=True,
-            timeout=45.0,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
-            final_dur = probe_audio_duration_seconds(out_wav, ffprobe_bin=ffprobe_bin) or min(in_dur or cap_dur, cap_dur or 999.0)
-            if min_duration_s > 0 and 0 < final_dur < min_duration_s:
-                raise ValueError(f"参考音频「{p.name}」有效时长不足 {min_duration_s:g} 秒。")
-            return out_wav, round(final_dur, 2), was_trimmed
+        try:
+            res = subprocess.run(
+                ff_cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=45.0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if res.returncode == 0 and out_wav.is_file() and out_wav.stat().st_size > 44:
+                final_dur = probe_audio_duration_seconds(out_wav, ffprobe_bin=ffprobe_bin) or min(in_dur or cap_dur, cap_dur or 999.0)
+                if min_duration_s > 0 and 0 < final_dur < min_duration_s:
+                    out_wav.unlink(missing_ok=True)
+                    raise ValueError(f"参考音频「{p.name}」有效时长不足 {min_duration_s:g} 秒。")
+                return out_wav, round(final_dur, 2), was_trimmed
+            raw_err = res.stderr or b""
+            ffmpeg_err = (raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, (bytes, bytearray)) else str(raw_err)).strip()[-240:]
+            out_wav.unlink(missing_ok=True)
+        except ValueError:
+            raise
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            out_wav.unlink(missing_ok=True)
+            ffmpeg_err = str(exc)
 
     # 纯标准库 WAV 处理兜底（无需 FFmpeg 也可清洗/裁剪标准 16-bit PCM WAV）
     if p.suffix.lower() != ".wav":
+        if ffmpeg_attempted:
+            raise RuntimeError(
+                f"参考音频「{p.name}」转码失败：{ffmpeg_err or 'FFmpeg 返回非零状态'}"
+            )
         raise EngineNotInstalledError(
             "ffmpeg",
             f"参考音频「{p.name}」为 {p.suffix.upper().lstrip('.')} 格式，需要本地 FFmpeg 组件自动转码为 WAV；请在「扩展管理」安装 FFmpeg 或直接上传 WAV 文件。",
@@ -850,6 +888,7 @@ def prepare_reference_audio(
         import array
 
         with wave.open(str(p), "rb") as wf:
+            in_params = wf.getparams()
             in_ch = wf.getnchannels() or 1
             sampwidth = wf.getsampwidth() or 2
             in_sr = wf.getframerate() or sr_out
@@ -866,6 +905,11 @@ def prepare_reference_audio(
                 f"参考音频「{p.name}」时长过短（仅 {actual_dur:.1f} 秒，至少需要 {min_duration_s:g} 秒）。"
             )
         if sampwidth != 2:
+            if was_trimmed:
+                with wave.open(str(out_wav), "wb") as out_wf:
+                    out_wf.setparams(in_params)
+                    out_wf.writeframes(raw_bytes)
+                return out_wav, actual_dur, True
             shutil.copy2(p, out_wav)
             return out_wav, actual_dur, False
 

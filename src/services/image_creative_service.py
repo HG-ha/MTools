@@ -98,7 +98,14 @@ class ImageCreativeService:
         out_dir = Path(output_dir)
         out_dir.mkdir(parents=True, exist_ok=True)
         ext = fmt.lower().lstrip(".")
-        if ext == "jpg":
+        fmt_map = {"jpg": "JPEG", "jpeg": "JPEG", "jfif": "JPEG", "tif": "TIFF", "tiff": "TIFF"}
+        save_fmt = fmt_map.get(ext, ext.upper())
+        if save_fmt == "JPEG" and im.mode in ("RGBA", "LA", "PA", "P"):
+            rgba = im.convert("RGBA")
+            bg = Image.new("RGB", rgba.size, (255, 255, 255))
+            bg.paste(rgba, mask=rgba.split()[-1])
+            im = bg
+        elif save_fmt == "JPEG" and im.mode != "RGB":
             im = im.convert("RGB")
 
         saved: list[str] = []
@@ -108,7 +115,7 @@ class ImageCreativeService:
             y2 = min(im.height, y + sh)
             piece = im.crop((0, y, im.width, y2))
             p = out_dir / f"{src.stem}_part_{idx:02d}.{ext}"
-            piece.save(p)
+            piece.save(p, format=save_fmt)
             saved.append(str(p))
             if y2 >= im.height:
                 break
@@ -168,9 +175,16 @@ class ImageCreativeService:
             "  display: inline-block;",
             "}",
         ]
+        seen_slugs: set[str] = set()
         for p, im, px, py in placements:
             sheet.paste(im, (px, py), im)
-            slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", p.stem).strip("-") or "sprite"
+            base_slug = re.sub(r"[^a-zA-Z0-9_-]+", "-", p.stem).strip("-") or "sprite"
+            slug = base_slug
+            suffix = 2
+            while slug in seen_slugs:
+                slug = f"{base_slug}_{suffix}"
+                suffix += 1
+            seen_slugs.add(slug)
             atlas[slug] = {"x": px, "y": py, "w": im.width, "h": im.height}
             css_lines.append(
                 f".{css_prefix}-{slug} {{ width: {im.width}px; height: {im.height}px; background-position: -{px}px -{py}px; }}"

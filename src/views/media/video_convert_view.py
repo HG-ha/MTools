@@ -667,17 +667,31 @@ class VideoConvertView(ft.Container):
                 # 更新UI
                 self.is_converting = False
                 self.convert_button.content.disabled = False
-                
-                self.progress_bar.value = 1.0
-                self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}"
-                
-                if output_dir:
-                    self.speed_text.value = f"输出: {output_dir}"
-                    self._show_success(f"转换完成! 成功处理 {success_count} 个文件，保存到: {output_dir}")
+
+                fail_count = total_files - success_count
+                self.progress_bar.value = 1.0 if success_count > 0 else 0.0
+                if fail_count == 0 and success_count > 0:
+                    self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}"
+                    if output_dir:
+                        self.speed_text.value = f"输出: {output_dir}"
+                        self._show_success(f"转换完成! 成功处理 {success_count} 个文件，保存到: {output_dir}")
+                    else:
+                        self.speed_text.value = "输出: 原文件同目录"
+                        self._show_success(f"转换完成! 成功处理 {success_count} 个文件，保存在原文件旁边")
+                elif success_count > 0:
+                    self.progress_text.value = f"转换完成! 成功: {success_count}/{total_files}，失败: {fail_count}"
+                    self.speed_text.value = f"输出: {output_dir}" if output_dir else "输出: 原文件同目录"
+                    self._page.show_dialog(
+                        ft.SnackBar(
+                            content=ft.Text(f"转换完成：成功 {success_count} 个，失败 {fail_count} 个"),
+                            bgcolor=ft.Colors.ORANGE,
+                        )
+                    )
                 else:
-                    self.speed_text.value = "输出: 原文件同目录"
-                    self._show_success(f"转换完成! 成功处理 {success_count} 个文件，保存在原文件旁边")
-                
+                    self.progress_text.value = f"转换失败! 成功: 0/{total_files}"
+                    self.speed_text.value = ""
+                    self._show_error(f"转换失败：全部 {fail_count} 个文件处理失败")
+
                 self._page.update()
                 
             except Exception as ex:
@@ -795,83 +809,74 @@ class VideoConvertView(ft.Container):
             stream = ffmpeg.output(stream, str(output_path), **output_params)
             
             # 添加全局参数以确保进度输出
-            stream = stream.global_args('-stats', '-loglevel', 'info', '-progress', 'pipe:2')
-            
-            # 运行转换
-            process = ffmpeg.run_async(
-                stream,
-                cmd=ffmpeg_path,
-                pipe_stderr=True,
-                pipe_stdout=True,
-                overwrite_output=True
+            stream = stream.global_args('-nostdin', '-stats', '-loglevel', 'info', '-progress', 'pipe:2')
+
+            # 运行转换（禁用 stdin/stdout 管道并加 CREATE_NO_WINDOW，防止死锁与弹窗闪烁）
+            import subprocess
+            cmd = ffmpeg.compile(stream, cmd=str(ffmpeg_path), overwrite_output=True)
+            if "-nostdin" not in cmd:
+                cmd.insert(1, "-nostdin")
+            process = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
-            
-            # 实时读取进度
-            stderr_lines = []  # 收集所有stderr输出用于错误报告
-            
-            if duration > 0 and progress_callback:
-                import re
-                
-                def read_stderr():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            stderr_lines.append(line_str)  # 保存所有输出
-                            
-                            # 解析时间进度
+
+            # 实时读取进度并始终排空 stderr
+            from collections import deque
+            stderr_lines: deque[str] = deque(maxlen=200)
+
+            import re
+
+            def read_stderr():
+                pipe = process.stderr
+                if pipe is None:
+                    return
+                for line in iter(pipe.readline, b''):
+                    try:
+                        line_str = _decode_ffmpeg_stderr(line).strip()
+                        if line_str:
+                            stderr_lines.append(line_str)
+                        if duration > 0 and progress_callback:
                             time_match = re.search(r"time=(\d{2}):(\d{2}):(\d{2})\.\d{2}", line_str)
                             speed_match = re.search(r"speed=\s*([\d.]+)x", line_str)
-                            
                             if time_match:
                                 hours = int(time_match.group(1))
                                 minutes = int(time_match.group(2))
                                 seconds = int(time_match.group(3))
                                 current_time = hours * 3600 + minutes * 60 + seconds
-                                
                                 progress = min(current_time / duration, 0.99) if duration > 0 else 0
-                                
                                 speed_str = f"{speed_match.group(1)}x" if speed_match else "N/A"
-                                
                                 if speed_match and float(speed_match.group(1)) > 0:
-                                    remaining_seconds = (duration - current_time) / float(speed_match.group(1))
+                                    remaining_seconds = max(0.0, (duration - current_time) / float(speed_match.group(1)))
                                     remaining_time_str = f"{int(remaining_seconds // 60)}m {int(remaining_seconds % 60)}s"
                                 else:
                                     remaining_time_str = "计算中..."
-                                
                                 progress_callback(progress, speed_str, remaining_time_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr, daemon=True)
-                stderr_thread.start()
-                
-                # 等待进程结束
+                    except Exception:
+                        pass
+
+            stderr_thread = threading.Thread(target=read_stderr, daemon=True)
+            stderr_thread.start()
+            try:
                 process.wait()
-                stderr_thread.join(timeout=1)
-            else:
-                # 没有时长信息或回调时直接等待，但仍收集stderr
-                def read_stderr_simple():
-                    for line in iter(process.stderr.readline, b''):
-                        try:
-                            line_str = line.decode('utf-8', errors='ignore').strip()
-                            stderr_lines.append(line_str)
-                        except Exception:
-                            pass
-                    process.stderr.close()
-                
-                stderr_thread = threading.Thread(target=read_stderr_simple, daemon=True)
-                stderr_thread.start()
-                process.wait()
-                stderr_thread.join(timeout=1)
-            
+                stderr_thread.join(timeout=2)
+            finally:
+                if process.stderr is not None:
+                    try:
+                        process.stderr.close()
+                    except Exception:
+                        pass
+
             # 检查返回码
             if process.returncode != 0:
                 # 获取最后50行错误信息
-                error_output = "\n".join(stderr_lines[-50:]) if stderr_lines else "无详细错误信息"
+                error_output = "\n".join(list(stderr_lines)[-50:]) if stderr_lines else "无详细错误信息"
                 logger.error(f"FFmpeg转换失败，完整输出:\n{error_output}")
                 return False, f"FFmpeg 执行失败，退出码: {process.returncode}\n{error_output}"
-            
+
             return True, "转换成功"
             
         except ffmpeg.Error as e:

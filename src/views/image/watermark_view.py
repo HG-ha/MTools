@@ -873,6 +873,8 @@ class ImageWatermarkView(ft.Container):
                 )
             )
         
+        dialog: Optional[ft.AlertDialog] = None
+
         def close_dialog(apply: bool):
             if apply:
                 # 应用选择的颜色
@@ -882,7 +884,8 @@ class ImageWatermarkView(ft.Container):
                     int(b_slider.value),
                 )
                 self._update_color_display()
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _close_dlg
+            _close_dlg(self._page, dialog)
         
         # 创建对话框
         dialog = ft.AlertDialog(
@@ -1181,15 +1184,39 @@ class ImageWatermarkView(ft.Container):
                 # 没有选择自定义字体文件，降级到微软雅黑
                 pass
         
-        # 字体文件映射
+        # 字体文件映射（含 Windows / macOS / Linux 跨平台 CJK 回退）
         font_map = {
-            "msyh": ["msyh.ttc", "msyh.ttf"],  # 微软雅黑
-            "simsun": ["simsun.ttc", "simsun.ttf"],  # 宋体
-            "simhei": ["simhei.ttf"],  # 黑体
-            "kaiti": ["simkai.ttf", "kaiti.ttf"],  # 楷体
-            "arial": ["arial.ttf", "Arial.ttf"],  # Arial
-            "times": ["times.ttf", "Times New Roman.ttf"],  # Times New Roman
-            "courier": ["cour.ttf", "Courier New.ttf"],  # Courier New
+            "msyh": [
+                "msyh.ttc", "msyh.ttf",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+            ],
+            "simsun": [
+                "simsun.ttc", "simsun.ttf",
+                "/System/Library/Fonts/Songti.ttc",
+                "/System/Library/Fonts/Supplemental/Songti.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSerifCJK-Regular.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ],
+            "simhei": [
+                "simhei.ttf",
+                "/System/Library/Fonts/STHeiti Medium.ttc",
+                "/System/Library/Fonts/PingFang.ttc",
+                "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+                "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            ],
+            "kaiti": [
+                "simkai.ttf", "kaiti.ttf",
+                "/System/Library/Fonts/STKaiti.ttc",
+                "/Library/Fonts/Kaiti.ttc",
+                "/usr/share/fonts/truetype/arphic/ukai.ttc",
+            ],
+            "arial": ["arial.ttf", "Arial.ttf", "/System/Library/Fonts/Supplemental/Arial.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+            "times": ["times.ttf", "Times New Roman.ttf", "/System/Library/Fonts/Supplemental/Times New Roman.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSerif.ttf"],
+            "courier": ["cour.ttf", "Courier New.ttf", "/System/Library/Fonts/Supplemental/Courier New.ttf", "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
         }
         
         # 如果选择系统默认，直接返回默认字体
@@ -1204,17 +1231,22 @@ class ImageWatermarkView(ft.Container):
                 except Exception:
                     continue
         
-        # 如果选择的字体加载失败，尝试微软雅黑
-        try:
-            return ImageFont.truetype("msyh.ttc", font_size)
-        except Exception:
-            pass
-        
-        # 最后尝试 Arial
-        try:
-            return ImageFont.truetype("arial.ttf", font_size)
-        except Exception:
-            pass
+        # 如果选择的字体加载失败，跨平台回退 CJK 字体
+        for fallback_font in (
+            "msyh.ttc",
+            "simhei.ttf",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+            "arial.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ):
+            try:
+                return ImageFont.truetype(fallback_font, font_size)
+            except Exception:
+                continue
         
         # 都失败了，返回默认字体
         return ImageFont.load_default()
@@ -1267,15 +1299,13 @@ class ImageWatermarkView(ft.Container):
         folder_path = await get_directory_path(self._page, dialog_title="选择图片文件夹")
         if folder_path:
             folder = Path(folder_path)
-            # 获取文件夹中的所有图片
-            extensions = [".jpg", ".jpeg", ".png", ".bmp", ".webp"]
-            for ext in extensions:
-                for file_path in folder.glob(f"*{ext}"):
-                    if file_path not in self.selected_files:
-                        self.selected_files.append(file_path)
-                for file_path in folder.glob(f"*{ext.upper()}"):
-                    if file_path not in self.selected_files:
-                        self.selected_files.append(file_path)
+            # 获取文件夹中的所有图片（去重大小写扩展名）
+            ext_set = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
+            seen = set(self.selected_files)
+            for item in folder.iterdir():
+                if item.is_file() and item.suffix.lower() in ext_set and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             
             self._update_file_list()
             
@@ -1690,11 +1720,8 @@ class ImageWatermarkView(ft.Container):
                 
                 try:
                     # 读取图片
-                    img = Image.open(file_path)
-                    
-                    # 转换为RGBA模式以支持透明度
-                    if img.mode != 'RGBA':
-                        img = img.convert('RGBA')
+                    with Image.open(file_path) as raw_img:
+                        img = raw_img.convert('RGBA') if raw_img.mode != 'RGBA' else raw_img.copy()
                     
                     # 获取图片尺寸
                     img_width, img_height = img.size
@@ -1873,16 +1900,24 @@ class ImageWatermarkView(ft.Container):
                         add_sequence = self.config_service.get_config_value("output_add_sequence", False)
                         output_path = get_unique_path(output_path, add_sequence=add_sequence)
                     
-                    # 处理JPEG格式
-                    if output_format == "JPEG" or output_format == "JPG":
-                        watermarked = watermarked.convert('RGB')
+                    output_path.parent.mkdir(parents=True, exist_ok=True)
+                    # 规范化 Pillow 格式名并处理 JPEG 透明通道
+                    if output_format in ("JPG", "JFIF"):
                         output_format = "JPEG"
+                    elif output_format == "TIF":
+                        output_format = "TIFF"
+                    if output_format == "JPEG":
+                        bg = Image.new("RGB", watermarked.size, (255, 255, 255))
+                        bg.paste(watermarked, mask=watermarked.split()[3])
+                        watermarked = bg
                     
                     # 保存
                     watermarked.save(output_path, format=output_format)
                     success_count += 1
                 
                 except Exception as ex:
+                    from utils import logger
+                    logger.error(f"添加水印失败 {file_path.name}: {ex}")
                     continue
             
             # 完成进度显示

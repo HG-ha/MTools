@@ -171,7 +171,10 @@ class ModelStore:
         for ref, _, _, busy, refresh in self._users:
             view = ref()
             if view is not None and not busy(view) and not getattr(view, "is_destroyed", False):
-                refresh(view)
+                try:
+                    refresh(view)
+                except Exception:
+                    pass
 
     def _refresh_after_download(self):
         pages = {}
@@ -184,7 +187,10 @@ class ModelStore:
         for page in pages.values():
             async def update_page(target=page):
                 self.notify_tools()
-                target.update()
+                try:
+                    target.update()
+                except Exception:
+                    pass
             try:
                 page.run_task(update_page)
             except RuntimeError:

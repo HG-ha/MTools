@@ -31,9 +31,18 @@ class MediaProService:
             raise RuntimeError("未找到可用的 FFmpeg，请先安装或配置 FFmpeg")
         return exe
 
-    def _run_ffmpeg(self, args: list[str]) -> str:
+    def _run_ffmpeg(self, args: list[str], timeout: Optional[float] = 600.0) -> str:
         cmd = [self._ffmpeg(), "-y", *args]
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+        proc = subprocess.run(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
         if proc.returncode != 0:
             raise RuntimeError(proc.stderr.strip()[-600:] or f"FFmpeg 执行失败 (code={proc.returncode})")
         return proc.stderr
@@ -306,10 +315,16 @@ class MediaProService:
         out.parent.mkdir(parents=True, exist_ok=True)
         w = max(320, min(int(width), 4096))
         h = max(120, min(int(height), 1080))
-        col = (color or "#4FACFE").lstrip("#")
+        raw_col = (color or "#4FACFE").strip()
+        if raw_col.startswith("#"):
+            ff_col = f"0x{raw_col[1:]}"
+        elif re.fullmatch(r"[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?", raw_col):
+            ff_col = f"0x{raw_col}"
+        else:
+            ff_col = raw_col
         self._run_ffmpeg([
             "-i", str(src),
-            "-filter_complex", f"showwavespic=s={w}x{h}:colors=0x{col}",
+            "-filter_complex", f"showwavespic=s={w}x{h}:colors={ff_col}",
             "-frames:v", "1",
             str(out),
         ])

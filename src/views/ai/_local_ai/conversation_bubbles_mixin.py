@@ -62,6 +62,7 @@ from services.local_ai_engine_service import (
     resolve_adaptive_media_dimensions,
     search_web_context,
 )
+from utils.lifecycle import close_dialog, is_control_mounted
 from utils.tool_handoff import send_to_tool
 from ._compat import save_file, reveal_in_file_manager
 from .helpers import (
@@ -98,6 +99,15 @@ class LocalAiConversationBubblesMixin:
         if self._is_generating:
             return
         old_sessions = list(self._sessions)
+        gen_q = getattr(self, "gen_queue", None)
+        if gen_q is not None:
+            for s in old_sessions:
+                sid_old = str(s.get("id") or "")
+                if sid_old:
+                    try:
+                        gen_q.cancel_session_tasks(sid_old)
+                    except Exception:
+                        pass
         self._sessions = [self._make_new_session_dict(model_id=self._selected_model_id)]
         self._current_session_id = self._sessions[0]["id"]
         self.engine_service.cleanup_removed_sessions(old_sessions, self._sessions, delete_artifacts=delete_artifacts)
@@ -124,7 +134,7 @@ class LocalAiConversationBubblesMixin:
         )
 
         def _do_clear(_ev) -> None:
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             self._clear_all_sessions(delete_artifacts=bool(del_chk.value))
             self._toast("已清空历史对话与缓存")
 
@@ -142,7 +152,7 @@ class LocalAiConversationBubblesMixin:
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("确定清空", on_click=_do_clear),
             ],
         )
@@ -214,6 +224,12 @@ class LocalAiConversationBubblesMixin:
     def _delete_session(self, sid: str, *, delete_artifacts: bool = True) -> None:
         if self._is_generating:
             return
+        gen_q = getattr(self, "gen_queue", None)
+        if gen_q is not None and sid:
+            try:
+                gen_q.cancel_session_tasks(sid)
+            except Exception:
+                pass
         removed = [s for s in self._sessions if s["id"] == sid]
         self._sessions = [s for s in self._sessions if s["id"] != sid]
         if not self._sessions:
@@ -245,7 +261,7 @@ class LocalAiConversationBubblesMixin:
         )
 
         def _do_del(_ev) -> None:
-            self._saved_page.pop_dialog()
+            close_dialog(self._saved_page, dlg)
             self._delete_session(sid, delete_artifacts=bool(del_chk.value))
 
         dlg = workspace_dialog(
@@ -262,7 +278,7 @@ class LocalAiConversationBubblesMixin:
                 tight=True,
             ),
             actions=[
-                ft.TextButton("取消", on_click=lambda _: self._saved_page.pop_dialog()),
+                ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("确定删除", on_click=_do_del),
             ],
         )
@@ -359,6 +375,10 @@ class LocalAiConversationBubblesMixin:
             return
         self._conv_render_sig = sig
         stop_all_inline_media_players()
+        if hasattr(self, "_gen_queue_bubble_refs") and isinstance(self._gen_queue_bubble_refs, dict):
+            self._gen_queue_bubble_refs.clear()
+        if hasattr(self, "_gen_queue_last_bubble_sig") and isinstance(self._gen_queue_last_bubble_sig, dict):
+            self._gen_queue_last_bubble_sig.clear()
 
         if not msgs and not has_live_here:
             self.messages_col.visible = False
@@ -1107,6 +1127,34 @@ class LocalAiConversationBubblesMixin:
             )
 
         gen_img = str(msg.get("image_path") or "")
+        gen_vid_check = str(msg.get("video_path") or "")
+        if (
+            msg.get("queue_task_id")
+            and not (gen_img and Path(gen_img).is_file())
+            and not (gen_vid_check and Path(gen_vid_check).is_file())
+        ):
+            body_items.append(self._build_queue_status_bubble(msg))
+        elif (
+            not msg.get("queue_task_id")
+            and ((gen_img and not Path(gen_img).is_file()) or (gen_vid_check and not Path(gen_vid_check).is_file()))
+        ):
+            missing_name = Path(gen_img or gen_vid_check).name
+            body_items.append(
+                ft.Container(
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    content=ft.Row(
+                        [
+                            ft.Icon(ft.Icons.BROKEN_IMAGE_OUTLINED, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text(f"媒体文件已不存在或被移动：{missing_name}", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ],
+                        spacing=6,
+                        tight=True,
+                    ),
+                )
+            )
         if gen_img and Path(gen_img).is_file():
             body_items.append(
                 ft.Column(
@@ -1167,23 +1215,43 @@ class LocalAiConversationBubblesMixin:
             if vid_p.suffix.lower() in (".webp", ".gif", ".png", ".jpg"):
                 preview_img_src = str(vid_p)
             else:
-                thumb_p = vid_p.with_suffix(".preview.png")
-                if not thumb_p.is_file():
-                    try:
-                        import cv2
+                new_thumb = vid_p.with_name(f"{vid_p.name}.preview.png")
+                legacy_thumb = vid_p.with_suffix(".preview.png")
+                if new_thumb.is_file():
+                    preview_img_src = str(new_thumb)
+                elif legacy_thumb.is_file():
+                    preview_img_src = str(legacy_thumb)
+                else:
+                    import threading
 
-                        cap_v = cv2.VideoCapture(str(vid_p))
-                        total_f = int(cap_v.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                        if total_f > 2:
-                            cap_v.set(cv2.CAP_PROP_POS_FRAMES, total_f // 2)
-                        ok_f, frame_bgr = cap_v.read()
-                        cap_v.release()
-                        if ok_f and frame_bgr is not None:
-                            cv2.imwrite(str(thumb_p), frame_bgr)
-                    except Exception:
-                        pass
-                if thumb_p.is_file():
-                    preview_img_src = str(thumb_p)
+                    def _bg_extract_bubble_thumb(vp: Path = vid_p, tp: Path = new_thumb) -> None:
+                        try:
+                            import os
+                            import cv2
+
+                            cap_v = cv2.VideoCapture(str(vp))
+                            try:
+                                if not cap_v.isOpened():
+                                    return
+                                total_f = int(cap_v.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                                if total_f > 2:
+                                    cap_v.set(cv2.CAP_PROP_POS_FRAMES, total_f // 2)
+                                ok_f, frame_bgr = cap_v.read()
+                            finally:
+                                cap_v.release()
+                            if ok_f and frame_bgr is not None:
+                                ok_e, buf = cv2.imencode(".png", frame_bgr)
+                                if ok_e:
+                                    tmp_p = tp.with_name(f"{tp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                                    try:
+                                        tmp_p.write_bytes(buf.tobytes())
+                                        os.replace(tmp_p, tp)
+                                    except Exception:
+                                        tmp_p.unlink(missing_ok=True)
+                        except Exception:
+                            pass
+
+                    threading.Thread(target=_bg_extract_bubble_thumb, daemon=True, name="bubble-vid-thumb").start()
 
             vid_controls: list[ft.Control] = [
                 build_inline_video_player(

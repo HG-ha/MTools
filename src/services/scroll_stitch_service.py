@@ -430,7 +430,8 @@ class ScrollStitchService:
             )
             h, w = canvas.shape[:2]
 
-        if output_path is None:
+        created_tmp = output_path is None
+        if created_tmp:
             tmp_file = tempfile.NamedTemporaryFile(prefix="mtools_stitch_", suffix=".png", delete=False)
             out_p = Path(tmp_file.name)
             tmp_file.close()
@@ -438,8 +439,13 @@ class ScrollStitchService:
             out_p = Path(output_path)
             out_p.parent.mkdir(parents=True, exist_ok=True)
 
-        pil_out = Image.fromarray(canvas, mode="RGB")
-        pil_out.save(out_p, format="PNG")
+        try:
+            pil_out = Image.fromarray(canvas, mode="RGB")
+            pil_out.save(out_p, format="PNG")
+        except Exception:
+            if created_tmp:
+                out_p.unlink(missing_ok=True)
+            raise
 
         return {
             "output_path": str(out_p),

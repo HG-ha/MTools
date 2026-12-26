@@ -66,7 +66,15 @@ class LocalAiStudioLayoutMixin:
 
         # 顶栏实时下载进度胶囊（跨标签页随时可见，点击直达「我的模型」管理下载）
         self._top_dl_icon = ft.Icon(ft.Icons.DOWNLOADING_ROUNDED, size=14, color=ft.Colors.ON_PRIMARY_CONTAINER)
-        self._top_dl_txt = ft.Text("", size=11, weight=ft.FontWeight.W_600, color=ft.Colors.ON_PRIMARY_CONTAINER, no_wrap=True)
+        self._top_dl_txt = ft.Text(
+            "",
+            size=11,
+            weight=ft.FontWeight.W_600,
+            color=ft.Colors.ON_PRIMARY_CONTAINER,
+            no_wrap=True,
+            max_lines=1,
+            overflow=ft.TextOverflow.ELLIPSIS,
+        )
         self.top_dl_pill_btn = SurfaceContainer(
             surface_role="card",
             height=30,
@@ -85,6 +93,7 @@ class LocalAiStudioLayoutMixin:
                 vertical_alignment=ft.CrossAxisAlignment.CENTER,
             ),
         )
+        self._init_gen_queue_ui_controls()
 
         # 仅当模型常驻内存时才显示「释放内存」按钮，跟随自定义外观且窄窗口自动折叠文字
         self.load_btn = WorkspaceActionPill(
@@ -130,6 +139,7 @@ class LocalAiStudioLayoutMixin:
                     ft.Container(
                         content=ft.Row(
                             controls=[
+                                self.top_queue_pill_btn,
                                 self.top_dl_pill_btn,
                                 self.model_dropdown,
                                 self.load_btn,
@@ -207,9 +217,22 @@ class LocalAiStudioLayoutMixin:
         if self.load_btn.visible:
             right_w += 40.0 if self.load_btn.is_compact else 94.0
         if self.top_dl_pill_btn.visible:
-            right_w += 164.0
-
-        avail_tabs = max(150.0, w - right_w - 14.0)
+            right_w += 210.0
+        if getattr(self, "top_queue_pill_btn", None) is not None and self.top_queue_pill_btn.visible:
+            right_w += 180.0
+        both_pills = self.top_dl_pill_btn.visible and (
+            getattr(self, "top_queue_pill_btn", None) is not None and self.top_queue_pill_btn.visible
+        )
+        if both_pills and w < 1290.0:
+            if self.load_btn.set_compact(True, do_update=do_update):
+                changed = True
+            target_dd_w = min(target_dd_w, 152)
+            if self.model_dropdown.width != target_dd_w:
+                self.model_dropdown.width = target_dd_w
+                changed = True
+                if do_update:
+                    self._safe_update(self.model_dropdown)
+        avail_tabs = max(140.0, w - right_w - 16.0)
         tabs_changed = self.mode_tabs.set_available_width(avail_tabs, do_update=do_update)
         return changed or tabs_changed
 
@@ -434,7 +457,7 @@ class LocalAiStudioLayoutMixin:
         # AI 视频工具栏（无参考素材时展示明确像素与秒数；挂载参考图/视频后自动插入并切换至「跟随参考比例 / 时长」）
         self.video_aspect_dropdown = workspace_dropdown(
             label="视频分辨率",
-            width=222,
+            width=256,
             value="480x272",
             options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
             on_select=self._on_vid_resolution_change,

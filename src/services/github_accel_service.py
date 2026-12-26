@@ -76,12 +76,69 @@ DEFAULT_MIRRORS: list[dict[str, Any]] = [
 ]
 
 
+_ALLOWED_GITHUB_HOSTS: frozenset[str] = frozenset(
+    {dom.lower() for dom, _ in GITHUB_CORE_DOMAINS}
+    | {
+        "ssh.github.com",
+        "gist.githubusercontent.com",
+        "uploads.github.com",
+        "media.githubusercontent.com",
+        "cloud.githubusercontent.com",
+        "user-images.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "pkg-containers.githubusercontent.com",
+    }
+)
+_ALLOWED_GITHUB_SUFFIXES: tuple[str, ...] = (
+    ".github.com",
+    ".githubusercontent.com",
+    ".githubassets.com",
+    ".ghcr.io",
+)
+_MAX_FETCH_BYTES = 32 * 1024 * 1024
+
+
+def _has_ctrl_or_crlf(value: str) -> bool:
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _is_valid_public_ip(ip_str: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(ip_str.strip())
+        return (
+            bool(ip.is_global)
+            and not ip.is_multicast
+            and not ip.is_loopback
+            and not ip.is_private
+            and not ip.is_link_local
+            and not ip.is_reserved
+            and not ip.is_unspecified
+        )
+    except Exception:
+        return False
+
+
 def _is_valid_public_ipv4(ip_str: str) -> bool:
     try:
         ip = ipaddress.IPv4Address(ip_str.strip())
-        return bool(ip.is_global) and not ip.is_multicast and not ip.is_loopback and not ip.is_private
+        return _is_valid_public_ip(str(ip))
     except Exception:
         return False
+
+
+def _is_allowed_github_host(host: str) -> bool:
+    h = (host or "").strip().lower().rstrip(".")
+    if not h or _has_ctrl_or_crlf(h) or any(ch.isspace() for ch in h):
+        return False
+    try:
+        ipaddress.ip_address(h.strip("[]"))
+        return False
+    except ValueError:
+        pass
+    if h in _ALLOWED_GITHUB_HOSTS:
+        return True
+    return any(h.endswith(suf) for suf in _ALLOWED_GITHUB_SUFFIXES)
 
 
 def _fmt_bytes(num: float) -> str:
@@ -169,17 +226,14 @@ class LocalGithubAccelProxy:
                     self._ip_cache[dom.lower()] = (ip, now + 1800.0)
 
     def _resolve_clean_ip(self, host: str) -> str:
-        h = host.strip().lower()
-        try:
-            ipaddress.ip_address(h)
-            return h
-        except ValueError:
-            pass
+        h = (host or "").strip().lower()
+        if not _is_allowed_github_host(h):
+            raise PermissionError(f"已拦截非 GitHub 白名单域名: {h}")
 
         now = time.monotonic()
         with self._lock:
             cached = self._ip_cache.get(h)
-            if cached and cached[1] > now:
+            if cached and cached[1] > now and _is_valid_public_ip(cached[0]):
                 return cached[0]
 
         resolved_ip = ""
@@ -193,6 +247,8 @@ class LocalGithubAccelProxy:
             resolved_ip = str(best.get("best_ip") or "") if best else ""
         if not resolved_ip:
             resolved_ip = socket.gethostbyname(h)
+        if not _is_valid_public_ip(resolved_ip):
+            raise PermissionError(f"已拦截非公网目标 IP: {resolved_ip}")
 
         with self._lock:
             self._ip_cache[h] = (resolved_ip, now + 900.0)
@@ -287,8 +343,12 @@ class LocalGithubAccelProxy:
 
             if method == "CONNECT":
                 host_part, _, port_part = target.rpartition(":")
-                dst_host = host_part.strip("[]") or target
+                dst_host = (host_part.strip("[]") or target).strip()
                 dst_port = int(port_part) if port_part.isdigit() else 443
+                if not _is_allowed_github_host(dst_host) or dst_port != 443:
+                    client_w.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    await client_w.drain()
+                    raise PermissionError(f"已拦截非 GitHub HTTPS CONNECT 目标: {dst_host}:{dst_port}")
                 clean_ip = await asyncio.to_thread(self._resolve_clean_ip, dst_host)
 
                 up_r, up_w = await asyncio.wait_for(asyncio.open_connection(clean_ip, dst_port), timeout=8.0)
@@ -328,19 +388,29 @@ class LocalGithubAccelProxy:
                     return
 
                 u = urllib.parse.urlsplit(real_url)
-                dst_host = u.hostname or ""
+                dst_host = (u.hostname or "").strip()
+                dst_port = u.port or (443 if u.scheme == "https" else 80)
+                if (
+                    u.scheme != "https"
+                    or dst_port != 443
+                    or not _is_allowed_github_host(dst_host)
+                    or _has_ctrl_or_crlf(real_url)
+                ):
+                    client_w.write(b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n")
+                    await client_w.drain()
+                    raise PermissionError(f"已拦截非 GitHub HTTPS 网关请求: {real_url[:100]}")
                 clean_ip = await asyncio.to_thread(self._resolve_clean_ip, dst_host)
                 data, status_code, ctype = await asyncio.to_thread(
                     GithubAccelService.fetch_via_clean_ip, real_url, clean_ip, method=method
                 )
+                safe_ctype = "application/octet-stream" if _has_ctrl_or_crlf(ctype) else ctype
                 with self._lock:
                     self._total_tunnels += 1
                     self._bytes_down += len(data)
                 hdr_bytes = (
-                    f"HTTP/1.1 {status_code} OK\r\n"
-                    f"Content-Type: {ctype}\r\n"
+                    f"HTTP/1.1 {int(status_code)} OK\r\n"
+                    f"Content-Type: {safe_ctype}\r\n"
                     f"Content-Length: {len(data)}\r\n"
-                    "Access-Control-Allow-Origin: *\r\n"
                     "Connection: close\r\n\r\n"
                 ).encode("latin-1", errors="replace")
                 client_w.write(hdr_bytes + (b"" if method == "HEAD" else data))
@@ -556,26 +626,50 @@ class GithubAccelService:
         }
 
     @staticmethod
-    def fetch_via_clean_ip(url: str, clean_ip: str, *, method: str = "GET", timeout: float = 15.0) -> tuple[bytes, int, str]:
-        """直连指定净网 IP 拉取 HTTPS 资源（保留真实 Host 与 SNI 证书校验，自动跟随重定向）。"""
+    def fetch_via_clean_ip(
+        url: str,
+        clean_ip: str,
+        *,
+        method: str = "GET",
+        timeout: float = 15.0,
+        max_bytes: int = _MAX_FETCH_BYTES,
+    ) -> tuple[bytes, int, str]:
+        """直连指定净网 IP 拉取 HTTPS 资源（仅限 GitHub 白名单域名，保留真实 Host 与 SNI 证书校验，自动跟随重定向）。"""
         cur_url = url
         cur_ip = clean_ip
+        safe_method = (method or "GET").upper()
+        if safe_method not in ("GET", "HEAD"):
+            raise ValueError(f"不支持的方法: {safe_method}")
         for _ in range(4):
             u = urllib.parse.urlsplit(cur_url)
-            host = u.hostname or ""
+            host = (u.hostname or "").strip()
             port = u.port or (443 if u.scheme == "https" else 80)
             path_q = (u.path or "/") + (f"?{u.query}" if u.query else "")
+            if (
+                u.scheme != "https"
+                or port != 443
+                or not _is_allowed_github_host(host)
+                or _has_ctrl_or_crlf(host)
+                or _has_ctrl_or_crlf(path_q)
+            ):
+                raise PermissionError(f"已拦截非 GitHub HTTPS 或非法请求目标: {cur_url[:100]}")
+            if not _is_valid_public_ip(cur_ip):
+                raise PermissionError(f"已拦截非公网目标 IP: {cur_ip}")
 
             raw_sock = socket.create_connection((cur_ip, port), timeout=timeout)
-            if u.scheme == "https":
+            try:
                 ctx = ssl.create_default_context()
                 conn_sock: socket.socket = ctx.wrap_socket(raw_sock, server_hostname=host)
-            else:
-                conn_sock = raw_sock
+            except Exception:
+                try:
+                    raw_sock.close()
+                except Exception:
+                    pass
+                raise
 
             try:
                 req_bytes = (
-                    f"{method} {path_q} HTTP/1.1\r\n"
+                    f"{safe_method} {path_q} HTTP/1.1\r\n"
                     f"Host: {host}\r\n"
                     "User-Agent: MTools-GitHub-Accelerator/1.0\r\n"
                     "Accept: */*\r\n"
@@ -583,10 +677,15 @@ class GithubAccelService:
                 ).encode("latin-1")
                 conn_sock.sendall(req_bytes)
                 chunks: list[bytes] = []
+                total_len = 0
+                hard_cap = max(1, int(max_bytes)) + 65536
                 while True:
                     buf = conn_sock.recv(32768)
                     if not buf:
                         break
+                    total_len += len(buf)
+                    if total_len > hard_cap:
+                        raise ValueError("响应体超过大小上限")
                     chunks.append(buf)
                 raw_resp = b"".join(chunks)
             finally:
@@ -594,7 +693,7 @@ class GithubAccelService:
 
             hdr_part, _, body = raw_resp.partition(b"\r\n\r\n")
             hdr_lines = hdr_part.decode("latin-1", errors="replace").splitlines()
-            status_code = int(hdr_lines[0].split()[1]) if hdr_lines and len(hdr_lines[0].split()) >= 2 else 502
+            status_code = int(hdr_lines[0].split()[1]) if hdr_lines and len(hdr_lines[0].split()) >= 2 and hdr_lines[0].split()[1].isdigit() else 502
             headers_map: dict[str, str] = {}
             for hl in hdr_lines[1:]:
                 if ":" in hl:
@@ -602,13 +701,22 @@ class GithubAccelService:
                     headers_map[k.strip().lower()] = v.strip()
 
             if headers_map.get("transfer-encoding", "").lower() == "chunked":
-                body = GithubAccelService._decode_chunked(body)
+                body = GithubAccelService._decode_chunked(body, max_bytes=max_bytes)
+            if len(body) > max_bytes:
+                raise ValueError("响应体超过大小上限")
 
             if status_code in (301, 302, 303, 307, 308) and headers_map.get("location"):
-                cur_url = urllib.parse.urljoin(cur_url, headers_map["location"])
-                next_host = urllib.parse.urlsplit(cur_url).hostname or ""
+                next_url = urllib.parse.urljoin(cur_url, headers_map["location"])
+                nu = urllib.parse.urlsplit(next_url)
+                next_host = (nu.hostname or "").strip()
+                next_port = nu.port or (443 if nu.scheme == "https" else 80)
+                if nu.scheme != "https" or next_port != 443 or not _is_allowed_github_host(next_host):
+                    raise PermissionError(f"已拦截非 GitHub HTTPS 重定向: {next_url[:100]}")
+                cur_url = next_url
                 best = GithubAccelService.find_best_ip_for_domain(next_host, timeout=2.2)
                 cur_ip = str(best.get("best_ip") or socket.gethostbyname(next_host))
+                if not _is_valid_public_ip(cur_ip):
+                    raise PermissionError(f"已拦截非公网重定向 IP: {cur_ip}")
                 continue
 
             return body, status_code, headers_map.get("content-type", "application/octet-stream")
@@ -616,7 +724,7 @@ class GithubAccelService:
         return b"Too many redirects", 502, "text/plain"
 
     @staticmethod
-    def _decode_chunked(raw: bytes) -> bytes:
+    def _decode_chunked(raw: bytes, max_bytes: int = _MAX_FETCH_BYTES) -> bytes:
         out = bytearray()
         pos = 0
         while pos < len(raw):
@@ -629,6 +737,8 @@ class GithubAccelService:
             chunk_len = int(size_hex, 16)
             if chunk_len == 0:
                 break
+            if len(out) + chunk_len > max_bytes:
+                raise ValueError("分块响应体超过大小上限")
             start = rn + 2
             out.extend(raw[start : start + chunk_len])
             pos = start + chunk_len + 2
@@ -748,8 +858,25 @@ class GithubAccelService:
         out_bytes = merged_lf.replace("\n", nl).encode("utf-8")
 
         try:
-            # 同目录或系统临时文件写入 + 显式 0644 权限保障，防止半截断或 0600 权限导致普通进程无法解析
-            hpath.write_bytes(out_bytes)
+            # 同目录临时文件原子写入 + os.replace + 显式 0644 权限保障，防止半截断或 0600 权限导致普通进程无法解析
+            fd, tmp_name = tempfile.mkstemp(prefix=".mtools_hosts_", suffix=".tmp", dir=str(hpath.parent))
+            try:
+                with os.fdopen(fd, "wb") as tf:
+                    tf.write(out_bytes)
+                    tf.flush()
+                    os.fsync(tf.fileno())
+                if sys.platform != "win32":
+                    try:
+                        os.chmod(tmp_name, 0o644)
+                    except Exception:
+                        pass
+                os.replace(tmp_name, hpath)
+            except Exception:
+                try:
+                    os.unlink(tmp_name)
+                except OSError:
+                    pass
+                raise
             if sys.platform != "win32":
                 try:
                     os.chmod(hpath, 0o644)
@@ -846,9 +973,9 @@ class GithubAccelService:
         mp = mirror_prefix.rstrip("/") + "/"
 
         outputs: list[tuple[str, str]] = [
-            ("本机免证书代理 git clone", f"git -c http.proxy={proxy_base} clone {https_url}"),
+            ("本机免证书代理 git clone", f"git -c http.proxy={shlex.quote(proxy_base)} clone {shlex.quote(https_url)}"),
             ("本机代理网关直链下载", f"{proxy_base}/{raw_direct or https_url}"),
-            ("cURL 走本机加速隧道", f"curl -L -x {proxy_base} -O {shlex.quote(raw_direct or https_url)}"),
+            ("cURL 走本机加速隧道", f"curl -L -x {shlex.quote(proxy_base)} -O {shlex.quote(raw_direct or https_url)}"),
         ]
         if raw_direct:
             outputs.append(("Raw 原始文件直链", raw_direct))

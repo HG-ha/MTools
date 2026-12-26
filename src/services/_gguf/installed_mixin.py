@@ -80,6 +80,11 @@ class GgufInstalledMixin:
             if cb not in self._task_listeners:
                 self._task_listeners.append(cb)
 
+    def remove_task_listener(self, cb: Callable[[GgufDownloadTask], None]) -> None:
+        with self._lock:
+            if cb in self._task_listeners:
+                self._task_listeners.remove(cb)
+
     def _notify_task_listeners(self, task: GgufDownloadTask) -> None:
         with self._lock:
             listeners = list(self._task_listeners)

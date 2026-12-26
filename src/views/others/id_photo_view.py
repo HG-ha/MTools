@@ -695,7 +695,8 @@ class IDPhotoView(ModelToolView):
         
         # 创建预览对话框
         def close_dialog(e):
-            self._page.pop_dialog()
+            from utils.lifecycle import close_dialog as _safe_close_dialog
+            _safe_close_dialog(self._page)
         
         # 保存临时预览图
         if self.config_service:
@@ -784,17 +785,17 @@ class IDPhotoView(ModelToolView):
         # 背景模型状态
         bg_loaded = self.id_photo_service.is_background_model_loaded()
         if bg_loaded:
-            self.bg_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.bg_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.bg_status_icon.color = ft.Colors.GREEN
             self.bg_status_text.value = "模型已加载"
             self.bg_status_text.color = ft.Colors.GREEN
         elif bg_exists:
-            self.bg_status_icon.name = ft.Icons.DOWNLOAD_DONE
+            self.bg_status_icon.icon = ft.Icons.DOWNLOAD_DONE
             self.bg_status_icon.color = ft.Colors.BLUE
             self.bg_status_text.value = "模型已下载，需加载"
             self.bg_status_text.color = ft.Colors.BLUE
         else:
-            self.bg_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.bg_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.bg_status_icon.color = ft.Colors.ORANGE
             self.bg_status_text.value = "需要下载模型"
             self.bg_status_text.color = ft.Colors.ORANGE
@@ -802,17 +803,17 @@ class IDPhotoView(ModelToolView):
         # 人脸模型状态
         face_loaded = self.id_photo_service.is_face_model_loaded()
         if face_loaded:
-            self.face_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.face_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.face_status_icon.color = ft.Colors.GREEN
             self.face_status_text.value = "模型已加载"
             self.face_status_text.color = ft.Colors.GREEN
         elif face_exists:
-            self.face_status_icon.name = ft.Icons.DOWNLOAD_DONE
+            self.face_status_icon.icon = ft.Icons.DOWNLOAD_DONE
             self.face_status_icon.color = ft.Colors.BLUE
             self.face_status_text.value = "模型已下载，需加载"
             self.face_status_text.color = ft.Colors.BLUE
         else:
-            self.face_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.face_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.face_status_icon.color = ft.Colors.ORANGE
             self.face_status_text.value = "需要下载模型"
             self.face_status_text.color = ft.Colors.ORANGE

@@ -199,8 +199,17 @@ class DataChartView(ft.Container):
     def add_files(self, files: list[Path]) -> None:
         valid = [Path(f) for f in files if Path(f).is_file()]
         if valid:
-            self._loaded_source_file = valid[0]
-            self.data_input.value = valid[0].read_text(encoding="utf-8-sig", errors="replace")[:300_000]
+            try:
+                if valid[0].stat().st_size > 10 * 1024 * 1024:
+                    self.stats_panel.set_message("文件过大（超过 10MB 预览上限）", tone="error")
+                    self._safe_update()
+                    return
+                self._loaded_source_file = valid[0]
+                self.data_input.value = valid[0].read_text(encoding="utf-8-sig", errors="replace")[:300_000]
+            except Exception as exc:
+                self.stats_panel.set_message(f"读取文件失败: {exc}", tone="error")
+                self._safe_update()
+                return
             self._run()
 
     async def _on_pick(self, e=None) -> None:

@@ -221,6 +221,7 @@ class OCRView(ModelToolView):
                     ft.Text("模型设置", size=14, weight=ft.FontWeight.W_500),
                     self.model_dropdown,
                     self.model_info_text,
+                    model_status_row,
                     ft.Container(height=PADDING_SMALL),
 
                     # 模型操作进度条
@@ -357,8 +358,6 @@ class OCRView(ModelToolView):
         
         # 可滚动内容区域
         self.model_dropdown.width = 450
-        model_status_row.wrap = True
-        model_section.content.controls[5].wrap = True
         output_format_row.wrap = True
         self.content = batch_file_workspace(
             header, file_select_area, self.file_list_view,
@@ -441,15 +440,12 @@ class OCRView(ModelToolView):
             # 支持的图片格式
             image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.tiff', '.tif', '.webp'}
             
-            # 遍历文件夹中的所有图片文件
-            for ext in image_extensions:
-                for file_path in folder_path.glob(f"*{ext}"):
-                    if file_path.is_file() and file_path not in self.selected_files:
-                        self.selected_files.append(file_path)
-                # 大写扩展名
-                for file_path in folder_path.glob(f"*{ext.upper()}"):
-                    if file_path.is_file() and file_path not in self.selected_files:
-                        self.selected_files.append(file_path)
+            # 遍历文件夹中的所有图片文件（去重大小写扩展名）
+            seen = set(self.selected_files)
+            for item in folder_path.iterdir():
+                if item.is_file() and item.suffix.lower() in image_extensions and item not in seen:
+                    self.selected_files.append(item)
+                    seen.add(item)
             
             self._update_file_list()
 
@@ -581,12 +577,12 @@ class OCRView(ModelToolView):
         
         if all_exist:
             # 模型已下载
-            self.model_status_icon.name = ft.Icons.CHECK_CIRCLE
+            self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE
             self.model_status_icon.color = ft.Colors.GREEN
             self.model_status_text.value = f"已下载 ({self.current_model.size_mb}MB)"
         else:
             # 模型未下载
-            self.model_status_icon.name = ft.Icons.CLOUD_DOWNLOAD
+            self.model_status_icon.icon = ft.Icons.CLOUD_DOWNLOAD
             self.model_status_icon.color = ft.Colors.ORANGE
             self.model_status_text.value = "未下载"
         
@@ -685,7 +681,7 @@ class OCRView(ModelToolView):
                         needs_update = True
                     if self._pending_model_loaded is not None:
                         device_info = self._pending_model_loaded
-                        self.model_status_icon.name = ft.Icons.CHECK_CIRCLE_OUTLINE
+                        self.model_status_icon.icon = ft.Icons.CHECK_CIRCLE_OUTLINE
                         self.model_status_icon.color = ft.Colors.BLUE
                         self.model_status_text.value = f"已加载 ({device_info})"
                         self._pending_model_loaded = None
@@ -697,8 +693,10 @@ class OCRView(ModelToolView):
                         self._page.update()
                     await asyncio.sleep(0.3)
             
+            files_snapshot = list(self.selected_files)
+
             def _do_recognize():
-                total_files = len(self.selected_files)
+                total_files = len(files_snapshot)
                 success_count = 0
                 fail_count = 0
                 
@@ -720,7 +718,7 @@ class OCRView(ModelToolView):
                         return 0, 0, True, message
                 
                 # 逐个处理文件
-                for i, file_path in enumerate(self.selected_files):
+                for i, file_path in enumerate(files_snapshot):
                     def file_progress_callback(progress: float, message: str):
                         file_base_progress = 0.1 + (i / total_files) * 0.9
                         file_delta_progress = (progress / total_files) * 0.9
@@ -740,8 +738,7 @@ class OCRView(ModelToolView):
                         if self._save_single_result(file_path, results):
                             success_count += 1
                         else:
-                            # 保存失败但识别成功，仍计为成功
-                            success_count += 1
+                            fail_count += 1
                             logger.warning(f"识别成功但保存失败: {file_path}")
                     else:
                         fail_count += 1
@@ -759,53 +756,57 @@ class OCRView(ModelToolView):
             
             poll_task = asyncio.create_task(_poll())
             try:
-                success_count, fail_count, load_failed, load_error = await asyncio.to_thread(_do_recognize)
-            except Exception as ex:
-                logger.error(f"批量OCR识别出错: {ex}")
-                self._show_snackbar(f"识别出错: {str(ex)}", ft.Colors.RED)
+                try:
+                    success_count, fail_count, load_failed, load_error = await asyncio.to_thread(_do_recognize)
+                except Exception as ex:
+                    logger.error(f"批量OCR识别出错: {ex}")
+                    self._show_snackbar(f"识别出错: {str(ex)}", ft.Colors.RED)
+                finally:
+                    self._recognize_finished = True
+                    await poll_task
+                
+                if load_failed:
+                    self._show_snackbar(f"模型加载失败: {load_error}", ft.Colors.RED)
+                elif success_count > 0 or fail_count > 0:
+                    # 显示完成消息
+                    output_mode = self.output_mode_radio.value
+                    
+                    if output_mode == "same":
+                        output_desc = "原文件目录"
+                    else:
+                        output_desc = Path(self.custom_output_dir.value).name
+                    
+                    # 获取输出格式描述
+                    format_desc = []
+                    if self.output_txt_checkbox.value:
+                        format_desc.append("TXT")
+                    if self.output_json_checkbox.value:
+                        format_desc.append("JSON")
+                    if self.output_image_checkbox.value:
+                        format_desc.append("图片")
+                    format_str = "+".join(format_desc) if format_desc else "TXT"
+                    
+                    if fail_count == 0:
+                        self._show_snackbar(
+                            f"全部完成！成功识别 {success_count} 个文件，已保存到{output_desc}（{format_str}）",
+                            ft.Colors.GREEN
+                        )
+                    else:
+                        self._show_snackbar(
+                            f"处理完成！成功: {success_count}, 失败: {fail_count}",
+                            ft.Colors.ORANGE
+                        )
             finally:
-                self._recognize_finished = True
-                await poll_task
-            
-            if load_failed:
-                self._show_snackbar(f"模型加载失败: {load_error}", ft.Colors.RED)
-            elif success_count > 0 or fail_count > 0:
-                # 显示完成消息
-                output_mode = self.output_mode_radio.value
-                
-                if output_mode == "same":
-                    output_desc = "原文件目录"
-                else:
-                    output_desc = Path(self.custom_output_dir.value).name
-                
-                # 获取输出格式描述
-                format_desc = []
-                if self.output_txt_checkbox.value:
-                    format_desc.append("TXT")
-                if self.output_json_checkbox.value:
-                    format_desc.append("JSON")
-                if self.output_image_checkbox.value:
-                    format_desc.append("图片")
-                format_str = "+".join(format_desc) if format_desc else "TXT"
-                
-                if fail_count == 0:
-                    self._show_snackbar(
-                        f"全部完成！成功识别 {success_count} 个文件，已保存到{output_desc}（{format_str}）",
-                        ft.Colors.GREEN
-                    )
-                else:
-                    self._show_snackbar(
-                        f"处理完成！成功: {success_count}, 失败: {fail_count}",
-                        ft.Colors.ORANGE
-                    )
-            
-            # 最终更新文件列表和恢复UI
-            self._update_file_list()
-            self.is_processing = False
-            self.recognize_button.content.disabled = False
-            self.progress_bar.visible = False
-            self.progress_text.visible = False
-            self._page.update()
+                # 最终更新文件列表和恢复UI
+                self._update_file_list()
+                self.is_processing = False
+                self.recognize_button.content.disabled = False
+                self.progress_bar.visible = False
+                self.progress_text.visible = False
+                try:
+                    self._page.update()
+                except Exception:
+                    pass
         
         await _recognize_async()
 
@@ -909,9 +910,9 @@ class OCRView(ModelToolView):
             # 保存识别结果图
             if self.output_image_checkbox.value:
                 image_path = self._get_output_path(input_file, "png")
+                total_formats += 1
                 if self._draw_ocr_result(input_file, results, image_path):
                     logger.info(f"识别结果图已保存: {image_path}")
-                    total_formats += 1
                     success_count += 1
             
             return success_count == total_formats
@@ -1050,16 +1051,27 @@ class OCRView(ModelToolView):
                     right_pil = Image.fromarray(cv2.cvtColor(right_image, cv2.COLOR_BGR2RGB))
                     draw = ImageDraw.Draw(right_pil)
                     
-                    # 使用系统字体（Windows）
-                    try:
-                        font_size = max(int(box_height * 0.8), 12)
-                        # Windows 中文字体
-                        pil_font = ImageFont.truetype("msyh.ttc", font_size)  # 微软雅黑
-                    except Exception:
+                    # 使用跨平台 CJK 系统字体回退（Windows / macOS / Linux）
+                    font_size = max(int(box_height * 0.8), 12)
+                    pil_font = None
+                    for font_cand in (
+                        "msyh.ttc",
+                        "simhei.ttf",
+                        "/System/Library/Fonts/PingFang.ttc",
+                        "/System/Library/Fonts/STHeiti Medium.ttc",
+                        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+                        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+                        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+                        "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+                    ):
                         try:
-                            pil_font = ImageFont.truetype("simhei.ttf", font_size)  # 黑体
+                            pil_font = ImageFont.truetype(font_cand, font_size)
+                            break
                         except Exception:
-                            pil_font = ImageFont.load_default()
+                            continue
+                    if pil_font is None:
+                        pil_font = ImageFont.load_default()
                     
                     # 绘制文字
                     draw.text(

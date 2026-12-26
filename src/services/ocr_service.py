@@ -114,7 +114,7 @@ class OCRService:
             
             total_files = len(files_to_download)
             
-            # 下载文件
+            # 下载文件（先写入 .part 临时文件，完成后原子替换，避免中断后残留半截文件）
             for idx, (file_name, url, path) in enumerate(files_to_download, 1):
                 if progress_callback:
                     progress_callback(
@@ -122,25 +122,41 @@ class OCRService:
                         f"正在下载{file_name}... ({idx}/{total_files})"
                     )
                 
-                with httpx.Client(timeout=300.0, follow_redirects=True) as client:
-                    with client.stream("GET", url) as response:
-                        response.raise_for_status()
-                        
-                        total_size = int(response.headers.get("content-length", 0))
-                        downloaded = 0
-                        
-                        with open(path, "wb") as f:
-                            for chunk in response.iter_bytes(chunk_size=8192):
-                                f.write(chunk)
-                                downloaded += len(chunk)
-                                
-                                if total_size > 0 and progress_callback:
-                                    file_progress = downloaded / total_size
-                                    overall_progress = ((idx - 1) + file_progress) / total_files
-                                    progress_callback(
-                                        overall_progress,
-                                        f"正在下载{file_name}... {downloaded // 1024 // 1024}MB / {total_size // 1024 // 1024}MB"
-                                    )
+                part_path = path.with_name(f"{path.name}.part")
+                try:
+                    with httpx.Client(timeout=300.0, follow_redirects=True) as client:
+                        with client.stream("GET", url) as response:
+                            response.raise_for_status()
+                            
+                            total_size = int(response.headers.get("content-length", 0) or 0)
+                            downloaded = 0
+                            
+                            with open(part_path, "wb") as f:
+                                for chunk in response.iter_bytes(chunk_size=8192):
+                                    if not chunk:
+                                        continue
+                                    f.write(chunk)
+                                    downloaded += len(chunk)
+                                    
+                                    if total_size > 0 and progress_callback:
+                                        file_progress = downloaded / total_size
+                                        overall_progress = ((idx - 1) + file_progress) / total_files
+                                        progress_callback(
+                                            overall_progress,
+                                            f"正在下载{file_name}... {downloaded // 1024 // 1024}MB / {total_size // 1024 // 1024}MB"
+                                        )
+                            if total_size > 0 and downloaded < total_size:
+                                raise IOError(f"下载不完整: {downloaded}/{total_size} 字节")
+                            if downloaded == 0:
+                                raise IOError("下载内容为空")
+                    os.replace(part_path, path)
+                except Exception:
+                    try:
+                        if part_path.exists():
+                            part_path.unlink()
+                    except OSError:
+                        pass
+                    raise
             
             if progress_callback:
                 progress_callback(1.0, "模型下载完成！")

@@ -47,8 +47,12 @@ class LiveTranscribeView(ft.Container):
         self.live_service = LiveTranscribeService(
             on_segment=self._on_segment,
             on_level=self._on_audio_level,
-            on_status=lambda msg: (setattr(self.status_text, "value", msg) if hasattr(self, "status_text") else None, self._safe_update()),
-            on_error=lambda err: (setattr(self.status_text, "value", f"错误: {err}") if hasattr(self, "status_text") else None, self._safe_update()),
+            on_status=lambda msg: self._run_on_ui(
+                lambda: (setattr(self.status_text, "value", msg) if hasattr(self, "status_text") else None, self._safe_update())
+            ),
+            on_error=lambda err: self._run_on_ui(
+                lambda: (setattr(self.status_text, "value", f"错误: {err}") if hasattr(self, "status_text") else None, self._safe_update())
+            ),
         )
         self._speech_service = None
         self.segments: list = []
@@ -233,33 +237,50 @@ class LiveTranscribeView(ft.Container):
         out.mkdir(parents=True, exist_ok=True)
         return out
 
+    def _run_on_ui(self, fn: Callable) -> None:
+        async def _apply() -> None:
+            fn()
+
+        try:
+            self._page.run_task(_apply)
+        except Exception:
+            pass
+
     def _on_audio_level(self, level: float) -> None:
         now = time.monotonic()
         if now - self._last_level_push < 0.08:
             return
         self._last_level_push = now
-        self.level_bar.value = max(0.0, min(1.0, float(level)))
-        self._safe_update()
+        val = max(0.0, min(1.0, float(level)))
+
+        def _update() -> None:
+            self.level_bar.value = val
+            self._safe_update()
+
+        self._run_on_ui(_update)
 
     def _on_segment(self, seg) -> None:
-        self.segments.append(seg)
-        self.transcript_empty.visible = False
-        self.transcript_list.controls.append(
-            ft.Container(
-                content=ft.Row(
-                    [
-                        status_pill(seg.timestamp_str, tone="info"),
-                        ft.Text(seg.text, size=13, selectable=True, expand=True),
-                    ],
-                    spacing=8,
-                    vertical_alignment=ft.CrossAxisAlignment.START,
-                ),
-                padding=ft.Padding.symmetric(horizontal=8, vertical=6),
-                border_radius=8,
-                border=ft.Border.all(0.75, ft.Colors.OUTLINE_VARIANT),
+        def _append() -> None:
+            self.segments.append(seg)
+            self.transcript_empty.visible = False
+            self.transcript_list.controls.append(
+                ft.Container(
+                    content=ft.Row(
+                        [
+                            status_pill(seg.timestamp_str, tone="info"),
+                            ft.Text(seg.text, size=13, selectable=True, expand=True),
+                        ],
+                        spacing=8,
+                        vertical_alignment=ft.CrossAxisAlignment.START,
+                    ),
+                    padding=ft.Padding.symmetric(horizontal=8, vertical=6),
+                    border_radius=8,
+                    border=ft.Border.all(0.75, ft.Colors.OUTLINE_VARIANT),
+                )
             )
-        )
-        self._safe_update()
+            self._safe_update()
+
+        self._run_on_ui(_append)
 
     def _ensure_speech_service_loaded(self) -> tuple[bool, str]:
         """自动探测并加载本机已安装的 SenseVoice 离线语音识别模型。"""
@@ -287,9 +308,13 @@ class LiveTranscribeView(ft.Container):
                     return False, f"加载语音模型失败: {exc}"
         return False, "未检测到已下载的 SenseVoice 语音识别模型（请在「音视频转文字」中先下载）"
 
-    def _on_start(self, e=None) -> None:
-        ok_asr, asr_msg = self._ensure_speech_service_loaded()
+    async def _on_start(self, e=None) -> None:
+        self.start_btn.disabled = True
+        self.status_text.value = "正在加载语音识别模型..."
+        self._safe_update()
+        ok_asr, asr_msg = await asyncio.to_thread(self._ensure_speech_service_loaded)
         if not ok_asr:
+            self.start_btn.disabled = False
             self.status_text.value = asr_msg
             self._safe_update()
             return
@@ -311,17 +336,18 @@ class LiveTranscribeView(ft.Container):
             self.state_pill.content.value = "听写中"
             self.status_text.value = f"{asr_msg} · 正在实时采集麦克风并转写..."
         except Exception as exc:
+            self.start_btn.disabled = False
             self.status_text.value = f"启动实时听写失败: {exc}"
         self._safe_update()
 
     def _on_toggle_pause(self, e=None) -> None:
         if getattr(self.live_service, "is_paused", False):
             self.live_service.resume()
-            self.pause_btn.text = "暂停"
+            self.pause_btn.content = "暂停"
             self.state_pill.content.value = "听写中"
         else:
             self.live_service.pause()
-            self.pause_btn.text = "继续"
+            self.pause_btn.content = "继续"
             self.state_pill.content.value = "已暂停"
         self._safe_update()
 
@@ -335,7 +361,7 @@ class LiveTranscribeView(ft.Container):
         self.level_bar.value = 0.0
         self.start_btn.disabled = False
         self.pause_btn.disabled = True
-        self.pause_btn.text = "暂停"
+        self.pause_btn.content = "暂停"
         self.stop_btn.disabled = True
         self.state_pill.content.value = "已停止"
         self.status_text.value = f"已停止听写，共记录 {len(self.segments)} 段"

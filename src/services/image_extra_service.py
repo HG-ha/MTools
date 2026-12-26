@@ -109,7 +109,8 @@ class ImageExtraService:
 
             roi = img[y1:y2, x1:x2]
             if style == "mosaic":
-                block = max(6, int(min(x2 - x1, y2 - y1) / max(3, min(20, strength))))
+                # strength 越大马赛克块越大（单调增强，覆盖 1-50+）
+                block = max(2, min(max(x2 - x1, y2 - y1), int(round(max(1, strength)))))
                 small_w = max(1, (x2 - x1) // block)
                 small_h = max(1, (y2 - y1) // block)
                 small = cv2.resize(roi, (small_w, small_h), interpolation=cv2.INTER_LINEAR)

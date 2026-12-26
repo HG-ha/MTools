@@ -4,8 +4,8 @@
 提供多图合并功能的用户界面。
 """
 
+import asyncio
 import os
-import threading
 import time
 from pathlib import Path
 from typing import Callable, List, Optional, Dict
@@ -76,7 +76,7 @@ class ImagePuzzleMergeView(ft.Container):
         
         # 实时预览支持
         self._last_update_time: float = 0.0
-        self._update_timer: Optional[threading.Timer] = None
+        self._update_timer: Optional[asyncio.Task] = None
         self._auto_preview_enabled: bool = False  # 是否启用自动预览（默认关闭以提升性能）
         
         self.expand: bool = True
@@ -278,16 +278,24 @@ class ImagePuzzleMergeView(ft.Container):
             self.on_back()
     
     def _schedule_auto_preview(self) -> None:
-        """安排自动预览更新（使用防抖机制）。"""
+        """安排自动预览更新（使用事件循环防抖任务）。"""
         self._clear_preview()
-        # 取消之前的定时器
-        if self._update_timer is not None:
+        # 取消之前的任务
+        if self._update_timer is not None and not self._update_timer.done():
             self._update_timer.cancel()
-        
-        # 设置新的定时器，延迟500ms后生成预览
-        self._update_timer = threading.Timer(0.5, self._auto_generate_preview)
-        self._update_timer.daemon = True
-        self._update_timer.start()
+        page = getattr(self, "_page", None)
+        if page is None or not hasattr(page, "run_task"):
+            return
+
+        async def _debounced() -> None:
+            try:
+                await asyncio.sleep(0.5)
+                if self.content is not None and self._auto_preview_enabled and len(self.selected_files) >= 2:
+                    self._auto_generate_preview()
+            except asyncio.CancelledError:
+                pass
+
+        self._update_timer = page.run_task(_debounced)
     
     def _auto_generate_preview(self) -> None:
         """自动生成预览（防抖后触发）。"""
@@ -586,6 +594,8 @@ class ImagePuzzleMergeView(ft.Container):
         key = str(file_path)
         if key in self.gif_info:
             is_gif, frame_count, current_frame = self.gif_info[key]
+            if frame_count <= 0:
+                return
             new_frame = (current_frame - 1) % frame_count
             self.gif_info[key] = (is_gif, frame_count, new_frame)
             self._update_file_list()
@@ -601,6 +611,8 @@ class ImagePuzzleMergeView(ft.Container):
         key = str(file_path)
         if key in self.gif_info:
             is_gif, frame_count, current_frame = self.gif_info[key]
+            if frame_count <= 0:
+                return
             new_frame = (current_frame + 1) % frame_count
             self.gif_info[key] = (is_gif, frame_count, new_frame)
             self._update_file_list()
@@ -675,15 +687,23 @@ class ImagePuzzleMergeView(ft.Container):
             return
         
         direction = self.merge_direction.value
-        spacing = int(self.merge_spacing_input.value or 10)
+        try:
+            spacing = max(0, int(self.merge_spacing_input.value or 10))
+        except ValueError:
+            self._show_snackbar("间距必须是有效的整数", ft.Colors.ORANGE)
+            return
         bg_color = self.merge_bg_color.value
         
         # 获取自定义RGB值
         custom_rgb = None
         if bg_color == "custom":
-            r = int(self.custom_color_r.value or 255)
-            g = int(self.custom_color_g.value or 255)
-            b = int(self.custom_color_b.value or 255)
+            try:
+                r = int(self.custom_color_r.value or 255)
+                g = int(self.custom_color_g.value or 255)
+                b = int(self.custom_color_b.value or 255)
+            except ValueError:
+                self._show_snackbar("自定义背景颜色 RGB 必须是 0-255 的整数", ft.Colors.ORANGE)
+                return
             r, g, b = max(0, min(255, r)), max(0, min(255, g)), max(0, min(255, b))
             custom_rgb = (r, g, b)
         
@@ -823,7 +843,11 @@ class ImagePuzzleMergeView(ft.Container):
             x_offset = 0
             
             for img in resized_images:
-                result.paste(img, (x_offset, 0))
+                if img.mode in ("RGBA", "LA", "PA", "P"):
+                    rgba = img.convert("RGBA")
+                    result.paste(rgba, (x_offset, 0), mask=rgba.split()[-1])
+                else:
+                    result.paste(img, (x_offset, 0))
                 x_offset += img.width + spacing
         
         elif direction == "vertical":
@@ -845,7 +869,11 @@ class ImagePuzzleMergeView(ft.Container):
             y_offset = 0
             
             for img in resized_images:
-                result.paste(img, (0, y_offset))
+                if img.mode in ("RGBA", "LA", "PA", "P"):
+                    rgba = img.convert("RGBA")
+                    result.paste(rgba, (0, y_offset), mask=rgba.split()[-1])
+                else:
+                    result.paste(img, (0, y_offset))
                 y_offset += img.height + spacing
         
         else:  # grid
@@ -887,7 +915,11 @@ class ImagePuzzleMergeView(ft.Container):
                 col = i % cols
                 x = col * (max_width + spacing)
                 y = row * (max_height + spacing)
-                result.paste(img, (x, y))
+                if img.mode in ("RGBA", "LA", "PA", "P"):
+                    rgba = img.convert("RGBA")
+                    result.paste(rgba, (x, y), mask=rgba.split()[-1])
+                else:
+                    result.paste(img, (x, y))
         
         return result
     
@@ -916,29 +948,43 @@ class ImagePuzzleMergeView(ft.Container):
             else:
                 file_info_list.append((f, False, 1, 0))
         
-        # 生成每一帧
+        # 生成每一帧（静态图片仅打开读取一次并缓存，避免每帧重复打开导致 FD 耗尽）
         result_frames = []
         duration = 100  # 默认100ms每帧
-        
-        for frame_idx in range(max_frames):
-            # 为当前帧收集每个文件的图片
-            images = []
-            for file_path, is_gif, frame_count, selected_frame in file_info_list:
-                if is_gif:
-                    # GIF文件：循环使用帧
-                    actual_frame_idx = frame_idx % frame_count
-                    frame = GifUtils.extract_frame(file_path, actual_frame_idx)
-                    if frame:
-                        images.append(frame)
+        static_cache: Dict[Path, Image.Image] = {}
+        try:
+            for file_path, is_gif, _, _ in file_info_list:
+                if not is_gif and file_path not in static_cache:
+                    with Image.open(file_path) as static_im:
+                        static_im.load()
+                        static_cache[file_path] = static_im.copy()
+            for frame_idx in range(max_frames):
+                # 为当前帧收集每个文件的图片
+                images = []
+                for file_path, is_gif, frame_count, selected_frame in file_info_list:
+                    if is_gif:
+                        if frame_count <= 0:
+                            raise Exception(f"GIF 帧数无效: {file_path.name}")
+                        # GIF文件：循环使用帧
+                        actual_frame_idx = frame_idx % frame_count
+                        frame = GifUtils.extract_frame(file_path, actual_frame_idx)
+                        if frame:
+                            images.append(frame)
+                        else:
+                            raise Exception(f"无法提取GIF帧: {file_path.name}")
                     else:
-                        raise Exception(f"无法提取GIF帧: {file_path.name}")
-                else:
-                    # 静态图片：每帧都用同一张
-                    images.append(Image.open(file_path))
-            
-            # 合并当前帧
-            merged_frame = self._merge_images(images, direction, spacing, grid_cols, bg_color, custom_rgb)
-            result_frames.append(merged_frame)
+                        # 静态图片：每帧复用缓存副本
+                        images.append(static_cache[file_path])
+                
+                # 合并当前帧
+                merged_frame = self._merge_images(images, direction, spacing, grid_cols, bg_color, custom_rgb)
+                result_frames.append(merged_frame)
+        finally:
+            for im in static_cache.values():
+                try:
+                    im.close()
+                except Exception:
+                    pass
         
         return result_frames, duration
     
@@ -1299,6 +1345,7 @@ class ImagePuzzleMergeView(ft.Container):
         self._preview_revision += 1
         if self._update_timer is not None:
             self._update_timer.cancel()
+            self._update_timer = None
         # 清除回调引用，打破循环引用
         self.on_back = None
         # 清除 UI 内容

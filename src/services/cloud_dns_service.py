@@ -503,6 +503,8 @@ class CloudDnsService:
                 if not ak or not sk:
                     raise ValueError("华为云 DNS 需填写 AK 与 SK")
                 ep = (creds.get("endpoint") or "https://dns.myhuaweicloud.com").rstrip("/")
+                if urlparse(ep).scheme.lower() != "https":
+                    raise ValueError("华为云 DNS Endpoint 必须使用 https:// 协议")
                 url = f"{ep}/v2/zones?limit=100"
                 headers = self.sign_huawei_sdk(ak, sk, "GET", url)
                 r = client.get(url, headers=headers)
@@ -548,7 +550,7 @@ class CloudDnsService:
         with httpx.Client(timeout=timeout) as client:
             if prov == "cloudflare":
                 r = client.get(
-                    f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records?per_page=100",
+                    f"https://api.cloudflare.com/client/v4/zones/{quote(str(zone_id), safe='')}/dns_records?per_page=100",
                     headers=self._cf_headers(creds),
                 )
                 data = r.json()
@@ -625,7 +627,9 @@ class CloudDnsService:
             if prov == "huaweicloud":
                 ak, sk = creds.get("access_key", ""), creds.get("secret_key", "")
                 ep = (creds.get("endpoint") or "https://dns.myhuaweicloud.com").rstrip("/")
-                url = f"{ep}/v2/zones/{zone_id}/recordsets?limit=500"
+                if urlparse(ep).scheme.lower() != "https":
+                    raise ValueError("华为云 DNS Endpoint 必须使用 https:// 协议")
+                url = f"{ep}/v2/zones/{quote(str(zone_id), safe='')}/recordsets?limit=500"
                 headers = self.sign_huawei_sdk(ak, sk, "GET", url)
                 r = client.get(url, headers=headers)
                 data = r.json()
@@ -650,7 +654,7 @@ class CloudDnsService:
             if prov == "porkbun":
                 ak, sk = creds.get("api_key", ""), creds.get("secret_key", "")
                 r = client.post(
-                    f"https://api.porkbun.com/api/json/v3/dns/retrieve/{zone_name}",
+                    f"https://api.porkbun.com/api/json/v3/dns/retrieve/{quote(str(zone_name), safe='')}",
                     json={"apikey": ak, "secretapikey": sk},
                 )
                 data = r.json()
@@ -712,15 +716,17 @@ class CloudDnsService:
                 }
                 if rtype_clean == "MX" and priority is not None:
                     payload["priority"] = int(priority)
+                qz = quote(str(zone_id), safe="")
                 if record_id:
+                    qr = quote(str(record_id), safe="")
                     r = client.put(
-                        f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{record_id}",
+                        f"https://api.cloudflare.com/client/v4/zones/{qz}/dns_records/{qr}",
                         headers=self._cf_headers(creds),
                         json=payload,
                     )
                 else:
                     r = client.post(
-                        f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records",
+                        f"https://api.cloudflare.com/client/v4/zones/{qz}/dns_records",
                         headers=self._cf_headers(creds),
                         json=payload,
                     )
@@ -783,6 +789,9 @@ class CloudDnsService:
             if prov == "huaweicloud":
                 ak, sk = creds.get("access_key", ""), creds.get("secret_key", "")
                 ep = (creds.get("endpoint") or "https://dns.myhuaweicloud.com").rstrip("/")
+                if urlparse(ep).scheme.lower() != "https":
+                    raise ValueError("华为云 DNS Endpoint 必须使用 https:// 协议")
+                qz = quote(str(zone_id), safe="")
                 rec_val = val_clean
                 if rtype_clean == "TXT" and not (rec_val.startswith('"') and rec_val.endswith('"')):
                     rec_val = f'"{rec_val}"'
@@ -796,11 +805,12 @@ class CloudDnsService:
                     ensure_ascii=False,
                 ).encode("utf-8")
                 if record_id:
-                    url = f"{ep}/v2/zones/{zone_id}/recordsets/{record_id}"
+                    qr = quote(str(record_id), safe="")
+                    url = f"{ep}/v2/zones/{qz}/recordsets/{qr}"
                     headers = self.sign_huawei_sdk(ak, sk, "PUT", url, body=body)
                     r = client.put(url, headers=headers, content=body)
                 else:
-                    url = f"{ep}/v2/zones/{zone_id}/recordsets"
+                    url = f"{ep}/v2/zones/{qz}/recordsets"
                     headers = self.sign_huawei_sdk(ak, sk, "POST", url, body=body)
                     r = client.post(url, headers=headers, content=body)
                 data = r.json()
@@ -820,10 +830,11 @@ class CloudDnsService:
                 }
                 if rtype_clean == "MX" and priority is not None:
                     payload["prio"] = str(int(priority))
+                qzn = quote(str(zone_name), safe="")
                 url = (
-                    f"https://api.porkbun.com/api/json/v3/dns/edit/{zone_name}/{record_id}"
+                    f"https://api.porkbun.com/api/json/v3/dns/edit/{qzn}/{quote(str(record_id), safe='')}"
                     if record_id
-                    else f"https://api.porkbun.com/api/json/v3/dns/create/{zone_name}"
+                    else f"https://api.porkbun.com/api/json/v3/dns/create/{qzn}"
                 )
                 r = client.post(url, json=payload)
                 data = r.json()
@@ -850,7 +861,7 @@ class CloudDnsService:
         with httpx.Client(timeout=timeout) as client:
             if prov == "cloudflare":
                 r = client.delete(
-                    f"https://api.cloudflare.com/client/v4/zones/{zone_id}/dns_records/{record_id}",
+                    f"https://api.cloudflare.com/client/v4/zones/{quote(str(zone_id), safe='')}/dns_records/{quote(str(record_id), safe='')}",
                     headers=self._cf_headers(creds),
                 )
                 data = r.json()
@@ -882,7 +893,9 @@ class CloudDnsService:
             if prov == "huaweicloud":
                 ak, sk = creds.get("access_key", ""), creds.get("secret_key", "")
                 ep = (creds.get("endpoint") or "https://dns.myhuaweicloud.com").rstrip("/")
-                url = f"{ep}/v2/zones/{zone_id}/recordsets/{record_id}"
+                if urlparse(ep).scheme.lower() != "https":
+                    raise ValueError("华为云 DNS Endpoint 必须使用 https:// 协议")
+                url = f"{ep}/v2/zones/{quote(str(zone_id), safe='')}/recordsets/{quote(str(record_id), safe='')}"
                 headers = self.sign_huawei_sdk(ak, sk, "DELETE", url)
                 r = client.delete(url, headers=headers)
                 if r.status_code >= 400:
@@ -892,7 +905,7 @@ class CloudDnsService:
             if prov == "porkbun":
                 ak, sk = creds.get("api_key", ""), creds.get("secret_key", "")
                 r = client.post(
-                    f"https://api.porkbun.com/api/json/v3/dns/delete/{zone_name}/{record_id}",
+                    f"https://api.porkbun.com/api/json/v3/dns/delete/{quote(str(zone_name), safe='')}/{quote(str(record_id), safe='')}",
                     json={"apikey": ak, "secretapikey": sk},
                 )
                 data = r.json()
@@ -929,7 +942,7 @@ class CloudDnsService:
                 ms = round((time.perf_counter() - t0) * 1000, 1)
                 values = [str(r.to_text()).strip() for r in ans]
                 norm_vals = [v.strip('"').rstrip(".").lower() for v in values]
-                matched = (not expected) or any(expected in nv or nv == expected for nv in norm_vals)
+                matched = (not expected) or any(nv == expected for nv in norm_vals)
                 return {
                     "label": label,
                     "server": server_ip,

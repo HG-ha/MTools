@@ -8,6 +8,7 @@ import threading
 import os
 import platform
 from utils import logger
+from utils.lifecycle import close_dialog
 import flet as ft
 from constants import (
     APP_VERSION,
@@ -42,7 +43,7 @@ class SettingsStorageMixin:
         default_dir: Path = self.config_service._get_default_data_dir()
         
         # 实际检查目录是否为默认目录
-        is_custom: bool = (current_dir != default_dir)
+        is_custom: bool = (current_dir.resolve() != default_dir.resolve())
         
         # 如果配置与实际不符，更新配置
         config_is_custom = self.config_service.get_config_value("use_custom_dir", False)
@@ -178,9 +179,13 @@ class SettingsStorageMixin:
             if hasattr(self.config_service, "get_output_dir")
             else (data_dir / "output")
         )
-        local_ai_dir = data_dir / "local_ai"
+        local_ai_dir = data_dir / "ai_studio"
+        local_ai_queue_file = data_dir / "local_ai_gen_queue.json"
+        pasted_media_dir = data_dir / "cache" / "pasted_media"
+        annotated_refs_dir = data_dir / "cache" / "annotated_refs"
 
         protected_part_dirs: set[Path] = set()
+        protected_part_files: set[Path] = set()
         has_active_store_job = False
         try:
             from services.gguf_model_service import GgufModelService
@@ -190,16 +195,39 @@ class SettingsStorageMixin:
                     repo_id = model_id.rsplit(":", 1)[0]
                     slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
                     protected_part_dirs.add((gguf_svc.models_root / slug).resolve())
+                    for pf in list(getattr(task, "part_files", None) or []):
+                        if pf:
+                            try:
+                                protected_part_files.add(Path(pf).resolve())
+                            except Exception:
+                                pass
         except Exception:
             pass
 
+        active_model_store_job = False
+        active_ext_store_job = False
         try:
             from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
             from services.extension_store import get_extension_store
             ms = get_model_store(self.config_service)
             es = get_extension_store(self.config_service)
-            if any(j.state in ACTIVE_DOWNLOAD_STATES for j in [*ms.jobs.copy().values(), *es.jobs.copy().values()]):
-                has_active_store_job = True
+            active_model_store_job = any(j.state in ACTIVE_DOWNLOAD_STATES for j in ms.jobs.copy().values())
+            active_ext_store_job = any(j.state in ACTIVE_DOWNLOAD_STATES for j in es.jobs.copy().values())
+            has_active_store_job = active_model_store_job or active_ext_store_job
+        except Exception:
+            pass
+
+        protected_updater_prefixes = tuple(
+            getattr(
+                self.config_service,
+                "_PROTECTED_UPDATER_PREFIXES",
+                ("mtools_update_", "mtools_updater_", "mtools_update.log", ".mtools_patch"),
+            )
+        )
+        has_active_gen_queue = False
+        try:
+            from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+            has_active_gen_queue = LocalAiGenQueueService.has_any_active_task()
         except Exception:
             pass
 
@@ -252,11 +280,17 @@ class SettingsStorageMixin:
                         continue
 
                     lower_fn = fn.lower()
+                    is_protected_file = False
+                    if protected_part_files:
+                        try:
+                            is_protected_file = fp.resolve() in protected_part_files
+                        except Exception:
+                            is_protected_file = False
                     if lower_fn.endswith(".optimized.onnx") or ".cml_fused_" in lower_fn:
                         model_cache_bytes += sz
                         model_cache_items.append((fp, sz))
-                    elif lower_fn.endswith((".part", ".tmp", ".download")):
-                        if not is_protected_dir and not has_active_store_job:
+                    elif lower_fn.endswith((".part", ".tmp", ".download")) or ".download-" in lower_fn:
+                        if not is_protected_dir and not is_protected_file and not active_model_store_job:
                             temp_bytes += sz
                             temp_items.append((fp, sz))
                         else:
@@ -269,8 +303,17 @@ class SettingsStorageMixin:
                 for child in temp_dir.iterdir():
                     if child.name == ".DS_Store":
                         continue
+                    if child.name.startswith(protected_updater_prefixes):
+                        continue
+                    if has_active_gen_queue and child.name.startswith(("mtools_sdimg_ref_", "mtools_sdvid_ref_")):
+                        continue
                     try:
-                        sz = _dir_size(child) if child.is_dir() and not child.is_symlink() else child.stat().st_size
+                        if child.is_symlink():
+                            sz = os.lstat(child).st_size
+                        elif child.is_dir():
+                            sz = _dir_size(child)
+                        else:
+                            sz = os.lstat(child).st_size
                     except OSError:
                         continue
                     temp_bytes += sz
@@ -289,17 +332,23 @@ class SettingsStorageMixin:
                     try:
                         if fp.is_symlink():
                             continue
-                        sz = fp.stat().st_size
+                        sz = os.lstat(fp).st_size
                     except OSError:
                         continue
-                    if fn.lower().endswith((".part", ".tmp", ".download")) and not has_active_store_job:
+                    low_fn = fn.lower()
+                    if (low_fn.endswith((".part", ".tmp", ".download")) or ".download-" in low_fn) and not active_ext_store_job:
                         temp_bytes += sz
                         temp_items.append((fp, sz))
                     else:
                         tools_bytes += sz
 
         output_bytes = _dir_size(output_dir) if output_dir.is_dir() else 0
-        local_ai_bytes = _dir_size(local_ai_dir) if local_ai_dir.is_dir() else 0
+        local_ai_bytes = (
+            (_dir_size(local_ai_dir) if local_ai_dir.is_dir() else 0)
+            + (_dir_size(pasted_media_dir) if pasted_media_dir.is_dir() else 0)
+            + (_dir_size(annotated_refs_dir) if annotated_refs_dir.is_dir() else 0)
+            + (os.lstat(local_ai_queue_file).st_size if local_ai_queue_file.is_file() and not local_ai_queue_file.is_symlink() else 0)
+        )
 
         return {
             "data_dir": data_dir,
@@ -541,15 +590,28 @@ class SettingsStorageMixin:
         from services.extension_store import get_extension_store
         extension_store = get_extension_store(self.config_service)
         from services.gguf_model_service import GgufModelService
+        from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
         gguf_tasks = GgufModelService.instance(self.config_service).tasks.copy().values()
         has_active_gguf = any(t.state in ("queued", "downloading") for t in gguf_tasks)
+        has_running_queue = LocalAiGenQueueService.has_any_running_task()
+        if has_running_queue:
+            is_custom = self.config_service.get_data_dir().resolve() != self.config_service._get_default_data_dir().resolve()
+            self.dir_type_radio.value = "custom" if is_custom else "default"
+            self.browse_button.disabled = not is_custom
+            self._page.update()
+            self._show_snackbar("请先等待或取消正在执行的本地 AI 生图/生视频任务，再更改数据目录。", ft.Colors.ORANGE)
+            return False
         if has_active_gguf or any(job.state in ACTIVE_DOWNLOAD_STATES for job in [*store.jobs.copy().values(), *extension_store.jobs.copy().values()]):
-            is_custom = self.config_service.get_data_dir() != self.config_service._get_default_data_dir()
+            is_custom = self.config_service.get_data_dir().resolve() != self.config_service._get_default_data_dir().resolve()
             self.dir_type_radio.value = "custom" if is_custom else "default"
             self.browse_button.disabled = not is_custom
             self._page.update()
             self._show_snackbar("请先等待模型或扩展安装完成，或在管理界面取消任务后，再更改数据目录。", ft.Colors.ORANGE)
             return False
+        try:
+            LocalAiGenQueueService.pause_all_instances()
+        except Exception:
+            pass
         try:
             from services.local_ai_engine_service import LocalAiEngineService
             LocalAiEngineService.instance(self.config_service).shutdown_all()
@@ -573,10 +635,9 @@ class SettingsStorageMixin:
             default_dir = self.config_service._get_default_data_dir()
             
             # 如果新旧目录相同，不做任何操作
-            if old_dir == default_dir:
-                # 重置单选按钮为自定义（因为当前已经是默认目录）
-                self.dir_type_radio.value = "custom"
-                self.browse_button.disabled = False
+            if old_dir.resolve() == default_dir.resolve():
+                self.dir_type_radio.value = "default"
+                self.browse_button.disabled = True
                 self.dir_type_radio.update()
                 self.browse_button.update()
                 self._show_snackbar("当前已经是默认目录", ft.Colors.ORANGE)
@@ -595,6 +656,11 @@ class SettingsStorageMixin:
             else:
                 # 没有数据，直接切换
                 if self.config_service.reset_to_default_dir():
+                    try:
+                        from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+                        LocalAiGenQueueService.stop_instance_for_dir(old_dir)
+                    except Exception:
+                        pass
                     self._refresh_storage_location()
                     # 单选按钮已经在用户点击时更新了，这里不需要再更新
                     self._show_snackbar("已切换到默认数据目录", ft.Colors.GREEN)
@@ -624,9 +690,14 @@ class SettingsStorageMixin:
             old_dir = self.config_service.get_data_dir()
             new_dir = Path(folder_path)
             
-            # 如果新旧目录相同，不做任何操作
-            if old_dir == new_dir:
+            # 如果新旧目录相同或目标在源目录内，阻止操作
+            old_res = old_dir.resolve()
+            new_res = new_dir.resolve()
+            if old_res == new_res:
                 self._show_snackbar("新目录与当前目录相同", ft.Colors.ORANGE)
+                return
+            if new_res.is_relative_to(old_res):
+                self._show_snackbar("目标目录不能位于当前数据目录内部", ft.Colors.RED)
                 return
             
             # 检查旧目录是否有数据
@@ -637,12 +708,17 @@ class SettingsStorageMixin:
                 self._show_migrate_dialog(old_dir, new_dir)
             else:
                 # 没有数据，直接更改目录
-                if self.config_service.set_data_dir(folder_path, is_custom=True):
+                default_dir = self.config_service._get_default_data_dir()
+                is_custom_dir = (new_res != default_dir.resolve())
+                if self.config_service.set_data_dir(folder_path, is_custom=is_custom_dir):
+                    try:
+                        from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+                        LocalAiGenQueueService.stop_instance_for_dir(old_dir)
+                    except Exception:
+                        pass
                     self._refresh_storage_location()
                     
                     # 更新单选按钮状态
-                    default_dir = self.config_service._get_default_data_dir()
-                    is_custom_dir = (new_dir != default_dir)
                     self.dir_type_radio.value = "custom" if is_custom_dir else "default"
                     self.browse_button.disabled = not is_custom_dir
                     self.dir_type_radio.update()
@@ -662,23 +738,26 @@ class SettingsStorageMixin:
         def on_migrate(e):
             """选择迁移数据"""
             page = getattr(self, '_saved_page', self._page)
-            if page:
-                page.pop_dialog()
+            close_dialog(page, dialog)
             # 显示迁移进度对话框
             self._show_migrate_progress_dialog(old_dir, new_dir)
         
         def on_no_migrate(e):
             """不迁移数据"""
             page = getattr(self, '_saved_page', self._page)
-            if page:
-                page.pop_dialog()
+            close_dialog(page, dialog)
             # 直接更改目录
-            if self.config_service.set_data_dir(str(new_dir), is_custom=True):
+            default_dir = self.config_service._get_default_data_dir()
+            is_custom_dir = (new_dir.resolve() != default_dir.resolve())
+            if self.config_service.set_data_dir(str(new_dir), is_custom=is_custom_dir):
+                try:
+                    from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+                    LocalAiGenQueueService.stop_instance_for_dir(old_dir)
+                except Exception:
+                    pass
                 self._refresh_storage_location()
                 
                 # 更新单选按钮状态
-                default_dir = self.config_service._get_default_data_dir()
-                is_custom_dir = (new_dir != default_dir)
                 self.dir_type_radio.value = "custom" if is_custom_dir else "default"
                 self.browse_button.disabled = not is_custom_dir
                 self.dir_type_radio.update()
@@ -690,12 +769,12 @@ class SettingsStorageMixin:
         
         def on_cancel(e):
             """取消操作"""
-            self._page.pop_dialog()
+            close_dialog(getattr(self, '_saved_page', self._page), dialog)
             
             # 恢复单选按钮状态（因为用户取消了操作）
             current_dir = self.config_service.get_data_dir()
             default_dir = self.config_service._get_default_data_dir()
-            is_custom_dir = (current_dir != default_dir)
+            is_custom_dir = (current_dir.resolve() != default_dir.resolve())
             self.dir_type_radio.value = "custom" if is_custom_dir else "default"
             self.browse_button.disabled = not is_custom_dir
             self.dir_type_radio.update()
@@ -823,21 +902,23 @@ class SettingsStorageMixin:
             )
             
             # 关闭进度对话框
-            try:
-                _page = getattr(self, '_saved_page', self._page)
-                if _page:
-                    _page.pop_dialog()
-            except Exception:
-                pass
+            close_dialog(getattr(self, '_saved_page', self._page), dialog)
             
             if success:
+                # 迁移完成后重定位队列持久化 JSON 中的绝对路径
+                try:
+                    from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+                    LocalAiGenQueueService.stop_instance_for_dir(old_dir)
+                    LocalAiGenQueueService.rebase_persisted_paths(old_dir, new_dir)
+                except Exception:
+                    pass
                 # 更新配置
-                if self.config_service.set_data_dir(str(new_dir), is_custom=True):
+                default_dir = self.config_service._get_default_data_dir()
+                is_custom_dir = (new_dir.resolve() != default_dir.resolve())
+                if self.config_service.set_data_dir(str(new_dir), is_custom=is_custom_dir):
                     self._refresh_storage_location(update=False)
                     
                     # 更新单选按钮状态
-                    default_dir = self.config_service._get_default_data_dir()
-                    is_custom_dir = (new_dir != default_dir)
                     self.dir_type_radio.value = "custom" if is_custom_dir else "default"
                     self.browse_button.disabled = not is_custom_dir
                     
@@ -867,7 +948,7 @@ class SettingsStorageMixin:
         """
         def on_delete(e):
             """删除旧数据"""
-            self._page.pop_dialog()
+            close_dialog(getattr(self, '_saved_page', self._page), dialog)
             
             # 在异步任务中执行删除
             async def delete_task():
@@ -878,16 +959,28 @@ class SettingsStorageMixin:
                     if not old_dir.exists():
                         self._show_snackbar("旧目录不存在", ft.Colors.ORANGE)
                         return
+                    cur_dir_res = self.config_service.get_data_dir().resolve()
+                    old_dir_res = old_dir.resolve()
+                    if old_dir_res == cur_dir_res or cur_dir_res.is_relative_to(old_dir_res):
+                        self._show_snackbar("拒绝删除当前正在使用的数据目录", ft.Colors.RED)
+                        return
+                    try:
+                        from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+                        LocalAiGenQueueService.stop_instance_for_dir(old_dir_res)
+                    except Exception:
+                        pass
                     
-                    # 删除旧数据目录中的内容，但保留配置文件
-                    _config_keep = {"config.json", "config.json.bak", "config.dat"}
+                    # 删除旧数据目录中的内容，但保留配置文件、密钥与崩溃日志
+                    _config_keep = {"config.json", "config.json.bak", "config.dat", ".vault_key", "native_crash.log"}
                     def _do_delete():
                         count = 0
-                        for item in old_dir.iterdir():
+                        for item in old_dir_res.iterdir():
                             if item.name in _config_keep:
                                 continue
                             try:
-                                if item.is_dir():
+                                if item.is_symlink():
+                                    item.unlink()
+                                elif item.is_dir():
                                     shutil.rmtree(item)
                                 else:
                                     item.unlink()
@@ -909,7 +1002,7 @@ class SettingsStorageMixin:
         
         def on_keep(e):
             """保留旧数据"""
-            self._page.pop_dialog()
+            close_dialog(getattr(self, '_saved_page', self._page), dialog)
             self._show_snackbar("已保留旧数据", ft.Colors.BLUE)
         
         dialog = ft.AlertDialog(

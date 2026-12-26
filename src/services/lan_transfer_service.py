@@ -84,9 +84,9 @@ textarea{min-height:92px;resize:vertical;margin-bottom:8px}
 <div class="sub" id="statusTxt">双向文件互传 · 共享剪贴板</div>
 
 <div class="card" id="authBox">
-  <h2>输入 4 位访问 PIN 码</h2>
+  <h2>输入 6 位访问 PIN 码</h2>
   <div style="display:flex;gap:8px">
-    <input type="text" id="pinInput" placeholder="查看电脑端显示的 4 位 PIN 码" maxlength="8">
+    <input type="text" id="pinInput" placeholder="查看电脑端显示的 6 位 PIN 码" maxlength="12">
     <button class="btn" onclick="savePin()">验证</button>
   </div>
 </div>
@@ -121,15 +121,38 @@ textarea{min-height:92px;resize:vertical;margin-bottom:8px}
 
 <script>
 const urlPin = new URLSearchParams(location.search).get('pin');
-if (urlPin) sessionStorage.setItem('mtools_pin', urlPin);
+if (urlPin) {
+  sessionStorage.setItem('mtools_pin', urlPin);
+  history.replaceState(null, '', location.pathname);
+}
 function getPin(){ return sessionStorage.getItem('mtools_pin') || ''; }
 function hdrs(extra){ return Object.assign({'X-Pin': getPin()}, extra || {}); }
 function savePin(){
   sessionStorage.setItem('mtools_pin', document.getElementById('pinInput').value.trim());
   loadState();
 }
+async function downloadShared(fid, name){
+  const r = await fetch('/api/download/' + encodeURIComponent(fid), {headers: hdrs()});
+  if (!r.ok){
+    document.getElementById('statusTxt').textContent = r.status === 429 ? '验证失败次数过多，请稍后再试' : '下载失败';
+    return;
+  }
+  const blob = await r.blob();
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name || 'download';
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
 async function loadState(){
   const r = await fetch('/api/state', {headers: hdrs()});
+  if (r.status === 429){
+    document.getElementById('authBox').style.display = 'block';
+    document.getElementById('mainBox').style.display = 'none';
+    document.getElementById('statusTxt').textContent = 'PIN 错误次数过多，已临时锁定';
+    return;
+  }
   if (r.status === 401){
     document.getElementById('authBox').style.display = 'block';
     document.getElementById('mainBox').style.display = 'none';
@@ -142,11 +165,27 @@ async function loadState(){
   if (!data.shared_files.length){
     box.innerHTML = '<div class="meta">电脑端暂未添加待发文件</div>';
   } else {
-    box.innerHTML = data.shared_files.map(f => `
-      <div class="item">
-        <div><div class="name">${esc(f.name)}</div><div class="meta">${esc(f.size_human)}</div></div>
-        <a class="btn" href="/api/download/${encodeURIComponent(f.id)}?pin=${encodeURIComponent(getPin())}">下载</a>
-      </div>`).join('');
+    box.innerHTML = '';
+    data.shared_files.forEach(f => {
+      const row = document.createElement('div');
+      row.className = 'item';
+      const info = document.createElement('div');
+      const nm = document.createElement('div');
+      nm.className = 'name';
+      nm.textContent = f.name;
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      meta.textContent = f.size_human;
+      info.appendChild(nm);
+      info.appendChild(meta);
+      const btn = document.createElement('button');
+      btn.className = 'btn';
+      btn.textContent = '下载';
+      btn.onclick = () => downloadShared(f.id, f.name);
+      row.appendChild(info);
+      row.appendChild(btn);
+      box.appendChild(row);
+    });
   }
   if (!document.getElementById('clipTxt').value && data.clipboard){
     document.getElementById('clipTxt').value = data.clipboard;
@@ -198,6 +237,11 @@ class LanTransferService:
     """局域网双向文件快传与共享剪贴板 HTTP 服务。"""
 
     CHUNK_SIZE = 65536
+    MAX_CLIPBOARD_BYTES = 2 * 1024 * 1024
+    MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024
+    PIN_LOCKOUT_THRESHOLD = 5
+    PIN_LOCKOUT_BASE_SEC = 30.0
+    PIN_LOCKOUT_MAX_SEC = 1800.0
 
     def __init__(self, default_receive_dir: Optional[Path] = None) -> None:
         self._lock = threading.RLock()
@@ -211,6 +255,8 @@ class LanTransferService:
         self.received_files: list[dict[str, Any]] = []
         self.clipboard_text: str = ""
         self.on_event: Optional[Callable[[], None]] = None
+        # per-source-IP PIN 失败计数与退避锁定: ip -> (fail_count, lock_until_monotonic)
+        self._auth_failures: dict[str, tuple[int, float]] = {}
 
     @property
     def is_running(self) -> bool:
@@ -258,7 +304,8 @@ class LanTransferService:
         with self._lock:
             lan_ip = detect_lan_ip()
             base_url = f"http://{lan_ip}:{self.port}" if self.is_running else ""
-            qr_url = (f"{base_url}/?pin={self.pin_code}" if self.require_pin and self.pin_code else base_url) if base_url else ""
+            # 不再将 PIN 拼入二维码/URL，手机扫码后通过界面输入 6 位 PIN（避免泄露至浏览器历史或代理日志）
+            qr_url = base_url
             shared_list = []
             for fid, p in list(self.shared_files.items()):
                 if p.is_file():
@@ -309,7 +356,8 @@ class LanTransferService:
         with self._lock:
             self.receive_dir = target_dir
             self.require_pin = bool(require_pin)
-            self.pin_code = (custom_pin.strip() or f"{secrets.randbelow(9000) + 1000}") if self.require_pin else ""
+            self.pin_code = (custom_pin.strip() or f"{secrets.randbelow(900000) + 100000}") if self.require_pin else ""
+            self._auth_failures.clear()
 
         svc = self
 
@@ -317,14 +365,50 @@ class LanTransferService:
             def log_message(self, fmt: str, *args: Any) -> None:
                 pass
 
-            def _check_auth(self, parsed_query: dict[str, list[str]]) -> bool:
+            def _client_ip(self) -> str:
+                addr = getattr(self, "client_address", None)
+                return str(addr[0]) if addr else "unknown"
+
+            def _check_auth(self, parsed_query: dict[str, list[str]], *, allow_query_pin: bool = False) -> tuple[bool, int]:
                 if not svc.require_pin:
-                    return True
-                supplied = (
-                    self.headers.get("X-Pin")
-                    or (parsed_query.get("pin") or [""])[0]
-                ).strip()
-                return hmac.compare_digest(supplied, svc.pin_code)
+                    return True, 0
+                ip = self._client_ip()
+                now = time.monotonic()
+                with svc._lock:
+                    fails, lock_until = svc._auth_failures.get(ip, (0, 0.0))
+                    if lock_until > now:
+                        return False, max(1, int(lock_until - now) + 1)
+                hdr_pin = (self.headers.get("X-Pin") or "").strip()
+                supplied = hdr_pin
+                if not supplied and allow_query_pin:
+                    supplied = (parsed_query.get("pin") or [""])[0].strip()
+                if supplied and hmac.compare_digest(supplied, svc.pin_code):
+                    with svc._lock:
+                        svc._auth_failures.pop(ip, None)
+                    return True, 0
+                with svc._lock:
+                    fails += 1
+                    new_lock = 0.0
+                    if fails >= svc.PIN_LOCKOUT_THRESHOLD:
+                        exp = max(0, fails - svc.PIN_LOCKOUT_THRESHOLD)
+                        dur = min(svc.PIN_LOCKOUT_MAX_SEC, svc.PIN_LOCKOUT_BASE_SEC * (2 ** exp))
+                        new_lock = now + dur
+                    svc._auth_failures[ip] = (fails, new_lock)
+                    retry = max(1, int(new_lock - now) + 1) if new_lock > now else 0
+                return False, retry
+
+            def _send_auth_error(self, retry_after: int) -> None:
+                if retry_after > 0:
+                    body = json.dumps({"error": "PIN 验证失败次数过多，请稍后重试", "retry_after": retry_after}, ensure_ascii=False).encode("utf-8")
+                    self.send_response(429)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Retry-After", str(retry_after))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    self._send_json(401, {"error": "PIN 校验未通过"})
 
             def _send_json(self, status: int, payload: dict[str, Any]) -> None:
                 body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -347,23 +431,11 @@ class LanTransferService:
                     self.wfile.write(html_bytes)
                     return
 
-                if not self._check_auth(qs):
-                    self._send_json(401, {"error": "PIN 校验未通过"})
-                    return
-
-                if parsed.path == "/api/state":
-                    snap = svc.get_snapshot()
-                    self._send_json(200, {
-                        "shared_files": [
-                            {"id": f["id"], "name": f["name"], "size_human": f["size_human"]}
-                            for f in snap["shared_files"]
-                        ],
-                        "received_count": len(snap["received_files"]),
-                        "clipboard": snap["clipboard"],
-                    })
-                    return
-
                 if parsed.path.startswith("/api/download/"):
+                    ok_auth, retry_after = self._check_auth(qs, allow_query_pin=True)
+                    if not ok_auth:
+                        self._send_auth_error(retry_after)
+                        return
                     fid = unquote(parsed.path.removeprefix("/api/download/")).strip()
                     with svc._lock:
                         file_path = svc.shared_files.get(fid)
@@ -386,49 +458,120 @@ class LanTransferService:
                             self.wfile.write(chunk)
                     return
 
+                ok_auth, retry_after = self._check_auth(qs)
+                if not ok_auth:
+                    self._send_auth_error(retry_after)
+                    return
+
+                if parsed.path == "/api/state":
+                    snap = svc.get_snapshot()
+                    self._send_json(200, {
+                        "shared_files": [
+                            {"id": f["id"], "name": f["name"], "size_human": f["size_human"]}
+                            for f in snap["shared_files"]
+                        ],
+                        "received_count": len(snap["received_files"]),
+                        "clipboard": snap["clipboard"],
+                    })
+                    return
+
                 self._send_json(404, {"error": "Not Found"})
+
+            def _parse_content_length(self) -> Optional[int]:
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                try:
+                    length = int(raw_len)
+                except ValueError:
+                    self._send_json(400, {"error": "非法的 Content-Length"})
+                    return None
+                if length < 0:
+                    self._send_json(400, {"error": "非法的 Content-Length"})
+                    return None
+                return length
 
             def do_POST(self) -> None:
                 parsed = urlparse(self.path)
                 qs = parse_qs(parsed.query)
-                if not self._check_auth(qs):
-                    self._send_json(401, {"error": "PIN 校验未通过"})
+                ok_auth, retry_after = self._check_auth(qs)
+                if not ok_auth:
+                    self._send_auth_error(retry_after)
                     return
 
-                length = int(self.headers.get("Content-Length") or "0")
+                length = self._parse_content_length()
+                if length is None:
+                    return
 
                 if parsed.path == "/api/clipboard":
-                    raw = self.rfile.read(min(length, 2 * 1024 * 1024))
-                    data = json.loads(raw.decode("utf-8") or "{}")
+                    if length > svc.MAX_CLIPBOARD_BYTES:
+                        self._send_json(413, {"error": "剪贴板文本超出 2MB 上限"})
+                        return
+                    raw = self.rfile.read(length)
+                    try:
+                        data = json.loads(raw.decode("utf-8") or "{}")
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(400, {"error": "无效的 JSON 请求体"})
+                        return
+                    if not isinstance(data, dict):
+                        self._send_json(400, {"error": "JSON 请求体必须为对象"})
+                        return
                     svc.set_clipboard(str(data.get("text") or ""))
                     self._send_json(200, {"ok": True})
                     return
 
                 if parsed.path == "/api/upload":
+                    if length > svc.MAX_UPLOAD_BYTES:
+                        self._send_json(413, {"error": "上传文件超出 2GB 上限"})
+                        return
                     raw_name = (qs.get("name") or [self.headers.get("X-Filename") or ""])[0]
                     safe_name = Path(unquote(raw_name)).name.strip()
                     if not safe_name or safe_name in (".", ".."):
                         safe_name = f"upload_{int(time.time())}.bin"
 
-                    svc.receive_dir.mkdir(parents=True, exist_ok=True)
-                    dest = svc.receive_dir / safe_name
-                    if dest.exists():
-                        stem, suf = dest.stem, dest.suffix
-                        counter = 1
-                        while dest.exists():
-                            dest = svc.receive_dir / f"{stem}_{counter}{suf}"
-                            counter += 1
+                    recv_root = svc.receive_dir.resolve()
+                    recv_root.mkdir(parents=True, exist_ok=True)
+                    base_dest = (recv_root / safe_name)
+                    stem, suf = base_dest.stem, base_dest.suffix
+                    dest: Optional[Path] = None
+                    out_fp = None
+                    for counter in range(1000):
+                        cand_name = safe_name if counter == 0 else f"{stem}_{counter}{suf}"
+                        cand = (recv_root / cand_name).resolve()
+                        if cand.parent != recv_root:
+                            continue
+                        try:
+                            out_fp = cand.open("xb")
+                            dest = cand
+                            break
+                        except FileExistsError:
+                            continue
+                    if out_fp is None or dest is None:
+                        cand = (recv_root / f"{stem}_{uuid.uuid4().hex[:8]}{suf}").resolve()
+                        if cand.parent != recv_root:
+                            self._send_json(400, {"error": "非法文件名"})
+                            return
+                        out_fp = cand.open("xb")
+                        dest = cand
 
                     remaining = length
                     written = 0
-                    with dest.open("wb") as out_fp:
-                        while remaining > 0:
-                            chunk = self.rfile.read(min(svc.CHUNK_SIZE, remaining))
-                            if not chunk:
-                                break
-                            out_fp.write(chunk)
-                            written += len(chunk)
-                            remaining -= len(chunk)
+                    try:
+                        with out_fp:
+                            while remaining > 0:
+                                chunk = self.rfile.read(min(svc.CHUNK_SIZE, remaining))
+                                if not chunk:
+                                    break
+                                out_fp.write(chunk)
+                                written += len(chunk)
+                                remaining -= len(chunk)
+                        if remaining != 0:
+                            raise IOError("上传流提前中断")
+                    except Exception:
+                        try:
+                            dest.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        self._send_json(400, {"error": "上传中断或写入失败"})
+                        return
 
                     rec = {
                         "name": dest.name,

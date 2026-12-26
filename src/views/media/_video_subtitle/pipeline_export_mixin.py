@@ -302,6 +302,9 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                 self.progress_bar.value = idx / total
                 self._page.update()
                 
+                temp_audio = None
+                temp_ass = None
+                vocal_temp_dir = None
                 try:
                     # 步骤1：提取音频
                     self.progress_text.value = f"[{idx + 1}/{total}] 提取音频..."
@@ -326,7 +329,7 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                                 self.vocal_service.separate,
                                 temp_audio,
                                 vocal_temp_dir,
-                                'wav'
+                                output_format='wav',
                             )
                             
                             audio_for_recognition = vocals_path
@@ -554,24 +557,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
                     else:
                         logger.info(f"仅导出字幕完成: {file_path.name}")
                     
-                    # 清理临时文件
-                    try:
-                        temp_audio.unlink()
-                        temp_ass.unlink()
-                        
-                        # 清理人声分离临时目录
-                        if self.use_vocal_separation and audio_for_recognition != temp_audio:
-                            import shutil
-                            vocal_temp_dir = self.config_service.get_temp_dir() / "video_subtitle_vocals" / f"{file_path.stem}_{idx}"
-                            if vocal_temp_dir.exists():
-                                shutil.rmtree(vocal_temp_dir, ignore_errors=True)
-                                logger.debug(f"已清理人声分离临时目录: {vocal_temp_dir}")
-                    except Exception:
-                        pass
-                    
                 except Exception as ex:
                     logger.error(f"处理文件失败 {file_path}: {ex}", exc_info=True)
                     continue
+                finally:
+                    # 清理临时文件（无论成功、跳过还是异常都回收）
+                    for tmp_file in (temp_audio, temp_ass):
+                        if tmp_file is not None:
+                            try:
+                                tmp_file.unlink(missing_ok=True)
+                            except Exception:
+                                pass
+                    if vocal_temp_dir is not None and vocal_temp_dir.exists():
+                        try:
+                            import shutil
+                            shutil.rmtree(vocal_temp_dir, ignore_errors=True)
+                            logger.debug(f"已清理人声分离临时目录: {vocal_temp_dir}")
+                        except Exception:
+                            pass
             
             self.progress_text.value = f"处理完成，共处理 {total} 个文件"
             self.progress_bar.value = 1.0
@@ -609,21 +612,21 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
             font_dir: 字体目录（用于外部字体）
         """
         import ffmpeg
+        from services.ffmpeg_service import escape_ffmpeg_filter_path
         
         ffmpeg_path = self.ffmpeg_service.get_ffmpeg_path()
         
-        # 使用 ass 滤镜烧录字幕
-        # 注意：Windows 路径需要转义
-        ass_path_escaped = str(ass_path).replace('\\', '/').replace(':', '\\:')
+        # 使用 ass 滤镜烧录字幕（遵循 FFmpeg 两级转义规则，兼容引号/方括号/冒号/空格）
+        ass_path_escaped = escape_ffmpeg_filter_path(ass_path)
         
         # 构建 ass 滤镜参数
         if font_dir:
             # 指定字体目录，让 FFmpeg 能找到外部字体
-            font_dir_escaped = font_dir.replace('\\', '/').replace(':', '\\:')
-            vf_filter = f"ass='{ass_path_escaped}':fontsdir='{font_dir_escaped}'"
+            font_dir_escaped = escape_ffmpeg_filter_path(font_dir)
+            vf_filter = f"ass={ass_path_escaped}:fontsdir={font_dir_escaped}"
             logger.info(f"使用字体目录: {font_dir}")
         else:
-            vf_filter = f"ass='{ass_path_escaped}'"
+            vf_filter = f"ass={ass_path_escaped}"
         
         stream = ffmpeg.input(str(video_path))
         stream = ffmpeg.output(

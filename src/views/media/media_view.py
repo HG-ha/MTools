@@ -1208,26 +1208,31 @@ cd /d "{work_dir}"
                     creationflags=subprocess.CREATE_NEW_CONSOLE,
                 )
             elif system == "Darwin":
+                import shlex
                 temp_script = Path(self.config_service.get_temp_dir()) / "ffmpeg_terminal.sh"
                 temp_script.write_text(
-                    f'#!/bin/bash\nexport PATH="{env.get("PATH", "")}"\ncd "{work_dir}"\n'
-                    f'echo "FFmpeg Terminal - Ready"\necho "FFmpeg: {ffmpeg_path}"\n'
-                    f'echo "Type ffmpeg -version to verify."\nexec $SHELL\n',
+                    f'#!/bin/bash\nexport PATH={shlex.quote(env.get("PATH", ""))}\n'
+                    f'cd {shlex.quote(work_dir)}\n'
+                    f'echo "FFmpeg Terminal - Ready"\n'
+                    f'echo {shlex.quote(f"FFmpeg: {ffmpeg_path}")}\n'
+                    f'echo "Type ffmpeg -version to verify."\nexec "$SHELL"\n',
                     encoding="utf-8",
                 )
                 temp_script.chmod(0o755)
                 subprocess.Popen(["open", "-a", "Terminal", str(temp_script)], cwd=work_dir)
             else:
+                import shlex
+                import shutil
                 temp_script = Path(self.config_service.get_temp_dir()) / "ffmpeg_terminal.sh"
                 temp_script.write_text(
-                    f'#!/bin/bash\nexport PATH="{env.get("PATH", "")}"\ncd "{work_dir}"\n'
-                    f'echo "FFmpeg Terminal - Ready"\necho "FFmpeg: {ffmpeg_path}"\n'
-                    f'echo "Type ffmpeg -version to verify."\nexec $SHELL\n',
+                    f'#!/bin/bash\nexport PATH={shlex.quote(env.get("PATH", ""))}\n'
+                    f'cd {shlex.quote(work_dir)}\n'
+                    f'echo "FFmpeg Terminal - Ready"\n'
+                    f'echo {shlex.quote(f"FFmpeg: {ffmpeg_path}")}\n'
+                    f'echo "Type ffmpeg -version to verify."\nexec "$SHELL"\n',
                     encoding="utf-8",
                 )
                 temp_script.chmod(0o755)
-                import shlex
-                import shutil
                 custom_term = (self.config_service.get_config_value("custom_terminal_command", "") or "").strip()
                 candidate_cmds = []
                 if custom_term:

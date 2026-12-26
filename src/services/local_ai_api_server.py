@@ -25,10 +25,13 @@
 from __future__ import annotations
 
 import base64
+import binascii
+import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import secrets
 import socket
 import tempfile
 import threading
@@ -100,17 +103,39 @@ def get_lan_ip() -> str:
     return "127.0.0.1"
 
 
-def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[Optional[Path], Optional[Path]]:
-    """将请求中的本地文件路径或 Data URI / Base64 字符串解析为可读 Path。
+_MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024
+_MAX_JSON_BODY_BYTES = 100 * 1024 * 1024
+
+
+def _decode_media_input_to_path(
+    raw_val: str,
+    *,
+    default_suffix: str,
+    allow_local_paths: bool = False,
+    allowed_roots: Optional[list[Path]] = None,
+) -> tuple[Optional[Path], Optional[Path]]:
+    """将请求中的 Data URI / Base64 字符串（或显式开启且受目录约束的本地路径）解析为可读 Path。
 
     返回 (resolved_path, temp_file_to_cleanup)。
     """
     val = (raw_val or "").strip()
     if not val:
         return None, None
-    p = Path(val)
-    if len(val) < 1024 and not val.startswith("data:") and p.is_file():
-        return p, None
+    if not val.startswith("data:") and len(val) < 1024:
+        p = Path(val)
+        looks_like_path = p.is_absolute() or "/" in val or "\\" in val or p.exists()
+        if looks_like_path:
+            if not allow_local_paths:
+                raise ValueError(
+                    "出于安全限制，默认禁止通过 API 传入本地文件路径，请改用 Data URI 或 Base64 上传媒体内容"
+                )
+            resolved = p.expanduser().resolve()
+            roots = [r.resolve() for r in (allowed_roots or [])]
+            if not roots or not any(resolved.is_relative_to(r) for r in roots):
+                raise ValueError("所传本地文件路径不在允许的媒体目录范围内")
+            if not resolved.is_file():
+                raise ValueError(f"本地文件不存在: {resolved.name}")
+            return resolved, None
 
     b64_payload = val
     suffix = default_suffix
@@ -121,7 +146,15 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
             if f"/{ext}" in h_low:
                 suffix = f".{ext}"
                 break
-    raw_bytes = base64.b64decode(b64_payload)
+    compact_b64 = "".join(b64_payload.split())
+    if len(compact_b64) > (_MAX_MEDIA_UPLOAD_BYTES * 4) // 3 + 16:
+        raise ValueError("上传的媒体数据超出大小限制（最大 64 MB）")
+    try:
+        raw_bytes = base64.b64decode(compact_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"无效的 Base64 或 Data URI 媒体输入（默认不允许裸本地路径）: {exc}") from exc
+    if len(raw_bytes) > _MAX_MEDIA_UPLOAD_BYTES:
+        raise ValueError("上传的媒体数据超出大小限制（最大 64 MB）")
     fd, tmp_name = tempfile.mkstemp(prefix="mtools_api_", suffix=suffix)
     tmp_path = Path(tmp_name)
     try:
@@ -133,7 +166,13 @@ def _decode_media_input_to_path(raw_val: str, *, default_suffix: str) -> tuple[O
     return tmp_path, tmp_path
 
 
-def _decode_media_list_to_paths(raw_val: Any, *, default_suffix: str) -> tuple[list[Path], list[Path]]:
+def _decode_media_list_to_paths(
+    raw_val: Any,
+    *,
+    default_suffix: str,
+    allow_local_paths: bool = False,
+    allowed_roots: Optional[list[Path]] = None,
+) -> tuple[list[Path], list[Path]]:
     """将单个字符串或字符串数组解析为本地 Path 列表，并返回需清理的临时文件列表。"""
     if not raw_val:
         return [], []
@@ -145,7 +184,12 @@ def _decode_media_list_to_paths(raw_val: Any, *, default_suffix: str) -> tuple[l
             s = str(item or "").strip()
             if not s:
                 continue
-            p, tmp_p = _decode_media_input_to_path(s, default_suffix=default_suffix)
+            p, tmp_p = _decode_media_input_to_path(
+                s,
+                default_suffix=default_suffix,
+                allow_local_paths=allow_local_paths,
+                allowed_roots=allowed_roots,
+            )
             if p is not None:
                 resolved.append(p)
             if tmp_p is not None:
@@ -779,6 +823,9 @@ class LocalAiApiServer:
         "port": 11435,
         "allow_lan": False,
         "api_key": "",
+        "allow_unauthenticated": False,
+        "allow_local_paths": False,
+        "cors_origins": [],
         "auto_start_server": False,
         "auto_load_model_id": "",
     }
@@ -870,11 +917,26 @@ class LocalAiApiServer:
             launch_params=eng.get_launch_params(str(chosen.get("id") or "")),
         )
 
+    def _media_input_policy(self) -> tuple[bool, list[Path]]:
+        cfg = self.get_config()
+        allow_local = bool(cfg.get("allow_local_paths", False))
+        if not allow_local:
+            return False, []
+        d_dir = Path(self.config_service.get_data_dir())
+        o_dir = Path(self.config_service.get_output_dir())
+        return True, [
+            o_dir / "ai_studio",
+            d_dir / "cache" / "pasted_media",
+            d_dir / "cache" / "annotated_refs",
+        ]
+
     def start(self, *, port: Optional[int] = None, allow_lan: Optional[bool] = None) -> str:
         cfg = self.get_config()
         target_port = int(port if port is not None else cfg.get("port", 11435))
         target_lan = bool(allow_lan if allow_lan is not None else cfg.get("allow_lan", False))
         target_host = "0.0.0.0" if target_lan else "127.0.0.1"
+        if not bool(cfg.get("allow_unauthenticated", False)) and not str(cfg.get("api_key") or "").strip():
+            self.save_config({"api_key": secrets.token_urlsafe(24)})
 
         with self._lock:
             if self.is_running and self._bound_port == target_port and self._bound_host == target_host:
@@ -890,9 +952,24 @@ class LocalAiApiServer:
                     pass
 
                 def _send_cors(self) -> None:
-                    self.send_header("Access-Control-Allow-Origin", "*")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+                    origin = str(self.headers.get("Origin") or "").strip()
+                    if not origin:
+                        return
+                    allowed = {
+                        f"http://127.0.0.1:{outer._bound_port}",
+                        f"http://localhost:{outer._bound_port}",
+                    }
+                    extra = outer.get_config().get("cors_origins") or []
+                    if isinstance(extra, list):
+                        for item in extra:
+                            s = str(item or "").strip().rstrip("/")
+                            if s and s != "*":
+                                allowed.add(s)
+                    if origin.rstrip("/") in allowed:
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
 
                 def _send_json(self, status: int, payload: Any) -> None:
                     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -913,22 +990,32 @@ class LocalAiApiServer:
                     self.wfile.write(body)
 
                 def _check_auth(self) -> bool:
-                    expected_key = str(outer.get_config().get("api_key") or "").strip()
+                    cfg_now = outer.get_config()
+                    expected_key = str(cfg_now.get("api_key") or "").strip()
                     if not expected_key:
-                        return True
+                        if bool(cfg_now.get("allow_unauthenticated", False)):
+                            return True
+                        self._send_json(401, {"error": {"message": "API key required", "type": "authentication_error"}})
+                        return False
                     auth = str(self.headers.get("Authorization") or "").strip()
                     token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
-                    if token == expected_key:
+                    if token and hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8")):
                         return True
                     self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
                     return False
 
                 def _read_json_body(self) -> dict[str, Any]:
-                    length = int(self.headers.get("Content-Length") or 0)
-                    if length <= 0:
+                    raw_len = (self.headers.get("Content-Length") or "0").strip()
+                    length = int(raw_len)
+                    if length < 0 or length > _MAX_JSON_BODY_BYTES:
+                        raise ValueError("Invalid or oversized Content-Length")
+                    if length == 0:
                         return {}
                     raw = self.rfile.read(length)
-                    return json.loads(raw.decode("utf-8", errors="replace"))
+                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    if not isinstance(data, dict):
+                        raise ValueError("JSON body must be an object")
+                    return data
 
                 def do_OPTIONS(self) -> None:
                     self.send_response(204)
@@ -1213,7 +1300,7 @@ class LocalAiApiServer:
         finally:
             eng._last_active_ts = time.monotonic()
             if keep_alive == 0 or str(keep_alive) == "0":
-                eng.unload_model()
+                eng.unload_model(force=False)
 
     def _handle_openai_image_gen(self, handler, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
@@ -1252,8 +1339,18 @@ class LocalAiApiServer:
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
         strength = float(body.get("strength") if body.get("strength") is not None else 0.72)
 
-        init_path, tmp_cleanup = _decode_media_input_to_path(raw_init, default_suffix=".png")
-        ref_paths, ref_cleanups = _decode_media_list_to_paths(raw_refs, default_suffix=".png")
+        allow_local, allowed_roots = self._media_input_policy()
+        init_path, tmp_cleanup = _decode_media_input_to_path(
+            raw_init, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+        )
+        try:
+            ref_paths, ref_cleanups = _decode_media_list_to_paths(
+                raw_refs, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+        except Exception:
+            if tmp_cleanup is not None:
+                tmp_cleanup.unlink(missing_ok=True)
+            raise
         try:
             res = eng.generate_image(
                 rec,
@@ -1342,15 +1439,41 @@ class LocalAiApiServer:
         neg_prompt = str(body.get("negative_prompt") or "")
         sampler = str(body.get("sampling_method") or body.get("sampler") or "")
 
-        init_path, tmp_init = _decode_media_input_to_path(raw_init, default_suffix=".png")
-        end_path, tmp_end = _decode_media_input_to_path(raw_end, default_suffix=".png")
-        drv_path, tmp_drv = _decode_media_input_to_path(raw_drv_aud, default_suffix=".wav")
-        ctrl_path, tmp_ctrl = _decode_media_input_to_path(raw_ctrl_vid, default_suffix=".mp4")
-        ref_imgs, c_imgs = _decode_media_list_to_paths(body.get("ref_images"), default_suffix=".png")
-        ref_vids, c_vids = _decode_media_list_to_paths(body.get("ref_videos"), default_suffix=".mp4")
-        ref_auds, c_auds = _decode_media_list_to_paths(body.get("ref_audios"), default_suffix=".wav")
-        all_cleanups = [x for x in (tmp_init, tmp_end, tmp_drv, tmp_ctrl, *c_imgs, *c_vids, *c_auds) if x is not None]
+        allow_local, allowed_roots = self._media_input_policy()
+        all_cleanups: list[Path] = []
         try:
+            init_path, tmp_init = _decode_media_input_to_path(
+                raw_init, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_init:
+                all_cleanups.append(tmp_init)
+            end_path, tmp_end = _decode_media_input_to_path(
+                raw_end, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_end:
+                all_cleanups.append(tmp_end)
+            drv_path, tmp_drv = _decode_media_input_to_path(
+                raw_drv_aud, default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_drv:
+                all_cleanups.append(tmp_drv)
+            ctrl_path, tmp_ctrl = _decode_media_input_to_path(
+                raw_ctrl_vid, default_suffix=".mp4", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            if tmp_ctrl:
+                all_cleanups.append(tmp_ctrl)
+            ref_imgs, c_imgs = _decode_media_list_to_paths(
+                body.get("ref_images"), default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_imgs)
+            ref_vids, c_vids = _decode_media_list_to_paths(
+                body.get("ref_videos"), default_suffix=".mp4", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_vids)
+            ref_auds, c_auds = _decode_media_list_to_paths(
+                body.get("ref_audios"), default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+            )
+            all_cleanups.extend(c_auds)
             res = eng.generate_video(
                 rec,
                 prompt,
@@ -1424,7 +1547,10 @@ class LocalAiApiServer:
         rep_pen = float(body["repeat_penalty"]) if body.get("repeat_penalty") is not None else None
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
 
-        ref_path, tmp_cleanup = _decode_media_input_to_path(raw_ref_audio, default_suffix=".wav")
+        allow_local, allowed_roots = self._media_input_policy()
+        ref_path, tmp_cleanup = _decode_media_input_to_path(
+            raw_ref_audio, default_suffix=".wav", allow_local_paths=allow_local, allowed_roots=allowed_roots
+        )
         try:
             res = eng.generate_audio(
                 rec,
@@ -1552,7 +1678,7 @@ class LocalAiApiServer:
             ans_text = res["answer"]
 
         if str(body.get("keep_alive")) == "0":
-            eng.unload_model()
+            eng.unload_model(force=False)
         payload: dict[str, Any] = {
             "model": rec["id"],
             "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
