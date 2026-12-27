@@ -478,6 +478,14 @@ class LlamaRuntimeMixin:
         out_path.write_text(code, encoding="utf-8")
         return str(out_path)
 
+    def get_inference_timeout_s(self) -> float:
+        """读取用户配置的本地 AI 推理超时时间（秒）；默认 0 表示不限时，可随时手动取消。"""
+        try:
+            mins = float(self.config_service.get_config_value("local_ai_inference_timeout_minutes", 0) or 0)
+        except (TypeError, ValueError):
+            mins = 0.0
+        return mins * 60.0 if mins > 0 else 0.0
+
     def load_model(self, model_record: dict[str, Any], *, ctx_size: Optional[int] = None) -> dict[str, Any]:
         """挂载指定模型：生图/视频/语音/生曲按需单次调用；语言/多模态模型按配置参数拉起常驻 llama-server。"""
         cap = str(model_record.get("capability") or "chat")
@@ -670,12 +678,14 @@ class LlamaRuntimeMixin:
 
             threading.Thread(target=_drain_stderr, args=(proc,), daemon=True, name="llama-stderr-drain").start()
 
-            # 轮询 /health 等待模型加载进显存/内存（最大等待 90s 支持超大 MoE 模型冷启动）
+            # 轮询 /health 等待模型加载进显存/内存（默认不限时支持超大模型/CPU offload 冷启动；若用户设置超时则按配置上限执行）
             health_url = f"http://127.0.0.1:{port}/health"
-            deadline = time.monotonic() + 90.0
+            inf_timeout_s = self.get_inference_timeout_s()
+            load_timeout_s = max(90.0, inf_timeout_s) if inf_timeout_s > 0 else 0.0
+            deadline = (time.monotonic() + load_timeout_s) if load_timeout_s > 0 else None
             try:
                 with httpx.Client(timeout=1.5) as client:
-                    while time.monotonic() < deadline:
+                    while deadline is None or time.monotonic() < deadline:
                         with self._lock:
                             aborted = int(getattr(self, "_load_generation", 0)) != load_gen
                         if aborted:
@@ -756,7 +766,7 @@ class LlamaRuntimeMixin:
                         time.sleep(0.25)
 
                 _terminate_proc_tree(proc)
-                raise TimeoutError("加载大模型超时（超过 90 秒未就绪），请检查模型完整性或可用内存")
+                raise TimeoutError(f"加载大模型超时（超过 {int(load_timeout_s)} 秒未就绪），请检查模型完整性或可用内存")
             finally:
                 with self._lock:
                     if getattr(self, "_loading_proc", None) is proc:
@@ -969,7 +979,8 @@ class LlamaRuntimeMixin:
             content_buf: list[str] = []
             tool_calls_acc: dict[int, dict[str, Any]] = {}
 
-            read_timeout = 300.0 if is_img2svg else 120.0
+            inf_timeout_s = self.get_inference_timeout_s()
+            read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
             with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
                 def _stream_once(req_payload: dict[str, Any]) -> tuple[int, str]:
                     nonlocal ttft_ms, t_first_tok, token_chunks, server_tps, server_tokens

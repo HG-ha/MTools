@@ -47,10 +47,10 @@ def _run_ffmpeg_cancelable(
     cmd: list[str],
     *,
     cancel_event: Optional[threading.Event] = None,
-    timeout: float = 180.0,
+    timeout: Optional[float] = 0.0,
     err_label: str = "FFmpeg",
 ) -> tuple[int, str]:
-    """使用 Popen + 后台排空 stderr 线程执行 FFmpeg，支持取消与超时并防止管道死锁。"""
+    """使用 Popen + 后台排空 stderr 线程执行 FFmpeg，支持取消与可选超时（<=0 为不限时）并防止管道死锁。"""
     if cancel_event and cancel_event.is_set():
         raise InterruptedError(f"已取消{err_label}")
     popen_kwargs: dict[str, Any] = {
@@ -83,13 +83,13 @@ def _run_ffmpeg_cancelable(
 
     reader_t = threading.Thread(target=_drain_err, daemon=True, name="sd-ffmpeg-stderr")
     reader_t.start()
-    deadline = time.monotonic() + float(timeout)
+    deadline = (time.monotonic() + float(timeout)) if (timeout is not None and float(timeout) > 0) else None
     try:
         while proc.poll() is None:
             if cancel_event and cancel_event.is_set():
                 _terminate_proc_tree(proc)
                 raise InterruptedError(f"已取消{err_label}")
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 _terminate_proc_tree(proc)
                 raise TimeoutError(f"{err_label}超时（超过 {int(timeout)} 秒）")
             time.sleep(0.1)
@@ -108,10 +108,10 @@ def _run_popen_with_line_reader(
     cancel_event: Optional[threading.Event],
     on_line: Callable[[str], None],
     cancel_msg: str,
-    timeout: float,
+    timeout: Optional[float],
     on_proc_set: Callable[[Optional[subprocess.Popen]], None],
 ) -> int:
-    """非阻塞读取子进程 stdout，定期轮询 cancel_event 与超时，并在 reader 线程 finally 中安全关管道。"""
+    """非阻塞读取子进程 stdout，定期轮询 cancel_event 与可选超时（<=0 为不限时），并在 reader 线程 finally 中安全关管道。"""
     if cancel_event and cancel_event.is_set():
         raise InterruptedError(cancel_msg)
     proc = subprocess.Popen(cmd, **popen_kwargs)
@@ -143,13 +143,13 @@ def _run_popen_with_line_reader(
         reader_t.start()
     eof_seen = proc.stdout is None
     buf = ""
-    deadline = time.monotonic() + float(timeout)
+    deadline = (time.monotonic() + float(timeout)) if (timeout is not None and float(timeout) > 0) else None
     try:
         while not eof_seen or proc.poll() is None:
             if cancel_event and cancel_event.is_set():
                 _terminate_proc_tree(proc)
                 raise InterruptedError(cancel_msg)
-            if time.monotonic() >= deadline:
+            if deadline is not None and time.monotonic() >= deadline:
                 _terminate_proc_tree(proc)
                 raise TimeoutError(f"推理执行超时（超过 {int(timeout)} 秒），已自动终止")
             if eof_seen:
@@ -292,7 +292,7 @@ class DiffusionRuntimeMixin:
                     copy_cmd.extend(["-movflags", "+faststart"])
                 copy_cmd.append(str(dst_path))
                 rc, _ = _run_ffmpeg_cancelable(
-                    copy_cmd, cancel_event=cancel_event, timeout=180.0, err_label=f"视频转封装 {target_fmt.upper()}"
+                    copy_cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label=f"视频转封装 {target_fmt.upper()}"
                 )
                 if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
                     dst_path.unlink(missing_ok=True)
@@ -305,7 +305,7 @@ class DiffusionRuntimeMixin:
                         fb_cmd.extend(["-movflags", "+faststart"])
                     fb_cmd.append(str(dst_path))
                     rc_fb, err_fb = _run_ffmpeg_cancelable(
-                        fb_cmd, cancel_event=cancel_event, timeout=300.0, err_label=f"视频转码 {target_fmt.upper()}"
+                        fb_cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label=f"视频转码 {target_fmt.upper()}"
                     )
                     if rc_fb != 0:
                         raise RuntimeError(f"视频转封装 {target_fmt.upper()} 失败: {err_fb[-300:]}")
@@ -317,7 +317,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=300.0, err_label="视频转码 WebM"
+                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 WebM"
                 )
                 if rc != 0:
                     raise RuntimeError(f"视频转码 WebM 失败: {err[-300:]}")
@@ -333,7 +333,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=180.0, err_label="视频转码 GIF"
+                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 GIF"
                 )
                 if rc != 0:
                     raise RuntimeError(f"视频转码 GIF 失败: {err[-300:]}")
@@ -346,7 +346,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=180.0, err_label="视频转码 WebP"
+                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 WebP"
                 )
                 if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
                     dst_path.unlink(missing_ok=True)
@@ -732,7 +732,7 @@ class DiffusionRuntimeMixin:
                         cancel_event=cancel_event,
                         on_line=_consume_sd_line,
                         cancel_msg="已取消生图任务",
-                        timeout=600.0,
+                        timeout=self.get_inference_timeout_s(),
                         on_proc_set=_set_sd_proc,
                     )
                 except Exception:
@@ -1329,7 +1329,7 @@ class DiffusionRuntimeMixin:
                         cancel_event=cancel_event,
                         on_line=_consume_vid_line,
                         cancel_msg="已取消视频生成",
-                        timeout=1800.0,
+                        timeout=self.get_inference_timeout_s(),
                         on_proc_set=_set_sd_proc_v,
                     )
                 except Exception:

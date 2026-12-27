@@ -1274,7 +1274,9 @@ class LocalAiApiServer:
         is_stream = bool(body.get("stream", False)) and path == "/v1/chat/completions"
 
         try:
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=300.0, write=30.0, pool=5.0)) as client:
+            inf_timeout_s = eng.get_inference_timeout_s()
+            read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
                 if is_stream:
                     with client.stream("POST", upstream_url, json=body) as resp:
                         handler.send_response(resp.status_code)
@@ -1664,7 +1666,9 @@ class LocalAiApiServer:
             for k in ("top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"):
                 if opts.get(k) is not None:
                     wire_req[k] = opts[k]
-            with httpx.Client(timeout=180.0) as client:
+            inf_timeout_s = eng.get_inference_timeout_s()
+            read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
+            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
                 r = client.post(f"{upstream_base}/chat/completions", json=wire_req)
                 r.raise_for_status()
                 ans_text = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")

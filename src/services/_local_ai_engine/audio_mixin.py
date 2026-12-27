@@ -440,15 +440,16 @@ class AudioRuntimeMixin:
                 reader_t = threading.Thread(target=_drain_stdout, daemon=True, name="tts-stdout-drain")
                 reader_t.start()
             eof_seen = proc.stdout is None
-            deadline = time.monotonic() + 600.0
+            inf_timeout_s = self.get_inference_timeout_s()
+            deadline = (time.monotonic() + inf_timeout_s) if inf_timeout_s > 0 else None
             try:
                 while not eof_seen or proc.poll() is None:
                     if cancel_event and cancel_event.is_set():
                         _terminate_proc_tree(proc)
                         raise InterruptedError("已取消音频生成")
-                    if time.monotonic() >= deadline:
+                    if deadline is not None and time.monotonic() >= deadline:
                         _terminate_proc_tree(proc)
-                        raise TimeoutError("音频生成超时，已自动终止推理进程")
+                        raise TimeoutError(f"音频生成超时（超过 {int(inf_timeout_s)} 秒），已自动终止推理进程")
                     if eof_seen:
                         time.sleep(0.05)
                         continue
@@ -616,12 +617,13 @@ class AudioRuntimeMixin:
                     ff_cmd.append(str(dst_path))
 
                     try:
+                        inf_timeout_s = self.get_inference_timeout_s()
                         ff_res = subprocess.run(
                             ff_cmd,
                             stdin=subprocess.DEVNULL,
                             capture_output=True,
                             text=True,
-                            timeout=120.0,
+                            timeout=(inf_timeout_s if inf_timeout_s > 0 else None),
                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                         )
                     except (subprocess.TimeoutExpired, OSError) as exc:

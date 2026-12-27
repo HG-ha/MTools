@@ -189,6 +189,22 @@ class LocalAiServerParamsMixin:
             ],
             on_select=self._on_save_launch_params,
         )
+        _saved_inf_to = str(int(self.config_service.get_config_value("local_ai_inference_timeout_minutes", 0) or 0))
+        _inf_to_opts = ("0", "10", "30", "60", "120", "240")
+        self.inference_timeout_dropdown = workspace_dropdown(
+            label="推理超时上限",
+            width=210,
+            value=_saved_inf_to if _saved_inf_to in _inf_to_opts else "0",
+            options=[
+                ft.dropdown.Option("0", "不限时（推荐，可手动取消）"),
+                ft.dropdown.Option("10", "10 分钟"),
+                ft.dropdown.Option("30", "30 分钟"),
+                ft.dropdown.Option("60", "60 分钟"),
+                ft.dropdown.Option("120", "120 分钟"),
+                ft.dropdown.Option("240", "240 分钟"),
+            ],
+            on_select=self._on_save_inference_timeout,
+        )
 
         autostart_card = SurfaceContainer(
             surface_role="card",
@@ -222,7 +238,7 @@ class LocalAiServerParamsMixin:
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
                     ),
                     ft.Row(
-                        controls=[self.auto_model_dropdown, self.keep_alive_dropdown],
+                        controls=[self.auto_model_dropdown, self.keep_alive_dropdown, self.inference_timeout_dropdown],
                         spacing=12,
                         run_spacing=8,
                         wrap=True,
@@ -789,6 +805,14 @@ class LocalAiServerParamsMixin:
             }
         )
         self._toast("已保存自启动策略")
+
+    def _on_save_inference_timeout(self, e=None) -> None:
+        try:
+            mins = max(0, int(str(self.inference_timeout_dropdown.value or "0").strip()))
+        except (TypeError, ValueError):
+            mins = 0
+        self.config_service.set_config_value("local_ai_inference_timeout_minutes", mins)
+        self._toast("已设为不限时推理（可随时手动取消）" if mins == 0 else f"已设置推理超时上限为 {mins} 分钟")
 
     def _format_compute_policy_summary(self) -> str:
         comp = self.engine_service.resolve_compute_policy()
