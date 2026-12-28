@@ -576,7 +576,6 @@ class LocalAiGenQueueMixin:
                 except Exception:
                     pass
 
-            self._conv_render_sig = None
             if task.session_id == getattr(self, "_current_session_id", ""):
                 try:
                     self._render_current_conversation()
@@ -1416,7 +1415,6 @@ class LocalAiGenQueueMixin:
                     pass
             return
         if changed_session:
-            self._conv_render_sig = None
             if retried.session_id == getattr(self, "_current_session_id", ""):
                 try:
                     self._render_current_conversation()

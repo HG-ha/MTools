@@ -454,7 +454,7 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
 
     if cap == "vision":
         native_ctx = int(main_meta.get("context_length") or 0)
-        eff_ctx = int(ctx_size or 0) or native_ctx or 8192
+        eff_ctx = max(0, int(ctx_size or 0)) or native_ctx or 8192
         has_img = "图片" in in_mods
         has_vid = "视频" in in_mods
         has_aud = "语音" in in_mods
@@ -569,10 +569,9 @@ def check_missing_gguf_shards(model_path_str: str, model_record: Optional[dict[s
     p = Path(str(model_path_str))
     if _is_ple_or_ngram_gguf(p.name):
         return ["主模型权重文件（当前仅下载了附属词表分片）"]
-    if p.is_file():
-        hdr = inspect_gguf_file(p)
-        if hdr.get("aux_role") == "ple":
-            return ["主模型权重文件（当前仅下载了附属词表分片）"]
+    hdr = inspect_gguf_file(p) if p.is_file() else {}
+    if hdr.get("aux_role") == "ple":
+        return ["主模型权重文件（当前仅下载了附属词表分片）"]
 
     missing: list[str] = []
     m = _SHARD_RE.match(p.name)
@@ -586,7 +585,7 @@ def check_missing_gguf_shards(model_path_str: str, model_record: Optional[dict[s
                 if not sp.is_file() or sp.stat().st_size <= 0:
                     missing.append(shard_name)
 
-    if isinstance(model_record, dict):
+    if isinstance(model_record, dict) and not hdr.get("has_embedded_ple"):
         expected_ple = str(model_record.get("ple_path") or model_record.get("rel_ple_path") or "").strip()
         if expected_ple:
             ple_p = Path(expected_ple)

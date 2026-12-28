@@ -13,6 +13,9 @@ import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 from components.extension_manager import show_extension_manager
 from components.surface import SurfaceContainer
+from services._local_ai_engine.web_query import release_answer, resolve_web_query
+from services._local_ai_engine.context_window import history_for_chat
+from services._local_ai_engine.desktop_context import DesktopContext, checkpoint
 from services.gguf_model_service import (
     GgufDownloadTask,
     GgufModelService,
@@ -61,8 +64,9 @@ class LocalAiGenerationWorkersMixin:
         self.send_btn.visible = not active
         self.stop_btn.visible = active
         self.model_dropdown.disabled = active
+        self.load_btn.disabled = active or self._is_loading_model
 
-    def _on_send_click(self, e=None) -> None:
+    def _on_send_click(self, e=None, *, retry_msg: Optional[dict[str, Any]] = None) -> None:
         if self._is_generating or self._is_loading_model:
             return
         rec = self._active_model_record()
@@ -73,6 +77,16 @@ class LocalAiGenerationWorkersMixin:
 
         text = (self.prompt_input.value or "").strip()
         cap = str(rec.get("capability") or "chat")
+        if retry_msg is None and cap in ("chat", "vision") and self._handle_context_command(text, rec):
+            return
+        if retry_msg is not None:
+            history = self._current_session()["messages"]
+            if (cap not in ("chat", "vision") or len(history) < 2 or history[-1] is not retry_msg
+                    or history[-2].get("role") != "user"):
+                return
+            if any(not Path(p).is_file() for k in ("images", "audios", "docs") for p in history[-2].get(k) or []):
+                self._toast("原问题中的附件已失效，请重新上传", error=True)
+                return
         ref_pol = self._active_reference_policy(rec)
         is_img2svg = is_image_to_svg_model(rec)
         if is_img2svg and not self._pending_images:
@@ -83,7 +97,7 @@ class LocalAiGenerationWorkersMixin:
         if cap == "video_gen" and ref_pol.get("supports_end_image") and self._pending_end_image and not self._pending_ref_images:
             self._toast("已选择尾帧图，请同时补充「首帧图」以完成首尾双帧过渡视频生成", error=True)
             return
-        if not text and not self._pending_images and not self._pending_audios and not self._pending_docs:
+        if retry_msg is None and not text and not self._pending_images and not self._pending_audios and not self._pending_docs:
             return
         if cap not in ("image_gen", "video_gen"):
             from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
@@ -114,10 +128,11 @@ class LocalAiGenerationWorkersMixin:
         if cap == "tts" and self._pending_speaker_audio:
             user_msg["speaker_audio"] = Path(self._pending_speaker_audio).name
 
-        self.prompt_input.value = ""
-        self._pending_images.clear()
-        self._pending_audios.clear()
-        self._pending_docs.clear()
+        if retry_msg is None:
+            self.prompt_input.value = ""
+            self._pending_images.clear()
+            self._pending_audios.clear()
+            self._pending_docs.clear()
         speaker_for_run = self._pending_speaker_audio
         speaker_txt_for_run = (self.tts_ref_text_tf.value or "").strip()
         if cap == "tts" and not speaker_for_run:
@@ -143,7 +158,8 @@ class LocalAiGenerationWorkersMixin:
             raw_title = text or (Path(user_msg["images"][0]).name if user_msg["images"] else "新对话")
             session["title"] = raw_title[:18]
         session["updated_at"] = time.strftime("%H:%M")
-        session["messages"].append(user_msg)
+        if retry_msg is None:
+            session["messages"].append(user_msg)
         clean_name = _friendly_model_name(str(rec.get("title") or ""))
 
         def _parse_aligned_dim(raw_s: str, fallback: int, max_dim: int) -> int:
@@ -257,9 +273,8 @@ class LocalAiGenerationWorkersMixin:
                 prompt=text,
                 params=task_params,
             )
-            self._conv_render_sig = None
             self._refresh_session_list()
-            self._render_current_conversation()
+            self._render_current_conversation(latest=True)
             self._safe_update()
             self._scroll_messages_to_bottom(animate=True, settle=True, force=True)
             if was_busy:
@@ -270,7 +285,6 @@ class LocalAiGenerationWorkersMixin:
             return
 
         self._refresh_session_list()
-        self._render_current_conversation()
 
         cancel_ev = threading.Event()
         self._gen_cancel_event = cancel_ev
@@ -287,7 +301,7 @@ class LocalAiGenerationWorkersMixin:
             init_status = (
                 "正在编码图片并绘制矢量路径…"
                 if is_img2svg
-                else ("正在思考…" if self._enable_thinking else "正在回复…")
+                else ("正在思考…" if self._enable_thinking and retry_msg is None else "正在回复…")
             )
         elif cap in ("image_gen", "video_gen", "tts", "music_gen"):
             init_status = "正在准备生成环境…"
@@ -316,13 +330,8 @@ class LocalAiGenerationWorkersMixin:
             padding=ft.Padding.only(left=10, top=2, bottom=2),
             visible=False,
         )
-        live_ans_md = ft.Markdown(
-            "",
-            visible=False,
-            selectable=True,
-            extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
-            code_theme=ft.MarkdownCodeTheme.ATOM_ONE_DARK if self._is_dark_mode() else ft.MarkdownCodeTheme.ATOM_ONE_LIGHT,
-        )
+        # 流式阶段只更新文本，完成后由正式消息气泡一次性排版完整 Markdown。
+        live_answer = ft.Text("", visible=False, selectable=True, font_family=MONO_FONT_FAMILY if is_img2svg else None)
         live_prog = ft.ProgressBar(value=None, width=240, height=4, border_radius=2, visible=not is_warm_chat)
         live_steps_col = ft.Column(spacing=3, tight=True, visible=False)
         live_confirm_box = ft.Container(visible=False)
@@ -347,7 +356,7 @@ class LocalAiGenerationWorkersMixin:
                     live_steps_col,
                     live_confirm_box,
                     live_think_box,
-                    live_ans_md,
+                    live_answer,
                 ],
                 spacing=6,
                 tight=True,
@@ -373,7 +382,7 @@ class LocalAiGenerationWorkersMixin:
             "session_id": session["id"],
             "card": live_bubble,
         }
-        self._render_current_conversation()
+        self._render_current_conversation(latest=True)
         self._safe_update()
         self._scroll_messages_to_bottom(animate=True, settle=True, force=True)
 
@@ -468,18 +477,23 @@ class LocalAiGenerationWorkersMixin:
                 history_wire = [user_msg]
             else:
                 sys_prompt = ROLE_PRESETS.get(self._role_key, ROLE_PRESETS["general"])[1]
+                if session.get("context_instructions"):
+                    sys_prompt += "\n\n本会话固定要求：\n" + session["context_instructions"]
                 if cap == "svg":
                     sys_prompt = (
                         "You are an expert vector graphics designer. Output clean, self-contained, valid <svg>...</svg> "
                         "markup with explicit viewBox and harmonious colors."
                     )
+                configured = int(self.engine_service.get_launch_params(rec["id"])["ctx_size"])
+                native = int((rec.get("gguf_meta") or {}).get("context_length") or 0)
+                capacity = configured if configured > 0 else native or 8192
                 history_wire = [{"role": "system", "content": sys_prompt}]
-                for m in session["messages"][-12:]:
-                    if m.get("role") in ("user", "assistant"):
-                        history_wire.append(m)
+                start = checkpoint(session).get("through", 0) if cap != "svg" else 0
+                history_wire.extend(history_for_chat(session["messages"], capacity, start=start))
 
             threading.Thread(
                 target=self._run_chat_stream_worker,
+                kwargs={"direct_retry": retry_msg is not None},
                 args=(
                     rec,
                     session,
@@ -488,7 +502,7 @@ class LocalAiGenerationWorkersMixin:
                     live_status_txt,
                     live_think_box,
                     live_think_txt,
-                    live_ans_md,
+                    live_answer,
                     live_prog,
                     live_steps_col,
                     live_confirm_box,
@@ -508,55 +522,96 @@ class LocalAiGenerationWorkersMixin:
         live_status_txt: ft.Text,
         live_think_box: ft.Container,
         live_think_txt: ft.Text,
-        live_ans_md: ft.Markdown,
+        live_answer: ft.Text,
         live_prog: ft.ProgressBar,
         live_steps_col: Optional[ft.Column] = None,
         live_confirm_box: Optional[ft.Container] = None,
         live_perf_txt: Optional[ft.Text] = None,
         live_perf_box: Optional[ft.Container] = None,
+        *,
+        direct_retry: bool = False,
     ) -> None:
         t_start = time.perf_counter()
         last_ui_push = 0.0
         saw_first_ans = False
         web_sources: list[dict[str, str]] = []
+        web_query = ""
         is_img2svg = is_image_to_svg_model(rec)
+        live_state = self._active_live_state
+        update_pending = threading.Event()
+
+        def _patch_live_card() -> None:
+            update_pending.clear()
+            if live_state and self._active_live_state is live_state and self._chat_window_end is None:
+                self._safe_update_many([live_state["card"]])
+
+        def _refresh_live() -> None:
+            # UI 忙时只排队一次，回调执行时显示最新内容，避免累积过期的重绘。
+            if not update_pending.is_set():
+                update_pending.set()
+                self._run_on_ui(_patch_live_card)
+
         try:
             def _on_env_prog(ratio: float, msg_txt: str) -> None:
                 live_prog.visible = True
                 live_prog.value = ratio
                 live_status_txt.value = msg_txt
-                self._safe_update(self.messages_col)
+                _refresh_live()
 
-            if (not is_img2svg) and self._enable_web_search and wire_messages and wire_messages[-1].get("role") == "user":
-                user_query = str(wire_messages[-1].get("content") or "").strip()
-                if user_query:
-                    live_status_txt.value = "正在联网搜索实时网页…"
-                    self._safe_update(self.messages_col)
-                    web_sources = search_web_context(user_query, max_results=5)
-                    if web_sources:
-                        augmented_last = dict(wire_messages[-1])
-                        augmented_last["content"] = format_web_search_prompt(user_query, web_sources)
-                        wire_messages = [*wire_messages[:-1], augmented_last]
+            if not direct_retry and not is_img2svg and self._enable_web_search and not cancel_ev.is_set():
+                web_query = resolve_web_query(wire_messages)
+                # 联网开关开启时，本地文件操作仍交给 Agent，避免将指令和附件路径发给搜索服务。
+                if web_query and self.agent_harness._has_explicit_tool_or_action_intent(web_query):
+                    raw_query = str(wire_messages[-1].get("content") or "")
+                    if not re.search(r"搜索|上网|查找|联网|搜一下|查一下|最新|官网", raw_query):
+                        web_query = ""
+                if web_query:
+                    live_status_txt.value = f"正在检索「{web_query[:32]}」…"
+                    _refresh_live()
+                    web_sources = search_web_context(web_query, max_results=5)
+                    if cancel_ev.is_set():
+                        raise InterruptedError
+                    verified = release_answer(web_query, web_sources)
+                    if verified or not web_sources:
+                        session["messages"].append({
+                            "role": "assistant", "model": "联网检索", "web_query": web_query,
+                            "sources": web_sources,
+                            "content": verified or f"本次没有检索到与「{web_query}」相关的资料，暂时无法核实。",
+                        })
+                        self.engine_service.save_sessions(self._sessions)
+                        return
+                    augmented_last = dict(wire_messages[-1])
+                    augmented_last["content"] = format_web_search_prompt(web_query, web_sources)
+                    wire_messages = [*wire_messages[:-1], augmented_last]
 
-            self._ensure_engine_installed_blocking("llama_cpp", on_status=_on_env_prog, cancel_event=cancel_ev)
+            if cancel_ev.is_set():
+                raise InterruptedError
+            if not self.engine_service.is_llama_running:
+                self._ensure_engine_installed_blocking("llama_cpp", on_status=_on_env_prog, cancel_event=cancel_ev)
 
-            loaded = self.engine_service.loaded_model
-            if not (self.engine_service.is_llama_running and loaded and loaded.get("id") == rec.get("id")):
+            def _on_loading() -> None:
                 live_prog.visible = True
                 live_prog.value = None
-                live_status_txt.value = "首次加载模型至内存，请稍候…"
-                self._safe_update(self.messages_col)
-                self.engine_service.load_model(rec)
-                self._refresh_top_status()
-                self._safe_update()
+                live_status_txt.value = "正在加载模型，请稍候…"
+                _refresh_live()
 
+            # 同一模型的设备、上下文或并发数也可能已变更。由引擎按完整启动参数判断能否复用。
+            self.engine_service.load_model(rec, desktop_chat=True, cancel_event=cancel_ev, on_loading=_on_loading)
+            if cancel_ev.is_set():
+                raise InterruptedError
+            self._refresh_max_tokens_chip_label()
+            self._safe_update_many([*self._refresh_top_status(), self.max_tokens_menu, self.context_chip])
+            device_summary = str((self.engine_service.loaded_model or {}).get("llama_device_summary") or "")
+            if device_summary and live_perf_txt is not None and live_perf_box is not None:
+                live_perf_txt.value = device_summary
+                live_perf_txt.visible = live_perf_box.visible = True
             live_prog.visible = False
             live_status_txt.value = (
                 "正在编码 2048×2048 图片并绘制矢量路径…"
                 if is_img2svg
-                else ("正在思考…" if self._enable_thinking else "正在回复…")
+                else ("正在思考…" if self._enable_thinking and not direct_retry else "正在回复…")
             )
-            self._safe_update(self.messages_col)
+            _refresh_live()
 
             def _clean_live_preview_text(raw_ans: str) -> str:
                 if not raw_ans:
@@ -567,38 +622,57 @@ class LocalAiGenerationWorkersMixin:
                 return s.strip()
 
             def _on_chunk(pkt: dict[str, Any]) -> None:
-                nonlocal last_ui_push, saw_first_ans
-                th = pkt.get("thinking") or ""
-                ans = _clean_live_preview_text(pkt.get("answer") or "")
-                tps = float(pkt.get("tps") or 0.0)
-                tok_cnt = int(pkt.get("tokens") or 0)
+                nonlocal last_ui_push, saw_first_ans, device_summary
+                if pkt.get("context_expanding"):
+                    live_status_txt.value = f"正在扩展上下文，本轮需要约 {format_ctx_label(pkt['context_expanding'])}…"
+                    live_prog.visible = True
+                    if live_perf_box is not None:
+                        live_perf_box.visible = False
+                    _refresh_live()
+                    return
+                if live_prog.visible:
+                    live_prog.visible = False
+                    device_summary = str((self.engine_service.loaded_model or {}).get("llama_device_summary") or "")
+                    self._refresh_max_tokens_chip_label()
+                    self._safe_update_many([self.context_chip, self.max_tokens_menu])
+                if pkt.get("retry_without_thinking"):
+                    live_status_txt.value = "未收到正文，正在关闭思考重试…"
+                    live_think_box.visible = False
+                    last_ui_push = 0.0
+                    _refresh_live()
+                    return
+                raw_ans = pkt.get("answer") or ""
                 now = time.monotonic()
-                is_milestone = (last_ui_push == 0.0) or (bool(ans) and not saw_first_ans)
-                if not is_milestone and (now - last_ui_push) < (0.12 if is_img2svg else 0.045):
+                is_milestone = (last_ui_push == 0.0) or (bool(raw_ans) and not saw_first_ans)
+                if not is_milestone and (now - last_ui_push) < 0.12:
                     return
                 last_ui_push = now
+                th = pkt.get("thinking") or ""
+                ans = _clean_live_preview_text(raw_ans)
+                tps = float(pkt.get("tps") or 0.0)
+                tok_cnt = int(pkt.get("tokens") or 0)
                 if th and not is_img2svg:
                     live_think_box.visible = True
                     live_think_txt.value = f"…{th[-600:]}" if len(th) > 600 else th
                 if ans:
                     saw_first_ans = True
-                    live_ans_md.visible = True
-                    if is_img2svg:
-                        tail = ans[-900:] if len(ans) > 900 else ans
-                        prefix = "<!-- 实时生成中，完成后自动渲染矢量预览 -->\n" if len(ans) > 900 else ""
-                        live_ans_md.value = f"```xml\n{prefix}{tail}\n```"
-                    else:
-                        live_ans_md.value = ans
+                    live_answer.visible = True
+                    limit = 900 if is_img2svg else 4096
+                    live_answer.value = f"…{ans[-limit:]}" if len(ans) > limit else ans
                 if live_perf_txt is not None and tps > 0:
                     live_perf_txt.value = (
                         f"{tps:.1f} tokens/s · 已生成 {tok_cnt} tokens"
                         if tok_cnt > 0
                         else f"{tps:.1f} tokens/s"
                     )
+                    if device_summary:
+                        live_perf_txt.value += f" · {device_summary}"
                     live_perf_txt.visible = True
                     if live_perf_box is not None:
                         live_perf_box.visible = True
-                if is_img2svg:
+                if pkt.get("checking_results"):
+                    live_status_txt.value = "正在核对执行结果…"
+                elif is_img2svg:
                     live_status_txt.value = (
                         f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符"
                         if ans
@@ -606,28 +680,39 @@ class LocalAiGenerationWorkersMixin:
                     )
                 else:
                     live_status_txt.value = "正在输出…" if ans else "正在思考…"
-                self._safe_update(self.messages_col)
-                self._scroll_messages_to_bottom(animate=False, throttle_s=0.14)
+                _refresh_live()
+                self._scroll_messages_to_bottom(animate=False, throttle_s=0.24)
+
+            plan_items = []
 
             def _on_step_event(evt: dict[str, Any]) -> None:
-                nonlocal saw_first_ans
+                nonlocal saw_first_ans, plan_items
                 if live_steps_col is None:
                     return
                 steps_list = list(evt.get("steps") or [])
                 cur_step = evt.get("step") or {}
-                live_steps_col.controls = [self._build_agent_step_row(st) for st in steps_list]
-                live_steps_col.visible = bool(steps_list)
+                if evt.get("plan"):
+                    plan_items = evt["plan"]
+                rows = [self._build_agent_step_row(st) for st in steps_list[-6:]]
+                if plan_items:
+                    rows.insert(0, self._build_agent_plan(plan_items))
+                live_steps_col.controls = rows
+                live_steps_col.visible = bool(rows)
                 ev_type = str(evt.get("type") or "")
                 if ev_type in ("step_start", "step_running"):
                     saw_first_ans = False
-                    live_ans_md.value = ""
-                    live_ans_md.visible = False
+                    live_answer.value = ""
+                    live_answer.visible = False
                     live_status_txt.value = f"执行步骤 {cur_step.get('step', 1)} · {cur_step.get('label', '')}…"
                 elif ev_type == "step_waiting":
                     live_status_txt.value = "等待安全确认…"
+                elif ev_type == "repair":
+                    live_status_txt.value = "缺少执行结果，正在重新核对步骤…"
+                    live_answer.visible = False
+                    saw_first_ans = False
                 elif ev_type == "step_done":
                     live_status_txt.value = "正在汇总工具结果…"
-                self._safe_update(self.messages_col)
+                _refresh_live()
                 self._scroll_messages_to_bottom(animate=False, throttle_s=0.14)
 
             def _on_confirm_request(ticket: ConfirmationTicket) -> None:
@@ -639,7 +724,7 @@ class LocalAiGenerationWorkersMixin:
                     live_confirm_box.visible = False
                     live_confirm_box.content = None
                     self.agent_harness.broker.resolve(ticket.ticket_id, verdict)
-                    self._safe_update(self.messages_col)
+                    _refresh_live()
 
                 action_btns: list[ft.Control] = [
                     ft.FilledButton(
@@ -704,12 +789,25 @@ class LocalAiGenerationWorkersMixin:
                     ),
                 )
                 live_confirm_box.visible = True
-                self._safe_update(self.messages_col)
+                _refresh_live()
                 self._scroll_messages_to_bottom(animate=True, settle=True)
 
             lp_cur = self.engine_service.get_launch_params(rec["id"])
             eff_max_tok = self._effective_max_tokens_for_model(rec)
-            if str(rec.get("capability") or "chat") != "svg":
+            def _context_status(label: str) -> None:
+                live_status_txt.value = label
+                _refresh_live()
+
+            context = DesktopContext(session, cancel_ev, _context_status)
+            prior_revision = checkpoint(session).get("revision", 0)
+            if direct_retry or web_sources:
+                # 网页摘要不参与 Agent 工具路由；重新回答也不会再次联网或执行工具。
+                res = self.engine_service.stream_chat_completion(
+                    wire_messages, temperature=float(lp_cur.get("temperature", 0.7)),
+                    max_tokens=eff_max_tok, enable_thinking=self._enable_thinking and not direct_retry,
+                    cancel_event=cancel_ev, on_chunk=_on_chunk, desktop_context=context,
+                )
+            elif str(rec.get("capability") or "chat") != "svg":
                 res = self.agent_harness.run_turn(
                     wire_messages,
                     session_id=str(session.get("id") or "default"),
@@ -720,6 +818,7 @@ class LocalAiGenerationWorkersMixin:
                     on_chunk=_on_chunk,
                     on_step_event=_on_step_event,
                     on_confirm_request=_on_confirm_request,
+                    desktop_context=context,
                 )
             else:
                 if is_img2svg:
@@ -757,33 +856,40 @@ class LocalAiGenerationWorkersMixin:
                 "model": _friendly_model_name(rec["title"]),
                 "thinking": res["thinking"],
                 "content": ans_final,
+                "finish_reason": res.get("finish_reason") or "",
+                "retried_without_thinking": bool(res.get("retried_without_thinking")),
                 "svg_code": svg_final,
                 "svg_path": svg_saved_path,
                 "svg_truncated": bool(is_img2svg and not svg_final and "<svg" in ans_final.lower()),
                 "sources": web_sources,
+                "web_query": web_query,
                 "tps": tps_val,
                 "tokens": tokens_val,
                 "ttft_ms": ttft_val,
                 "elapsed_s": elapsed_s,
+                "llama_device_summary": device_summary,
                 "metrics": f"用时 {elapsed_s} 秒",
             }
             if res.get("agent_steps"):
                 assistant_msg["agent_steps"] = list(res["agent_steps"])
+                assistant_msg["agent_report"] = res.get("agent_report") or {}
+            if checkpoint(session).get("revision", 0) > prior_revision:
+                assistant_msg["compacted_messages"] = checkpoint(session)["through"]
             harvested = res.get("artifacts") or {}
             extra_files: list[str] = []
             imgs = list(harvested.get("images") or [])
             vids = list(harvested.get("videos") or [])
             auds = list(harvested.get("audios") or [])
             if imgs:
-                assistant_msg["image_path"] = imgs[0]
-                extra_files.extend(imgs[1:])
+                assistant_msg["image_path"] = imgs[-1]
+                extra_files.extend(imgs[:-1])
             if vids:
-                assistant_msg["video_path"] = vids[0]
-                extra_files.extend(vids[1:])
+                assistant_msg["video_path"] = vids[-1]
+                extra_files.extend(vids[:-1])
             if auds:
-                assistant_msg["audio_path"] = auds[0]
+                assistant_msg["audio_path"] = auds[-1]
                 assistant_msg["audio_kind"] = "工具产出音频"
-                extra_files.extend(auds[1:])
+                extra_files.extend(auds[:-1])
             extra_files.extend(list(harvested.get("files") or []))
             if extra_files:
                 assistant_msg["agent_files"] = extra_files
@@ -818,12 +924,17 @@ class LocalAiGenerationWorkersMixin:
             except Exception:
                 pass
         finally:
-            self._active_live_state = None
-            self._set_generating_ui(False)
-            self._refresh_top_status()
-            self._render_current_conversation()
-            self._safe_update()
-            self._scroll_messages_to_bottom(animate=False, settle=True)
+            self._run_on_ui(self._finish_live_reply)
+
+    def _finish_live_reply(self) -> None:
+        self._active_live_state = None
+        self._set_generating_ui(False)
+        self._refresh_top_status()
+        self._refresh_max_tokens_chip_label()
+        self._refresh_session_list()
+        self._render_current_conversation()
+        self._safe_update()
+        self._scroll_messages_to_bottom(animate=False, settle=True)
 
     def _run_audio_gen_worker(
         self,
@@ -934,9 +1045,4 @@ class LocalAiGenerationWorkersMixin:
             except Exception:
                 pass
         finally:
-            self._active_live_state = None
-            self._set_generating_ui(False)
-            self._refresh_top_status()
-            self._render_current_conversation()
-            self._safe_update()
-            self._scroll_messages_to_bottom(animate=False, settle=True)
+            self._run_on_ui(self._finish_live_reply)

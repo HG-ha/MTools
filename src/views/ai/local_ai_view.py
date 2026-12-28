@@ -134,6 +134,12 @@ class LocalAiView(
         self._follow_chat_bottom: bool = True
         self._last_scroll_pixels: float = 0.0
         self._last_auto_scroll_ts: float = 0.0
+        self._chat_window_sid = ""
+        self._chat_window_end: Optional[int] = None  # None 表示最新一段
+        self._chat_visible_start = self._chat_visible_end = 0
+        self._chat_rows: dict[int, tuple[tuple, ft.Control]] = {}
+        self._chat_scroll_epoch = 0
+        self._chat_moving = False
 
         # 模型广场状态
         self._market_category: str = "all"
@@ -212,6 +218,10 @@ class LocalAiView(
             pass
         fn()
 
+    def did_mount(self) -> None:
+        super().did_mount()
+        self._scroll_messages_to_bottom(animate=False, settle=True)
+
     def _bind_gen_queue_listeners(self) -> None:
         """切换 data_dir 时先解绑旧队列监听，再绑定至当前目录实例，避免重复回调与引用泄漏。"""
         old_q = getattr(self, "_bound_gen_queue", None)
@@ -245,6 +255,7 @@ class LocalAiView(
             except Exception:
                 pass
         self._last_data_dir = cur_dir
+        self._chat_window_sid = ""
         self._conv_render_sig = None
         self._market_render_sig = None
         self._installed_render_sig = None

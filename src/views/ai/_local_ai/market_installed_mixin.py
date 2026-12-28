@@ -1218,6 +1218,9 @@ class LocalAiMarketInstalledMixin:
         self._safe_update()
 
     def _use_installed_model(self, model_id: str) -> None:
+        if self._is_generating or self._is_loading_model:
+            self._toast("请先停止当前任务，再切换模型")
+            return
         self._selected_model_id = model_id
         cur_sess = self._current_session()
         if not cur_sess.get("messages"):
@@ -1603,6 +1606,9 @@ class LocalAiMarketInstalledMixin:
             self._safe_update()
 
     def _on_delete_model(self, model_id: str) -> None:
+        if (self._is_generating or self._is_loading_model) and self._selected_model_id == model_id:
+            self._toast("当前模型正在使用，暂时无法移除")
+            return
         active_id = (self.engine_service.loaded_model or {}).get("id", "")
         try:
             self.gguf_service.delete_installed_model(model_id, active_model_id=active_id)

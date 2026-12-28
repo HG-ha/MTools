@@ -15,11 +15,11 @@ import psutil
 _GPU_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "gpus": None}
 
 
-def _probe_discrete_gpus() -> list[dict[str, Any]]:
+def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
     """跨平台探测独立显卡名称、总显存与空闲显存（支持 NVIDIA nvidia-smi、Linux AMD/Intel sysfs、Windows 64位注册表）。"""
     now_mono = time.monotonic()
     cached_gpus = _GPU_PROBE_CACHE.get("gpus")
-    if cached_gpus is not None and (now_mono - float(_GPU_PROBE_CACHE.get("ts") or 0.0)) < 15.0:
+    if not refresh and cached_gpus is not None and (now_mono - float(_GPU_PROBE_CACHE.get("ts") or 0.0)) < 15.0:
         return list(cached_gpus)
 
     gpus: list[dict[str, Any]] = []
@@ -138,7 +138,7 @@ def _probe_discrete_gpus() -> list[dict[str, Any]]:
     return gpus
 
 
-def detect_hardware_budget(gpu_device_id: int = 0) -> dict[str, Any]:
+def detect_hardware_budget(gpu_device_id: int = 0, *, refresh: bool = False) -> dict[str, Any]:
     """探测本机物理内存与可用 GPU 显存预算（区分 Apple 统一内存、Windows/Linux 独立显卡与纯 CPU）。"""
     vm = psutil.virtual_memory()
     ram_gb = round(vm.total / (1024 ** 3), 1)
@@ -169,7 +169,7 @@ def detect_hardware_budget(gpu_device_id: int = 0) -> dict[str, Any]:
         effective_fast_gb = vram_gb
         max_hybrid_gb = round(max(effective_fast_gb, ram_gb * 0.78), 1)
     else:
-        gpus = _probe_discrete_gpus()
+        gpus = _probe_discrete_gpus(refresh=refresh)
         chosen: Optional[dict[str, Any]] = None
         if gpus:
             for g in gpus:
@@ -181,7 +181,7 @@ def detect_hardware_budget(gpu_device_id: int = 0) -> dict[str, Any]:
         if chosen is not None and float(chosen.get("vram_gb") or 0.0) >= 1.5:
             gpu_name = str(chosen["name"])
             vram_gb = float(chosen["vram_gb"])
-            free_vram_gb = float(chosen.get("free_vram_gb") or round(vram_gb * 0.86, 1))
+            free_vram_gb = float(chosen.get("free_vram_gb", round(vram_gb * 0.86, 1)))
             device_summary = f"{gpu_name} ({vram_gb:.0f} GB 显存) + {ram_gb:.0f} GB 内存"
             # 独立显卡机器：「本机流畅」严格以独立显存能否全载为准（不再因 64GB 大内存+8GB 小显存误标纯显存流畅）
             effective_fast_gb = round(vram_gb * 0.90, 1)

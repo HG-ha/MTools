@@ -4,13 +4,13 @@
 集中注册所有可搜索的工具。
 """
 
-from utils import register_tool_manual
+from utils import register_tool_manual as _register_tool_manual
 
 
-def register_all_tools():
+def register_all_tools(register_tool_manual=_register_tool_manual):
     """注册所有工具到搜索系统。
     
-    此函数在应用启动时调用，注册所有可搜索的工具。
+    默认注册到桌面搜索。无窗口的内部 Agent 可以传入自己的元数据收集器。
     """
     
     # ==================== 图片处理工具 ====================

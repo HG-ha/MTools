@@ -251,18 +251,18 @@ class LocalAiServerParamsMixin:
         )
 
         # 卡片 3：模型默认启动与推理参数
-        _ctx_presets = ("0", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576")
-        saved_ctx_int = int(lp.get("ctx_size", 8192))
-        saved_ctx_str = str(max(0, saved_ctx_int))
+        _ctx_presets = ("-1", "0", "4096", "8192", "16384", "32768", "65536", "131072", "262144", "524288", "1048576")
+        saved_ctx_str = str(lp["ctx_size"])
         ctx_is_custom = saved_ctx_str not in _ctx_presets
         self.param_ctx_dropdown = workspace_dropdown(
             label="默认上下文长度 (Context)",
-            width=195,
+            width=235,
             value="custom" if ctx_is_custom else saved_ctx_str,
             options=[
-                ft.dropdown.Option("0", "自动按模型原生上限"),
+                ft.dropdown.Option("-1", "跟随模型 · 按需扩展"),
+                ft.dropdown.Option("0", "固定使用模型原生上限"),
                 ft.dropdown.Option("4096", "4K (省内存)"),
-                ft.dropdown.Option("8192", "8K (推荐日常)"),
+                ft.dropdown.Option("8192", "8K"),
                 ft.dropdown.Option("16384", "16K"),
                 ft.dropdown.Option("32768", "32K"),
                 ft.dropdown.Option("65536", "64K"),
@@ -309,11 +309,7 @@ class LocalAiServerParamsMixin:
             visible=mtok_is_custom,
         )
         ngl_init = int(lp.get("n_gpu_layers", -1))
-        raw_dev_mode = str(lp.get("device_mode") or "").lower()
-        if raw_dev_mode in ("auto", "gpu", "cpu", "custom"):
-            ngl_preset = raw_dev_mode
-        else:
-            ngl_preset = "cpu" if ngl_init == 0 else ("custom" if ngl_init > 0 else "auto")
+        ngl_preset = self.engine_service.resolve_compute_policy()["device_mode"]
 
         self.param_ngl_dropdown = workspace_dropdown(
             label="计算设备（对话 / 生图 / 视频 / 语音通用）",
@@ -827,8 +823,18 @@ class LocalAiServerParamsMixin:
             "custom": f"GPU + CPU 混合推理（显卡固定加载 {comp['effective_ngl']} 层）",
         }
         mode_desc = mode_map.get(str(comp["device_mode"]), "")
-        dev_Note = f" · 显卡 #{comp['gpu_device_id']}" if comp["use_gpu"] and int(comp["gpu_device_id"]) > 0 else ""
-        return f"当前生效：{mode_desc}{dev_Note}  |  引擎后端：{str(comp['llama_backend']).upper()}"
+        if comp["llama_backend"] == "cpu":
+            mode_desc = "对话引擎使用 CPU 后端"
+        device_note = f" · 显卡 #{comp['gpu_device_id']}" if comp["llama_use_gpu"] and int(comp["gpu_device_id"]) > 0 else ""
+        policy = f"全局策略：{mode_desc}{device_note}  |  后端偏好：{str(comp['llama_backend']).upper()}"
+        loaded = self.engine_service.loaded_model or {}
+        runtime = str(loaded.get("llama_device_summary") or "")
+        if loaded.get("llama_context_size"):
+            parts = [runtime, f"当前每路 {format_ctx_label(loaded['llama_context_size'])}"]
+            if loaded.get("llama_native_context"):
+                parts.append(f"模型上限 {format_ctx_label(loaded['llama_native_context'])}")
+            runtime = " · ".join(filter(None, parts))
+        return f"{policy}\n当前模型：{runtime}" if runtime else policy
 
     def _on_engine_backend_change(self, e=None) -> None:
         new_bk = str(self.param_backend_dropdown.value or "auto")
@@ -852,7 +858,7 @@ class LocalAiServerParamsMixin:
 
     def _on_save_launch_params(self, e=None) -> None:
         try:
-            ctx_sel = str(self.param_ctx_dropdown.value or "8192")
+            ctx_sel = str(self.param_ctx_dropdown.value or "-1")
             if ctx_sel == "custom":
                 ctx_val = parse_ctx_size_input(self.param_ctx_custom_tf.value, default=131072)
             else:
@@ -899,7 +905,7 @@ class LocalAiServerParamsMixin:
             self.config_service.set_config_value("local_ai_hf_mirror", hf_mirror_val.rstrip("/"))
             self.compute_policy_txt.value = self._format_compute_policy_summary()
             self._safe_update()
-            self._toast("模型计算设备与启动参数已保存（下次加载或切换模型时自动生效）")
+            self._toast("已保存启动参数，下次对话时按需重新加载模型")
         except Exception as exc:
             self._toast(f"参数格式有误：{exc}", error=True)
 
@@ -927,8 +933,12 @@ class LocalAiServerParamsMixin:
         )
         meta = _enrich_record_gguf_meta(model_record)
         native_ctx = int(meta.get("context_length") or 0)
-        dyn_ctx_opts: list[ft.dropdown.Option] = [ft.dropdown.Option("", "跟随全局默认")]
-        dyn_ctx_keys: set[str] = {""}
+        dyn_ctx_opts: list[ft.dropdown.Option] = [
+            ft.dropdown.Option("", "跟随全局默认"),
+            ft.dropdown.Option("-1", "跟随模型 · 按需扩展"),
+            ft.dropdown.Option("0", "固定使用模型原生上限"),
+        ]
+        dyn_ctx_keys: set[str] = {"", "-1", "0"}
         std_tiers = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144, 524288, 1048576]
         if native_ctx > 0:
             for t in std_tiers:
@@ -940,8 +950,6 @@ class LocalAiServerParamsMixin:
             )
             dyn_ctx_keys.add(str(native_ctx))
         else:
-            dyn_ctx_opts.append(ft.dropdown.Option("0", "自动读取模型原生上限"))
-            dyn_ctx_keys.add("0")
             for t in std_tiers[1:]:
                 dyn_ctx_opts.append(ft.dropdown.Option(str(t), format_ctx_label(t)))
                 dyn_ctx_keys.add(str(t))
@@ -1016,7 +1024,7 @@ class LocalAiServerParamsMixin:
         ctx_hint_txt = ft.Text(
             (
                 f"检测到该模型原生训练最大上下文为 {format_ctx_label(native_ctx)}（{native_ctx:,} tokens）。"
-                "如需扩展超出原生上限，可在下方附加参数中配合 --rope-scale 使用。"
+                "按需模式在对话变长时重新加载并扩容。固定大窗口会占用更多内存，可能降低生成速度。"
             )
             if native_ctx > 0
             else "支持直接填写数字（如 131072）或 k/m 简写（如 128k、1m）。",
@@ -1036,11 +1044,10 @@ class LocalAiServerParamsMixin:
         def _save(_e) -> None:
             try:
                 new_cap = str(cap_dd.value or cur_cap)
-                if new_cap != cur_cap:
-                    self.gguf_service.update_installed_model_capability(mid, new_cap)
-                    if self._selected_model_id == mid:
-                        self._sync_composer_for_capability()
-                new_ov: dict[str, Any] = {}
+                # 保留通过本地 API 配置、此对话框未提供编辑入口的参数。
+                new_ov = dict(ov)
+                for field in ("ctx_size", "max_tokens", "kv_cache_type", "extra_args"):
+                    new_ov.pop(field, None)
                 if ctx_dd.value == "custom":
                     new_ov["ctx_size"] = parse_ctx_size_input(custom_ctx_tf.value, default=native_ctx or 131072)
                 elif ctx_dd.value != "" and ctx_dd.value is not None:
@@ -1051,10 +1058,21 @@ class LocalAiServerParamsMixin:
                     new_ov["max_tokens"] = parse_max_tokens_input(mtok_dd.value, default=4096)
                 if kv_dd.value:
                     new_ov["kv_cache_type"] = str(kv_dd.value)
-                if (ngl_tf.value or "").strip():
-                    new_ov["n_gpu_layers"] = int(ngl_tf.value.strip())
+                layers_text = (ngl_tf.value or "").strip()
+                if layers_text != str(ov.get("n_gpu_layers", "")):
+                    new_ov.pop("device_mode", None)
+                    new_ov.pop("n_gpu_layers", None)
+                    if layers_text:
+                        layers = int(layers_text)
+                        if layers < -1:
+                            raise ValueError("GPU 层数应为 -1、0 或正整数")
+                        new_ov["n_gpu_layers"] = layers
                 if (extra_tf.value or "").strip():
                     new_ov["extra_args"] = extra_tf.value.strip()
+                if new_cap != cur_cap:
+                    self.gguf_service.update_installed_model_capability(mid, new_cap)
+                    if self._selected_model_id == mid:
+                        self._sync_composer_for_capability()
                 self.engine_service.save_model_override(mid, new_ov)
                 self._refresh_max_tokens_chip_label()
                 self._render_installed_list()
@@ -1090,6 +1108,10 @@ class LocalAiServerParamsMixin:
                 tight=True,
             ),
             actions=[
+                *([ft.TextButton(
+                    "会话用量与摘要",
+                    on_click=lambda _: (close_dialog(self._saved_page, dlg), self._show_context_details(self._current_session())),
+                )] if mid == self._selected_model_id and cur_cap in ("chat", "vision") else []),
                 ft.TextButton("恢复默认", on_click=_reset),
                 ft.TextButton("取消", on_click=lambda _: close_dialog(self._saved_page, dlg)),
                 ft.FilledButton("保存", on_click=_save),

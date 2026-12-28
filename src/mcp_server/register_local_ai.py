@@ -112,9 +112,9 @@ def register(mcp) -> None:
         seed: Annotated[int, Field(default=-1, description="随机种子（-1 表示随机）")] = -1,
         temperature: Annotated[float, Field(default=-1.0, description="采样温度（<0 表示使用模型启动参数默认）")] = -1.0,
         max_tokens: Annotated[int, Field(default=-1, description="最大生成 Token 数（chat/configure_launch_params 时 0 表示自动不限，>0 为显式上限，-1 表示保持默认）")] = -1,
-        enable_thinking: Annotated[bool, Field(default=True, description="是否开启推理模型深度思考链")] = True,
-        web_search: Annotated[bool, Field(default=False, description="chat 时是否开启实时联网网页搜索增强")] = False,
-        enable_agent: Annotated[bool, Field(default=True, description="chat 时是否启用内置 Agent 工具编排（对话与多模态模型默认开启）")] = True,
+        enable_thinking: Annotated[bool | None, Field(default=None, description="仅显式传入时控制模型思考模式")] = None,
+        web_search: Annotated[bool, Field(default=False, description="已弃用，chat 始终直连模型")] = False,
+        enable_agent: Annotated[bool, Field(default=False, description="已弃用，chat 不执行内置 Agent")] = False,
         ctx_size: Annotated[int, Field(default=-1, description="上下文窗口大小（0 表示自动按模型原生上限，>0 如 131072/262144，-1 表示不修改）")] = -1,
         device_mode: Annotated[str, Field(default="", description="计算设备模式：auto 跟随全局设置 / gpu 强制显卡 / cpu 强制纯CPU / custom 自定义层数")] = "",
         n_gpu_layers: Annotated[int, Field(default=-999, description="GPU 卸载层数（-1 全量卸载，0 纯 CPU，-999 表示不修改）")] = -999,
@@ -490,63 +490,25 @@ def register(mcp) -> None:
                 return ok({"loaded": target_rec["id"], **info})
 
             if action == "chat":
-                from services.gguf_model_service import is_image_to_svg_model
-                from services.local_ai_engine_service import format_web_search_prompt, search_web_context
-
-                chat_imgs = _parse_path_list(image_path, ref_images)
-                chat_vids = _parse_path_list(video_path)
-                chat_auds = _parse_path_list(audio_path)
-                chat_docs = _parse_path_list(doc_path)
-                is_img2svg = is_image_to_svg_model(target_rec)
-                if is_img2svg:
-                    if not chat_imgs:
-                        return fail("该模型为「图转矢量 SVG」专用视觉模型，请通过 image_path 传入待矢量化的图片路径")
-                elif not prompt.strip() and not chat_imgs and not chat_vids and not chat_auds and not chat_docs:
+                user_msg: dict[str, Any] = {"role": "user", "content": prompt}
+                for field, paths in (
+                    ("images", _parse_path_list(image_path, ref_images)),
+                    ("videos", _parse_path_list(video_path)),
+                    ("audios", _parse_path_list(audio_path)),
+                    ("docs", _parse_path_list(doc_path)),
+                ):
+                    if paths:
+                        user_msg[field] = paths
+                if not prompt.strip() and len(user_msg) == 2:
                     return fail("chat 需要提供 prompt、image_path、video_path、audio_path 或 doc_path")
 
                 eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
-                sources = search_web_context(prompt.strip()) if (not is_img2svg and web_search and prompt.strip()) else []
-                final_prompt = format_web_search_prompt(prompt.strip(), sources) if sources else prompt
-                user_msg: dict[str, Any] = {"role": "user", "content": final_prompt}
-                if chat_imgs:
-                    user_msg["images"] = chat_imgs
-                if chat_vids:
-                    user_msg["videos"] = chat_vids
-                if chat_auds:
-                    user_msg["audios"] = chat_auds
-                if chat_docs:
-                    user_msg["docs"] = chat_docs
-                lp = eng_svc.get_launch_params(str(target_rec.get("id") or ""))
-                if is_img2svg:
-                    eff_temp = float(temperature) if temperature >= 0.0 else 0.0
-                    eff_max_tok = int(max_tokens) if max_tokens >= 0 else 0
-                else:
-                    eff_temp = float(temperature) if temperature >= 0.0 else float(lp.get("temperature", 0.7))
-                    eff_max_tok = int(max_tokens) if max_tokens >= 0 else int(lp.get("max_tokens", 4096))
-                if enable_agent and str(target_rec.get("capability") or "chat") not in ("svg",):
-                    from services.local_ai_agent_harness import LocalAgentHarness
-
-                    harness = LocalAgentHarness(eng_svc, cfg)
-                    res = harness.run_turn(
-                        [user_msg],
-                        session_id=f"mcp_{int(time.time())}",
-                        temperature=eff_temp,
-                        max_tokens=eff_max_tok,
-                        enable_thinking=enable_thinking,
-                    )
-                else:
-                    res = eng_svc.stream_chat_completion(
-                        [user_msg],
-                        temperature=eff_temp,
-                        max_tokens=eff_max_tok,
-                        enable_thinking=enable_thinking,
-                    )
-                extra_out: dict[str, Any] = {}
-                if res.get("svg_code"):
-                    svg_p = eng_svc.save_svg_artifact(res["svg_code"])
-                    if svg_p:
-                        extra_out["svg_path"] = svg_p
-                return ok({"model": target_rec["title"], "model_id": target_rec["id"], "sources": sources, **extra_out, **res})
+                # 旧调用方可能仍携带 enable_agent / web_search，接口只负责模型推理。
+                res = eng_svc.stream_chat_completion(
+                    [user_msg], direct=True, temperature=temperature, max_tokens=max_tokens,
+                    enable_thinking=enable_thinking,
+                )
+                return ok({"model": target_rec["title"], "model_id": target_rec["id"], **res})
 
             if action == "generate_image":
                 if not prompt.strip():

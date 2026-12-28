@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import io
 import json
 from pathlib import Path
+import subprocess
+import sys
 import tarfile
 import threading
 import time
@@ -124,13 +126,13 @@ def test_select_ai_engine_asset_cross_platform_and_gpu_backends() -> None:
     assert sd_vk and "vulkan" in sd_vk["name"]
 
 
-def test_extension_store_nested_targz_install_and_pre_modify_hook(tmp_path: Path) -> None:
+def test_extension_store_nested_targz_install_and_pre_modify_hook(tmp_path: Path, monkeypatch) -> None:
     cfg = _TempConfig(tmp_path)
     store = ExtensionStore(cfg)
 
     # 构造模拟嵌套目录 + 相对软链的官方 tar.gz 包
     buf = io.BytesIO()
-    exe_name = "llama-server.exe" if Path("a").drive else "llama-server"
+    exe_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
     with tarfile.open(fileobj=buf, mode="w:gz") as tf:
         script_bytes = b"#!/bin/sh\necho 'version: 13024 (abc1234)'\n"
         ti = tarfile.TarInfo(name=f"llama-b13024/{exe_name}")
@@ -144,6 +146,14 @@ def test_extension_store_nested_targz_install_and_pre_modify_hook(tmp_path: Path
         tf.addfile(ti_lib, io.BytesIO(lib_bytes))
 
     archive_bytes = buf.getvalue()
+
+    if sys.platform == "win32":
+        # Windows 无法直接运行 tar 中的 sh 脚本，检查实际解压出的内容。
+        def probe_version(path, key):
+            assert key == "llama_cpp" and Path(path).read_bytes() == script_bytes
+            return "version: 13024 (abc1234)"
+
+        monkeypatch.setattr(store, "_version", probe_version)
 
     class _Handler(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -350,6 +360,8 @@ def test_local_ai_engine_streaming_think_svg_and_global_binding(tmp_path: Path) 
                 self.wfile.write(b'{"status":"ok"}')
 
         def do_POST(self):
+            # 先读完请求，避免 Windows 在关闭连接时重置尚未读完的 TCP 流。
+            self.rfile.read(int(self.headers.get("Content-Length", 0)))
             if self.path == "/v1/chat/completions":
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
@@ -363,6 +375,8 @@ def test_local_ai_engine_streaming_think_svg_and_global_binding(tmp_path: Path) 
                     self.wfile.write(f"data: {json.dumps(p, ensure_ascii=False)}\n\n".encode("utf-8"))
                     self.wfile.flush()
                 self.wfile.write(b"data: [DONE]\n\n")
+            else:
+                self.send_error(404)
 
         def log_message(self, *args):
             pass
@@ -400,21 +414,203 @@ def test_local_ai_engine_streaming_think_svg_and_global_binding(tmp_path: Path) 
         srv.server_close()
 
 
+def test_context_auto_expands_and_fixed_mode_trims_whole_turns(tmp_path: Path) -> None:
+    import httpx
+    from services._local_ai_engine.context_window import (
+        AUTO_CONTEXT, initial_context, history_for_chat, memory_context_limit,
+    )
+
+    native = 1_048_576
+    messages = [{"role": "system", "content": "system"}]
+    for i in range(19):
+        messages.extend([{"role": "user", "content": f"q{i}"}, {"role": "assistant", "content": f"a{i}"}])
+    messages.append({"role": "user", "content": "now"})
+    assert len(history_for_chat(messages[1:], native)) == 39
+    assert initial_context(3072, 4096) == 3072
+    assert initial_context(native, 32768) == 65536
+    assert initial_context(native, 4096, minimum=131073) == 262144
+    assert initial_context(native, 4096, minimum=2_000_000) == native
+
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    assert eng.get_launch_params()["ctx_size"] == AUTO_CONTEXT
+    rec = {"id": "test", "title": "Test", "capability": "chat", "llama_context_size": 8192,
+           "llama_adaptive_context": True, "llama_allocated_context": 8192, "llama_native_context": native}
+    eng._loaded_model = rec
+    sent = []
+    def backend(req):
+        payload = json.loads(req.content)
+        if req.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": len(payload["messages"]) * 500})
+        sent.append(payload)
+        return httpx.Response(200, text='data: {"choices":[{"delta":{"content":"done"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n')
+
+    def expand(record, *, minimum_context, **kwargs):
+        assert not eng._active_generations
+        assert minimum_context == 24096
+        eng._loaded_model = dict(record, llama_context_size=32768, llama_allocated_context=32768)
+
+    real = httpx.Client
+    with (
+        patch.object(type(eng), "api_base_url", "http://localhost/v1"),
+        patch.object(type(eng), "is_llama_running", True),
+        patch("services.local_ai_engine_service.httpx.Client", side_effect=lambda **kw: real(transport=httpx.MockTransport(backend))),
+        patch.object(eng, "load_model", side_effect=expand) as load,
+    ):
+        response = eng.stream_chat_completion(messages)
+        assert response["answer"] == "done" and len(sent) == 1
+        assert sent[0]["messages"] == messages and load.call_count == 1
+        eng._loaded_model = dict(rec, llama_adaptive_context=False)
+        eng.stream_chat_completion(messages)
+        assert load.call_count == 1
+        assert sent[1]["messages"] == [messages[0], *messages[-7:]]
+        assert sent[1]["messages"][1]["role"] == "user" and sent[1]["messages"][-1]["content"] == "now"
+        assert len(messages) == 40
+
+    # 估算工具只读模型布局，内存紧张时避免强行分配超长 KV。
+    import subprocess
+    executable = tmp_path / "llama-server.exe"
+    (tmp_path / "llama-fit-params.exe").touch()
+    with (
+        patch("subprocess.run", return_value=subprocess.CompletedProcess([], 0, stdout="Vulkan0 7000 40000 700\nHost 3000 0 100\n")),
+        patch("services.gguf_model_service.detect_hardware_budget", return_value={"avail_ram_gb": 20, "free_vram_gb": 10}),
+    ):
+        limit = memory_context_limit(executable, tmp_path / "demo.gguf", native, gpu_id=0, use_gpu=True,
+                                     kv="q8_0", parallel=1, flash=True, ple="", projector="")
+        assert 65536 < limit < native
+
+
+def test_context_selector_persists_global_and_single_model_settings(tmp_path: Path) -> None:
+    cfg = _TempConfig(tmp_path)
+    page = _fake_page()
+    model = tmp_path / "model.gguf"
+    model.write_bytes(_build_synthetic_gguf_bytes(
+        [("general.architecture", "llama"), ("llama.context_length", 1048576)], []
+    ))
+    rec = GgufModelService.instance(cfg).import_local_gguf(model, capability="chat")
+    view = LocalAiView(page, cfg)
+    assert view.param_ctx_dropdown.value == "-1" and "1M" in view._context_label.value
+    view.param_ctx_dropdown.value = "0"
+    view._on_save_launch_params()
+    assert view.engine_service.get_launch_params()["ctx_size"] == 0
+    view._on_context_settings()
+    dialog = page.show_dialog.call_args.args[0]
+    dropdown, custom, _ = dialog.content.content.controls[1].controls
+    assert {"", "-1", "0", "1048576", "custom"} <= {o.key for o in dropdown.options}
+    dropdown.value = "custom"
+    custom.value = "192k"
+    dialog.actions[0].controls[-1].controls[-1].on_click(None)
+    assert view.engine_service.get_launch_params(rec["id"])["ctx_size"] == 196608
+    assert view.engine_service.get_launch_params()["ctx_size"] == 0
+    assert "192K" in view._context_label.value
+
+
+def test_chat_budget_and_reasoning_only_retry(tmp_path: Path) -> None:
+    import httpx
+    from services._local_ai_engine.llama_runtime_mixin import _apply_chat_budget
+
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    eng._loaded_model = {"id": "demo", "capability": "chat", "llama_context_size": 8192}
+    calls = []
+    results = [
+        ({"reasoning_content": "只有思考"}, "length"),
+        ({"content": "正式回复"}, "stop"),
+        ({"content": "部分正文"}, "length"),
+        ({"reasoning_content": "准备调用", "tool_calls": [{"index": 0, "function": {"name": "demo"}}]}, "tool_calls"),
+    ]
+
+    def handle(request):
+        if request.url.path.endswith("/input_tokens"):
+            return httpx.Response(200, json={"input_tokens": 611})
+        calls.append(json.loads(request.content))
+        delta, reason = results.pop(0)
+        events = [{"choices": [{"delta": delta}]}, {"choices": [{"delta": {}, "finish_reason": reason}]}]
+        return httpx.Response(200, text="".join(f"data: {json.dumps(ev)}\n\n" for ev in events) + "data: [DONE]\n\n")
+
+    transport = httpx.MockTransport(handle)
+    real_client = httpx.Client
+    with (
+        patch.object(type(eng), "api_base_url", "http://localhost/v1"),
+        patch("services.local_ai_engine_service.httpx.Client", side_effect=lambda **kw: real_client(transport=transport)),
+    ):
+        msgs = [{"role": "user", "content": "你好"}]
+        result = eng.stream_chat_completion(msgs, max_tokens=32768)
+        assert calls[0]["max_tokens"] == 7581 and 0 < calls[0]["reasoning_budget_tokens"] < 7581
+        assert calls[1]["reasoning_budget_tokens"] == 0 and not calls[1]["chat_template_kwargs"]["enable_thinking"]
+        assert result["retried_without_thinking"] and result["answer"] == "正式回复"
+        assert result["finish_reason"] == "stop" and result["tokens"] == 2
+        result = eng.stream_chat_completion(msgs)
+        assert result["answer"] == "部分正文" and result["finish_reason"] == "length"
+        result = eng.stream_chat_completion(msgs)
+        assert result["tool_calls"] and not result["retried_without_thinking"] and len(calls) == 4
+
+    with real_client(transport=transport) as client:
+        payload = {"messages": msgs, "max_tokens": 32768}
+        _apply_chat_budget(client, "http://localhost/v1", payload, 65536, limit_thinking=True)
+        assert payload["max_tokens"] == 32768
+        with pytest.raises(ValueError, match="上下文"):
+            _apply_chat_budget(client, "http://localhost/v1", payload, 512, limit_thinking=True)
+
+
+def test_tiny_image_and_retry_from_saved_conversation(tmp_path: Path) -> None:
+    import base64
+    from PIL import Image
+    from services.local_ai_engine_service import encode_image_for_vlm
+
+    cfg = _TempConfig(tmp_path)
+    model = tmp_path / "vision.gguf"
+    model.write_bytes(b"GGUF")
+    rec = GgufModelService.instance(cfg).import_local_gguf(model, capability="vision")
+    img = tmp_path / "icon.png"
+    Image.new("RGB", (55, 64), "red").save(img)
+    uri = encode_image_for_vlm(img)
+    with Image.open(io.BytesIO(base64.b64decode(uri.split(",")[1]))) as decoded:
+        assert decoded.size == (330, 384)
+    with Image.open(img) as original:
+        assert original.size == (55, 64)
+
+    view = LocalAiView(_fake_page(), cfg)
+    question = {"role": "user", "images": [str(img)], "content": "这是什么"}
+    blank = {"role": "assistant", "thinking": "仅返回思考", "content": ""}
+    session = view._current_session()
+    session["messages"] = [question, blank]
+    view.prompt_input.value = "还没发的草稿"
+    with (
+        patch.object(view, "_ensure_engine_installed_blocking"),
+        patch.object(view.engine_service, "load_model"),
+        patch.object(view.engine_service, "stream_chat_completion", return_value={"thinking": "", "answer": "图标"}) as stream,
+    ):
+        view._on_send_click(retry_msg=blank)
+        for _ in range(100):
+            if not view._is_generating:
+                break
+            time.sleep(0.02)
+        assert stream.call_count == 1 and not stream.call_args.kwargs["enable_thinking"]
+        assert stream.call_args.args[0][-1] == question
+        assert view.prompt_input.value == "还没发的草稿"
+        assert session["messages"][:2] == [question, blank]
+        assert session["messages"][-1]["content"] == "图标"
+
+
 def test_engine_upgrade_required_error_on_unknown_architecture(tmp_path: Path) -> None:
     cfg = _TempConfig(tmp_path)
     eng = LocalAiEngineService(cfg)
     dummy_model = tmp_path / "brand_new_qwen5.gguf"
     dummy_model.write_bytes(b"GGUF")
 
-    fake_bin = tmp_path / "fake_llama_server.sh"
-    fake_bin.write_text("#!/bin/sh\necho 'llama_model_load: error loading model: unknown model architecture: qwen5' >&2\nexit 1\n", encoding="utf-8")
-    fake_bin.chmod(0o755)
+    fake_bin = tmp_path / "fake_llama_server.py"
+    fake_bin.write_text("import sys\nsys.exit('llama_model_load: error loading model: unknown model architecture: qwen5')\n", encoding="utf-8")
+    spawn = subprocess.Popen
 
-    with patch.object(eng, "_resolve_engine_binary", return_value=fake_bin):
-        with pytest.raises((EngineUpgradeRequiredError, RuntimeError)) as exc_info:
+    def run_fake(cmd, **kwargs):
+        if cmd[0] == str(fake_bin):
+            cmd = [sys.executable, *cmd]
+        return spawn(cmd, **kwargs)
+
+    with patch.object(eng, "_resolve_engine_binary", return_value=fake_bin), patch.object(subprocess, "Popen", side_effect=run_fake):
+        with pytest.raises(EngineUpgradeRequiredError):
             eng.load_model({"id": "test:Q4", "title": "Qwen5", "capability": "chat", "model_path": str(dummy_model)})
-        if not Path("a").drive:
-            assert isinstance(exc_info.value, EngineUpgradeRequiredError)
 
 
 def test_local_ai_view_capability_adaptation_layout_and_mcp(tmp_path: Path) -> None:
@@ -508,7 +704,7 @@ def test_web_search_context_and_prompt_formatting() -> None:
     with patch("services.local_ai_engine_service.httpx.get", side_effect=_fake_get):
         sources = search_web_context("Python 3.13 新特性", max_results=4)
 
-    assert len(sources) == 2
+    assert len(sources) == 1  # Flet 与本次 Python 3.13 问题无关
     assert sources[0]["title"] == "Python 3.13 正式发布新特性一览"
     assert sources[0]["url"] == "https://example.org/python313"
     assert "Python 3.13 带来了更快解释器" in sources[0]["excerpt"]
@@ -517,6 +713,150 @@ def test_web_search_context_and_prompt_formatting() -> None:
     assert "[1] 标题：Python 3.13 正式发布新特性一览" in augmented
     assert "https://example.org/python313" in augmented
     assert "Python 3.13 有哪些新特性？" in augmented
+
+
+def test_web_search_recovers_topic_and_checks_release_sources(tmp_path: Path) -> None:
+    import httpx
+    from services._local_ai_engine.web_query import resolve_web_query, release_answer, release_target
+
+    turns = [
+        {"role": "user", "content": "去找下flet最新版本"},
+        {"role": "assistant", "content": "错误答案 v5.79.0", "sources": [{"title": "去（汉语文字）"}]},
+        {"role": "user", "content": "你确定你找对了吗"},
+        {"role": "assistant", "content": "没找对", "sources": [{"title": "你（汉语文字）"}]},
+        {"role": "user", "content": "找啊"},
+    ]
+    for n in (1, 3, 5):
+        assert resolve_web_query(turns[:n]) == "flet 最新版本"
+    assert resolve_web_query([turns[-1]]) == ""
+    assert resolve_web_query([{"role": "user", "content": "私人草稿"}, turns[-1]]) == ""
+    assert resolve_web_query([*turns, {"role": "user", "content": "去找下numpy最新版本"}]) == "numpy 最新版本"
+    assert resolve_web_query([*turns, {"role": "user", "content": "这是什么", "images": ["private.png"]}]) == ""
+    assert resolve_web_query([{"role": "user", "content": r"帮我查下 C:\work\notes.txt"}]) == ""
+    assert release_target("flet-dev/flet 最新版") == "flet-dev/flet"
+    assert not release_target("Flet 最新版本有哪些变化")
+    assert "未能" in release_answer("flet 最新版本", [])
+
+    def response(url, **_):
+        data = {
+            "https://pypi.org/pypi/flet/json": {"info": {
+                "version": "2.8.3", "project_urls": {"Repository": "https://github.com/flet-dev/flet"}
+            }},
+            "https://api.github.com/repos/flet-dev/flet/releases/latest": {
+                "tag_name": "v2.8.3", "published_at": "2026-04-01T12:00:00Z",
+            },
+        }
+        return httpx.Response(200, json=data[url], request=httpx.Request("GET", url))
+
+    cfg = _TempConfig(tmp_path)
+    view = LocalAiView(_fake_page(), cfg)
+    session = view._current_session()
+    session["messages"] = list(turns)
+    view._enable_web_search = True
+    view._set_generating_ui(True)
+    with (
+        patch("services.local_ai_engine_service.httpx.get", side_effect=response) as get,
+        patch.object(view.engine_service, "load_model") as load,
+        patch.object(view.agent_harness, "run_turn") as agent,
+        patch.object(view, "_run_on_ui", side_effect=lambda f: f()),
+    ):
+        view._run_chat_stream_worker(
+            {"id": "fixture", "title": "Fixture", "capability": "chat"}, session, turns,
+            threading.Event(), ft.Text(), ft.Container(), ft.Text(), ft.Text(), ft.ProgressBar(),
+        )
+    assert get.call_count == 2
+    load.assert_not_called()
+    agent.assert_not_called()
+    reply = session["messages"][-1]
+    assert reply["web_query"] == "flet 最新版本" and len(reply["sources"]) == 2
+    assert "2.8.3" in reply["content"] and "5.79.0" not in reply["content"]
+    assert resolve_web_query([reply, turns[-1]]) == "flet 最新版本"
+    reply["sources"][1]["version"] = "2.8.4"
+    conflict = release_answer(reply["web_query"], reply["sources"])
+    assert "2.8.3" in conflict and "2.8.4" in conflict and "不同" in conflict
+
+
+@pytest.mark.parametrize("text", [
+    "这次怎么这么快", "我是说filet", "我是说 Flet", "?", "？", "？！", "...", "确认", "对", "继续",
+    "你查的什么", "你搜索的结果不对", "为什么我说什么他都在联网检索", "我说的是最新版本",
+    "帮我把这张图压缩到 500KB", "查找当前目录下的文件", "你能做什么", "帮我写查询实时天气的脚本",
+    "别再搜了", "不用联网，告诉我 Flet 最新版本", "don't search the web for the latest release",
+])
+def test_web_search_does_not_treat_conversation_as_a_query(text: str) -> None:
+    from services._local_ai_engine.web_query import resolve_web_query
+
+    previous = {"role": "assistant", "web_query": "flet 最新版本", "content": "上次回答"}
+    assert not resolve_web_query([previous, {"role": "user", "content": text}])
+
+
+def test_web_search_requires_intent_and_respects_topic_changes() -> None:
+    from services._local_ai_engine.web_query import resolve_web_query
+
+    def user(text):
+        return {"role": "user", "content": text}
+
+    history = [user("帮我搜一下 Flet 教程"), {"role": "assistant", "web_query": "Flet 教程"}]
+    assert resolve_web_query(history) == ""
+    assert resolve_web_query([*history, user("再查一遍")]) == "Flet 教程"
+    assert not resolve_web_query([*history, user("帮我改代码"), {"role": "assistant", "content": "好的"}, user("找啊")])
+    assert resolve_web_query([*history, user("搜索一下 Python 文档")]) == "Python 文档"
+    assert resolve_web_query([user("明天上海天气怎么样")]) == "明天上海天气怎么样"
+    assert resolve_web_query([user("Flet最新版本")]) == "Flet 最新版本"
+    assert resolve_web_query([user("please look up Flet docs")]) == "Flet docs"
+
+
+def test_worker_skips_web_even_when_enabled_for_conversational_followups(tmp_path: Path) -> None:
+    from views.ai._local_ai import generation_workers_mixin as worker
+
+    cfg = _TempConfig(tmp_path)
+    cfg.set_config_value("local_ai_enable_web_search", True)
+    view = LocalAiView(_fake_page(), cfg)
+    assert view._web_label.value == "按需联网"
+    session = view._current_session()
+    session["messages"] = [{"role": "assistant", "web_query": "flet 最新版本", "content": "上次回答"}]
+    rec = {"id": "fixture", "title": "Fixture", "capability": "chat"}
+    with (
+        patch.object(view, "_ensure_engine_installed_blocking"),
+        patch.object(view.engine_service, "load_model"),
+        patch.object(view, "_run_on_ui", side_effect=lambda f: f()),
+        patch.object(view.agent_harness, "run_turn", return_value={"answer": "本地回答", "thinking": ""}) as local,
+        patch.object(worker, "search_web_context", return_value=[]) as search,
+    ):
+        def send(text):
+            session["messages"].append({"role": "user", "content": text})
+            view._set_generating_ui(True)
+            view._run_chat_stream_worker(
+                rec, session, list(session["messages"]), threading.Event(),
+                ft.Text(), ft.Container(), ft.Text(), ft.Text(), ft.ProgressBar(),
+            )
+            return session["messages"][-1]
+
+        for text in ("这次怎么这么快", "我是说filet", "?", "？"):
+            reply = send(text)
+            assert reply["content"] == "本地回答" and not reply["sources"] and not reply["web_query"]
+            assert local.call_args.args[0][-1]["content"] == text
+        search.assert_not_called()
+        assert local.call_count == 4
+        send("帮我搜一下 Flet 教程")
+        search.assert_called_once_with("Flet 教程", max_results=5)
+        view._on_toggle_web_search()
+        assert view._web_label.value == "联网搜索"
+        assert send("去找下flet最新版本")["content"] == "本地回答"
+        assert search.call_count == 1
+
+
+def test_web_search_filters_unrelated_dictionary_results():
+    import httpx
+
+    def response(url, **_):
+        if "bing.com" in url:
+            return httpx.Response(200, text="<rss><channel><item><title>找（汉语汉字）</title>"
+                                           "<link>https://example.com/dict</link></item></channel></rss>")
+        assert "wikipedia.org" in url
+        return httpx.Response(200, json={"query": {"search": [{"title": "你", "snippet": "汉语字典"}]}})
+
+    with patch("services.local_ai_engine_service.httpx.get", side_effect=response):
+        assert search_web_context("Flet 更新内容") == []
 
 
 def test_online_model_plaza_chinese_intent_search(tmp_path: Path) -> None:
@@ -1319,7 +1659,8 @@ def test_model_cache_reuse_and_storage_cleanup(tmp_path: Path):
             loaded_paths.append(path_str)
 
     with patch("onnxruntime.InferenceSession", side_effect=_DummyOrtSession):
-        create_onnx_session(model_path=raw_model, config_service=cfg, enable_model_cache=True)
+        # .optimized.onnx 只供 CPU 复用，GPU 使用对应后端的原生缓存。
+        create_onnx_session(model_path=raw_model, config_service=cfg, enable_model_cache=True, use_gpu=False)
     assert loaded_paths == [str(opt_model)], "存在新鲜 .optimized.onnx 时应直接加载优化后文件复用"
 
     # 2. 构造完整数据目录（含正式模型、CoreML 编译缓存、孤儿 .part、暂停中续传 .part、temp 与 output）
@@ -1382,6 +1723,108 @@ def test_model_cache_reuse_and_storage_cleanup(tmp_path: Path):
     assert out_file.exists(), "用户输出目录文件必须完好保留"
 
 
+def test_chat_window_reuses_bubbles_and_preserves_history(tmp_path: Path) -> None:
+    cfg = _TempConfig(tmp_path)
+    page = _fake_page()
+    page.session = None
+    view = LocalAiView(page, cfg)
+    session = view._current_session()
+    messages = session["messages"]
+    messages.extend({"role": "user", "content": str(i)} for i in range(1000))
+    with patch.object(view, "_build_message_bubble", wraps=view._build_message_bubble) as build:
+        view._render_current_conversation()
+        assert build.call_count == 24
+        first = list(view.messages_col.controls)
+        assert view._chat_range.value == "977–1000 / 1000"
+        messages.append({"role": "assistant", "content": "latest", "thinking": "thought " * 2000})
+        view._render_current_conversation()
+        assert build.call_count == 25
+        assert all(a is b for a, b in zip(first[1:], view.messages_col.controls[:-1]))
+        assert len(view._chat_rows) == len(view.messages_col.controls) == 24
+        # 折叠的推理内容不进入发往 Flutter 的控件树。
+        thought = view.messages_col.controls[-1].content.controls[0].content.controls[1]
+        button, body = thought.controls
+        assert body.content is None
+        button.on_click(None)
+        assert body.visible and len(body.content.value) > 10000
+        button.on_click(None)
+        assert body.content is None
+        messages[-2]["content"] = "changed in place"
+        view._render_current_conversation()
+        assert build.call_count == 26
+    # 浏览窗口不能改变持久化内容或会话总条数。
+    view._move_chat_window(-1)
+    assert len(messages) == 1001
+    view.engine_service.save_sessions([session])
+    saved = view.engine_service.load_sessions()[0]["messages"]
+    assert len(saved) == 1001 and saved[0]["content"] == "0" and saved[-1]["content"] == "latest"
+    view._on_new_session()
+    assert not view._chat_nav.visible and not view._chat_rows and not view.messages_col.controls
+    view._select_session(session["id"])
+    assert view._chat_visible_end == 1001 and len(view._chat_rows) == 24
+
+
+@pytest.mark.asyncio
+async def test_chat_window_edges_and_live_read_position(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    page = _fake_page()
+    page.session = None
+    view = LocalAiView(page, _TempConfig(tmp_path))
+    session = view._current_session()
+    messages = session["messages"]
+    messages.extend({"role": "user", "content": str(i)} for i in range(61))
+    live = ft.Container(content=ft.Text("streaming"))
+    view._active_live_state = {"session_id": session["id"], "card": live}
+    view._set_generating_ui(True)
+    view._render_current_conversation(latest=True)
+    initial = list(view.messages_col.controls)
+    assert initial[-1] is live
+    assert not view.messages_col.auto_scroll
+
+    async def settle():
+        fn, *args = page.run_task.call_args.args
+        await fn(*args)
+
+    with patch.object(view.messages_col, "scroll_to", new_callable=AsyncMock) as scroll:
+        # Flet 节流后最后一帧可能只有 END 通知，没有 scroll_delta。
+        view._on_messages_scroll(SimpleNamespace(pixels=3, max_scroll_extent=1800, scroll_delta=-9))
+        view._on_messages_scroll(SimpleNamespace(pixels=0, max_scroll_extent=1800, event_type=ft.ScrollType.END))
+        assert view._chat_visible_end == 49 and not view._follow_chat_bottom
+        assert len(view.messages_col.controls) == 24 and view.messages_col.controls[12] is initial[0]
+        await settle()
+        scroll.assert_awaited_with(scroll_key=initial[0].key, duration=0)
+        for i, control in enumerate(view.messages_col.controls):
+            control._chat_height = 40 + i
+        view._on_messages_scroll(SimpleNamespace(pixels=1800, max_scroll_extent=1800, scroll_delta=8))
+        await settle()
+        scroll.assert_awaited_with(offset=1800 - sum(50 + i for i in range(12)), duration=0)
+        assert view._chat_visible_end == 61 and view.messages_col.controls[-1] is live
+
+        # 回复完成时不把正在回看的用户强行拉到底部；回到最新后可看到最终回复。
+        view._move_chat_window(-1)
+        await settle()
+        older = list(view.messages_col.controls)
+        messages.append({"role": "assistant", "content": "final answer"})
+        view._finish_live_reply()
+        assert view._chat_visible_end == 49
+        assert all(a is b for a, b in zip(view.messages_col.controls, older))
+        view._move_chat_window(0)
+        await settle()
+        assert view._follow_chat_bottom and view._chat_visible_end == 62
+        assert view._chat_window_end is None and view.messages_col.controls[-1] is not live
+        scroll.assert_awaited_with(offset=-1, duration=0)
+
+        # 防止上一会话的排队滚动跳转误作用到新会话。
+        view._move_chat_window(-1)
+        delayed = page.run_task.call_args.args
+        view._on_new_session()
+        scroll.reset_mock()
+        await delayed[0](*delayed[1:])
+        scroll.assert_not_awaited()
+
+
 def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path):
     """验证热加载连续对话不闪准备条、切页不断流、顶栏等高以及真实输入输出模态校准。"""
     from services.gguf_model_service import _is_auxiliary_repo, resolve_model_io_modalities
@@ -1428,31 +1871,34 @@ def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path
     top_bar_ctrl = view.content.controls[0]
     assert top_bar_ctrl.height == 36
 
-    # 模拟模型已在后台常驻运行
+    # 走一次真实启动参数解析，模拟已就绪的后台进程，后续追问应复用它。
     mock_proc = MagicMock()
     mock_proc.poll.return_value = None
-    eng_svc._llama_proc = mock_proc
-    eng_svc._llama_port = 18999
-    eng_svc._loaded_model = dict(rec)
+    mock_proc.stderr = io.BytesIO()
+    with (
+        patch.object(eng_svc, "_resolve_engine_binary", return_value=tmp_path / "llama-server"),
+        patch("services.local_ai_engine_service.subprocess.Popen", return_value=mock_proc),
+        patch("services.local_ai_engine_service.httpx.Client") as client,
+        patch("services.gguf_model_service.detect_hardware_budget", return_value={}),
+    ):
+        client.return_value.__enter__.return_value.get.return_value.status_code = 200
+        eng_svc.load_model(rec)
+    device = "Vulkan0 · NVIDIA GeForce RTX 4070 · GPU 41/41 层"
+    eng_svc._loaded_model["llama_device_summary"] = device
 
     stream_gate = threading.Event()
     chunk_pushed = threading.Event()
-    load_calls = 0
-
-    def _fake_load(r, **kw):
-        nonlocal load_calls
-        load_calls += 1
-        return {"mode": "chat"}
+    long_answer = "完整长回复" * 1200
 
     def _fake_stream(msgs, *, on_chunk=None, **kw):
         if on_chunk:
             on_chunk({"thinking": "先梳理要点", "answer": "", "ttft_ms": 18.0, "tps": 42.0})
-            on_chunk({"thinking": "先梳理要点", "answer": "第一段实时流式内容", "ttft_ms": 18.0, "tps": 45.0})
+            on_chunk({"thinking": "先梳理要点", "answer": long_answer, "ttft_ms": 18.0, "tps": 45.0})
             chunk_pushed.set()
         stream_gate.wait(timeout=3.0)
         return {
             "thinking": "先梳理要点",
-            "answer": "第一段实时流式内容，完整结束。",
+            "answer": long_answer,
             "svg_code": "",
             "ttft_ms": 18.0,
             "tps": 45.0,
@@ -1460,8 +1906,11 @@ def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path
         }
 
     with (
-        patch.object(view, "_ensure_engine_installed_blocking"),
-        patch.object(eng_svc, "load_model", side_effect=_fake_load),
+        patch.object(view, "_ensure_engine_installed_blocking") as install,
+        patch.object(view, "_refresh_market_feed"),
+        patch.object(view, "_safe_update_many", wraps=view._safe_update_many) as patches,
+        patch.object(eng_svc, "_resolve_engine_binary", side_effect=AssertionError("不应重启模型")) as resolve,
+        patch.object(eng_svc, "unload_model") as unload,
         patch.object(eng_svc, "stream_chat_completion", side_effect=_fake_stream),
     ):
         view.prompt_input.value = "连续追问第二轮"
@@ -1472,16 +1921,24 @@ def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path
         live_col = live_card.content.controls[0].content
         assert live_col.controls[1].visible is False
         assert chunk_pushed.wait(timeout=2.0)
-        assert load_calls == 0
-        assert live_col.controls[-1].value == "第一段实时流式内容"
-        assert live_card.content.controls[1].content.value == "45.0 tokens/s"
+        install.assert_not_called()
+        resolve.assert_not_called()
+        assert view.load_btn.disabled
+        view._on_toggle_load_click()
+        unload.assert_not_called()
+        view._use_installed_model("other")
+        assert view._selected_model_id == rec["id"]
+        assert live_col.controls[-1].value == "…" + long_answer[-4096:]
+        assert any(call.args[0][0] is live_card for call in patches.call_args_list if call.args[0])
+        assert live_card.content.controls[1].content.value == f"45.0 tokens/s · {device}"
+        assert device in view._format_compute_policy_summary()
 
         # 流式过程中切换至「模型广场」再切回「对话创作」，实时回复卡片不丢失、不断流
         view._switch_to_mode("market")
         assert top_bar_ctrl.height == 36
         view._switch_to_mode("studio")
         assert view.messages_col.controls[-1] is live_card
-        assert live_col.controls[-1].value == "第一段实时流式内容"
+        assert live_col.controls[-1].value == "…" + long_answer[-4096:]
 
         stream_gate.set()
         for _ in range(40):
@@ -1490,8 +1947,11 @@ def test_streaming_warm_session_tab_persistence_and_io_modalities(tmp_path: Path
             time.sleep(0.03)
 
     assert view._is_generating is False
+    assert not view.load_btn.disabled
     assert view._active_live_state is None
-    assert view._current_session()["messages"][-1]["content"] == "第一段实时流式内容，完整结束。"
+    completed = view._current_session()["messages"][-1]
+    assert completed["content"] == long_answer
+    assert device in view._format_ai_footer_metrics(completed)
     eng_svc._llama_proc = None
     eng_svc._loaded_model = None
 
@@ -1896,6 +2356,143 @@ def test_shared_ngram_split_pairing_and_accurate_load_error_diagnosis(tmp_path: 
     view = LocalAiView(page, cfg)
     view._switch_to_mode("installed")
     assert _walk_layout_violations(view) == []
+
+
+def test_model_dialog_preserves_hidden_launch_options(tmp_path: Path) -> None:
+    cfg = _TempConfig(tmp_path)
+    model = tmp_path / "local-model.gguf"
+    model.write_bytes(b"GGUF")
+    rec = GgufModelService.instance(cfg).import_local_gguf(model, capability="chat")
+    page = _fake_page()
+    view = LocalAiView(page, cfg)
+    eng = view.engine_service
+    prior = {"threads": 3, "parallel": 2, "temperature": 0.1, "device_mode": "gpu", "n_gpu_layers": -1}
+    eng.save_model_override(rec["id"], prior)
+    view._open_model_params_dialog(rec)
+    dialog = page.show_dialog.call_args.args[0]
+    assert _walk_layout_violations(dialog) == []
+    layers = next(c for c in dialog.content.content.controls if isinstance(c, ft.TextField) and "GPU" in str(c.label))
+    save = dialog.actions[0].controls[-1].controls[-1]
+    layers.value = "0"
+    save.on_click(None)
+    assert eng.resolve_compute_policy(rec["id"])["ngl_cli"] == "0"
+    assert eng.get_model_override(rec["id"]) == {"threads": 3, "parallel": 2, "temperature": 0.1, "n_gpu_layers": 0}
+
+
+def test_llama_auto_budget_and_cancel_during_reload(tmp_path: Path) -> None:
+    from services._local_ai_engine.llama_runtime_mixin import _llama_auto_args
+
+    cfg = _TempConfig(tmp_path)
+    eng = LocalAiEngineService(cfg)
+    main = tmp_path / "Llama-00001-of-00002.gguf"
+    main.write_bytes(_build_synthetic_gguf_bytes([("general.architecture", "llama")], []))
+    (tmp_path / "Llama-00002-of-00002.gguf").write_bytes(b"x" * 1024 * 1024)
+    mm = tmp_path / "mmproj.gguf"
+    mm.write_bytes(b"mmproj")
+    rec = {"id": "test-llama", "model_path": str(main), "mmproj_path": str(mm), "capability": "vision"}
+    # 余量边界处应统计第二卷。显存充足或显式指定设备时不改变用户的分配方案。
+    with patch("services.gguf_model_service.detect_hardware_budget") as budget:
+        budget.return_value = {"vram_gb": 8, "free_vram_gb": 6}
+        assert _llama_auto_args(main, str(mm), 0, set()) == []
+        budget.return_value = {"vram_gb": 8, "free_vram_gb": 2.0005}
+        assert "--no-mmproj-offload" in _llama_auto_args(main, str(mm), 0, set())
+        assert not _llama_auto_args(main, str(mm), 0, {"--device"})
+        assert "--no-mmproj-offload" not in _llama_auto_args(main, "", 0, set())
+
+    eng.save_global_launch_params({"device_mode": "gpu", "n_gpu_layers": -1})
+    eng.save_model_override(rec["id"], {"n_gpu_layers": 0})
+    assert eng.resolve_compute_policy(rec["id"])["ngl_cli"] == "0"
+    assert eng.resolve_compute_policy("other")["ngl_cli"] == "999"
+    eng.save_global_launch_params({"device_mode": "cpu", "n_gpu_layers": 0})
+    eng.save_model_override(rec["id"], {"n_gpu_layers": 7})
+    assert eng.resolve_compute_policy(rec["id"])["ngl_cli"] == "7"
+
+    cancelled = threading.Event()
+    proc = MagicMock()
+    proc.poll.return_value = None
+    proc.stderr = io.BytesIO()
+
+    def stop_at_ready(url):
+        cancelled.set()
+        return MagicMock(status_code=200)
+
+    with (
+        patch.object(eng, "_resolve_engine_binary", return_value=tmp_path / "llama-server"),
+        patch("services.local_ai_engine_service.subprocess.Popen", return_value=proc) as launch,
+        patch("services.local_ai_engine_service.httpx.Client") as client,
+        patch("services._local_ai_engine.llama_runtime_mixin._terminate_proc_tree") as terminate,
+    ):
+        client.return_value.__enter__.return_value.get.side_effect = stop_at_ready
+        with pytest.raises(InterruptedError):
+            eng.load_model(rec, cancel_event=cancelled)
+        terminate.assert_called_with(proc)
+        assert eng.loaded_model is None and eng._loading_proc is None
+        with pytest.raises(InterruptedError):
+            eng.load_model(rec, cancel_event=cancelled)
+        assert launch.call_count == 1
+
+
+def test_qwen4_onefile_does_not_override_embedded_ple_or_overcommit_vram(tmp_path: Path) -> None:
+    from services.gguf_model_service import check_missing_gguf_shards
+    from services._local_ai_engine.llama_runtime_mixin import _llama_device_summary
+
+    cfg = _TempConfig(tmp_path)
+    svc = GgufModelService.instance(cfg)
+    eng = LocalAiEngineService(cfg)
+    main = tmp_path / "Qwen4-IQ2XXS-onefile.gguf"
+    ple = tmp_path / "ple-Qwen4-Q4_0.gguf"
+    mm = tmp_path / "mmproj-Qwen4-F16.gguf"
+    files = [
+        {"path": main.name, "size": 11_032_152_288},
+        {"path": "Qwen4-Q2_K.gguf", "size": 13_154_842_432},
+        {"path": ple.name, "size": 11_520_258_208},
+    ]
+    with patch.object(svc, "_list_remote_repo_files", return_value=("modelscope", files)):
+        detail = svc.inspect_repo_variants("montherland/Qwen4_35B_A3B_GGUF")
+    variants = {v["files"][0]["path"]: v for v in detail["variants"]}
+    assert variants[main.name]["ple"] is None
+    assert variants["Qwen4-Q2_K.gguf"]["ple"]["path"] == ple.name
+
+    # 旧版安装记录和自动扫描都不应拿外置分片覆盖一体包，文件改名后同样适用。
+    main = tmp_path / "renamed.gguf"
+    main.write_bytes(_build_synthetic_gguf_bytes(
+        [("general.architecture", "qwen4exp"), ("qwen4exp.context_length", 8192)],
+        [("token_embd.weight", (64, 128)), ("per_layer_token_embd.weight", (64, 128))],
+    ))
+    mm.write_bytes(b"mmproj")
+    assert not check_missing_gguf_shards(str(main), {"ple_path": str(ple)})
+    ple.write_bytes(b"ple")
+    rec = svc.import_local_gguf(main, mmproj_path=mm, capability="vision")
+    assert not rec["ple_path"]
+    rec["ple_path"] = str(ple)
+
+    def launch_args() -> list[str]:
+        with (
+            patch("services._local_ai_engine.llama_runtime_mixin.sys", platform="win32"),
+            patch.object(eng, "_resolve_engine_binary", return_value=tmp_path / "llama-server.exe"),
+            patch("services.local_ai_engine_service.subprocess.Popen", side_effect=OSError("stop at launch")) as popen,
+            pytest.raises(OSError, match="stop at launch"),
+        ):
+            eng.load_model(rec)
+        return popen.call_args.args[0]
+
+    with patch("services.gguf_model_service.detect_hardware_budget", return_value={"vram_gb": 12, "free_vram_gb": 2}):
+        args = launch_args()
+        assert "--ple" not in args and "-ot" not in args
+        assert args[args.index("-np") + 1] == "1"
+        assert args[args.index("-ngl") + 1] == "auto"
+        assert "--no-mmproj-offload" in args and "--fit-target" in args
+        eng.save_model_override(rec["id"], {"extra_args": "--parallel 2 --mmproj-offload -ub 64 --fit-target 1500"})
+        args = launch_args()
+        assert "-np" not in args and "--no-mmproj-offload" not in args
+        assert args.count("-ub") == args.count("--fit-target") == 1
+
+    discovered = "llama_prepare_model_devices: using device Vulkan0 (NVIDIA GeForce RTX 4070) - 9500 MiB free"
+    assert _llama_device_summary([discovered]) == ""
+    assert _llama_device_summary([discovered, "load_tensors: offloaded 0/41 layers to GPU"]) == "CPU 推理"
+    summary = _llama_device_summary([discovered, "load_tensors: offloaded 32/41 layers to GPU"])
+    assert "RTX 4070" in summary and "32/41" in summary
+    assert summary in LocalAiView._format_ai_footer_metrics({"tps": 12, "llama_device_summary": summary})
 
 
 def test_decoupled_ple_engram_pairing_and_root_error_extraction(tmp_path: Path) -> None:
@@ -2304,7 +2901,8 @@ def test_output_tokens_custom_media_resolutions_and_malformed_tool_json_guard(tm
     assert view._max_tokens_label.value == "输出 4K"
 
     view._on_quick_select_max_tokens(16384)
-    assert view._max_tokens_label.value == "输出 16K"
+    assert view._max_tokens_label.value == "输出 ≤8K"
+    assert "16K" in view.max_tokens_menu.tooltip
     assert eng.get_launch_params()["max_tokens"] == 16384
     assert view.param_max_tokens_dropdown.value == "16384"
 
@@ -2774,6 +3372,8 @@ def test_standalone_dit_flux3_companion_pairing_and_sd_log_buffering(tmp_path):
     with (
         patch("services.gguf_model_service.resolve_external_diffusion_companions", return_value=patched_comp),
         patch.object(eng, "_resolve_engine_binary", return_value=sd_bin),
+        # 固定硬件条件，显存不足时允许一次分层卸载重试。
+        patch.object(eng, "_resolve_sd_vram_offload_plan", return_value=([], True)),
         patch("services.local_ai_engine_service.subprocess.Popen", side_effect=lambda cmd, **kw: _FakeFailingSdProc(cmd)),
     ):
         try:
@@ -2785,8 +3385,10 @@ def test_standalone_dit_flux3_companion_pairing_and_sd_log_buffering(tmp_path):
             assert msg.count("simulated out of memory") == 1
             assert "ggml_metal_free" not in msg
 
-    # 验证确认是 standalone_dit 时只跑一次 --diffusion-model（绝不误回退 -m），且自动附带 --vae / --llm / --llm_vision / -r
-    assert len(captured_cmds) == 1
+    # standalone_dit 重试时也必须使用 --diffusion-model，不能回退到 -m。
+    assert len(captured_cmds) == 2
+    assert "--offload-to-cpu" not in captured_cmds[0] and "--offload-to-cpu" in captured_cmds[1]
+    assert "--diffusion-model" in captured_cmds[1] and "-m" not in captured_cmds[1]
     cmd0 = captured_cmds[0]
     assert "--diffusion-model" in cmd0 and "-m" not in cmd0
     assert "--vae" in cmd0 and str(fake_vae) in cmd0
@@ -4399,7 +5001,8 @@ def test_studio_paste_image_tool_validation_tps_footer_intrinsic_bubble_and_auto
         assert act_res["tps"] == 48.5
         assert captured_calls[-1]["tools"] == AGENT_CORE_TOOLS
         sys_txt = str(captured_calls[-1]["msgs"][0]["content"])
-        assert str(sample_img) in sys_txt
+        # 附件列表按 JSON 序列化，Windows 路径中的反斜杠会转义。
+        assert _json.dumps(str(sample_img), ensure_ascii=False) in sys_txt
 
     # ── 3. 输入框粘贴图片（含 TIFF 自动转 PNG + Finder 文件名残留清理）与全局 Cmd+V 粘贴 ──
     page = _fake_page()

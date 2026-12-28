@@ -81,11 +81,14 @@ def encode_image_for_vlm(image_path: Path, *, max_side: int = 1536) -> str:
     """将本地图片校正方向、白底去透明、缩放至合理长边并编码为 JPEG Data URI。"""
     rgb = _load_normalized_rgb_image(Path(image_path))
     w, h = rgb.size
-    if max(w, h) > max_side:
-        scale = max_side / float(max(w, h))
+    # 很小的截图和图标只会得到几个视觉 token，先等比放大，仍遵守调用方的长边上限。
+    small = max(w, h) < 224
+    target = min(max_side, 384 if small else max(w, h))
+    if target != max(w, h):
+        scale = target / float(max(w, h))
         rgb = rgb.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    rgb.save(buf, format="JPEG", quality=88)
+    rgb.save(buf, format="JPEG", quality=92 if small else 88)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     buf.close()
     return f"data:image/jpeg;base64,{b64}"

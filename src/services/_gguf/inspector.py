@@ -286,6 +286,10 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
 
     tnames = [t[0] for t in tensor_samples]
     has_token_embd = any(t.startswith(("token_embd.", "tok_embeddings.")) for t in tnames)
+    # 一体包自带逐层词表。独立的 PLE 分片也有同名张量，但不含主模型。
+    out["has_embedded_ple"] = "per_layer_token_embd.weight" in tnames and (
+        has_token_embd or out["context_length"] > 0
+    )
     has_first_stage = any(t.startswith(("first_stage_model.", "vae.")) for t in tnames)
     has_cond_stage = any(t.startswith(("cond_stage_model.", "text_encoders.")) for t in tnames)
     has_dit_blocks = any(
@@ -470,6 +474,39 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                 _GGUF_HEADER_CACHE.clear()
             _GGUF_HEADER_CACHE[cache_key] = dict(out)
     return out
+
+
+def select_sibling_projector(model: Path, siblings: list[Path]) -> Optional[Path]:
+    """共享目录中的视觉投影器优先匹配同名主模型，不能被无关的纯文本模型抢用。"""
+    main = inspect_gguf_file(model)
+    projectors = []
+    peers = []
+    for path in siblings:
+        if path.suffix.lower() != ".gguf":
+            continue
+        meta = inspect_gguf_file(path)
+        role = meta.get("aux_role") or ""
+        if role.startswith("mmproj") or "mmproj" in path.name.lower():
+            projectors.append((path, meta))
+        elif not role and meta.get("context_length"):
+            peers.append(meta)
+
+    def score(weight: dict, projector: dict) -> int:
+        name = str(projector.get("name") or "").casefold()
+        if name and name == str(weight.get("name") or "").casefold():
+            return 2
+        family = projector.get("model_hint")
+        return int(bool(family and family in (weight.get("model_hint"), weight.get("architecture"))))
+
+    candidates = []
+    for path, projector in projectors:
+        own = score(main, projector)
+        if any(score(peer, projector) > own for peer in peers):
+            continue
+        candidates.append((own, path))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda pair: pair[0])[1]
 
 
 def resolve_dynamic_capability(

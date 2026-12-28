@@ -1001,24 +1001,6 @@ class GgufRemoteFeedMixin:
             if aux_obj is not None
         )
 
-        # 判断非 -00001-of-00002 命名的单文件主模型是否剥离了 PLE 词表、必须通过 --ple 挂载（如 montherland/Qwen4_35B_A3B_GGUF）
-        non_split_sizes = [
-            int(sl[0].get("size") or 0)
-            for sl in groups.values()
-            if len(sl) == 1 and not _SHARD_RE.match(sl[0]["path"]) and int(sl[0].get("size") or 0) > 2048
-        ]
-        needs_external_ple = bool(
-            best_ple is not None
-            and (
-                has_explicit_ple_file
-                or (
-                    non_split_sizes
-                    and min(non_split_sizes) < 19_500_000_000
-                    and int(best_ple.get("size") or 0) >= 4_000_000_000
-                )
-            )
-        )
-
         seen_quants: set[str] = set()
         variants: list[dict[str, Any]] = []
         for _, shard_list in groups.items():
@@ -1045,8 +1027,16 @@ class GgufRemoteFeedMixin:
                     else:
                         # 上游仓库分卷文件上传不完整且无共享分片，过滤跳过以免用户下载残缺模型
                         continue
-            elif needs_external_ple and best_ple is not None:
-                variant_ple = best_ple
+            elif best_ple is not None:
+                # 同一仓库可能同时提供 onefile 和需要外置词表的版本，按每个文件独立判断。
+                bundled = re.search(
+                    r"(?:^|[-_.])(?:one[-_]?file|all[-_]?in[-_]?one)(?:[-_.]|$)",
+                    Path(first_file["path"]).name,
+                    re.I,
+                )
+                small_main = 2048 < int(first_file.get("size") or 0) < 19_500_000_000
+                if not bundled and (has_explicit_ple_file or (small_main and int(best_ple.get("size") or 0) >= 4_000_000_000)):
+                    variant_ple = best_ple
 
             fname = Path(first_file["path"]).name
             base_quant, score, badge = extract_quant_label(fname)

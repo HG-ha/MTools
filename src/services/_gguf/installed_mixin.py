@@ -22,7 +22,7 @@ from .catalog import (
     _is_ple_or_ngram_gguf,
     _is_auxiliary_gguf,
 )
-from .inspector import inspect_gguf_file, resolve_dynamic_capability
+from .inspector import inspect_gguf_file, resolve_dynamic_capability, select_sibling_projector
 from .modality_policy import resolve_model_io_modalities, resolve_model_reference_policy, check_missing_gguf_shards
 
 
@@ -697,14 +697,16 @@ class GgufInstalledMixin:
             mmp = Path(mmproj_path).expanduser().resolve()
             if mmp.is_file():
                 mmp_str = str(mmp)
+        if not mmp_str:
+            mmp_str = str(select_sibling_projector(mp, siblings) or "")
 
         for sib in siblings:
             s_low = sib.name.lower()
             s_meta = inspect_gguf_file(sib)
             role = s_meta.get("aux_role") or ""
-            if not mmp_str and (role.startswith("mmproj") or "mmproj" in s_low):
-                mmp_str = str(sib)
-            elif not ple_str and (role == "ple" or _is_ple_or_ngram_gguf(s_low)):
+            if role.startswith("mmproj") or "mmproj" in s_low:
+                continue
+            elif not main_meta.get("has_embedded_ple") and not ple_str and (role == "ple" or _is_ple_or_ngram_gguf(s_low)):
                 ple_str = str(sib)
             elif not vae_str and (role == "vae" or "vae" in s_low or s_low.startswith(("ae-", "ae_", "ae."))):
                 vae_str = str(sib)

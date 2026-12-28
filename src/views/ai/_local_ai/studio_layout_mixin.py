@@ -310,11 +310,30 @@ class LocalAiStudioLayoutMixin:
         )
 
         self.welcome_box = ft.Container(expand=True, alignment=ft.Alignment.CENTER)
+        self._chat_previous = ft.IconButton(
+            ft.Icons.KEYBOARD_ARROW_UP_ROUNDED, tooltip="查看更早的消息", icon_size=18,
+            width=30, height=30, padding=0, on_click=lambda _: self._move_chat_window(-1),
+        )
+        self._chat_next = ft.IconButton(
+            ft.Icons.KEYBOARD_ARROW_DOWN_ROUNDED, tooltip="查看更新的消息", icon_size=18,
+            width=30, height=30, padding=0, on_click=lambda _: self._move_chat_window(1),
+        )
+        self._chat_range = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True)
+        self._chat_latest = ft.TextButton(
+            "回到最新", icon=ft.Icons.VERTICAL_ALIGN_BOTTOM_ROUNDED,
+            height=30, on_click=lambda _: self._move_chat_window(0),
+        )
+        self._chat_nav = ft.Row(
+            [self._chat_previous, self._chat_range, self._chat_next, self._chat_latest],
+            alignment=ft.MainAxisAlignment.CENTER, spacing=4, visible=False,
+        )
+        # 使用有界 Column 以支持高度不同的 Markdown、媒体气泡按 ScrollKey 定位。
         self.messages_col = ft.Column(
             spacing=10,
             scroll=ft.ScrollMode.AUTO,
-            auto_scroll=True,
-            on_scroll=self._on_messages_scroll,
+            auto_scroll=False,
+            scroll_interval=60,
+            on_scroll=self._handle_chat_scroll,
             expand=True,
             visible=False,
             horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
@@ -914,7 +933,7 @@ class LocalAiStudioLayoutMixin:
             color=ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT,
         )
         self._web_label = ft.Text(
-            "联网搜索",
+            "按需联网" if self._enable_web_search else "联网搜索",
             size=11,
             weight=ft.FontWeight.W_600 if self._enable_web_search else ft.FontWeight.W_400,
             color=ft.Colors.ON_PRIMARY_CONTAINER if self._enable_web_search else ft.Colors.ON_SURFACE_VARIANT,
@@ -927,10 +946,22 @@ class LocalAiStudioLayoutMixin:
             border_radius=14,
             padding=ft.Padding.symmetric(horizontal=9, vertical=4),
             ink=True,
-            tooltip="开启后自动联网检索最新网页资讯并附带网页参考来源",
+            tooltip="开启后仅在明确要求搜索、复查或询问最新版本、实时天气等信息时联网。点击可切换。",
             on_click=self._on_toggle_web_search,
         )
 
+        self._context_label = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self.context_chip = SurfaceContainer(
+            surface_role="card",
+            content=ft.Row([
+                self._context_label,
+                ft.Icon(ft.Icons.TUNE_ROUNDED, size=14, color=ft.Colors.ON_SURFACE_VARIANT),
+            ], spacing=4, tight=True),
+            bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
+            border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+            border_radius=14, padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            ink=True, on_click=self._on_context_settings,
+        )
         init_max_tok = int(self.engine_service.get_launch_params(self._selected_model_id).get("max_tokens", 4096))
         self._max_tokens_label = ft.Text(
             f"输出 {format_max_tokens_label(init_max_tok)}",
@@ -1012,6 +1043,7 @@ class LocalAiStudioLayoutMixin:
                                         self.think_chip,
                                         self.web_search_chip,
                                         self.max_tokens_menu,
+                                        self.context_chip,
                                         self.attach_img_btn,
                                         self.attach_audio_btn,
                                         self.attach_doc_btn,
@@ -1043,6 +1075,7 @@ class LocalAiStudioLayoutMixin:
             ft.Column(
                 controls=[
                     self.welcome_box,
+                    self._chat_nav,
                     self.messages_col,
                     composer_card,
                 ],
@@ -1369,8 +1402,6 @@ class LocalAiStudioLayoutMixin:
             self._render_mcp_detail_pane()
         elif mode == "server":
             self._refresh_server_pane_ui()
-            if hasattr(self, "compute_policy_txt"):
-                self.compute_policy_txt.value = self._format_compute_policy_summary()
         else:
             self._render_current_conversation()
 

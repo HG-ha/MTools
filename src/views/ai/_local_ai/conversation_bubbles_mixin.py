@@ -8,7 +8,7 @@ import asyncio
 import shutil
 import time
 import webbrowser
-from typing import Any, Optional
+from typing import Any, NamedTuple, Optional
 import flet as ft
 from constants.fonts import MONO_FONT_FAMILY
 from components.inline_media_player import (
@@ -74,6 +74,16 @@ from .helpers import (
     _friendly_model_name,
     _fmt_size,
 )
+
+
+class _BubbleKey(NamedTuple):
+    message_id: int
+    content: str
+    queue: tuple
+    image: str
+    player: tuple
+    dark: bool
+    can_retry: bool
 
 
 class LocalAiConversationBubblesMixin:
@@ -168,28 +178,112 @@ class LocalAiConversationBubblesMixin:
         self._safe_update()
         self._scroll_messages_to_bottom(animate=False, settle=True, force=True)
 
+    # 每次保留半个窗口作为滚动锚点。窗口只影响视图，不修改 session 或模型上下文。
+    _CHAT_WINDOW = 24
+    _CHAT_SHIFT = 12
+
+    async def _handle_chat_scroll(self, e) -> None:
+        # Flet 事件默认会触发父控件更新。普通滚动只需要修改跟随状态。
+        ft.context.disable_auto_update()
+        self._on_messages_scroll(e)
+
+    @staticmethod
+    async def _remember_bubble_height(e) -> None:
+        ft.context.disable_auto_update()
+        e.control._chat_height = float(e.height)
+
     def _on_messages_scroll(self, e) -> None:
+        if self._chat_moving:
+            return
         try:
             pixels = float(getattr(e, "pixels", 0.0) or 0.0)
             max_ext = float(getattr(e, "max_scroll_extent", 0.0) or 0.0)
+            delta = float(getattr(e, "scroll_delta", 0.0) or getattr(e, "overscroll", 0.0) or 0.0)
         except (TypeError, ValueError):
             return
         dist = max_ext - pixels
-        prev_px = float(getattr(self, "_last_scroll_pixels", 0.0) or 0.0)
-        if dist <= 96.0:
-            self._follow_chat_bottom = True
-        elif pixels < prev_px - 8.0 and dist > 140.0:
-            self._follow_chat_bottom = False
+        prev_px = self._last_scroll_pixels
+        # 节流后最后一个 UPDATE 可能仍离边界几像素，END 才到达边界且没有 scroll_delta。
+        if not delta and getattr(e, "event_type", None) == ft.ScrollType.END:
+            delta = pixels - prev_px
         self._last_scroll_pixels = pixels
-
-    async def _async_scroll_messages_to_bottom(self, duration: int = 120, settle: bool = False) -> None:
-        if not getattr(self.messages_col, "visible", False):
+        if dist <= 96.0 and self._chat_window_end is None:
+            self._follow_chat_bottom = True
+        elif (pixels < prev_px - 8.0 or delta < 0) and dist > 140.0:
+            self._follow_chat_bottom = False
+        if max_ext <= 0:
             return
+        if self._chat_visible_start > 0 and pixels <= 1 and delta < 0:
+            self._move_chat_window(-1, edge=True)
+        elif self._chat_window_end is not None and dist <= 1 and delta > 0:
+            self._move_chat_window(1, edge=True)
+
+    def _move_chat_window(self, direction: int, *, edge: bool = False) -> None:
+        """上翻、下翻或回到最新。滚到边缘时保持重叠部分在视口中的位置。"""
+        session = self._current_session()
+        if self._chat_moving or session["id"] != self._chat_window_sid:
+            return
+        total = len(session["messages"])
+        start, end = self._chat_visible_start, self._chat_visible_end
+        target = total if direction == 0 else min(total, max(self._CHAT_WINDOW, end + direction * self._CHAT_SHIFT))
+        if target == end and direction:
+            return
+        anchor = None
+        offset = 0 if direction < 0 else -1
+        if edge and direction < 0:
+            # 向前插入的旧消息还没布局，直接定位到原来的第一条。
+            anchor = self._chat_rows[start][1].key
+        elif edge and direction > 0:
+            # 向后移动时按实际移出高度修正偏移，不能假定每条气泡等高。
+            removed = range(start, target - self._CHAT_WINDOW)
+            heights = [getattr(self._chat_rows[i][1], "_chat_height", None) for i in removed]
+            if all(h is not None for h in heights):
+                offset = max(0.0, self._last_scroll_pixels - sum(h + self.messages_col.spacing for h in heights))
+            else:
+                anchor = self._chat_rows[end - 1][1].key
+
+        self._chat_window_end = target if target < total else None
+        self._follow_chat_bottom = target == total and not edge
+        self._chat_scroll_epoch += 1
+        self._chat_moving = True
+        self._render_current_conversation()
+        self._safe_update_many([self._chat_nav, self.messages_col])
         try:
+            self._saved_page.run_task(self._restore_chat_position, self._chat_scroll_epoch, anchor, offset)
+        except Exception:
+            self._chat_moving = False
+
+    async def _restore_chat_position(self, epoch: int, anchor, offset: float) -> None:
+        try:
+            # 等窗口补丁完成布局，再按新布局定位。切会话或发送消息后旧回调失效。
+            await asyncio.sleep(0.025)
+            if epoch != self._chat_scroll_epoch or not self.messages_col.visible:
+                return
+            if anchor is not None:
+                await self.messages_col.scroll_to(scroll_key=anchor, duration=0)
+            else:
+                await self.messages_col.scroll_to(offset=offset, duration=0)
+            await asyncio.sleep(0.06)
+        except Exception:
+            pass
+        finally:
+            if epoch == self._chat_scroll_epoch:
+                self._chat_moving = False
+
+    async def _async_scroll_messages_to_bottom(self, duration: int = 120, settle: bool = False, epoch: int = -1) -> None:
+        def allowed() -> bool:
+            return (
+                (epoch < 0 or epoch == self._chat_scroll_epoch)
+                and self._follow_chat_bottom and self._chat_window_end is None
+                and self.messages_col.visible
+            )
+        try:
+            if not allowed():
+                return
             await self.messages_col.scroll_to(offset=-1, duration=duration)
             if settle:
                 await asyncio.sleep(0.05)
-                if getattr(self.messages_col, "visible", False):
+                if allowed():
                     await self.messages_col.scroll_to(offset=-1, duration=0)
         except Exception:
             pass
@@ -204,7 +298,7 @@ class LocalAiConversationBubblesMixin:
     ) -> None:
         if force:
             self._follow_chat_bottom = True
-        if not getattr(self, "_follow_chat_bottom", True):
+        if not self._follow_chat_bottom or self._chat_window_end is not None or self._chat_moving:
             return
         if not getattr(self.messages_col, "visible", False):
             return
@@ -217,7 +311,7 @@ class LocalAiConversationBubblesMixin:
         run_task = getattr(page, "run_task", None) if page is not None else None
         if callable(run_task):
             try:
-                run_task(self._async_scroll_messages_to_bottom, 120 if animate else 0, settle)
+                run_task(self._async_scroll_messages_to_bottom, 120 if animate else 0, settle, self._chat_scroll_epoch)
             except Exception:
                 pass
 
@@ -352,46 +446,88 @@ class LocalAiConversationBubblesMixin:
             )
         self.session_list_col.controls = rows
 
-    def _render_current_conversation(self) -> None:
+    def _render_current_conversation(self, *, latest: bool = False) -> None:
         session = self._current_session()
         msgs = session.get("messages") or []
-        live_state = self._active_live_state
-        has_live_here = bool(
-            self._is_generating
-            and live_state is not None
-            and live_state.get("session_id") == session["id"]
-        )
-        sig = (
-            session["id"],
-            len(msgs),
-            id(msgs[-1]) if msgs else 0,
-            str((msgs[-1] if msgs else {}).get("content") or "")[-64:],
-            has_live_here,
-            id(live_state.get("card")) if (has_live_here and live_state) else 0,
-            self._selected_model_id,
-            self._is_dark_mode(),
-        )
-        if sig == self._conv_render_sig and (self.messages_col.controls or self.welcome_box.content is not None):
-            return
-        self._conv_render_sig = sig
-        stop_all_inline_media_players()
-        if hasattr(self, "_gen_queue_bubble_refs") and isinstance(self._gen_queue_bubble_refs, dict):
-            self._gen_queue_bubble_refs.clear()
-        if hasattr(self, "_gen_queue_last_bubble_sig") and isinstance(self._gen_queue_last_bubble_sig, dict):
-            self._gen_queue_last_bubble_sig.clear()
+        total = len(msgs)
+        changed = self._chat_window_sid != session["id"]
+        if changed or latest:
+            self._chat_window_sid = session["id"]
+            self._chat_window_end = None
+            self._chat_scroll_epoch += 1
+            self._chat_moving = False
+            self._follow_chat_bottom = True
+            self._last_scroll_pixels = 0.0
+        elif (not self._chat_moving and not self._follow_chat_bottom and self._chat_window_end is None
+              and total > self._chat_visible_end >= self._CHAT_WINDOW):
+            # 用户在阅读上方内容时完成回复，暂时不从视口顶部移除旧消息。
+            self._chat_window_end = self._chat_visible_end
+        if self._chat_window_end is not None and self._chat_window_end >= total:
+            self._chat_window_end = None
+        end = self._chat_window_end if self._chat_window_end is not None else total
+        start = max(0, end - self._CHAT_WINDOW)
+        self._chat_visible_start, self._chat_visible_end = start, end
 
-        if not msgs and not has_live_here:
-            self.messages_col.visible = False
-            self.welcome_box.visible = True
+        live = self._active_live_state
+        live_here = self._is_generating and live and live.get("session_id") == session["id"] and end == total
+        live_card = live.get("card") if live_here else None
+        dark = self._is_dark_mode()
+        # 常规消息写入后保持不变，队列占位及空答重试按钮会原地变更。
+        visible = msgs[start:end]
+        keys = [
+            _BubbleKey(
+                id(m), m.get("content", ""), (m.get("queue_state"), m.get("queue_error"), m.get("metrics")),
+                m.get("image_path", ""), (m.get("video_path"), m.get("audio_path")), dark,
+                bool(m.get("thinking") and not m.get("content") and m is msgs[-1] and not self._is_generating
+                     and self._active_capability() in ("chat", "vision")),
+            )
+            for m in visible
+        ]
+        sig = (session["id"], start, end, total, id(live_card), self._selected_model_id, dark, keys)
+        if not changed and sig == self._conv_render_sig:
+            return
+
+        self._chat_nav.visible = total > self._CHAT_WINDOW
+        self._chat_previous.disabled = start == 0
+        self._chat_next.disabled = end == total
+        self._chat_range.value = f"{start + 1}–{end} / {total}"
+
+        keep = {}
+        if not changed and self._conv_render_sig is not None:
+            for i, key in enumerate(keys, start):
+                old = self._chat_rows.get(i)
+                if old and old[0] == key:
+                    keep[i] = old
+        # 播放器由全局媒体管理器持有。仅在有播放器移出窗口时释放，并重建仍可见的播放器。
+        if changed or any(i not in keep and any(key.player) for i, (key, _) in self._chat_rows.items()):
+            stop_all_inline_media_players()
+            keep = {i: row for i, row in keep.items() if not any(row[0].player)}
+
+        queue_ids = {msgs[i].get("queue_task_id") for i in keep}
+        for tid in list(self._gen_queue_bubble_refs):
+            if tid not in queue_ids:
+                self._gen_queue_bubble_refs.pop(tid, None)
+                self._gen_queue_last_bubble_sig.pop(tid, None)
+
+        self._chat_rows = keep
+        self.messages_col.visible = bool(visible or live_card)
+        self.welcome_box.visible = not self.messages_col.visible
+        if self.welcome_box.visible:
+            self.messages_col.controls = []
             self.welcome_box.content = self._build_welcome_content()
-            return
-
-        self.welcome_box.visible = False
-        self.messages_col.visible = True
-        bubbles = [self._build_message_bubble(m) for m in msgs]
-        if has_live_here and live_state.get("card") is not None:
-            bubbles.append(live_state["card"])
-        self.messages_col.controls = bubbles
+        else:
+            bubbles = []
+            for i, key in enumerate(keys, start):
+                if i not in keep:
+                    bubble = self._build_message_bubble(msgs[i])
+                    bubble.key = ft.ScrollKey(f"chat-{session['id']}-{i}")
+                    bubble.on_size_change = self._remember_bubble_height
+                    keep[i] = (key, bubble)
+                bubbles.append(keep[i][1])
+            if live_card is not None:
+                bubbles.append(live_card)
+            self.messages_col.controls = bubbles
+        self._conv_render_sig = sig
 
     def _build_welcome_content(self) -> ft.Control:
         rec = self._active_model_record()
@@ -944,6 +1080,8 @@ class LocalAiConversationBubblesMixin:
 
         web_sources = list(msg.get("sources") or [])
         if web_sources:
+            query = str(msg.get("web_query") or "").strip()
+            caption = f"{len(web_sources)} 个来源" + (f" · {query[:32]}{'…' if len(query) > 32 else ''}" if query else "")
             src_links = [
                 ft.Container(
                     content=ft.Row(
@@ -984,7 +1122,8 @@ class LocalAiConversationBubblesMixin:
                             content=ft.Row(
                                 [
                                     ft.Icon(ft.Icons.LANGUAGE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
-                                    ft.Text(f"已检索 {len(web_sources)} 个实时网页来源", size=11, color=ft.Colors.PRIMARY),
+                                    ft.Text(caption, size=11, color=ft.Colors.PRIMARY, tooltip=query or None,
+                                            expand=True, expand_loose=True, max_lines=1, overflow=ft.TextOverflow.ELLIPSIS),
                                     ft.Icon(ft.Icons.EXPAND_MORE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
                                 ],
                                 spacing=5,
@@ -1004,10 +1143,13 @@ class LocalAiConversationBubblesMixin:
                 )
             )
 
-        thinking_txt = str(msg.get("thinking") or "").strip()
+        thinking_txt = msg.get("thinking") or ""
         if thinking_txt:
+            def _thought_text() -> ft.Text:
+                return ft.Text(str(thinking_txt).strip(), size=12, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True)
+
             think_body = ft.Container(
-                content=ft.Text(thinking_txt, size=12, color=ft.Colors.ON_SURFACE_VARIANT, selectable=True),
+                content=_thought_text() if msg.get("_think_open") else None,
                 border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.PRIMARY)),
                 padding=ft.Padding.only(left=10, top=4, bottom=4),
                 visible=bool(msg.get("_think_open", False)),
@@ -1016,6 +1158,7 @@ class LocalAiConversationBubblesMixin:
             def _toggle_think(_e, box=think_body, m=msg) -> None:
                 box.visible = not box.visible
                 m["_think_open"] = box.visible
+                box.content = _thought_text() if box.visible else None
                 self._safe_update(box)
 
             body_items.append(
@@ -1048,6 +1191,13 @@ class LocalAiConversationBubblesMixin:
         agent_steps = list(msg.get("agent_steps") or [])
         if agent_steps:
             step_rows: list[ft.Control] = [self._build_agent_step_row(st) for st in agent_steps]
+            report = msg.get("agent_report") or {}
+            if report.get("plan"):
+                step_rows.insert(0, self._build_agent_plan(report["plan"]))
+            summary = [f"工具记录 {len(agent_steps)} 步"]
+            for key, title in (("verified_files", "个文件已核验"), ("failed", "步失败"), ("denied", "步未授权"), ("skipped", "步跳过")):
+                if report.get(key):
+                    summary.append(f"{report[key]} {title}")
             steps_body = ft.Container(
                 content=ft.Column(step_rows, spacing=3, tight=True),
                 border=ft.Border.only(left=ft.BorderSide(2, ft.Colors.PRIMARY)),
@@ -1068,7 +1218,7 @@ class LocalAiConversationBubblesMixin:
                             content=ft.Row(
                                 [
                                     ft.Icon(ft.Icons.CONSTRUCTION_ROUNDED, size=14, color=ft.Colors.PRIMARY),
-                                    ft.Text(f"已执行 {len(agent_steps)} 步工具调用", size=11, color=ft.Colors.PRIMARY),
+                                    ft.Text(" · ".join(summary), size=11, color=ft.Colors.PRIMARY),
                                     ft.Icon(ft.Icons.EXPAND_MORE_ROUNDED, size=14, color=ft.Colors.PRIMARY),
                                 ],
                                 spacing=5,
@@ -1091,6 +1241,19 @@ class LocalAiConversationBubblesMixin:
         svg_code = str(msg.get("svg_code") or "")
         ans_txt = str(msg.get("content") or "")
         display_ans_txt = _strip_svg_block_from_markdown(ans_txt, svg_code) if svg_code else ans_txt
+        hit_limit = msg.get("finish_reason") == "length"
+        if thinking_txt and not ans_txt.strip() and not svg_code:
+            note = "思考用完了可用长度，未生成正文。" if hit_limit else "模型只返回了思考过程，没有生成正文。"
+            body_items.append(ft.Text(note, size=13))
+            history = self._current_session().get("messages") or []
+            if (not self._is_generating and len(history) >= 2 and history[-1] is msg
+                    and history[-2].get("role") == "user" and self._active_capability() in ("chat", "vision")):
+                body_items.append(ft.OutlinedButton(
+                    "跳过思考重新回答", icon=ft.Icons.REFRESH_ROUNDED,
+                    on_click=lambda _: self._on_send_click(retry_msg=msg),
+                ))
+        elif hit_limit and display_ans_txt and not msg.get("svg_truncated"):
+            body_items.append(ft.Text("已达输出或上下文上限，以下回复可能不完整。", size=12, color=ft.Colors.TERTIARY))
         if display_ans_txt:
             body_items.append(
                 ft.Markdown(
@@ -1677,6 +1840,7 @@ class LocalAiConversationBubblesMixin:
                 ft.Container(
                     content=ft.Row(
                         controls=footer_controls,
+                        wrap=True,
                         spacing=4,
                         tight=True,
                         vertical_alignment=ft.CrossAxisAlignment.CENTER,
@@ -1722,8 +1886,23 @@ class LocalAiConversationBubblesMixin:
                     pass
             elif msg.get("metrics"):
                 parts.append(str(msg["metrics"]))
+            if msg.get("llama_device_summary"):
+                parts.append(str(msg["llama_device_summary"]))
+            if msg.get("retried_without_thinking"):
+                parts.append("已关闭思考重试一次")
+            if msg.get("compacted_messages"):
+                parts.append(f"已摘要前 {msg['compacted_messages']} 条消息")
             return " · ".join(parts)
         return str(msg.get("metrics") or "").strip()
+
+    @staticmethod
+    def _build_agent_plan(stages: list[dict[str, Any]]) -> ft.Control:
+        labels = {"ok": "完成", "error": "失败", "denied": "未授权"}
+        sequence = " → ".join(
+            f"{s['label']}（{labels[s['status']]}）" if s.get("status") in labels else s["label"]
+            for s in stages
+        )
+        return ft.Text(f"计划  {sequence}", size=12, color=ft.Colors.PRIMARY, selectable=True)
 
     @staticmethod
     def _build_agent_step_row(st: dict[str, Any]) -> ft.Control:
@@ -1749,6 +1928,7 @@ class LocalAiConversationBubblesMixin:
                 ft.Icon(ic, size=13, color=ic_color),
                 ft.Text(
                     f"[{step_no}] {label}{tail}",
+                    tooltip=f"{label}{tail}",
                     size=11,
                     color=ft.Colors.ON_SURFACE if status in ("running", "waiting_confirm") else ft.Colors.ON_SURFACE_VARIANT,
                     max_lines=1,

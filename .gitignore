@@ -53,6 +53,8 @@ tests/*
 !tests/test_wave4_20_tools.py
 !tests/test_zero_dep_dev_expansion.py
 !tests/test_local_ai_studio.py
+!tests/test_agent_integration.py
+!tests/test_desktop_context.py
 !tests/test_win32_popup_hotkeys.py
 !tests/test_auto_updater.py
 !tests/test_ui_ux_and_db_upgrades.py

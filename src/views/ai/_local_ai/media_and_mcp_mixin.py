@@ -1276,11 +1276,24 @@ class LocalAiMediaAndMcpMixin:
     # ══════════════════════════════════════════════════════════════════════
 
     def _build_mcp_pane(self) -> ft.Container:
+        from mcp_server.tool_ids import TOOL_ID_MAP
+
         self._selected_mcp_id: str = ""
         self._mcp_probed_tools: dict[str, list[dict[str, Any]]] = {}
         self._mcp_probe_errors: dict[str, str] = {}
         self._mcp_probing_ids: set[str] = set()
 
+        self.agent_mode_dropdown = workspace_dropdown(
+            label="内置对话工具",
+            width=160,
+            value=self.agent_harness.get_mode(),
+            options=[
+                ft.dropdown.Option("auto", "智能选择"),
+                ft.dropdown.Option("chat", "仅对话"),
+                ft.dropdown.Option("agent", "始终提供工具"),
+            ],
+            on_select=lambda e: self.config_service.set_config_value("local_ai_agent_mode", e.control.value),
+        )
         cur_rounds = str(self.agent_harness.get_max_rounds())
         if cur_rounds not in ("6", "10", "15", "25"):
             cur_rounds = "10"
@@ -1305,7 +1318,11 @@ class LocalAiMediaAndMcpMixin:
             padding=ft.Padding.symmetric(horizontal=12, vertical=9),
             content=ft.Row(
                 controls=[
-                    status_pill("内置 80+ 桌面工具已就绪", tone="ok"),
+                    ft.FilledTonalButton(
+                        f"内置工具 · {len(TOOL_ID_MAP)}", icon=ft.Icons.BUILD_CIRCLE_OUTLINED,
+                        height=34, on_click=self._open_agent_catalog,
+                    ),
+                    self.agent_mode_dropdown,
                     self.agent_max_rounds_dropdown,
                     ft.FilledButton(
                         "添加 MCP 服务",
@@ -1430,6 +1447,80 @@ class LocalAiMediaAndMcpMixin:
             ),
             expand=True,
         )
+
+    def _open_agent_catalog(self, e=None) -> None:
+        """桌面用户和本地模型共用检索逻辑，选中工具仅将指令带入草稿。"""
+        from mcp_server.tool_ids import TOOL_ID_MAP
+        from services._local_ai_engine.agent_catalog import rank_tools, search_tools
+
+        groups = {"": "全部分类", "image": "图片", "video": "视频", "audio": "音频", "dev": "开发", "others": "其他"}
+        results = ft.Column(expand=True, scroll=ft.ScrollMode.AUTO, spacing=8)
+        count = ft.Text(size=12, color=ft.Colors.ON_SURFACE_VARIANT)
+        chat_only = self.agent_harness.get_mode() == "chat"
+
+        def use_tool(tid: str, name: str) -> None:
+            draft = str(self.prompt_input.value or "")
+            prefix = f"调用内置工具 {tid}（{name}）"
+            close_dialog(self._saved_page, dialog)
+            self.apply_handoff_text(f"{draft}\n{prefix}" if draft else prefix + "，")
+
+        def render(_=None) -> None:
+            query = str(search.value or "").strip()
+            ids = rank_tools(query, limit=len(TOOL_ID_MAP)) if query else list(TOOL_ID_MAP)
+            if category.value:
+                ids = [tid for tid in ids if tid.startswith(category.value + ".")]
+            count.value = f"{len(ids)} 项" + (" · 仅对话模式下不调用工具" if chat_only else " · 选中后可在对话里补充要求和附件")
+            results.controls.clear()
+
+            def more(_e=None) -> None:
+                start = len(results.controls)
+                for tid in ids[start:start + 12]:
+                    guide = search_tools(tid)["guide"]
+                    name = guide["summary"]
+                    req = "、".join(guide["required_params"]) or "无"
+                    opts = "、".join(guide["optional_params"])
+                    fields = f"必填  {req}" + (f"    可选  {opts}" if opts else "")
+                    info = [ft.Text(name, weight=ft.FontWeight.W_600, size=13),
+                            ft.Text(tid, size=11, selectable=True, color=ft.Colors.PRIMARY),
+                            ft.Text(fields, size=11, selectable=True, color=ft.Colors.ON_SURFACE_VARIANT)]
+                    if guide.get("notes"):
+                        info.append(ft.Text(guide["notes"], size=11, color=ft.Colors.ON_SURFACE_VARIANT))
+                    results.controls.append(ft.Container(
+                        bgcolor=ft.Colors.SURFACE_CONTAINER, border_radius=8, padding=12,
+                        content=ft.Row([
+                            ft.Column(info, spacing=4, expand=True, tight=True),
+                            ft.TextButton("带入对话", disabled=chat_only or tid == "video.screen_record",
+                                          on_click=lambda _, k=tid, n=name: use_tool(k, n)),
+                        ]),
+                    ))
+                if len(results.controls) < len(ids):
+                    def next_page(ev):
+                        results.controls.pop()
+                        more(ev)
+                    results.controls.append(ft.TextButton("加载更多", on_click=next_page))
+                if _e is not None:
+                    self._safe_update(results)
+
+            more()
+            if not ids:
+                results.controls.append(ft.Text("没有匹配的工具，试试简短的操作名或切换分类。", size=13))
+            if _ is not None:
+                self._safe_update_many([count, results])
+
+        search = workspace_text_field(hint_text="搜索用途或工具名，如图片压缩、合并 PDF",
+                                      prefix_icon=ft.Icons.SEARCH_ROUNDED, expand=True, on_change=render)
+        category = workspace_dropdown(width=140, value="", options=[
+            ft.dropdown.Option(k, title) for k, title in groups.items()
+        ], on_select=render)
+        render()
+        dialog = workspace_dialog(
+            self._saved_page, title="内置工具目录", icon=ft.Icons.BUILD_CIRCLE_OUTLINED,
+            width=680, height=480,
+            content=ft.Column([ft.Row([search, category]), count, results],
+                              horizontal_alignment=ft.CrossAxisAlignment.STRETCH),
+            actions=[ft.TextButton("关闭", on_click=lambda _: close_dialog(self._saved_page, dialog))],
+        )
+        self._saved_page.show_dialog(dialog)
 
     def _on_change_agent_max_rounds(self, e=None) -> None:
         try:
@@ -1669,7 +1760,7 @@ class LocalAiMediaAndMcpMixin:
                     ft.Container(
                         padding=ft.Padding.only(left=6, right=6, top=6, bottom=2),
                         content=workspace_switch(
-                            label="免确认执行修改/点击类动作（只读观察类工具默认免确认）",
+                            label="自动允许此服务的工具调用",
                             value=bool(srv.get("auto_approve_actions", False)),
                             on_change=lambda ev, s_id=sid: self._on_toggle_ext_mcp_auto_approve(s_id, bool(ev.control.value)),
                         ),

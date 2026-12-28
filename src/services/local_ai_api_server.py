@@ -51,7 +51,6 @@ from services.local_ai_engine_service import (
     LocalAiEngineService,
     _enrich_record_gguf_meta,
     format_ctx_label,
-    prepare_unlimited_svg_messages,
 )
 from utils.lifecycle import AppLifecycleRegistry
 
@@ -229,7 +228,8 @@ def build_model_api_spec(
     quant = str(rec.get("quant") or "GGUF").strip()
     native_ctx = int(meta.get("context_length") or 0)
     lp = dict(launch_params or {})
-    eff_ctx = int(lp.get("ctx_size") or 8192)
+    configured_ctx = int(lp.get("ctx_size", -1))
+    eff_ctx = configured_ctx if configured_ctx > 0 else native_ctx or 8192
     eff_max_tokens = int(lp.get("max_tokens", 4096))
     ref_policy = resolve_model_reference_policy(rec, ctx_size=eff_ctx)
     is_img2svg = is_image_to_svg_model(rec)
@@ -256,7 +256,7 @@ def build_model_api_spec(
     if cap in ("chat", "vision", "svg"):
         if native_ctx > 0:
             traits.append({"label": "原生最大上下文", "value": f"{format_ctx_label(native_ctx)} ({native_ctx} tokens)"})
-        traits.append({"label": "当前加载上下文", "value": "原生上限" if eff_ctx <= 0 else f"{format_ctx_label(eff_ctx)} ({eff_ctx} tokens)"})
+        traits.append({"label": "上下文设置", "value": format_ctx_label(configured_ctx)})
         has_img_in = "图片" in in_mods
         has_vid_in = "视频" in in_mods
 
@@ -287,7 +287,7 @@ def build_model_api_spec(
         ]
         notes.append("该接口底层直接转发至 llama-server，所有 llama.cpp 原生扩展字段（如 grammar、json_schema、mirostat、n_Keep 等）均100%无损透传。")
         if is_img2svg:
-            notes.append("该模型为图转矢量 SVG 专用视觉模型：网关会自动将输入图片做透明转白底并填充至 2048×2048 灰底画布，按单轮 SVG: 协议转发，建议 temperature=0（图标/线稿/图表）或 0.3~0.6（插画/照片）。")
+            notes.append("该模型为图转矢量 SVG 专用视觉模型：请由调用方准备好 2048×2048 灰底图片和单轮 SVG: 提示词，网关原样转发，建议 temperature=0（图标/线稿/图表）或 0.3~0.6（插画/照片）。")
         notes.append(f"同时兼容 Ollama 协议：POST {gateway_root}/api/chat 与 POST {gateway_root}/api/generate（支持 options.temperature / options.num_predict 等）。")
 
         if is_img2svg:
@@ -1162,7 +1162,7 @@ class LocalAiApiServer:
                         return
 
                     try:
-                        if path in ("/v1/chat/completions", "/v1/embeddings"):
+                        if path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
                             outer._handle_openai_llama_proxy(self, path, body)
                         elif path in ("/v1/images/generations", "/v1/images/edits"):
                             outer._handle_openai_image_gen(self, body)
@@ -1251,37 +1251,21 @@ class LocalAiApiServer:
     def _handle_openai_llama_proxy(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
         rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
-        upstream_base = eng.api_base_url
-        if not upstream_base:
-            raise RuntimeError("本地推理后端未就绪")
-
         # 如请求携带 keep_alive=0，回答完毕后立即卸载释放内存
-        keep_alive = body.pop("keep_alive", None)
-        if path == "/v1/chat/completions" and is_image_to_svg_model(rec):
-            body = dict(body)
-            try:
-                body["messages"] = prepare_unlimited_svg_messages(list(body.get("messages") or []))
-            except ValueError as ve:
-                handler._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
-                return
-            body.setdefault("temperature", 0.0)
-            body.setdefault("top_p", 1.0)
-            body.setdefault("top_k", 0)
-            body.setdefault("min_p", 0.0)
-            body.setdefault("repeat_penalty", 1.0)
-            body.pop("chat_template_kwargs", None)
-        upstream_url = f"{upstream_base}{path[3:]}"  # /v1/chat/completions -> /chat/completions
-        is_stream = bool(body.get("stream", False)) and path == "/v1/chat/completions"
+        keep_alive = body.get("keep_alive")
+        is_stream = bool(body.get("stream", False)) and path != "/v1/embeddings"
 
         try:
             inf_timeout_s = eng.get_inference_timeout_s()
             read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
+            timeout = httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)
+            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+                upstream_url = f"{base}{path[3:]}"
                 if is_stream:
                     with client.stream("POST", upstream_url, json=body) as resp:
                         handler.send_response(resp.status_code)
                         handler._send_cors()
-                        handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                        handler.send_header("Content-Type", resp.headers.get("content-type", "text/event-stream; charset=utf-8"))
                         handler.send_header("Cache-Control", "no-cache")
                         handler.send_header("Connection", "close")
                         handler.end_headers()
@@ -1300,9 +1284,8 @@ class LocalAiApiServer:
                     handler.end_headers()
                     handler.wfile.write(raw_out)
         finally:
-            eng._last_active_ts = time.monotonic()
             if keep_alive == 0 or str(keep_alive) == "0":
-                eng.unload_model(force=False)
+                eng.unload_model(force=False, expected_id=rec["id"])
 
     def _handle_openai_image_gen(self, handler, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
@@ -1637,62 +1620,47 @@ class LocalAiApiServer:
     def _handle_ollama_chat_or_gen(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
         rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
-        if path == "/api/generate":
-            messages: list[dict[str, Any]] = []
-            if body.get("system"):
-                messages.append({"role": "system", "content": str(body["system"])})
-            messages.append({"role": "user", "content": str(body.get("prompt") or "")})
-        else:
-            messages = list(body.get("messages") or [])
+        from services._local_ai_engine.ollama_adapter import ollama_request, ollama_response
 
-        opts = dict(body.get("options") or {})
-        lp = eng.get_launch_params(str(rec["id"]))
-        temp = float(opts.get("temperature") if opts.get("temperature") is not None else body.get("temperature", lp.get("temperature", 0.7)))
-        raw_np = opts.get("num_predict") if opts.get("num_predict") is not None else body.get("max_tokens")
-        max_tok = int(raw_np) if raw_np is not None else int(lp.get("max_tokens", 4096))
-
-        # 若携带了 top_p / top_k / min_p / repeat_penalty / seed / stop 等高级采样项，直接转发至 llama-server /chat/completions
-        upstream_base = eng.api_base_url
-        has_adv_opts = any(k in opts for k in ("top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"))
-        if upstream_base and has_adv_opts:
-            wire_req: dict[str, Any] = {
-                "messages": messages,
-                "temperature": temp,
-                "stream": False,
-                "chat_template_kwargs": {"enable_thinking": bool(body.get("think", False))},
-            }
-            if max_tok > 0:
-                wire_req["max_tokens"] = max_tok
-            for k in ("top_p", "top_k", "min_p", "repeat_penalty", "seed", "stop"):
-                if opts.get(k) is not None:
-                    wire_req[k] = opts[k]
-            inf_timeout_s = eng.get_inference_timeout_s()
-            read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
-            with httpx.Client(timeout=httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)) as client:
-                r = client.post(f"{upstream_base}/chat/completions", json=wire_req)
-                r.raise_for_status()
-                ans_text = str(((r.json().get("choices") or [{}])[0].get("message") or {}).get("content") or "")
-        else:
-            res = eng.stream_chat_completion(
-                messages,
-                temperature=temp,
-                max_tokens=max_tok,
-                enable_thinking=bool(body.get("think", False)),
-            )
-            ans_text = res["answer"]
-
-        if str(body.get("keep_alive")) == "0":
-            eng.unload_model(force=False)
-        payload: dict[str, Any] = {
-            "model": rec["id"],
-            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-            "done": True,
-        }
-        if path == "/api/generate":
-            payload["response"] = ans_text
-        else:
-            payload["message"] = {"role": "assistant", "content": ans_text}
-        handler._send_json(200, payload)
+        endpoint, wire = ollama_request(path, body)
+        timeout = httpx.Timeout(connect=5.0, read=eng.get_inference_timeout_s() or None, write=30.0, pool=5.0)
+        try:
+            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+                url = base + endpoint
+                if not wire.get("stream"):
+                    response = client.post(url, json=wire)
+                    data = response.json()
+                    if response.is_error:
+                        handler._send_json(response.status_code, data)
+                    else:
+                        handler._send_json(200, ollama_response(path, rec["id"], data, stream=False))
+                    return
+                with client.stream("POST", url, json=wire) as response:
+                    if response.is_error:
+                        response.read()
+                        handler._send_json(response.status_code, response.json())
+                        return
+                    handler.send_response(200)
+                    handler._send_cors()
+                    handler.send_header("Content-Type", "application/x-ndjson")
+                    handler.send_header("Connection", "close")
+                    handler.end_headers()
+                    handler.close_connection = True
+                    for line in response.iter_lines():
+                        if not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        data = json.loads(raw)
+                        if not data.get("choices") and not data.get("error"):
+                            continue
+                        packet = ollama_response(path, rec["id"], data, stream=True)
+                        handler.wfile.write((json.dumps(packet, ensure_ascii=False) + "\n").encode("utf-8"))
+                        handler.wfile.flush()
+        finally:
+            if str(body.get("keep_alive")) == "0":
+                eng.unload_model(force=False, expected_id=rec["id"])
 
 
 def run_local_ai_startup_hooks(config_service) -> None:
