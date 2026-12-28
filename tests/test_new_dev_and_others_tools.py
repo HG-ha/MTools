@@ -165,17 +165,25 @@ class NewDevAndOthersToolsTests(unittest.TestCase):
         svc = GlobalHotkeyService(self.config, self.page)
         copied = []
         notified = []
-        svc._capture_and_ocr_text = Mock(return_value=("Hello world", 1))
+        svc._capture_and_ocr_region = Mock(return_value={
+            "full_text": "Hello world", "blocks": [{"src_text": "Hello world"}],
+            "orig_rgb": Image.new("RGB", (120, 40)), "region_px": (0, 0, 120, 40), "scale": 1,
+        })
         svc._copy_to_clipboard = lambda txt: (copied.append(txt), True)[1]
         svc._show_notification = lambda msg: notified.append(msg)
 
-        with patch("services.translate_service.TranslateService.translate", AsyncMock(return_value={"code": 200, "data": {"text": "你好世界"}})):
+        with (
+            patch("services.translate_service.TranslateService.translate_batch", AsyncMock(return_value=["你好世界"])),
+            patch("utils.screen_translate_overlay.render_inplace_translated_image"),
+            patch("utils.screen_translate_overlay.show_screen_translate_overlay", return_value=False) as overlay,
+        ):
             with patch("threading.Thread") as thread_cls:
                 def _run_inline(target=None, daemon=None):
                     return SimpleNamespace(start=target)
                 thread_cls.side_effect = _run_inline
                 svc._trigger_ocr_translate()
 
+        overlay.assert_called_once()
         self.assertEqual(copied, ["你好世界"])
         self.assertTrue(any("已翻译" in m for m in notified))
 

@@ -592,7 +592,7 @@ def _make_mini_project(root: Path, *, version: str = "0.2.21", extra_dep: str = 
     )
     (proj / ".github" / "workflows" / "build.yml").write_text(
         f"steps:\n  - run: pip install flet-cli=={flet_cli_ver}\n",
-        encoding="utf-8",
+        encoding="utf-8", newline="\n",
     )
     (proj / "flet_build.py").write_text("# flet build wrapper v1\n", encoding="utf-8")
     (proj / "src" / "assets" / "icon.png").write_bytes(b"\x89PNG-icon-v1")

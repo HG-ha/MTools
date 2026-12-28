@@ -721,6 +721,7 @@ def test_mcp_icon_green_badge_popover_and_win32_modern_canvas(tmp_path: Path) ->
         get_endpoint_url=lambda: "http://127.0.0.1:8765/mcp",
         get_last_error=lambda: None,
     )
+    page.window = MagicMock()
     page._main_view_instance = SimpleNamespace(mcp_server_service=fake_mcp)
     tb = CustomTitleBar(page, cfg)
     assert not hasattr(tb, "app_icon_mcp_dot")

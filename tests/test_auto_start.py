@@ -1,10 +1,11 @@
 """Exercise Windows/macOS registration without modifying host login settings."""
 
 from contextlib import nullcontext
+import os
 from pathlib import Path
 import plistlib
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import ANY, Mock, patch
 
 import pytest
 
@@ -137,7 +138,9 @@ def mac_startup(tmp_path):
     (app / "Contents/Info.plist").write_bytes(plistlib.dumps({
         "CFBundleExecutable": binary.name, "CFBundlePackageType": "APPL"}))
     path = tmp_path / "LaunchAgents/com.hgha.mtools.autostart.plist"
-    with patch("services.auto_start_service.sys.platform", "darwin"), \
+    # Windows 没有 fchmod，模拟 macOS 注册时仍检查请求的权限位。
+    permissions = patch.object(os, "fchmod", create=True) if os.name == "nt" else nullcontext()
+    with permissions, patch("services.auto_start_service.sys.platform", "darwin"), \
          patch("services.auto_start_service.is_packaged_app", return_value=True), \
          patch("services.auto_start_service.get_real_executable_path", return_value=binary), \
          patch.object(AutoStartService, "_mac_agent_path", return_value=path):
@@ -153,7 +156,10 @@ def test_mac_registers_actual_bundle_once_per_login_and_removes_own_file(mac_sta
     assert agent["RunAtLoad"] is True
     assert agent["KeepAlive"] is False  # Closing MTools must not reopen it.
     assert agent["LimitLoadToSessionType"] == "Aqua"
-    assert path.stat().st_mode & 0o777 == 0o600
+    if os.name == "nt":
+        os.fchmod.assert_called_once_with(ANY, 0o600)
+    else:
+        assert path.stat().st_mode & 0o777 == 0o600
     assert service.is_enabled()
     other = path.parent / "other.plist"
     other.write_bytes(b"untouched")

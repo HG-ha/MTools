@@ -59,10 +59,14 @@ def _wait_for_active_hwnd(getter, timeout: float = 2.0) -> int | None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows 原生 Win32 浮窗实机回归测试")
-def test_win32_clipboard_popup_stays_open_handles_grace_and_dismisses(tmp_path: Path) -> None:
+def test_win32_clipboard_popup_stays_open_handles_grace_and_dismisses(tmp_path: Path, monkeypatch) -> None:
     """验证 Windows 剪贴板浮窗不会闪退、启动宽限期内忽略瞬时失焦、支持关闭与宽限期后失焦自动收起。"""
     from ctypes import wintypes
     from utils import clipboard_popup as cp
+
+    # HWND 在控件初始化之前就已公布。等到显示完成再计时，测试期间不请求前台焦点。
+    shown = threading.Event()
+    monkeypatch.setattr("utils.win32_popup_utils.force_foreground_and_focus", lambda *a, **kw: shown.set())
 
     WM_ACTIVATE = 0x0006
     WA_INACTIVE = 0
@@ -117,6 +121,7 @@ def test_win32_clipboard_popup_stays_open_handles_grace_and_dismisses(tmp_path: 
         hwnd = _wait_for_active_hwnd(lambda: cp._ACTIVE_WIN32_HWND, timeout=2.0)
         assert hwnd is not None, f"剪贴板浮窗未能成功创建，异常={err_box!r}"
         assert not err_box
+        assert shown.wait(2.0)
 
         # 启动后 50ms 内模拟系统瞬时 WA_INACTIVE，不应关闭浮窗
         time.sleep(0.05)
@@ -153,11 +158,13 @@ def test_win32_clipboard_popup_stays_open_handles_grace_and_dismisses(tmp_path: 
         except BaseException as exc:
             err_box2.append(exc)
 
+    shown.clear()
     th2 = threading.Thread(target=_run_popup2, daemon=True)
     th2.start()
     try:
         hwnd2 = _wait_for_active_hwnd(lambda: cp._ACTIVE_WIN32_HWND, timeout=2.0)
         assert hwnd2 is not None, f"二次打开浮窗失败，异常={err_box2!r}"
+        assert shown.wait(2.0)
         time.sleep(0.38)
         assert th2.is_alive()
         user32.SendMessageW(hwnd2, WM_ACTIVATE, WA_INACTIVE, 0)

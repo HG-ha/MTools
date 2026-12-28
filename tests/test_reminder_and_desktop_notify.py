@@ -179,7 +179,7 @@ def test_reminder_keepalive_active_tools_and_mcp_and_view() -> None:
         real_cfg = ConfigService()
         real_cfg.get_data_dir = lambda: tmp_dir
         ov = OthersView(page, real_cfg, ft.Container())
-        assert len(ov.content.controls[0].controls) == len(ov._drop_tool_map)
+        assert len(ov._feature_grid.controls) == len(ov._drop_tool_map)
         ov.open_tool("reminder")
         assert ov.current_sub_view_type == "reminder"
         assert isinstance(ov.current_sub_view, ReminderView)

@@ -134,7 +134,7 @@ class NewImageToolsTests(unittest.TestCase):
 
         parent = ft.Container()
         iv = ImageView(self.page, self.config, self.img_svc, parent)
-        grid = iv.content.controls[0]
+        grid = iv._feature_grid
         self.assertEqual(len(grid.controls), len(iv._drop_tool_map))
         for tool_name in ("face_blur", "qrcode_decode", "doc_scan", "app_icon", "screenshot_beautify", "dedup"):
             iv.open_tool(tool_name)

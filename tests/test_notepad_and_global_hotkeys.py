@@ -140,7 +140,7 @@ def test_notepad_view_editing_preview_and_others_view_parity() -> None:
         real_cfg.get_data_dir = lambda: tmp_dir
         parent_box = ft.Container()
         ov = OthersView(page, real_cfg, parent_box)
-        assert len(ov.content.controls[0].controls) == len(ov._drop_tool_map)
+        assert len(ov._feature_grid.controls) == len(ov._drop_tool_map)
         ov.open_tool("notepad")
         assert ov.current_sub_view_type == "notepad"
         assert isinstance(ov.current_sub_view, NotepadView)
@@ -651,10 +651,11 @@ def test_macos_drag_permission_helper_layout_and_conflict_detection(monkeypatch,
         stdout = ""
         stderr = ""
 
-    monkeypatch.setattr(mp.sys, "platform", "darwin")
-    monkeypatch.setattr(mp.os.path, "exists", lambda p: True)
-    monkeypatch.setattr(mp.subprocess, "run", lambda cmd, **kw: recorded_cmds.append(list(cmd)) or _FakeCompleted())
-    ok, msg = mp.reset_macos_tcc_permission("accessibility")
+    with monkeypatch.context() as mac:
+        mac.setattr(mp.sys, "platform", "darwin")
+        mac.setattr(mp.os.path, "exists", lambda p: True)
+        mac.setattr(mp.subprocess, "run", lambda cmd, **kw: recorded_cmds.append(list(cmd)) or _FakeCompleted())
+        ok, msg = mp.reset_macos_tcc_permission("accessibility")
     assert ok is True and mp.MTOOLS_BUNDLE_ID in msg
     assert recorded_cmds and recorded_cmds[-1][-2:] == ["Accessibility", mp.MTOOLS_BUNDLE_ID]
 

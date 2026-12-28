@@ -243,6 +243,8 @@ class TestMediaPreviewer(unittest.TestCase):
             svg_p = Path(tmp) / "icon.svg"
             svg_p.write_text(svg_code, encoding="utf-8")
             vid_p = Path(tmp) / "gen.mp4"
+            # 准备已有缩略图，避免后台提帧线程在测试临时目录清理时仍在写入。
+            Image.new("RGB", (64, 64)).save(vid_p.with_name(f"{vid_p.name}.preview.png"))
             writer = cv2.VideoWriter(str(vid_p), cv2.VideoWriter_fourcc(*"mp4v"), 10.0, (64, 64))
             for _ in range(4):
                 writer.write(np.full((64, 64, 3), 120, dtype=np.uint8))
@@ -285,11 +287,11 @@ class TestMediaPreviewer(unittest.TestCase):
             self.assertEqual(len(page.overlay), 1)
             close_media_preview(page)
 
-            # 生成视频气泡应包含「软件内预览」按钮且打开软件内视频播放器灯箱
+            # 生成视频气泡应包含「大屏预览」按钮且打开软件内视频播放器灯箱
             vid_bubble = view._build_message_bubble(session["messages"][3])
             vid_btns = [
                 c for c in _walk_controls(vid_bubble)
-                if isinstance(c, ft.FilledTonalButton) and c.content == "软件内预览"
+                if isinstance(c, ft.FilledTonalButton) and c.content == "大屏预览"
             ]
             self.assertEqual(len(vid_btns), 1)
             vid_btns[0].on_click(None)

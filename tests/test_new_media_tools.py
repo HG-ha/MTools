@@ -104,7 +104,7 @@ class NewMediaToolsTests(unittest.TestCase):
 
         parent = ft.Container()
         mv = MediaView(self.page, self.config, parent)
-        grid = mv.content.controls[0]
+        grid = mv._feature_grid
         self.assertEqual(len(grid.controls), len(mv._drop_tool_map))
         for view_name in ("audio_edit", "silence_remove", "video_trim_merge", "video_to_gif", "media_info"):
             mv.ffmpeg_service = self.ff
