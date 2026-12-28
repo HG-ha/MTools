@@ -34,6 +34,21 @@ os.environ['ORT_LOG_LEVEL'] = '3'  # 3 = Error (只显示错误)
 # 禁用 ONNX Runtime 日志（更激进的方案）
 os.environ['ORT_DISABLE_LOGGING'] = '1'
 
+def _windows_ort_preloads(lib_paths: list[Path]) -> list[Path]:
+    """从同一套 ORT 中选取预加载文件，避免把 sherpa 的 CUDA 插件混入 DirectML。"""
+    roots = [p for p in lib_paths if (p / "onnxruntime.dll").is_file()]
+    if not roots:
+        return []
+    root = next((p for p in roots if p.name == "capi" and p.parent.name == "onnxruntime"), roots[0])
+    names = (
+        "DirectML.dll",
+        "onnxruntime_providers_shared.dll",
+        "onnxruntime_providers_cuda.dll",
+        "onnxruntime.dll",
+    )
+    return [root / name for name in names if (root / name).is_file()]
+
+
 # ===== 设置 ONNX Runtime 和 NVIDIA CUDA 库路径 =====
 def _setup_library_paths():
     """设置 ONNX Runtime 和 NVIDIA CUDA 库搜索路径。
@@ -267,27 +282,12 @@ def _setup_library_paths():
         # 加载顺序：providers_shared → providers_cuda（可选）→ onnxruntime
         #   providers_cuda 会传递加载 CUDA/cuDNN DLL（仅 CUDA 构建中存在，
         #   DirectML 构建中不存在该文件，自动跳过）
-        _ort_preload = [
-            # DirectML 构建：onnxruntime.dll 依赖 DirectML.dll，必须先加载进模块缓存，
-            # 否则 Windows 按名称搜索 "DirectML.dll" 时因 PATH 缓存问题找不到。
-            # CUDA 构建中不存在此文件，自动跳过。
-            "DirectML.dll",
-            "onnxruntime_providers_shared.dll",
-            # CUDA 构建：providers_cuda.dll 会传递加载 cudart/cublas/cudnn（均在 capi/ 中）。
-            # DirectML 构建中不存在此文件，自动跳过。
-            "onnxruntime_providers_cuda.dll",
-            "onnxruntime.dll",
-        ]
-        for _name in _ort_preload:
-            for _lp in lib_paths:
-                _fp = _lp / _name
-                if _fp.is_file():
-                    try:
-                        _ctypes.CDLL(str(_fp))
-                        _diag(f"ORT 核心 DLL 已加载: {_name}")
-                    except Exception as _e:
-                        _diag(f"ORT 核心 DLL 加载失败: {_name} - {_e}")
-                    break
+        for _fp in _windows_ort_preloads(lib_paths):
+            try:
+                _ctypes.CDLL(str(_fp))
+                _diag(f"ORT 核心 DLL 已加载: {_fp.name}")
+            except Exception as _e:
+                _diag(f"ORT 核心 DLL 加载失败: {_fp.name} - {_e}")
 
 
     elif system == "Linux":

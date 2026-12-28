@@ -266,6 +266,9 @@ def process_video_frames(
     hardware = None
     if use_gpu and max(out_w, out_h) <= 4096 and out_w % 2 == 0 and out_h % 2 == 0:
         hardware = ff.get_preferred_gpu_encoder()
+        # 某些 NVENC 驱动拒绝 128×96 等小尺寸，原生和管道两条导出路径都使用同一编码选择。
+        if hardware and hardware.endswith("_nvenc") and min(out_w, out_h) < 128:
+            hardware = None
     codec_options = _encoding_options(suffix, hardware, crf)
     audio_codec = "copy" if source.suffix.lower() == suffix else {
         ".webm": "libopus", ".wmv": "wmav2", ".mpg": "mp2", ".mpeg": "mp2",

@@ -318,7 +318,8 @@ class OthersProService:
 
         seven_z = cls._find_7z_cli()
         if seven_z:
-            cmd = [seven_z, "l", "-slt", f"-p{password}", "-y", str(archive_path)]
+            # Windows 版 7-Zip 默认按系统代码页输出，和下方的 UTF-8 解码保持一致。
+            cmd = [seven_z, "l", "-slt", "-sccUTF-8", f"-p{password}", "-y", str(archive_path)]
             proc = subprocess.Popen(
                 cmd,
                 stdout=subprocess.PIPE,

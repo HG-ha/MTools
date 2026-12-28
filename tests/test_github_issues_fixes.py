@@ -402,6 +402,27 @@ def test_issue_40_windows_dpi_manifest_and_no_late_process_dpi_mutation(tmp_path
     assert "SetThreadDpiAwarenessContext" in (root / "src" / "utils" / "screen_selector.py").read_text(encoding="utf-8")
 
 
+def test_windows_ort_preloads_do_not_mix_sherpa_and_app_providers(tmp_path):
+    from utils.patch import _windows_ort_preloads
+
+    capi = tmp_path / "onnxruntime" / "capi"
+    sherpa = tmp_path / "sherpa_onnx" / "lib"
+    for folder in (capi, sherpa):
+        folder.mkdir(parents=True)
+        (folder / "onnxruntime.dll").touch()
+        (folder / "onnxruntime_providers_shared.dll").touch()
+    (sherpa / "onnxruntime_providers_cuda.dll").touch()
+    (capi / "DirectML.dll").touch()
+    assert _windows_ort_preloads([sherpa, capi]) == [
+        capi / "DirectML.dll", capi / "onnxruntime_providers_shared.dll", capi / "onnxruntime.dll",
+    ]
+    (capi / "DirectML.dll").unlink()
+    (capi / "onnxruntime_providers_cuda.dll").touch()
+    assert _windows_ort_preloads([capi, sherpa]) == [
+        capi / "onnxruntime_providers_shared.dll", capi / "onnxruntime_providers_cuda.dll", capi / "onnxruntime.dll",
+    ]
+
+
 def test_windows_startup_with_custom_font_when_page_fonts_is_none(tmp_path):
     """回归验证：Flet 1.0 中 page.fonts 默认为 None，Windows/桌面端配置了 custom_font_file 时启动不得抛 TypeError。"""
     import ast
