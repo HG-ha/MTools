@@ -555,11 +555,12 @@ class ConfigService:
         Returns:
             是否保存成功
         """
-        try:
-            self._encrypt_and_write(self.config, self.config_file)
-            return True
-        except Exception:
-            return False
+        with self._io_lock:
+            try:
+                self._encrypt_and_write(self.config, self.config_file)
+                return True
+            except Exception:
+                return False
     
     # ------------------------------------------------------------------
     # 导入 / 导出（明文 JSON，供设置界面使用）
@@ -764,7 +765,8 @@ class ConfigService:
         Returns:
             配置值
         """
-        return self.config.get(key, default)
+        with self._io_lock:
+            return self.config.get(key, default)
     
     def set_config_value(self, key: str, value: Any) -> bool:
         """设置配置值。
@@ -776,8 +778,9 @@ class ConfigService:
         Returns:
             是否设置成功
         """
-        self.config[key] = value
-        return self.save_config()
+        with self._io_lock:
+            self.config[key] = value
+            return self.save_config()
     
     def record_tool_usage(self, tool_name: str) -> None:
         """记录工具使用次数。

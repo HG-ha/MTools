@@ -10,6 +10,7 @@ import math
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -45,6 +46,21 @@ _CATEGORY_LIVE_QUERIES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
 }
 
 _DIRECT_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*$")
+_NEXT_LINK_RE = re.compile(r'<([^>]+)>\s*;\s*rel="?next"?', re.IGNORECASE)
+_ALLOWED_HF_HOSTS = frozenset({
+    "huggingface.co",
+    "www.huggingface.co",
+    "hf-mirror.com",
+    "www.hf-mirror.com",
+})
+
+
+def _is_valid_repo_id(repo_id: str) -> bool:
+    rid = str(repo_id or "").strip()
+    if not _DIRECT_REPO_ID_RE.match(rid):
+        return False
+    org, name = rid.split("/", 1)
+    return not any(seg in (".", "..") or ".." in seg for seg in (org, name))
 
 
 def _parse_remote_timestamp(raw: Any) -> int:
@@ -72,7 +88,7 @@ def _parse_remote_timestamp(raw: Any) -> int:
         return 0
 
 
-def _extract_direct_repo_spec(raw_query: str) -> Optional[tuple[str, str]]:
+def _extract_direct_repo_spec(raw_query: str, *, extra_hf_hosts: Optional[set[str]] = None) -> Optional[tuple[str, str]]:
     """识别用户直接粘贴的 org/repo 或 ModelScope / HuggingFace / 镜像站仓库链接。"""
     q = (raw_query or "").strip()
     if not q or " " in q:
@@ -80,22 +96,29 @@ def _extract_direct_repo_spec(raw_query: str) -> Optional[tuple[str, str]]:
     if q.startswith(("http://", "https://")):
         try:
             parsed = urlparse(q)
-            host = (parsed.netloc or "").lower()
+            host = (parsed.hostname or "").lower().rstrip(".")
             parts = [p for p in (parsed.path or "").split("/") if p]
-            if "modelscope.cn" in host:
+            if host == "modelscope.cn" or host.endswith(".modelscope.cn"):
                 if len(parts) >= 3 and parts[0].lower() == "models":
                     cand = f"{parts[1]}/{parts[2]}"
-                    if _DIRECT_REPO_ID_RE.match(cand):
+                    if _is_valid_repo_id(cand):
                         return cand, "modelscope"
-            elif parts and len(parts) >= 2 and parts[0].lower() not in ("models", "datasets", "spaces", "docs", "api"):
-                cand = f"{parts[0]}/{parts[1]}"
-                if _DIRECT_REPO_ID_RE.match(cand):
-                    return cand, "huggingface"
+                return None
+            allowed_hf = _ALLOWED_HF_HOSTS | ({h.lower().rstrip(".") for h in extra_hf_hosts} if extra_hf_hosts else set())
+            if (
+                host in allowed_hf
+                or host.endswith(".huggingface.co")
+                or host.endswith(".hf-mirror.com")
+            ):
+                if len(parts) >= 2 and parts[0].lower() not in ("models", "datasets", "spaces", "docs", "api"):
+                    cand = f"{parts[0]}/{parts[1]}"
+                    if _is_valid_repo_id(cand):
+                        return cand, "huggingface"
         except Exception:
             return None
         return None
     clean = q.strip("/")
-    if _DIRECT_REPO_ID_RE.match(clean):
+    if _is_valid_repo_id(clean):
         return clean, "modelscope"
     return None
 
@@ -124,7 +147,14 @@ class GgufRemoteFeedMixin:
             headers={"User-Agent": "MTools-Desktop"},
         )
         r.raise_for_status()
-        models = r.json().get("Data", {}).get("Model", {}).get("Models", []) or []
+        payload = r.json()
+        if not isinstance(payload, dict) or payload.get("Success") is False:
+            msg = str(payload.get("Message") or "ModelScope 返回失败") if isinstance(payload, dict) else "ModelScope 响应格式异常"
+            raise RuntimeError(msg)
+        data = payload.get("Data")
+        if not isinstance(data, dict) or not data:
+            return []
+        models = (data.get("Model") or {}).get("Models", []) or []
         out: list[dict[str, Any]] = []
         for idx, m in enumerate(models):
             org = str(m.get("Path") or "").strip()
@@ -176,10 +206,19 @@ class GgufRemoteFeedMixin:
             except Exception:
                 cfg_val = ""
         env_val = str(os.environ.get("HF_ENDPOINT") or "").strip()
-        chosen = (cfg_val or env_val or "https://hf-mirror.com").rstrip("/")
-        if chosen and not chosen.startswith(("http://", "https://")):
-            chosen = f"https://{chosen}"
-        return chosen or "https://hf-mirror.com"
+        chosen = (cfg_val or env_val or "https://hf-mirror.com").strip().rstrip("/")
+        if not chosen:
+            return "https://hf-mirror.com"
+        if "://" in chosen:
+            parsed = urlparse(chosen)
+            if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                return "https://hf-mirror.com"
+            return chosen
+        chosen = f"https://{chosen}"
+        parsed = urlparse(chosen)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return "https://hf-mirror.com"
+        return chosen
 
     def _get_hf_hosts(self) -> list[str]:
         mirror = self.get_hf_mirror_url()
@@ -196,61 +235,121 @@ class GgufRemoteFeedMixin:
         *,
         limit: int = 20,
         sort: str = "trendingScore",
+        page: int = 1,
     ) -> list[dict[str, Any]]:
-        params: dict[str, Any] = {
+        per_page = max(1, min(80, int(limit)))
+        target_page = max(1, int(page))
+        base_params: dict[str, Any] = {
             "filter": "gguf",
             "sort": sort,
             "direction": "-1",
-            "limit": str(limit),
+            "limit": str(per_page),
         }
         if keyword and keyword.upper() != "GGUF":
-            params["search"] = keyword
+            base_params["search"] = keyword
+
+        def _parse_hf_rows(raw_list: Any, rank_offset: int) -> list[dict[str, Any]]:
+            if not isinstance(raw_list, list):
+                return []
+            rows: list[dict[str, Any]] = []
+            for idx, m in enumerate(raw_list):
+                if not isinstance(m, dict):
+                    continue
+                repo_id = str(m.get("id") or "").strip()
+                if "/" not in repo_id or _is_auxiliary_repo(repo_id):
+                    continue
+                org, name = repo_id.split("/", 1)
+                dl = int(m.get("downloads") or 0)
+                if sort == "lastModified" and "gguf" not in repo_id.lower() and dl < 10 and org.lower() not in TRUSTED_GGUF_ORGS:
+                    continue
+                tags = _normalize_tags([*(m.get("tags") or []), m.get("pipeline_tag")])
+                updated_ts = _parse_remote_timestamp(m.get("lastModified") or m.get("createdAt"))
+                t_score = float(m.get("trendingScore") or 0.0)
+                rows.append({
+                    "repo_id": repo_id,
+                    "source": "huggingface",
+                    "title": re.sub(r"[-_]?gguf$", "", name, flags=re.IGNORECASE) or name,
+                    "org": org,
+                    "capability": infer_repo_capability(repo_id, tags),
+                    "tags": tags,
+                    "downloads": dl,
+                    "likes": int(m.get("likes") or 0),
+                    "trending_score": t_score,
+                    "updated_ts": updated_ts,
+                    "_best_rank": rank_offset + idx,
+                    "_live_hit": True,
+                    "summary": "支持离线本地运行的社区热门模型",
+                })
+            return rows
+
         for host in self._get_hf_hosts():
             try:
-                r = httpx.get(
-                    f"{host}/api/models",
-                    params=params,
-                    timeout=5.5,
-                    follow_redirects=True,
-                    headers={"User-Agent": "MTools-Desktop"},
-                )
-                if r.status_code != 200:
-                    continue
-                out: list[dict[str, Any]] = []
-                for idx, m in enumerate(r.json()):
-                    repo_id = str(m.get("id") or "").strip()
-                    if "/" not in repo_id or _is_auxiliary_repo(repo_id):
-                        continue
-                    org, name = repo_id.split("/", 1)
-                    dl = int(m.get("downloads") or 0)
-                    if sort == "lastModified" and "gguf" not in repo_id.lower() and dl < 10 and org.lower() not in TRUSTED_GGUF_ORGS:
-                        continue
-                    tags = _normalize_tags([*(m.get("tags") or []), m.get("pipeline_tag")])
-                    updated_ts = _parse_remote_timestamp(m.get("lastModified") or m.get("createdAt"))
-                    t_score = float(m.get("trendingScore") or 0.0)
-                    out.append({
-                        "repo_id": repo_id,
-                        "source": "huggingface",
-                        "title": re.sub(r"[-_]?gguf$", "", name, flags=re.IGNORECASE) or name,
-                        "org": org,
-                        "capability": infer_repo_capability(repo_id, tags),
-                        "tags": tags,
-                        "downloads": dl,
-                        "likes": int(m.get("likes") or 0),
-                        "trending_score": t_score,
-                        "updated_ts": updated_ts,
-                        "_best_rank": idx,
-                        "_live_hit": True,
-                        "summary": "支持离线本地运行的社区热门模型",
-                    })
-                return out
+                host_name = (urlparse(host).hostname or "").lower()
+                next_url: Optional[str] = f"{host}/api/models"
+                req_params: Optional[dict[str, Any]] = dict(base_params)
+                cur_rows: list[dict[str, Any]] = []
+                used_cursor = False
+                for p_idx in range(1, target_page + 1):
+                    if not next_url:
+                        cur_rows = []
+                        break
+                    r = httpx.get(
+                        next_url,
+                        params=req_params,
+                        timeout=5.5,
+                        follow_redirects=True,
+                        headers={"User-Agent": "MTools-Desktop"},
+                    )
+                    if r.status_code != 200:
+                        cur_rows = []
+                        break
+                    payload = r.json()
+                    if not isinstance(payload, list):
+                        cur_rows = []
+                        break
+                    if p_idx == target_page:
+                        cur_rows = _parse_hf_rows(payload, (target_page - 1) * per_page)
+                        break
+                    headers = getattr(r, "headers", None) or {}
+                    link_hdr = str(headers.get("link") or headers.get("Link") or "")
+                    m_next = _NEXT_LINK_RE.search(link_hdr)
+                    if m_next:
+                        cand_next = m_next.group(1).strip()
+                        p_next = urlparse(cand_next)
+                        if p_next.scheme.lower() in ("http", "https") and (p_next.hostname or "").lower() == host_name:
+                            next_url = cand_next
+                            req_params = None
+                            used_cursor = True
+                            continue
+                    # 镜像未返回 Link: rel="next" 游标时，改用上限 80 的扩大抓取并按页切片，避免第 2 页重复第 1 页
+                    if not used_cursor:
+                        start = (target_page - 1) * per_page
+                        if start >= 80:
+                            cur_rows = []
+                            break
+                        slice_params = dict(base_params)
+                        slice_params["limit"] = str(min(80, target_page * per_page))
+                        r_slice = httpx.get(
+                            f"{host}/api/models",
+                            params=slice_params,
+                            timeout=5.5,
+                            follow_redirects=True,
+                            headers={"User-Agent": "MTools-Desktop"},
+                        )
+                        if r_slice.status_code == 200:
+                            all_slice = r_slice.json()
+                            if isinstance(all_slice, list):
+                                cur_rows = _parse_hf_rows(all_slice[start : start + per_page], start)
+                        break
+                if cur_rows:
+                    return cur_rows
             except Exception:
                 continue
         return []
 
     def _probe_direct_repo_entry(self, repo_id: str, preferred_source: str) -> Optional[dict[str, Any]]:
         """当用户直接输入 org/repo 或仓库 URL 时，精准探测双源仓库元信息并生成置顶模型条目。"""
-        if "/" not in repo_id:
+        if not _is_valid_repo_id(repo_id):
             return None
         org, name = repo_id.split("/", 1)
         seed_by_key = {s["repo_id"].lower(): s for s in OFFICIAL_SEED_REPOS}
@@ -267,26 +366,33 @@ class GgufRemoteFeedMixin:
                         headers={"User-Agent": "MTools-Desktop"},
                     )
                     if r.status_code == 200:
-                        d = (r.json().get("Data") or {})
-                        real_org = str(d.get("Path") or org).strip()
-                        real_name = str(d.get("Name") or name).strip()
-                        real_id = f"{real_org}/{real_name}"
-                        tags = _normalize_tags([*(d.get("Tags") or []), *(d.get("Tasks") or []), d.get("Task")])
-                        desc = str(d.get("ChineseName") or d.get("Description") or "").strip()
-                        return {
-                            "repo_id": real_id,
-                            "source": "modelscope",
-                            "title": (seed_match or {}).get("title") or re.sub(r"[-_]?gguf$", "", real_name, flags=re.IGNORECASE) or real_name,
-                            "org": real_org,
-                            "capability": (seed_match or {}).get("capability") or infer_repo_capability(real_id, tags),
-                            "tags": tags,
-                            "downloads": int(d.get("Downloads") or (seed_match or {}).get("downloads") or 0),
-                            "updated_ts": _parse_remote_timestamp(d.get("LastUpdatedTime") or d.get("GmtModified")),
-                            "_best_rank": 0,
-                            "_live_hit": True,
-                            "_direct_hit": True,
-                            "summary": (seed_match or {}).get("summary") or (desc[:90] if desc else "精准匹配的远程模型仓库"),
-                        }
+                        payload = r.json()
+                        if (
+                            isinstance(payload, dict)
+                            and payload.get("Success") is not False
+                            and isinstance(payload.get("Data"), dict)
+                            and payload.get("Data")
+                        ):
+                            d = payload["Data"]
+                            real_org = str(d.get("Path") or org).strip()
+                            real_name = str(d.get("Name") or name).strip()
+                            real_id = f"{real_org}/{real_name}"
+                            tags = _normalize_tags([*(d.get("Tags") or []), *(d.get("Tasks") or []), d.get("Task")])
+                            desc = str(d.get("ChineseName") or d.get("Description") or "").strip()
+                            return {
+                                "repo_id": real_id,
+                                "source": "modelscope",
+                                "title": (seed_match or {}).get("title") or re.sub(r"[-_]?gguf$", "", real_name, flags=re.IGNORECASE) or real_name,
+                                "org": real_org,
+                                "capability": (seed_match or {}).get("capability") or infer_repo_capability(real_id, tags),
+                                "tags": tags,
+                                "downloads": int(d.get("Downloads") or (seed_match or {}).get("downloads") or 0),
+                                "updated_ts": _parse_remote_timestamp(d.get("LastUpdatedTime") or d.get("GmtModified")),
+                                "_best_rank": 0,
+                                "_live_hit": True,
+                                "_direct_hit": True,
+                                "summary": (seed_match or {}).get("summary") or (desc[:90] if desc else "精准匹配的远程模型仓库"),
+                            }
                 except Exception:
                     pass
             else:
@@ -437,14 +543,17 @@ class GgufRemoteFeedMixin:
             except Exception:
                 return []
 
-        def _invoke_hf(kw: str, *, hf_limit: int = 24, hf_sort: str = "trendingScore") -> list[dict[str, Any]]:
+        def _invoke_hf(kw: str, *, hf_limit: int = 24, hf_sort: str = "trendingScore", hf_page: int = 1) -> list[dict[str, Any]]:
             try:
-                if hf_sort == "trendingScore":
+                if hf_sort == "trendingScore" and hf_page == 1:
                     return self._query_huggingface_gguf(kw, limit=hf_limit)
                 try:
-                    return self._query_huggingface_gguf(kw, limit=hf_limit, sort=hf_sort)
+                    return self._query_huggingface_gguf(kw, limit=hf_limit, sort=hf_sort, page=hf_page)
                 except TypeError:
-                    return self._query_huggingface_gguf(kw, limit=hf_limit)
+                    try:
+                        return self._query_huggingface_gguf(kw, limit=hf_limit, sort=hf_sort)
+                    except TypeError:
+                        return self._query_huggingface_gguf(kw, limit=hf_limit)
             except Exception:
                 return []
 
@@ -526,9 +635,10 @@ class GgufRemoteFeedMixin:
             "downloads": "downloads",
             "curated": "trendingScore",
         }[norm_sort]
-        hf_fetch_limit = min(80, max(26, cur_page * 26))
-
-        direct_spec = _extract_direct_repo_spec(q) if q else None
+        hf_fetch_limit = min(80, max(26, max_items if cur_page == 1 else 26))
+        mirror_host = (urlparse(self.get_hf_mirror_url()).hostname or "").lower()
+        extra_hf_hosts = {mirror_host} if mirror_host else None
+        direct_spec = _extract_direct_repo_spec(q, extra_hf_hosts=extra_hf_hosts) if q else None
         if q:
             ql = q.lower()
             intent_aliases = {
@@ -576,10 +686,16 @@ class GgufRemoteFeedMixin:
                     "direct",
                     lambda dr=d_repo, ds=d_src: [x for x in [self._probe_direct_repo_entry(dr, ds)] if x is not None],
                 ))
-            for kw_cand in dict.fromkeys([search_term, expanded_kw]):
+            kw_cands: list[str] = [search_term]
+            if expanded_kw != search_term:
+                for tok in expanded_kw.split():
+                    if tok and tok not in kw_cands:
+                        kw_cands.append(tok)
+            kw_cands = kw_cands[:4]
+            for kw_cand in kw_cands:
                 ms_q = kw_cand if "gguf" in kw_cand.lower() else f"{kw_cand} GGUF"
                 tasks.append(("ms", lambda mq=ms_q: _invoke_ms(mq, page_size=28, ms_sort=ms_sort_param, ms_page=cur_page)))
-                tasks.append(("hf", lambda hq=kw_cand: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param)))
+                tasks.append(("hf", lambda hq=kw_cand: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param, hf_page=cur_page)))
 
             with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
                 futs = [(kind, pool.submit(fn)) for kind, fn in tasks]
@@ -596,7 +712,7 @@ class GgufRemoteFeedMixin:
                     # 实时热榜同时混入魔搭社区最新活跃更新流，确保近期新发热门模型第一时间浮出首屏
                     tasks.append(("ms", lambda mq=ms_kw: _invoke_ms(mq, page_size=18, ms_sort="GmtModified", ms_page=cur_page)))
             for hf_kw in hf_kws:
-                tasks.append(("hf", lambda hq=hf_kw: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param)))
+                tasks.append(("hf", lambda hq=hf_kw: _invoke_hf(hq, hf_limit=hf_fetch_limit, hf_sort=hf_sort_param, hf_page=cur_page)))
 
             live_total = 0
             with ThreadPoolExecutor(max_workers=min(6, max(1, len(tasks)))) as pool:
@@ -711,26 +827,32 @@ class GgufRemoteFeedMixin:
 
         if not q and cur_page == 1 and all_items:
             try:
-                cache_doc: dict[str, Any] = {"schema_v": 4, "feeds": {}}
-                if self.feed_cache_file.is_file():
-                    try:
-                        prev_doc = json.loads(self.feed_cache_file.read_text(encoding="utf-8"))
-                        if int(prev_doc.get("schema_v") or 0) >= 4 and isinstance(prev_doc.get("feeds"), dict):
-                            cache_doc["feeds"] = prev_doc["feeds"]
-                    except Exception:
-                        pass
                 clean_rows = [
                     {k: v for k, v in row.items() if not k.startswith("_") or k == "_live_hit"}
                     for row in all_items[:80]
                 ]
-                cache_doc["feeds"][cache_bucket_key] = {
-                    "ts": time.time(),
-                    "items": clean_rows,
-                }
-                self.feed_cache_file.write_text(
-                    json.dumps(cache_doc, ensure_ascii=False, indent=2),
-                    encoding="utf-8",
-                )
+                with self._lock:
+                    cache_doc: dict[str, Any] = {"schema_v": 4, "feeds": {}}
+                    if self.feed_cache_file.is_file():
+                        try:
+                            prev_doc = json.loads(self.feed_cache_file.read_text(encoding="utf-8"))
+                            if int(prev_doc.get("schema_v") or 0) >= 4 and isinstance(prev_doc.get("feeds"), dict):
+                                cache_doc["feeds"] = prev_doc["feeds"]
+                        except Exception:
+                            pass
+                    cache_doc["feeds"][cache_bucket_key] = {
+                        "ts": time.time(),
+                        "items": clean_rows,
+                    }
+                    self.models_root.mkdir(parents=True, exist_ok=True)
+                    tmp_feed = self.feed_cache_file.with_name(
+                        f".{self.feed_cache_file.name}.{os.getpid()}.{threading.get_ident()}.tmp"
+                    )
+                    tmp_feed.write_text(
+                        json.dumps(cache_doc, ensure_ascii=False, indent=2),
+                        encoding="utf-8",
+                    )
+                    tmp_feed.replace(self.feed_cache_file)
             except Exception:
                 pass
 
@@ -738,7 +860,7 @@ class GgufRemoteFeedMixin:
 
     def _probe_head_size(self, repo_id: str, rel_path: str, source: str) -> int:
         """当列表接口未返回 LFS 大小时，通过轻量 HEAD 请求补全真实字节数。"""
-        for url in self._build_download_urls(repo_id, rel_path, source)[:2]:
+        for url in self._build_download_urls(repo_id, rel_path, source):
             try:
                 r = httpx.head(url, timeout=4.0, follow_redirects=True, headers={"User-Agent": "MTools-Desktop"})
                 cl = int(r.headers.get("x-linked-size") or r.headers.get("content-length") or 0)
@@ -750,8 +872,13 @@ class GgufRemoteFeedMixin:
 
     def _list_remote_repo_files(self, repo_id: str, source: str) -> tuple[str, list[dict[str, Any]]]:
         """返回 (实际可用 source, [{'path': ..., 'size': ..., 'sha256': ...}, ...])。"""
+        if not _is_valid_repo_id(repo_id):
+            raise ValueError(f"非法的仓库标识: {repo_id}")
         sources_order = ["modelscope", "huggingface"] if source == "modelscope" else ["huggingface", "modelscope"]
         last_err: Exception | None = None
+        empty_src: Optional[str] = None
+        saw_confirmed_empty = False
+        all_sources_responded = True
 
         for src in sources_order:
             if src == "modelscope":
@@ -763,21 +890,35 @@ class GgufRemoteFeedMixin:
                         headers={"User-Agent": "MTools-Desktop"},
                     )
                     if r.status_code == 200:
-                        raw_files = r.json().get("Data", {}).get("Files", []) or []
-                        parsed = [
-                            {
-                                "path": str(f["Path"]),
-                                "size": int(f.get("Size") or f.get("size") or 0),
-                                "sha256": str(f.get("Sha256") or ""),
-                            }
-                            for f in raw_files
-                            if f.get("Type") != "tree" and str(f.get("Path", "")).lower().endswith(".gguf")
-                        ]
-                        if parsed:
-                            return "modelscope", parsed
+                        payload = r.json()
+                        if (
+                            isinstance(payload, dict)
+                            and payload.get("Success") is not False
+                            and isinstance(payload.get("Data"), dict)
+                        ):
+                            raw_files = payload["Data"].get("Files", []) or []
+                            parsed = [
+                                {
+                                    "path": str(f["Path"]),
+                                    "size": int(f.get("Size") or f.get("size") or 0),
+                                    "sha256": str(f.get("Sha256") or ""),
+                                }
+                                for f in raw_files
+                                if f.get("Type") != "tree" and str(f.get("Path", "")).lower().endswith(".gguf")
+                            ]
+                            if parsed:
+                                return "modelscope", parsed
+                            empty_src = empty_src or "modelscope"
+                            if raw_files:
+                                saw_confirmed_empty = True
+                            continue
+                    if r.status_code != 404:
+                        all_sources_responded = False
                 except Exception as exc:
+                    all_sources_responded = False
                     last_err = exc
             else:
+                hf_responded = False
                 for host in self._get_hf_hosts():
                     try:
                         r = httpx.get(
@@ -787,20 +928,34 @@ class GgufRemoteFeedMixin:
                             headers={"User-Agent": "MTools-Desktop"},
                         )
                         if r.status_code == 200:
-                            parsed = [
-                                {
-                                    "path": str(f["path"]),
-                                    "size": int((f.get("lfs") or {}).get("size") or f.get("size") or 0),
-                                    "sha256": str((f.get("lfs") or {}).get("oid") or f.get("oid") or ""),
-                                }
-                                for f in r.json()
-                                if f.get("type") == "file" and str(f.get("path", "")).lower().endswith(".gguf")
-                            ]
-                            if parsed:
-                                return "huggingface", parsed
+                            raw_tree = r.json()
+                            if isinstance(raw_tree, list):
+                                hf_responded = True
+                                parsed = [
+                                    {
+                                        "path": str(f["path"]),
+                                        "size": int((f.get("lfs") or {}).get("size") or f.get("size") or 0),
+                                        "sha256": str((f.get("lfs") or {}).get("oid") or f.get("oid") or ""),
+                                    }
+                                    for f in raw_tree
+                                    if isinstance(f, dict) and f.get("type") == "file" and str(f.get("path", "")).lower().endswith(".gguf")
+                                ]
+                                if parsed:
+                                    return "huggingface", parsed
+                                empty_src = empty_src or "huggingface"
+                                if raw_tree:
+                                    saw_confirmed_empty = True
+                                break
+                        elif r.status_code == 404:
+                            hf_responded = True
                     except Exception as exc:
                         last_err = exc
                         continue
+                if not hf_responded:
+                    all_sources_responded = False
+
+        if empty_src is not None and (saw_confirmed_empty or all_sources_responded):
+            return empty_src, []
 
         mirror_used = self.get_hf_mirror_url()
         if source == "huggingface":
@@ -820,13 +975,35 @@ class GgufRemoteFeedMixin:
         tags: Optional[list[Any]] = None,
         hint_capability: str = "",
     ) -> dict[str, Any]:
+        if not _is_valid_repo_id(repo_id):
+            raise ValueError(f"非法的仓库标识: {repo_id}")
         resolved_source, gguf_files = self._list_remote_repo_files(repo_id, source)
         hw = self.hardware_info()
         inferred_cap = infer_repo_capability(repo_id, tags=tags)
         if inferred_cap not in _SPECIFIC_MODAL_CAPABILITIES and hint_capability in _SPECIFIC_MODAL_CAPABILITIES:
             inferred_cap = hint_capability
 
-        mmprojs = [f for f in gguf_files if "mmproj" in Path(f["path"]).name.lower()]
+        def _prefer_non_old(cands: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            fresh = [
+                f for f in cands
+                if not f["path"].replace("\\", "/").lower().startswith("old/")
+                and "/old/" not in f["path"].replace("\\", "/").lower()
+            ]
+            return fresh if fresh else cands
+
+        repo_low = repo_id.lower()
+        repo_tokens = [tok for tok in re.split(r"[-_./\s]+", repo_low.split("/")[-1]) if len(tok) >= 3 and tok != "gguf"]
+
+        def _aux_rank(f_item: dict[str, Any], *, prefer_fp32: bool = False) -> tuple[int, int]:
+            pl = f_item["path"].lower()
+            arch_hits = sum(1 for tok in repo_tokens if tok in pl)
+            if prefer_fp32:
+                prec = 3 if "fp32" in pl or "f32" in pl else (2 if ("fp16" in pl or "f16" in pl or "bf16" in pl) else (1 if "q8" in pl else 0))
+            else:
+                prec = 3 if ("fp16" in pl or "f16" in pl or "bf16" in pl) else (2 if "fp32" in pl or "f32" in pl else (1 if "q8" in pl else 0))
+            return (arch_hits, prec)
+
+        mmprojs = _prefer_non_old([f for f in gguf_files if "mmproj" in Path(f["path"]).name.lower()])
         best_mmproj: Optional[dict[str, Any]] = None
         if mmprojs:
             mmprojs.sort(
@@ -878,23 +1055,25 @@ class GgufRemoteFeedMixin:
             sample_names = " ".join(Path(f["path"]).name for f in gguf_files[:10])
             ext_comp = resolve_external_diffusion_companions(repo_id, sample_names)
 
-            audio_vaes = [
+            audio_vaes = _prefer_non_old([
                 f for f in gguf_files
                 if _is_audio_vae_name(f["path"])
-            ]
+            ])
             if audio_vaes:
+                audio_vaes.sort(key=lambda f: _aux_rank(f, prefer_fp32=True), reverse=True)
                 best_audio_vae = audio_vaes[0]
                 _ensure_size(best_audio_vae)
 
-            vaes = [
+            vaes = _prefer_non_old([
                 f for f in gguf_files
                 if _is_visual_vae_name(f["path"])
-            ]
+            ])
             if vaes:
+                vaes.sort(key=lambda f: _aux_rank(f, prefer_fp32=False), reverse=True)
                 best_vae = vaes[0]
                 _ensure_size(best_vae)
 
-            tes = [
+            tes = _prefer_non_old([
                 f for f in gguf_files
                 if any(seg in f"/{f['path'].lower()}" for seg in ("/text_encoders/", "/text_encoder/"))
                 or any(
@@ -905,32 +1084,36 @@ class GgufRemoteFeedMixin:
                         "mistral-small", "mistral_small", "text_encoder", "text-encoder",
                     )
                 )
-            ]
+            ])
             if ext_comp.get("te") and ext_comp.get("embeddings_connectors"):
                 tes = [
                     f for f in tes
                     if not ("32b" in Path(f["path"]).name.lower() and int(f.get("size") or 0) > 10 * (1024 ** 3))
                 ]
             if tes:
-                tes.sort(key=lambda f: (2 if "q4" in f["path"].lower() else (1 if "q8" in f["path"].lower() else 0)), reverse=True)
+                tes.sort(key=lambda f: (_aux_rank(f)[0], 2 if "q4" in f["path"].lower() else (1 if "q8" in f["path"].lower() else 0)), reverse=True)
                 best_te = tes[0]
                 _ensure_size(best_te)
                 te_name_low = Path(best_te["path"]).name.lower()
                 te_kind = "llm" if any(k in te_name_low for k in ("qwen", "mistral", "llama")) else "t5xxl"
-            clip_ls = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_l", "clip-l"))]
+            clip_ls = _prefer_non_old([f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_l", "clip-l"))])
             if clip_ls:
+                clip_ls.sort(key=_aux_rank, reverse=True)
                 best_clip_l = clip_ls[0]
                 _ensure_size(best_clip_l)
-            clip_gs = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_g", "clip-g"))]
+            clip_gs = _prefer_non_old([f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_g", "clip-g"))])
             if clip_gs:
+                clip_gs.sort(key=_aux_rank, reverse=True)
                 best_clip_g = clip_gs[0]
                 _ensure_size(best_clip_g)
-            clip_viss = [f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_vision", "clip-vision"))]
+            clip_viss = _prefer_non_old([f for f in gguf_files if any(k in Path(f["path"]).name.lower() for k in ("clip_vision", "clip-vision"))])
             if clip_viss:
+                clip_viss.sort(key=_aux_rank, reverse=True)
                 best_clip_vis = clip_viss[0]
                 _ensure_size(best_clip_vis)
 
             # 若仓库仅包含独立 DiT 扩散权重或未随仓打包 .gguf 格式 VAE/编码器（如 MiniMax-H3、MiniMax-H3-Image、Flux.3 Klein 等），自动配对跨仓共享组件
+            is_repo_32b_te = best_te is not None and "32b" in Path(best_te["path"]).name.lower()
             if ext_comp:
                 if best_vae is None and ext_comp.get("vae"):
                     best_vae = dict(ext_comp["vae"])
@@ -938,16 +1121,59 @@ class GgufRemoteFeedMixin:
                     best_audio_vae = dict(ext_comp["audio_vae"])
                 if best_te is None and ext_comp.get("te"):
                     best_te = dict(ext_comp["te"])
-                    best_llm_vis = dict(ext_comp["llm_vision"]) if ext_comp.get("llm_vision") else None
-                    best_connectors = dict(ext_comp["embeddings_connectors"]) if ext_comp.get("embeddings_connectors") else None
                     te_kind = str(ext_comp.get("te_kind") or te_kind)
+                if not is_repo_32b_te:
+                    if best_llm_vis is None and ext_comp.get("llm_vision"):
+                        best_llm_vis = dict(ext_comp["llm_vision"])
+                    if best_connectors is None and ext_comp.get("embeddings_connectors"):
+                        best_connectors = dict(ext_comp["embeddings_connectors"])
                 if best_clip_l is None and ext_comp.get("clip_l"):
                     best_clip_l = dict(ext_comp["clip_l"])
                 if best_clip_vis is None and ext_comp.get("clip_vision"):
                     best_clip_vis = dict(ext_comp["clip_vision"])
 
+        # 先计算最终仓库能力 cap，确保下方 variant 级 io_modalities / reference_policy 与 repo cap 严格一致
+        mm_name_low = Path(best_mmproj["path"]).name.lower() if best_mmproj else ""
+        is_music_mm = any(
+            k in f"{repo_low} {mm_name_low}"
+            for k in (
+                "yue2", "yue-", "minimax-music", "acestep", "ace-step",
+                "ace-music", "acemusic", "yingmusic", "songbloom", "diffrhythm", "musicgen",
+            )
+        )
+        is_input_audio_mm = any(
+            k in mm_name_low
+            for k in (
+                "whisper", "asr", "omni", "qwen2-audio", "qwen2_audio", "qwen3-audio", "qwen3_audio",
+                "voxtral", "ultravox", "conformer", "parakeet", "minicpm-o", "gemma4a",
+                "granite-speech", "granite_speech", "muse-spark-audio", "muse_spark_audio",
+            )
+        ) or any(
+            k in repo_low
+            for k in ("-omni", "_omni", "qwen2-audio", "qwen2_audio", "qwen3-audio", "qwen3_audio", "voxtral", "ultravox", "minicpm-o", "whisper")
+        )
+        is_gen_audio_mm = (not is_input_audio_mm) and any(
+            k in mm_name_low
+            for k in ("tts", "vocoder", "spk", "chatterbox", "outetts", "kokoro", "voxcpm", "cosyvoice", "zonos", "orpheus", "f5-tts", "f5_tts")
+        )
+        if inferred_cap in ("chat", "vision"):
+            if best_mmproj is not None:
+                if is_music_mm:
+                    cap = "music_gen"
+                elif is_input_audio_mm:
+                    cap = "vision"
+                elif is_gen_audio_mm:
+                    cap = "tts"
+                else:
+                    cap = "vision"
+            else:
+                # 仓库中不存在任何 mmproj 视觉投影文件时，llama.cpp 无法接收图片输入，自动校准回纯文本能力
+                cap = "chat"
+        else:
+            cap = inferred_cap
+
         # 识别独立拆分的 PLE / Engram / N-gram 词表分片（优先选用 11.5GB IQ4/Q4 或 21.7GB Q8 版本，避免误选 41GB BF16）
-        ple_candidates = [f for f in gguf_files if _is_ple_or_ngram_gguf(f["path"])]
+        ple_candidates = _prefer_non_old([f for f in gguf_files if _is_ple_or_ngram_gguf(f["path"])])
         best_ple: Optional[dict[str, Any]] = None
         has_explicit_ple_file = False
         if ple_candidates:
@@ -977,7 +1203,7 @@ class GgufRemoteFeedMixin:
             )
 
         # 合并分卷文件 (-00001-of-0000N.gguf)，并剔除 mmproj / ple / ngram / VAE / 编码器 / MTP 等附属文件
-        candidate_files = [f for f in gguf_files if not _is_auxiliary_gguf(f["path"], repo_capability=inferred_cap)]
+        candidate_files = [f for f in gguf_files if not _is_auxiliary_gguf(f["path"], repo_capability=cap)]
 
         groups: dict[str, list[dict[str, Any]]] = {}
         for f in candidate_files:
@@ -986,11 +1212,32 @@ class GgufRemoteFeedMixin:
             groups.setdefault(key, []).append(f)
 
         distinct_subvariants = {
-            _extract_video_subvariant(Path(sl[0]["path"]).name, inferred_cap)[0]
+            _extract_video_subvariant(Path(sl[0]["path"]).name, cap)[0]
             for sl in groups.values()
-            if sl and _extract_video_subvariant(Path(sl[0]["path"]).name, inferred_cap)[0]
+            if sl and _extract_video_subvariant(Path(sl[0]["path"]).name, cap)[0]
         }
         has_multi_subvariants = len(distinct_subvariants) >= 2
+
+        def _extract_group_quals(fname_s: str) -> tuple[str, str, str]:
+            fl = fname_s.lower()
+            noise_q = "HighNoise" if ("highnoise" in fl or "high_noise" in fl or "high-noise" in fl) else (
+                "LowNoise" if ("lownoise" in fl or "low_noise" in fl or "low-noise" in fl) else ""
+            )
+            mode_q = "Instruct" if re.search(r"(?:^|[-_.\s])instruct(?:$|[-_.\s])", fl) else (
+                "Thinking" if re.search(r"(?:^|[-_.\s])thinking(?:$|[-_.\s])", fl) else ""
+            )
+            m_st = re.search(r"(?:^|[-_.\s])(\d+)[-_]?steps?(?:$|[-_.\s])", fl)
+            step_q = f"{m_st.group(1)}step" if m_st else ""
+            return noise_q, mode_q, step_q
+
+        group_quals = {
+            g_key: _extract_group_quals(Path(sorted(sl, key=lambda x: x["path"])[0]["path"]).name)
+            for g_key, sl in groups.items()
+            if sl
+        }
+        has_multi_noise = len({q[0] for q in group_quals.values() if q[0]}) >= 2
+        has_multi_mode = len({q[1] for q in group_quals.values() if q[1]}) >= 2
+        has_multi_step = len({q[2] for q in group_quals.values() if q[2]}) >= 2
 
         extra_aux_bytes = sum(
             int(aux_obj.get("size") or 0)
@@ -1003,7 +1250,7 @@ class GgufRemoteFeedMixin:
 
         seen_quants: set[str] = set()
         variants: list[dict[str, Any]] = []
-        for _, shard_list in groups.items():
+        for g_key, shard_list in groups.items():
             shard_list.sort(key=lambda x: x["path"])
             for s in shard_list:
                 if int(s.get("size") or 0) <= 2048:
@@ -1040,8 +1287,19 @@ class GgufRemoteFeedMixin:
 
             fname = Path(first_file["path"]).name
             base_quant, score, badge = extract_quant_label(fname)
-            sub_code, sub_title_zh, sub_pill = _extract_video_subvariant(fname, inferred_cap)
-            quant = f"{sub_code}-{base_quant}" if (has_multi_subvariants and sub_code) else base_quant
+            sub_code, sub_title_zh, sub_pill = _extract_video_subvariant(fname, cap)
+            noise_q, mode_q, step_q = group_quals.get(g_key, ("", "", ""))
+            q_parts: list[str] = []
+            if has_multi_subvariants and sub_code:
+                q_parts.append(sub_code)
+            if has_multi_noise and noise_q:
+                q_parts.append(noise_q)
+            if has_multi_mode and mode_q:
+                q_parts.append(mode_q)
+            if has_multi_step and step_q:
+                q_parts.append(step_q)
+            q_parts.append(base_quant)
+            quant = "-".join(q_parts)
             if quant in seen_quants:
                 continue
             seen_quants.add(quant)
@@ -1050,12 +1308,12 @@ class GgufRemoteFeedMixin:
             mmap_shard_bytes = sum(int(s.get("size") or 0) for s in shard_list if s.get("mmap_only")) + ple_bytes
             resident_bytes = sum(int(s.get("size") or 0) for s in shard_list if not s.get("mmap_only")) + extra_aux_bytes
             total_bytes = model_bytes + extra_aux_bytes + ple_bytes
-            fit = evaluate_model_fit_detail(resident_bytes, hw, capability=inferred_cap)
+            fit = evaluate_model_fit_detail(resident_bytes, hw, capability=cap)
             fit_reason = str(fit["reason"])
             var_probe = {
                 "repo_id": repo_id,
                 "title": fname,
-                "capability": inferred_cap,
+                "capability": cap,
                 "has_mmproj": best_mmproj is not None,
                 "clip_vision": best_clip_vis,
                 "audio_vae": best_audio_vae,
@@ -1122,17 +1380,6 @@ class GgufRemoteFeedMixin:
         else:
             self._clear_repo_size(repo_id)
 
-        mm_name_low = Path(best_mmproj["path"]).name.lower() if best_mmproj else ""
-        is_audio_mm = any(k in mm_name_low for k in ("tts", "audio", "vocoder", "spk", "chatterbox", "outetts", "yue"))
-        if inferred_cap in ("chat", "vision"):
-            if best_mmproj is not None:
-                cap = "tts" if is_audio_mm else "vision"
-            else:
-                # 仓库中不存在任何 mmproj 视觉投影文件时，llama.cpp 无法接收图片输入，自动校准回纯文本能力
-                cap = "chat"
-        else:
-            cap = inferred_cap
-
         sample_file_names = " ".join(Path(f["path"]).name for f in candidate_files)
         probe_rec = {
             "repo_id": repo_id,
@@ -1174,27 +1421,30 @@ class GgufRemoteFeedMixin:
             "all_exceed_hardware": all_exceed,
             "variants": variants,
         }
-        cache_map = getattr(self, "_recent_inspected_variants", None)
-        if cache_map is None:
-            cache_map = {}
-            self._recent_inspected_variants = cache_map
-        elif len(cache_map) > 180:
-            cache_map.clear()
-        cache_map[repo_id.lower()] = result
+        with self._lock:
+            cache_map = getattr(self, "_recent_inspected_variants", None)
+            if cache_map is None:
+                cache_map = {}
+                self._recent_inspected_variants = cache_map
+            elif len(cache_map) > 180:
+                cache_map.clear()
+            cache_map[repo_id.lower()] = result
         return result
 
     def get_recent_inspected_variants(self, repo_id: str) -> Optional[dict[str, Any]]:
         """获取本次会话后台体积探测或浏览期间已解析过的仓库版本树，供 UI 0ms 秒开详情。"""
-        cache_map = getattr(self, "_recent_inspected_variants", None)
-        if not cache_map:
-            return None
-        hit = cache_map.get((repo_id or "").lower())
-        return dict(hit) if hit is not None else None
+        with self._lock:
+            cache_map = getattr(self, "_recent_inspected_variants", None)
+            if not cache_map:
+                return None
+            hit = cache_map.get((repo_id or "").lower())
+            return dict(hit) if hit is not None else None
 
     def clear_recent_inspected_variants(self) -> None:
-        cache_map = getattr(self, "_recent_inspected_variants", None)
-        if cache_map:
-            cache_map.clear()
+        with self._lock:
+            cache_map = getattr(self, "_recent_inspected_variants", None)
+            if cache_map:
+                cache_map.clear()
 
     def enrich_repos_with_sizes(
         self,
@@ -1308,8 +1558,7 @@ class GgufRemoteFeedMixin:
                 item["fit_label"] = "不可独立运行"
                 return True
             except Exception:
-                item["_size_probed"] = True
-                return True
+                return False
 
         step = max(1, int(batch_size))
         for offset in range(0, len(need_probe), step):

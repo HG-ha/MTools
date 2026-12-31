@@ -94,7 +94,7 @@ def memory_context_limit(
         return 0
     if projector and Path(projector).is_file():
         fixed += Path(projector).stat().st_size // 1048576
-    hw = detect_hardware_budget(gpu_id)
+    hw = detect_hardware_budget(gpu_id, refresh=True)
     budget = float(hw.get("avail_ram_gb") or 0) * 0.75
     if use_gpu and not hw.get("is_unified_memory"):
         budget += max(0, float(hw.get("free_vram_gb") or 0) - 2.5)

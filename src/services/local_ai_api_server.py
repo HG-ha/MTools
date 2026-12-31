@@ -26,13 +26,16 @@ from __future__ import annotations
 
 import base64
 import binascii
+from contextlib import contextmanager
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
+import re
 import secrets
 import socket
+import sys
 import tempfile
 import threading
 import time
@@ -106,6 +109,28 @@ _MAX_MEDIA_UPLOAD_BYTES = 64 * 1024 * 1024
 _MAX_JSON_BODY_BYTES = 100 * 1024 * 1024
 
 
+def _safe_script_json(obj: Any) -> str:
+    """将对象序列化为可安全内嵌进 HTML <script> 的 JSON（转义 < > & 及行分隔符防止 XSS）。"""
+    return (
+        json.dumps(obj, ensure_ascii=False)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _is_zero_keep_alive(val: Any) -> bool:
+    """判定 keep_alive 是否显式要求立即卸载（排除 bool，兼容 0 / '0' / '0s' / '0m'）。"""
+    if val is None or isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)):
+        return val == 0
+    s = str(val).strip().lower()
+    return bool(re.fullmatch(r"0+(?:\.0+)?(?:ms|s|m|h)?", s))
+
+
 def _decode_media_input_to_path(
     raw_val: str,
     *,
@@ -122,7 +147,23 @@ def _decode_media_input_to_path(
         return None, None
     if not val.startswith("data:") and len(val) < 1024:
         p = Path(val)
-        looks_like_path = p.is_absolute() or "/" in val or "\\" in val or p.exists()
+        has_drive = len(val) >= 2 and val[0].isalpha() and val[1] == ":"
+        obvious_path = (
+            p.is_absolute()
+            or val.startswith(("/", "\\", "./", "../", ".\\", "..\\", "~/"))
+            or has_drive
+            or "\\" in val
+            or p.exists()
+        )
+        is_valid_b64 = False
+        if not obvious_path:
+            compact_probe = "".join(val.split())
+            try:
+                base64.b64decode(compact_probe, validate=True)
+                is_valid_b64 = bool(compact_probe)
+            except (binascii.Error, ValueError):
+                is_valid_b64 = False
+        looks_like_path = obvious_path or (("/" in val) and not is_valid_b64)
         if looks_like_path:
             if not allow_local_paths:
                 raise ValueError(
@@ -352,9 +393,9 @@ def build_model_api_spec(
             {"name": "model", "type": "string", "required": True, "default": mid, "range": "已安装生图模型 ID", "description": "指定使用的本地绘画模型"},
             {"name": "prompt", "type": "string", "required": True, "default": "", "range": "非空文本", "description": "正向画面描述提示词"},
             {"name": "negative_prompt", "type": "string", "required": False, "default": '""', "range": "任意文本", "description": "负向提示词（排除不希望出现的元素）"},
-            {"name": "size", "type": "string", "required": False, "default": '"1024x1024"', "range": '"WxH"，如 "1024x1024" / "1344x768"', "description": "目标分辨率字符串（也可直接传数值 width 与 height）"},
-            {"name": "width / height", "type": "integer", "required": False, "default": "1024 / 1024", "range": "128 ~ 2560 (自动按 16px 对齐)", "description": "显式指定像素宽度与高度（优先级高于 size）"},
-            {"name": "steps", "type": "integer", "required": False, "default": rec_steps, "range": "1 ~ 150", "description": "扩散采样步数（兼容 num_inference_steps）"},
+            {"name": "size", "type": "string", "required": False, "default": '"768x768"', "range": '"WxH"，如 "768x768" / "1344x768"', "description": "目标分辨率字符串（也可直接传数值 width 与 height）"},
+            {"name": "width / height", "type": "integer", "required": False, "default": "768 / 768", "range": "128 ~ 2560 (自动按 16px 对齐)", "description": "显式指定像素宽度与高度（优先级高于 size）"},
+            {"name": "steps", "type": "integer", "required": False, "default": 8, "range": "1 ~ 150", "description": f"扩散采样步数（兼容 num_inference_steps；当前架构推荐 {rec_steps} 步）"},
             {"name": "cfg_scale", "type": "number", "required": False, "default": f"{rec_cfg} (按当前模型架构自动匹配)", "range": "1.0 ~ 20.0", "description": "提示词引导系数（兼容 guidance_scale；蒸馏/Flux/Z-Image-Turbo 建议 1.0）"},
             {"name": "sampling_method", "type": "string", "required": False, "default": '"euler" (自动按模型匹配)', "range": "euler | euler_a | dpm++2m | heun | lcm", "description": "扩散采样器算法（兼容 sampler 字段）"},
             {"name": "seed", "type": "integer", "required": False, "default": -1, "range": "-1 (随机) 或正整数", "description": "随机种子，固定种子可复现构图"},
@@ -396,12 +437,12 @@ def build_model_api_spec(
             {"name": "model", "type": "string", "required": True, "default": mid, "range": "已安装视频模型 ID", "description": "指定使用的本地视频生成模型"},
             {"name": "prompt", "type": "string", "required": True, "default": "", "range": "非空文本", "description": "正向动态镜头与画面描述"},
             {"name": "negative_prompt", "type": "string", "required": False, "default": '""', "range": "任意文本", "description": "负向提示词"},
-            {"name": "size", "type": "string", "required": False, "default": '"832x480"', "range": '"WxH"，如 "832x480" / "1280x720"', "description": "视频分辨率字符串（也可直接传数值 width 与 height）"},
-            {"name": "width / height", "type": "integer", "required": False, "default": "832 / 480", "range": "128 ~ 1920 (自动按 16px 对齐)", "description": "显式视频像素宽高"},
+            {"name": "size", "type": "string", "required": False, "default": '"480x272"', "range": '"WxH"，如 "480x272" / "832x480"', "description": "视频分辨率字符串（也可直接传数值 width 与 height）"},
+            {"name": "width / height", "type": "integer", "required": False, "default": "480 / 272", "range": "128 ~ 1920 (自动按 16px 对齐)", "description": "显式视频像素宽高"},
             {"name": "duration", "type": "number", "required": False, "default": 2.0, "range": "0.3 ~ 12.0 秒", "description": "目标视频秒数（Wan 等 3D VAE 模型自动对齐 4n+1 合法帧数）"},
             {"name": "frames", "type": "integer", "required": False, "default": "按 duration 自动计算", "range": "5 ~ 129", "description": "显式指定总生成帧数（兼容 video_frames）"},
             {"name": "fps", "type": "integer", "required": False, "default": 16, "range": "8 ~ 60", "description": "视频帧率"},
-            {"name": "steps", "type": "integer", "required": False, "default": 15, "range": "1 ~ 100", "description": "采样步数"},
+            {"name": "steps", "type": "integer", "required": False, "default": 10, "range": "1 ~ 100", "description": "采样步数"},
             {"name": "cfg_scale", "type": "number", "required": False, "default": 5.0, "range": "1.0 ~ 15.0", "description": "引导系数（兼容 guidance_scale）"},
             {"name": "sampling_method", "type": "string", "required": False, "default": '"euler"', "range": "euler | euler_a | dpm++2m", "description": "采样器名称"},
             {"name": "seed", "type": "integer", "required": False, "default": -1, "range": "-1 (随机) 或正整数", "description": "随机种子"},
@@ -630,7 +671,8 @@ def render_api_docs_html(
         )
         for m in installed_models
     ]
-    specs_json = json.dumps(specs, ensure_ascii=False)
+    specs_json = _safe_script_json(specs)
+    gateway_json = _safe_script_json(gateway_root)
     auth_tip = "已开启 API Key 鉴权（请求头需携带 Authorization: Bearer &lt;API_KEY&gt;）" if api_key_configured else "当前免密访问（仅监听受控地址，也可在 MTools 服务设置中配置 API Key）"
 
     return f"""<!DOCTYPE html>
@@ -699,7 +741,7 @@ def render_api_docs_html(
 </div>
 <script>
 const SPECS = {specs_json};
-const GATEWAY = {json.dumps(gateway_root)};
+const GATEWAY = {gateway_json};
 const listEl = document.getElementById('model-list');
 const contentEl = document.getElementById('content');
 
@@ -809,7 +851,7 @@ if (SPECS.length > 0) showModel(0); else showOverview();
 
 
 class _ReusableThreadingHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = sys.platform != "win32"
     daemon_threads = True
 
 
@@ -847,7 +889,7 @@ class LocalAiApiServer:
         self._bound_host: str = "127.0.0.1"
         self._bound_port: int = 0
         self._load_lock = threading.Lock()
-        AppLifecycleRegistry.register("local_ai_api_gateway", self.stop)
+        AppLifecycleRegistry.register("local_ai_api_gateway", self.stop, priority=10)
 
     def get_config(self) -> dict[str, Any]:
         raw = self.config_service.get_config_value("local_ai_api_server", {}) or {}
@@ -906,6 +948,8 @@ class LocalAiApiServer:
                     chosen = m
                     break
         if chosen is None:
+            if q:
+                raise KeyError(f"未找到匹配的本地模型: {model_id}")
             if not installed:
                 raise KeyError("本机尚未安装任何本地模型")
             chosen = installed[0]
@@ -941,254 +985,334 @@ class LocalAiApiServer:
         with self._lock:
             if self.is_running and self._bound_port == target_port and self._bound_host == target_host:
                 return self.base_url
-            self.stop()
+            old_httpd = self._httpd
+            old_host = self._bound_host
+            old_port = self._bound_port
 
-            outer = self
+        outer = self
 
-            class _GatewayHandler(BaseHTTPRequestHandler):
-                protocol_version = "HTTP/1.1"
+        class _GatewayHandler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
 
-                def log_message(self, format: str, *args) -> None:
-                    pass
+            def log_message(self, format: str, *args) -> None:
+                pass
 
-                def _send_cors(self) -> None:
-                    origin = str(self.headers.get("Origin") or "").strip()
-                    if not origin:
-                        return
-                    allowed = {
-                        f"http://127.0.0.1:{outer._bound_port}",
-                        f"http://localhost:{outer._bound_port}",
-                    }
-                    extra = outer.get_config().get("cors_origins") or []
-                    if isinstance(extra, list):
-                        for item in extra:
-                            s = str(item or "").strip().rstrip("/")
-                            if s and s != "*":
-                                allowed.add(s)
-                    if origin.rstrip("/") in allowed:
-                        self.send_header("Access-Control-Allow-Origin", origin)
-                        self.send_header("Vary", "Origin")
-                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
+            def _send_cors(self) -> None:
+                origin = str(self.headers.get("Origin") or "").strip()
+                if not origin:
+                    return
+                allowed = {
+                    f"http://127.0.0.1:{outer._bound_port}",
+                    f"http://localhost:{outer._bound_port}",
+                }
+                extra = outer.get_config().get("cors_origins") or []
+                if isinstance(extra, list):
+                    for item in extra:
+                        s = str(item or "").strip().rstrip("/")
+                        if s and s != "*":
+                            allowed.add(s)
+                if origin.rstrip("/") in allowed:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                    self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Requested-With")
 
-                def _send_json(self, status: int, payload: Any) -> None:
-                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                    self.send_response(status)
-                    self._send_cors()
-                    self.send_header("Content-Type", "application/json; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def _send_json(self, status: int, payload: Any) -> None:
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(status)
+                self._send_cors()
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-                def _send_html(self, status: int, html_text: str) -> None:
-                    body = html_text.encode("utf-8")
-                    self.send_response(status)
-                    self._send_cors()
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
-                    self.send_header("Content-Length", str(len(body)))
-                    self.end_headers()
-                    self.wfile.write(body)
+            def _send_html(self, status: int, html_text: str) -> None:
+                body = html_text.encode("utf-8")
+                self.send_response(status)
+                self._send_cors()
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
 
-                def _check_auth(self) -> bool:
-                    cfg_now = outer.get_config()
-                    expected_key = str(cfg_now.get("api_key") or "").strip()
-                    if not expected_key:
-                        if bool(cfg_now.get("allow_unauthenticated", False)):
-                            return True
-                        self._send_json(401, {"error": {"message": "API key required", "type": "authentication_error"}})
-                        return False
-                    auth = str(self.headers.get("Authorization") or "").strip()
-                    token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
-                    if token and hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8")):
+            def _check_auth(self) -> bool:
+                cfg_now = outer.get_config()
+                expected_key = str(cfg_now.get("api_key") or "").strip()
+                if not expected_key:
+                    if bool(cfg_now.get("allow_unauthenticated", False)):
                         return True
-                    self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
+                    self._send_json(401, {"error": {"message": "API key required", "type": "authentication_error"}})
                     return False
+                auth = str(self.headers.get("Authorization") or "").strip()
+                token = auth[7:].strip() if auth.lower().startswith("bearer ") else auth
+                if token and hmac.compare_digest(token.encode("utf-8"), expected_key.encode("utf-8")):
+                    return True
+                self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
+                return False
 
-                def _read_json_body(self) -> dict[str, Any]:
-                    raw_len = (self.headers.get("Content-Length") or "0").strip()
-                    length = int(raw_len)
-                    if length < 0 or length > _MAX_JSON_BODY_BYTES:
-                        raise ValueError("Invalid or oversized Content-Length")
-                    if length == 0:
+            def _is_loopback_client(self) -> bool:
+                ip = self.client_address[0] if self.client_address else ""
+                return ip in ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+            def _read_json_body(self) -> dict[str, Any]:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    buf = bytearray()
+                    while True:
+                        size_line = self.rfile.readline(65536)
+                        if not size_line:
+                            raise ValueError("Unexpected EOF in chunked request body")
+                        size_str = size_line.split(b";", 1)[0].strip()
+                        chunk_size = int(size_str, 16)
+                        if chunk_size < 0:
+                            raise ValueError("Invalid chunk size")
+                        if chunk_size == 0:
+                            # Drain optional trailers until blank line
+                            while True:
+                                trailer = self.rfile.readline(65536)
+                                if not trailer or trailer in (b"\r\n", b"\n"):
+                                    break
+                            break
+                        if len(buf) + chunk_size > _MAX_JSON_BODY_BYTES:
+                            raise ValueError("Chunked request body exceeds maximum size")
+                        data_chunk = self.rfile.read(chunk_size)
+                        if len(data_chunk) != chunk_size:
+                            raise ValueError("Truncated chunk in request body")
+                        buf.extend(data_chunk)
+                        crlf = self.rfile.readline(16)
+                        if crlf not in (b"\r\n", b"\n"):
+                            raise ValueError("Malformed chunk terminator")
+                    if not buf:
                         return {}
-                    raw = self.rfile.read(length)
-                    data = json.loads(raw.decode("utf-8", errors="replace"))
+                    data = json.loads(buf.decode("utf-8", errors="replace"))
                     if not isinstance(data, dict):
                         raise ValueError("JSON body must be an object")
                     return data
 
-                def do_OPTIONS(self) -> None:
-                    self.send_response(204)
+                raw_len = (self.headers.get("Content-Length") or "0").strip()
+                length = int(raw_len)
+                if length < 0 or length > _MAX_JSON_BODY_BYTES:
+                    raise ValueError("Invalid or oversized Content-Length")
+                if length == 0:
+                    return {}
+                raw = self.rfile.read(length)
+                data = json.loads(raw.decode("utf-8", errors="replace"))
+                if not isinstance(data, dict):
+                    raise ValueError("JSON body must be an object")
+                return data
+
+            def do_OPTIONS(self) -> None:
+                self.send_response(204)
+                self._send_cors()
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                raw_path = self.path.split("?", 1)[0]
+                if raw_path in ("/", "/health"):
+                    body = b"MTools Local AI Server is running (API Docs: /docs)"
+                    self.send_response(200)
                     self._send_cors()
-                    self.send_header("Content-Length", "0")
+                    self.send_header("Content-Type", "text/plain; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
                     self.end_headers()
+                    self.wfile.write(body)
+                    return
 
-                def do_GET(self) -> None:
-                    raw_path = self.path.split("?", 1)[0]
-                    if raw_path in ("/", "/health"):
-                        body = b"MTools Local AI Server is running (API Docs: /docs)"
-                        self.send_response(200)
-                        self._send_cors()
-                        self.send_header("Content-Type", "text/plain; charset=utf-8")
-                        self.send_header("Content-Length", str(len(body)))
-                        self.end_headers()
-                        self.wfile.write(body)
+                gguf = GgufModelService.instance(outer.config_service)
+                eng = LocalAiEngineService.instance(outer.config_service)
+                installed = gguf.list_installed_models()
+
+                # 非回环请求且配置了 API Key 时，/docs 与 /openapi.json 同样强制鉴权
+                if raw_path in ("/docs", "/v1/docs"):
+                    srv_cfg = outer.get_config()
+                    has_key = bool(str(srv_cfg.get("api_key") or "").strip())
+                    if has_key and not self._is_loopback_client() and not self._check_auth():
                         return
+                    html_doc = render_api_docs_html(
+                        installed,
+                        base_url=outer.base_url,
+                        api_key_configured=has_key,
+                        launch_params_fn=eng.get_launch_params,
+                    )
+                    self._send_html(200, html_doc)
+                    return
 
-                    gguf = GgufModelService.instance(outer.config_service)
-                    eng = LocalAiEngineService.instance(outer.config_service)
-                    installed = gguf.list_installed_models()
-
-                    # 浏览器离线文档与 OpenAPI Schema（不在页面源码中暴露真实明文 API Key）
-                    if raw_path in ("/docs", "/v1/docs"):
-                        srv_cfg = outer.get_config()
-                        html_doc = render_api_docs_html(
-                            installed,
-                            base_url=outer.base_url,
-                            api_key_configured=bool(str(srv_cfg.get("api_key") or "").strip()),
-                            launch_params_fn=eng.get_launch_params,
-                        )
-                        self._send_html(200, html_doc)
+                if raw_path in ("/openapi.json", "/v1/openapi.json"):
+                    srv_cfg = outer.get_config()
+                    has_key = bool(str(srv_cfg.get("api_key") or "").strip())
+                    if has_key and not self._is_loopback_client() and not self._check_auth():
                         return
+                    self._send_json(200, build_openapi_schema(installed, base_url=outer.base_url))
+                    return
 
-                    if raw_path in ("/openapi.json", "/v1/openapi.json"):
-                        self._send_json(200, build_openapi_schema(installed, base_url=outer.base_url))
-                        return
+                if not self._check_auth():
+                    return
 
-                    if not self._check_auth():
-                        return
-
-                    if raw_path == "/v1/models":
-                        now_ts = int(time.time())
-                        data = []
-                        for m in installed:
-                            cap = str(m.get("capability") or "chat")
-                            io_mod = resolve_model_io_modalities(m)
-                            meta = _enrich_record_gguf_meta(m)
-                            enc_id = quote(str(m["id"]), safe="")
-                            data.append(
-                                {
-                                    "id": m["id"],
-                                    "object": "model",
-                                    "created": now_ts,
-                                    "owned_by": "mtools-local",
-                                    "capability": cap,
-                                    "endpoint": CAPABILITY_ENDPOINTS.get(cap, "/v1/chat/completions"),
-                                    "modalities": io_mod,
-                                    "reference_policy": resolve_model_reference_policy(m),
-                                    "context_length": int(meta.get("context_length") or 0),
-                                    "spec_endpoint": f"/v1/models/{enc_id}",
-                                }
-                            )
-                        self._send_json(200, {"object": "list", "data": data})
-                        return
-
-                    if raw_path.startswith("/v1/models/"):
-                        req_mid = unquote(raw_path[len("/v1/models/"):]).strip("/")
-                        q_low = req_mid.lower()
-                        matched = next(
-                            (
-                                m for m in installed
-                                if q_low in (
-                                    str(m.get("id") or "").lower(),
-                                    str(m.get("repo_id") or "").lower(),
-                                    str(m.get("title") or "").lower(),
-                                )
-                            ),
-                            None,
-                        )
-                        if matched is None:
-                            self._send_json(404, {"error": {"message": f"Model not found: {req_mid}"}})
-                            return
-                        spec = build_model_api_spec(
-                            matched,
-                            base_url=outer.base_url,
-                            api_key="",
-                            launch_params=eng.get_launch_params(str(matched["id"])),
-                        )
-                        self._send_json(
-                            200,
+                if raw_path == "/v1/models":
+                    now_ts = int(time.time())
+                    data = []
+                    for m in installed:
+                        cap = str(m.get("capability") or "chat")
+                        io_mod = resolve_model_io_modalities(m)
+                        meta = _enrich_record_gguf_meta(m)
+                        enc_id = quote(str(m["id"]), safe="")
+                        data.append(
                             {
-                                "id": matched["id"],
+                                "id": m["id"],
                                 "object": "model",
-                                "created": int(time.time()),
+                                "created": now_ts,
                                 "owned_by": "mtools-local",
-                                **spec,
-                            },
-                        )
-                        return
-
-                    if raw_path == "/api/tags":
-                        models = [
-                            {
-                                "name": m["id"],
-                                "model": m["id"],
-                                "size": int(m.get("size_bytes") or 0),
-                                "details": {
-                                    "format": "gguf",
-                                    "family": m.get("capability", "chat"),
-                                    "quantization_level": m.get("quant", "GGUF"),
-                                },
+                                "capability": cap,
+                                "endpoint": CAPABILITY_ENDPOINTS.get(cap, "/v1/chat/completions"),
+                                "modalities": io_mod,
+                                "reference_policy": resolve_model_reference_policy(m),
+                                "context_length": int(meta.get("context_length") or 0),
+                                "spec_endpoint": f"/v1/models/{enc_id}",
                             }
-                            for m in installed
-                        ]
-                        self._send_json(200, {"models": models})
-                        return
+                        )
+                    self._send_json(200, {"object": "list", "data": data})
+                    return
 
-                    if raw_path == "/api/ps":
-                        loaded = eng.loaded_model
-                        running = []
-                        if loaded and eng.is_llama_running:
-                            running.append(
-                                {
-                                    "name": loaded["id"],
-                                    "model": loaded["id"],
-                                    "size": int(loaded.get("size_bytes") or 0),
-                                }
+                if raw_path.startswith("/v1/models/"):
+                    req_mid = unquote(raw_path[len("/v1/models/"):]).strip("/")
+                    q_low = req_mid.lower()
+                    matched = next(
+                        (
+                            m for m in installed
+                            if q_low in (
+                                str(m.get("id") or "").lower(),
+                                str(m.get("repo_id") or "").lower(),
+                                str(m.get("title") or "").lower(),
                             )
-                        self._send_json(200, {"models": running})
+                        ),
+                        None,
+                    )
+                    if matched is None:
+                        self._send_json(404, {"error": {"message": f"Model not found: {req_mid}"}})
                         return
+                    spec = build_model_api_spec(
+                        matched,
+                        base_url=outer.base_url,
+                        api_key="",
+                        launch_params=eng.get_launch_params(str(matched["id"])),
+                    )
+                    self._send_json(
+                        200,
+                        {
+                            "id": matched["id"],
+                            "object": "model",
+                            "created": int(time.time()),
+                            "owned_by": "mtools-local",
+                            **spec,
+                        },
+                    )
+                    return
 
-                    self._send_json(404, {"error": {"message": f"Unknown endpoint: {raw_path} (see /docs)"}})
+                if raw_path == "/api/tags":
+                    models = [
+                        {
+                            "name": m["id"],
+                            "model": m["id"],
+                            "size": int(m.get("size_bytes") or 0),
+                            "details": {
+                                "format": "gguf",
+                                "family": m.get("capability", "chat"),
+                                "quantization_level": m.get("quant", "GGUF"),
+                            },
+                        }
+                        for m in installed
+                    ]
+                    self._send_json(200, {"models": models})
+                    return
 
-                def do_POST(self) -> None:
-                    if not self._check_auth():
-                        return
-                    path = self.path.split("?", 1)[0]
-                    try:
-                        body = self._read_json_body()
-                    except Exception as exc:
-                        self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}"}})
-                        return
+                if raw_path == "/api/ps":
+                    loaded = eng.loaded_model
+                    running = []
+                    if loaded and eng.is_llama_running:
+                        running.append(
+                            {
+                                "name": loaded["id"],
+                                "model": loaded["id"],
+                                "size": int(loaded.get("size_bytes") or 0),
+                            }
+                        )
+                    self._send_json(200, {"models": running})
+                    return
 
-                    try:
-                        if path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
-                            outer._handle_openai_llama_proxy(self, path, body)
-                        elif path in ("/v1/images/generations", "/v1/images/edits"):
-                            outer._handle_openai_image_gen(self, body)
-                        elif path == "/v1/videos/generations":
-                            outer._handle_openai_video_gen(self, body)
-                        elif path in ("/v1/audio/speech", "/v1/audio/music", "/v1/audio/generations"):
-                            outer._handle_openai_audio_gen(self, path, body)
-                        elif path == "/api/show":
-                            outer._handle_ollama_show(self, body)
-                        elif path in ("/api/chat", "/api/generate"):
-                            outer._handle_ollama_chat_or_gen(self, path, body)
-                        else:
-                            self._send_json(404, {"error": {"message": f"Unknown endpoint: {path} (see /docs)"}})
-                    except ValueError as ve:
-                        self._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
-                    except Exception as exc:
-                        self._send_json(500, {"error": {"message": str(exc), "type": "local_engine_error"}})
+                self._send_json(404, {"error": {"message": f"Unknown endpoint: {raw_path} (see /docs)"}})
 
-            httpd = _ReusableThreadingHTTPServer((target_host, target_port), _GatewayHandler)
-            self._httpd = httpd
+            def do_POST(self) -> None:
+                if not self._check_auth():
+                    return
+                path = self.path.split("?", 1)[0]
+                try:
+                    body = self._read_json_body()
+                except Exception as exc:
+                    self._send_json(400, {"error": {"message": f"Invalid JSON body: {exc}"}})
+                    return
+
+                try:
+                    if path in ("/v1/chat/completions", "/v1/completions", "/v1/embeddings"):
+                        outer._handle_openai_llama_proxy(self, path, body)
+                    elif path in ("/v1/images/generations", "/v1/images/edits"):
+                        outer._handle_openai_image_gen(self, body)
+                    elif path == "/v1/videos/generations":
+                        outer._handle_openai_video_gen(self, body)
+                    elif path in ("/v1/audio/speech", "/v1/audio/music", "/v1/audio/generations"):
+                        outer._handle_openai_audio_gen(self, path, body)
+                    elif path == "/api/show":
+                        outer._handle_ollama_show(self, body)
+                    elif path in ("/api/chat", "/api/generate"):
+                        outer._handle_ollama_chat_or_gen(self, path, body)
+                    else:
+                        self._send_json(404, {"error": {"message": f"Unknown endpoint: {path} (see /docs)"}})
+                except KeyError as ke:
+                    self._send_json(404, {"error": {"message": str(ke), "type": "model_not_found"}})
+                except ValueError as ve:
+                    self._send_json(400, {"error": {"message": str(ve), "type": "invalid_request_error"}})
+                except Exception as exc:
+                    self._send_json(500, {"error": {"message": str(exc), "type": "local_engine_error"}})
+
+        # 先尝试绑定新套接字，失败时保留现有监听；仅当同端口切换绑定地址时才在锁外先释放旧套接字
+        same_port_diff_host = old_httpd is not None and old_port == target_port and old_host != target_host and target_port != 0
+        if same_port_diff_host:
+            self.stop()
+            old_httpd = None
+        try:
+            new_httpd = _ReusableThreadingHTTPServer((target_host, target_port), _GatewayHandler)
+        except Exception:
+            if same_port_diff_host:
+                try:
+                    restore_httpd = _ReusableThreadingHTTPServer((old_host, old_port), _GatewayHandler)
+                    with self._lock:
+                        self._httpd = restore_httpd
+                        self._bound_host = old_host
+                        self._bound_port = int(restore_httpd.server_address[1])
+                        rt = threading.Thread(target=restore_httpd.serve_forever, daemon=True, name="mtools-local-ai-api")
+                        rt.start()
+                        self._thread = rt
+                except Exception:
+                    pass
+            raise
+
+        with self._lock:
+            prev_httpd = self._httpd
+            self._httpd = new_httpd
             self._bound_host = target_host
-            self._bound_port = int(httpd.server_address[1])
-            t = threading.Thread(target=httpd.serve_forever, daemon=True, name="mtools-local-ai-api")
+            self._bound_port = int(new_httpd.server_address[1])
+            t = threading.Thread(target=new_httpd.serve_forever, daemon=True, name="mtools-local-ai-api")
             t.start()
             self._thread = t
-            return self.base_url
+            new_base = self.base_url
+
+        if prev_httpd is not None:
+            try:
+                prev_httpd.shutdown()
+                prev_httpd.server_close()
+            except Exception:
+                pass
+        return new_base
 
     def stop(self) -> None:
         with self._lock:
@@ -1236,6 +1360,8 @@ class LocalAiApiServer:
                         break
 
         if chosen is None:
+            if q:
+                raise KeyError(f"未找到匹配的本地模型: {requested_model}")
             loaded = eng.loaded_model
             if loaded and str(loaded.get("capability") or "chat") in allowed_caps:
                 chosen = loaded
@@ -1248,18 +1374,52 @@ class LocalAiApiServer:
                 eng.load_model(chosen)
         return chosen
 
+    @contextmanager
+    def _ensure_and_acquire_model_request(
+        self,
+        requested_model: str,
+        *,
+        allowed_caps: tuple[str, ...] = ("chat", "vision", "svg"),
+    ):
+        """在 _load_lock 内原子完成模型挂载与 model_request 占位（遇切换竞态自动重试一次）。"""
+        eng = LocalAiEngineService.instance(self.config_service)
+        last_err: Optional[Exception] = None
+        for _attempt in range(2):
+            with self._load_lock:
+                rec = self._resolve_and_ensure_model(requested_model, allowed_caps=allowed_caps, start_llama=False)
+                eng.load_model(rec)
+                try:
+                    cm = eng.model_request(rec["id"])
+                    base = cm.__enter__()
+                except RuntimeError as exc:
+                    last_err = exc
+                    continue
+            try:
+                yield rec, base
+            except BaseException as exc:
+                if not cm.__exit__(type(exc), exc, exc.__traceback__):
+                    raise
+                return
+            else:
+                cm.__exit__(None, None, None)
+                return
+        raise last_err or RuntimeError("模型已切换，请重新请求")
+
     def _handle_openai_llama_proxy(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
-        rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
         # 如请求携带 keep_alive=0，回答完毕后立即卸载释放内存
         keep_alive = body.get("keep_alive")
         is_stream = bool(body.get("stream", False)) and path != "/v1/embeddings"
+        rec_id = ""
 
         try:
             inf_timeout_s = eng.get_inference_timeout_s()
             read_timeout: Optional[float] = inf_timeout_s if inf_timeout_s > 0 else None
             timeout = httpx.Timeout(connect=5.0, read=read_timeout, write=30.0, pool=5.0)
-            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+            with self._ensure_and_acquire_model_request(
+                str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg")
+            ) as (rec, base), httpx.Client(timeout=timeout, trust_env=False) as client:
+                rec_id = rec["id"]
                 upstream_url = f"{base}{path[3:]}"
                 if is_stream:
                     with client.stream("POST", upstream_url, json=body) as resp:
@@ -1284,8 +1444,8 @@ class LocalAiApiServer:
                     handler.end_headers()
                     handler.wfile.write(raw_out)
         finally:
-            if keep_alive == 0 or str(keep_alive) == "0":
-                eng.unload_model(force=False, expected_id=rec["id"])
+            if rec_id and _is_zero_keep_alive(keep_alive):
+                eng.unload_model(force=False, expected_id=rec_id)
 
     def _handle_openai_image_gen(self, handler, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
@@ -1316,7 +1476,8 @@ class LocalAiApiServer:
             if body.get("height") is not None:
                 h = int(body["height"])
 
-        steps = int(body.get("steps") or body.get("num_inference_steps") or 8)
+        raw_steps = body.get("steps") if body.get("steps") is not None else body.get("num_inference_steps")
+        steps = int(raw_steps) if raw_steps is not None else 8
         raw_cfg = body.get("cfg_scale") if body.get("cfg_scale") is not None else body.get("guidance_scale")
         cfg_val = float(raw_cfg) if raw_cfg is not None else None
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
@@ -1378,11 +1539,13 @@ class LocalAiApiServer:
             handler._send_json(400, {"error": {"message": "prompt is required"}})
             return
 
-        raw_init = str(body.get("init_image") or (body.get("image") if isinstance(body.get("image"), str) else "") or "").strip()
+        raw_img_field = body.get("image")
+        raw_init = str(body.get("init_image") or (raw_img_field if isinstance(raw_img_field, str) else "") or "").strip()
+        raw_ref_imgs = body.get("ref_images") if body.get("ref_images") is not None else (raw_img_field if isinstance(raw_img_field, list) else None)
         raw_end = str(body.get("end_image") or "").strip()
         raw_drv_aud = str(body.get("driving_audio") or body.get("audio") or "").strip()
         raw_ctrl_vid = str(body.get("control_video") or "").strip()
-        has_vid_visual_ref = bool(raw_init or raw_end or raw_ctrl_vid or body.get("ref_images") or body.get("ref_videos"))
+        has_vid_visual_ref = bool(raw_init or raw_end or raw_ctrl_vid or raw_ref_imgs or body.get("ref_videos"))
 
         size_str = str(body.get("size") or "").strip().lower()
         strict_vid_src = size_str in ("match", "match_source", "source")
@@ -1416,8 +1579,10 @@ class LocalAiApiServer:
                 frames = 0
             else:
                 frames = 17
-        fps = int(body.get("fps") or 0)
-        steps = int(body.get("steps") or body.get("num_inference_steps") or 10)
+        raw_fps = body.get("fps")
+        fps = int(raw_fps) if raw_fps is not None else 0
+        raw_steps = body.get("steps") if body.get("steps") is not None else body.get("num_inference_steps")
+        steps = int(raw_steps) if raw_steps is not None else 10
         raw_cfg = body.get("cfg_scale") if body.get("cfg_scale") is not None else body.get("guidance_scale")
         cfg_val = float(raw_cfg) if raw_cfg is not None else 0.0
         seed = int(body.get("seed") if body.get("seed") is not None else -1)
@@ -1448,7 +1613,7 @@ class LocalAiApiServer:
             if tmp_ctrl:
                 all_cleanups.append(tmp_ctrl)
             ref_imgs, c_imgs = _decode_media_list_to_paths(
-                body.get("ref_images"), default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
+                raw_ref_imgs, default_suffix=".png", allow_local_paths=allow_local, allowed_roots=allowed_roots
             )
             all_cleanups.extend(c_imgs)
             ref_vids, c_vids = _decode_media_list_to_paths(
@@ -1521,11 +1686,15 @@ class LocalAiApiServer:
         else:
             return_json = bool(body.get("return_json", False))
 
-        target_sr = int(body.get("sample_rate") or body.get("target_sample_rate") or 0)
-        channels = int(body.get("channels") or 0)
+        raw_sr = body.get("sample_rate") if body.get("sample_rate") is not None else body.get("target_sample_rate")
+        target_sr = int(raw_sr) if raw_sr is not None else 0
+        raw_ch = body.get("channels")
+        channels = int(raw_ch) if raw_ch is not None else 0
         speed = float(body.get("speed") if body.get("speed") is not None else 1.0)
-        duration_sec = float(body.get("duration") or body.get("duration_seconds") or 0.0)
-        max_tokens = int(body.get("max_tokens") or 0)
+        raw_dur = body.get("duration") if body.get("duration") is not None else body.get("duration_seconds")
+        duration_sec = float(raw_dur) if raw_dur is not None else 0.0
+        raw_mt = body.get("max_tokens")
+        max_tokens = int(raw_mt) if raw_mt is not None else 0
         temp = float(body["temperature"]) if body.get("temperature") is not None else None
         top_p = float(body["top_p"]) if body.get("top_p") is not None else None
         top_k = int(body["top_k"]) if body.get("top_k") is not None else None
@@ -1586,7 +1755,7 @@ class LocalAiApiServer:
         handler._send_cors()
         handler.send_header("Content-Type", mime_type)
         handler.send_header("Content-Length", str(len(aud_bytes)))
-        handler.send_header("X-Local-Audio-Path", str(out_file))
+        handler.send_header("X-Local-Audio-Path", quote(str(out_file), safe="/:\\"))
         handler.send_header("X-Sample-Rate", str(res.get("sample_rate", "")))
         handler.send_header("X-Audio-Channels", str(res.get("channels", "")))
         handler.send_header("X-Audio-Duration", str(res.get("duration_s", "")))
@@ -1619,26 +1788,61 @@ class LocalAiApiServer:
 
     def _handle_ollama_chat_or_gen(self, handler, path: str, body: dict[str, Any]) -> None:
         eng = LocalAiEngineService.instance(self.config_service)
-        rec = self._resolve_and_ensure_model(str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg"), start_llama=True)
         from services._local_ai_engine.ollama_adapter import ollama_request, ollama_response
 
         endpoint, wire = ollama_request(path, body)
         timeout = httpx.Timeout(connect=5.0, read=eng.get_inference_timeout_s() or None, write=30.0, pool=5.0)
+        rec_id = ""
+
+        def _safe_error_payload(resp) -> dict[str, Any]:
+            try:
+                parsed = resp.json()
+                return parsed if isinstance(parsed, dict) else {"error": parsed}
+            except Exception:
+                return {"error": {"message": (resp.text or "")[:400] or f"HTTP {resp.status_code}"}}
+
+        def _finalize_tool_calls(acc: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+            finalized: list[dict[str, Any]] = []
+            for idx in sorted(acc):
+                slot = acc[idx]
+                fn = dict(slot["function"])
+                raw_args = fn.get("arguments")
+                if isinstance(raw_args, str):
+                    try:
+                        parsed_args = json.loads(raw_args) if raw_args.strip() else {}
+                        fn["arguments"] = parsed_args
+                    except ValueError:
+                        pass
+                item = dict(slot)
+                item["function"] = fn
+                finalized.append(item)
+            return finalized
+
+        def _attach_tool_calls(packet: dict[str, Any], tool_calls: list[dict[str, Any]]) -> None:
+            if path == "/api/generate":
+                packet["tool_calls"] = tool_calls
+            else:
+                msg = packet.setdefault("message", {"role": "assistant", "content": ""})
+                msg["tool_calls"] = tool_calls
+
         try:
-            with eng.model_request(rec["id"]) as base, httpx.Client(timeout=timeout, trust_env=False) as client:
+            with self._ensure_and_acquire_model_request(
+                str(body.get("model") or ""), allowed_caps=("chat", "vision", "svg")
+            ) as (rec, base), httpx.Client(timeout=timeout, trust_env=False) as client:
+                rec_id = rec["id"]
                 url = base + endpoint
                 if not wire.get("stream"):
                     response = client.post(url, json=wire)
-                    data = response.json()
                     if response.is_error:
-                        handler._send_json(response.status_code, data)
+                        handler._send_json(response.status_code, _safe_error_payload(response))
                     else:
-                        handler._send_json(200, ollama_response(path, rec["id"], data, stream=False))
+                        data = response.json()
+                        handler._send_json(200, ollama_response(path, rec_id, data, stream=False))
                     return
                 with client.stream("POST", url, json=wire) as response:
                     if response.is_error:
                         response.read()
-                        handler._send_json(response.status_code, response.json())
+                        handler._send_json(response.status_code, _safe_error_payload(response))
                         return
                     handler.send_response(200)
                     handler._send_cors()
@@ -1646,6 +1850,8 @@ class LocalAiApiServer:
                     handler.send_header("Connection", "close")
                     handler.end_headers()
                     handler.close_connection = True
+                    tc_acc: dict[int, dict[str, Any]] = {}
+                    tc_emitted = False
                     for line in response.iter_lines():
                         if not line.startswith("data:"):
                             continue
@@ -1653,14 +1859,72 @@ class LocalAiApiServer:
                         if raw == "[DONE]":
                             break
                         data = json.loads(raw)
-                        if not data.get("choices") and not data.get("error"):
+                        if data.get("error"):
+                            packet = {"error": data["error"]}
+                            handler.wfile.write((json.dumps(packet, ensure_ascii=False) + "\n").encode("utf-8"))
+                            handler.wfile.flush()
                             continue
-                        packet = ollama_response(path, rec["id"], data, stream=True)
+                        choices = data.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0]
+                        delta = choice.get("delta") or {}
+                        reason = choice.get("finish_reason")
+                        tc_deltas = delta.get("tool_calls") or []
+                        for tc_d in tc_deltas:
+                            if not isinstance(tc_d, dict):
+                                continue
+                            idx = int(tc_d.get("index") or 0)
+                            slot = tc_acc.setdefault(
+                                idx,
+                                {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            if tc_d.get("id"):
+                                slot["id"] = str(tc_d["id"])
+                            if tc_d.get("type"):
+                                slot["type"] = str(tc_d["type"])
+                            fn_d = tc_d.get("function") or {}
+                            if fn_d.get("name"):
+                                slot["function"]["name"] += str(fn_d["name"])
+                            if fn_d.get("arguments") is not None:
+                                slot["function"]["arguments"] += (
+                                    fn_d["arguments"]
+                                    if isinstance(fn_d["arguments"], str)
+                                    else json.dumps(fn_d["arguments"], ensure_ascii=False)
+                                )
+                        # 流中仅累积 tool_calls 分片，在 finish_reason 时统一输出完整已解析 arguments 的 tool_calls
+                        if tc_deltas and not reason and not (delta.get("content") or delta.get("reasoning_content") or choice.get("text")):
+                            continue
+                        cleaned_data = data
+                        if tc_deltas:
+                            cleaned_choice = dict(choice)
+                            cleaned_delta = dict(delta)
+                            cleaned_delta.pop("tool_calls", None)
+                            cleaned_choice["delta"] = cleaned_delta
+                            cleaned_data = dict(data, choices=[cleaned_choice, *choices[1:]])
+                        packet = ollama_response(path, rec_id, cleaned_data, stream=True)
+                        if reason and tc_acc and not tc_emitted:
+                            _attach_tool_calls(packet, _finalize_tool_calls(tc_acc))
+                            tc_emitted = True
                         handler.wfile.write((json.dumps(packet, ensure_ascii=False) + "\n").encode("utf-8"))
                         handler.wfile.flush()
+                    if tc_acc and not tc_emitted:
+                        final_pkt: dict[str, Any] = {
+                            "model": rec_id,
+                            "created_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                            "done": True,
+                            "done_reason": "tool_calls",
+                        }
+                        if path == "/api/generate":
+                            final_pkt["response"] = ""
+                        else:
+                            final_pkt["message"] = {"role": "assistant", "content": ""}
+                        _attach_tool_calls(final_pkt, _finalize_tool_calls(tc_acc))
+                        handler.wfile.write((json.dumps(final_pkt, ensure_ascii=False) + "\n").encode("utf-8"))
+                        handler.wfile.flush()
         finally:
-            if str(body.get("keep_alive")) == "0":
-                eng.unload_model(force=False, expected_id=rec["id"])
+            if rec_id and _is_zero_keep_alive(body.get("keep_alive")):
+                eng.unload_model(force=False, expected_id=rec_id)
 
 
 def run_local_ai_startup_hooks(config_service) -> None:

@@ -132,11 +132,34 @@ class AudioToTextView(ModelToolView):
         if self.current_vocal_model_key not in VOCAL_SEPARATION_MODELS:
             self.current_vocal_model_key = DEFAULT_VOCAL_MODEL_KEY
         
-        # AI 字幕修复设置（OpenAI 兼容接口，默认不启用，需要配置 base_url / api_key / 模型）
+        # AI 字幕修复设置（优先读取 asr_ai_fix_*，未单独配置时回退全局本地 AI 绑定配置）
         self.use_ai_fix: bool = self.config_service.get_config_value("asr_use_ai_fix", False)
-        self.ai_fix_base_url: str = self.config_service.get_config_value("asr_ai_fix_base_url", "")
-        self.ai_fix_api_key: str = self.config_service.get_config_value("asr_ai_fix_api_key", "")
-        self.ai_fix_model: str = self.config_service.get_config_value("asr_ai_fix_model", "")
+        raw_base = (self.config_service.get_config_value("asr_ai_fix_base_url", "") or "").strip()
+        raw_key = (self.config_service.get_config_value("asr_ai_fix_api_key", "") or "").strip()
+        raw_model = (self.config_service.get_config_value("asr_ai_fix_model", "") or "").strip()
+        if not raw_base:
+            fb_base = (
+                self.config_service.get_config_value("video_subtitle_ai_fix_base_url", "")
+                or self.config_service.get_config_value("ai_translate_base_url", "")
+                or ""
+            ).strip()
+            if fb_base:
+                raw_base = fb_base
+                if not raw_key:
+                    raw_key = (
+                        self.config_service.get_config_value("video_subtitle_ai_fix_api_key", "")
+                        or self.config_service.get_config_value("ai_translate_api_key", "")
+                        or ""
+                    ).strip()
+                if not raw_model:
+                    raw_model = (
+                        self.config_service.get_config_value("video_subtitle_ai_fix_model", "")
+                        or self.config_service.get_config_value("ai_translate_model", "")
+                        or ""
+                    ).strip()
+        self.ai_fix_base_url: str = raw_base
+        self.ai_fix_api_key: str = raw_key
+        self.ai_fix_model: str = raw_model
         self.ai_fix_service: AISubtitleFixService = AISubtitleFixService(
             base_url=self.ai_fix_base_url,
             api_key=self.ai_fix_api_key,

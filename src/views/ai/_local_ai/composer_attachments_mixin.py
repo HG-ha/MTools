@@ -214,10 +214,14 @@ class LocalAiComposerAttachmentsMixin:
                 self._ensure_engine_installed_blocking("llama_cpp")
                 self.engine_service.load_model(rec)
                 self.engine_service.bind_as_default_mtools_ai()
-                self._refresh_top_status()
-                self._render_installed_list()
-                self._toast(f"已将「{_friendly_model_name(rec['title'])}」设为软件内翻译与字幕默认 AI")
-                self._safe_update()
+
+                def _done_ui() -> None:
+                    self._refresh_top_status()
+                    self._render_installed_list()
+                    self._toast(f"已将「{_friendly_model_name(rec['title'])}」设为软件内翻译与字幕默认 AI")
+                    self._safe_update()
+
+                self._run_on_ui(_done_ui)
             except Exception as exc:
                 self._toast(f"设置失败：{exc}", error=True)
 
@@ -273,19 +277,22 @@ class LocalAiComposerAttachmentsMixin:
             elif len(self._pending_ref_audios) > max_auds:
                 self._pending_ref_audios = self._pending_ref_audios[:max_auds]
         else:
+            self._pending_ref_images.clear()
+            self._pending_end_image = ""
+            self._pending_ref_videos.clear()
+            self._pending_ref_audios.clear()
             _v_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
             cur_vids = [p for p in self._pending_images if Path(p).suffix.lower() in _v_exts]
             cur_imgs = [p for p in self._pending_images if Path(p).suffix.lower() not in _v_exts]
             if max_imgs > 0:
                 cur_imgs = cur_imgs[:max_imgs]
-            elif cap == "svg":
+            else:
                 cur_imgs = []
             if max_vids > 0:
                 cur_vids = cur_vids[:max_vids]
             else:
                 cur_vids = []
-            if max_imgs > 0 or max_vids > 0 or cap == "svg":
-                self._pending_images = cur_imgs + cur_vids
+            self._pending_images = cur_imgs + cur_vids
             if max_auds <= 0:
                 self._pending_audios.clear()
             elif len(self._pending_audios) > max_auds:
@@ -295,11 +302,11 @@ class LocalAiComposerAttachmentsMixin:
             elif len(self._pending_docs) > max_docs:
                 self._pending_docs = self._pending_docs[:max_docs]
 
-        if cap == "tts" and max_auds <= 0:
+        if cap != "tts" or max_auds <= 0:
             self._pending_speaker_audio = ""
 
     def _sync_dynamic_media_resolution_options(self) -> None:
-        """仅在挂载了参考图/参考视频/参考音频时动态开放并自动选中「跟随原图 / 跟随参考」选项；无参考时恢复为明确的固定分辨率与时长。"""
+        """仅在挂载了参考图/参考视频/参考音频时动态开放「跟随原图 / 跟随参考」选项，并保留用户当前已选的固定或自定义参数。"""
         # 1. AI 绘画分辨率
         has_img_ref = bool(self._pending_ref_images)
         if has_img_ref:
@@ -309,21 +316,20 @@ class LocalAiComposerAttachmentsMixin:
                 ft.dropdown.Option("auto", auto_lbl),
                 *[ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts],
             ]
-            if not self._had_img_gen_ref:
-                cur_img_v = str(self.aspect_dropdown.value or "768x768")
-                if cur_img_v != "auto":
-                    self._saved_t2i_res = cur_img_v
-                self.aspect_dropdown.value = "auto"
-                self.img_custom_w_tf.visible = False
-                self.img_custom_h_tf.visible = False
+            cur_img_v = str(self.aspect_dropdown.value or "").strip()
+            if not cur_img_v:
+                self.aspect_dropdown.value = self._saved_t2i_res
+                cur_img_v = self._saved_t2i_res
+            is_ci = cur_img_v == "custom"
+            self.img_custom_w_tf.visible = is_ci
+            self.img_custom_h_tf.visible = is_ci
         else:
             self.aspect_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts]
             if str(self.aspect_dropdown.value or "") in ("", "auto"):
                 self.aspect_dropdown.value = self._saved_t2i_res
-                is_ci = self._saved_t2i_res == "custom"
-                self.img_custom_w_tf.visible = is_ci
-                self.img_custom_h_tf.visible = is_ci
-        self._had_img_gen_ref = has_img_ref
+            is_ci = str(self.aspect_dropdown.value or "") == "custom"
+            self.img_custom_w_tf.visible = is_ci
+            self.img_custom_h_tf.visible = is_ci
 
         # 2. AI 视频分辨率
         has_vid_vis = bool(self._pending_ref_videos or self._pending_ref_images or self._pending_end_image)
@@ -350,21 +356,20 @@ class LocalAiComposerAttachmentsMixin:
                 ft.dropdown.Option("match_source", f"严格原尺寸 ({sw} × {sh})"),
                 *[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
             ]
-            if not self._had_vid_visual_ref:
-                cur_vid_v = str(self.video_aspect_dropdown.value or "480x272")
-                if cur_vid_v not in ("auto", "match_source"):
-                    self._saved_t2v_res = cur_vid_v
-                self.video_aspect_dropdown.value = "auto"
-                self.vid_custom_w_tf.visible = False
-                self.vid_custom_h_tf.visible = False
+            cur_vid_v = str(self.video_aspect_dropdown.value or "").strip()
+            if not cur_vid_v:
+                self.video_aspect_dropdown.value = self._saved_t2v_res
+                cur_vid_v = self._saved_t2v_res
+            is_cv = cur_vid_v == "custom"
+            self.vid_custom_w_tf.visible = is_cv
+            self.vid_custom_h_tf.visible = is_cv
         else:
             self.video_aspect_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts]
             if str(self.video_aspect_dropdown.value or "") in ("", "auto", "match_source"):
                 self.video_aspect_dropdown.value = self._saved_t2v_res
-                is_cv = self._saved_t2v_res == "custom"
-                self.vid_custom_w_tf.visible = is_cv
-                self.vid_custom_h_tf.visible = is_cv
-        self._had_vid_visual_ref = has_vid_vis
+            is_cv = str(self.video_aspect_dropdown.value or "") == "custom"
+            self.vid_custom_w_tf.visible = is_cv
+            self.vid_custom_h_tf.visible = is_cv
 
         # 3. AI 视频时长（仅在挂载了参考视频/控制视频/参考或驱动音频时开放「跟随参考时长」）
         has_vid_time = bool(self._pending_ref_videos or self._pending_ref_audios)
@@ -373,18 +378,16 @@ class LocalAiComposerAttachmentsMixin:
                 ft.dropdown.Option("auto", "跟随参考音视频时长"),
                 *[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts],
             ]
-            if not self._had_vid_time_ref:
-                cur_dur_v = str(self.video_frames_dropdown.value or "1.0")
-                if cur_dur_v != "auto":
-                    self._saved_t2v_dur = cur_dur_v
-                self.video_frames_dropdown.value = "auto"
-                self.video_custom_sec_tf.visible = False
+            cur_dur_v = str(self.video_frames_dropdown.value or "").strip()
+            if not cur_dur_v:
+                self.video_frames_dropdown.value = self._saved_t2v_dur
+                cur_dur_v = self._saved_t2v_dur
+            self.video_custom_sec_tf.visible = cur_dur_v == "custom"
         else:
             self.video_frames_dropdown.options = [ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts]
             if str(self.video_frames_dropdown.value or "") in ("", "auto"):
                 self.video_frames_dropdown.value = self._saved_t2v_dur
-                self.video_custom_sec_tf.visible = self._saved_t2v_dur == "custom"
-        self._had_vid_time_ref = has_vid_time
+            self.video_custom_sec_tf.visible = str(self.video_frames_dropdown.value or "") == "custom"
 
     def _update_reference_button_badges(self, policy: Optional[dict[str, Any]] = None) -> None:
         self._sync_dynamic_media_resolution_options()
@@ -409,12 +412,22 @@ class LocalAiComposerAttachmentsMixin:
                 base_hint = "单底图重绘" if mode != "z_image_init" else "Z-Image 限 1 张底图重绘"
             else:
                 base_hint = "纯文生图模型（不支持参考图）"
-            if n_ref > 0 and str(self.aspect_dropdown.value or "auto") == "auto":
-                src_wh = probe_media_dimensions(self._pending_ref_images[0])
-                if src_wh is not None:
-                    base_hint = f"{base_hint} · 输出保持原图尺寸 {src_wh[0]}×{src_wh[1]}"
+            if n_ref > 0:
+                cur_img_res = str(self.aspect_dropdown.value or self._saved_t2i_res)
+                if cur_img_res == "auto":
+                    src_wh = probe_media_dimensions(self._pending_ref_images[0])
+                    if src_wh is not None:
+                        base_hint = f"{base_hint} · 输出保持原图尺寸 {src_wh[0]}×{src_wh[1]}"
+                else:
+                    res_lbl = "自定义尺寸" if cur_img_res == "custom" else cur_img_res.replace("x", "×")
+                    base_hint = f"{base_hint} · 保留 {res_lbl}（可选「跟随原图」）"
             self.img_ref_hint_txt.value = base_hint
-            self.img_strength_dropdown.visible = bool(pol.get("supports_strength") and n_ref > 0)
+            supports_strength = bool(pol.get("supports_strength"))
+            self.img_strength_dropdown.visible = supports_strength
+            self.img_strength_dropdown.disabled = n_ref <= 0
+            self.img_strength_dropdown.tooltip = (
+                "挂载参考底图后可调整重绘幅度" if n_ref <= 0 else "数值越大改动越多，越小越保留原图构图"
+            )
 
         elif cap == "video_gen":
             n_ref_i = len(self._pending_ref_images)
@@ -449,17 +462,21 @@ class LocalAiComposerAttachmentsMixin:
                 self.video_init_btn.content = "首帧图 (已选1/1)" if n_ref_i > 0 else "首帧图 (限1张)"
                 self.vid_ref_hint_txt.value = ""
 
-            vres_mode = str(self.video_aspect_dropdown.value or "auto")
-            if vres_mode in ("auto", "match_source") and (n_ref_v > 0 or n_ref_i > 0 or has_end):
-                vw, vh, _ = resolve_adaptive_media_dimensions(
-                    capability="video_gen",
-                    model_record=self._active_model_record(),
-                    ref_images=self._pending_ref_images,
-                    end_image=self._pending_end_image or None,
-                    ref_videos=self._pending_ref_videos,
-                    strict_source_size=(vres_mode == "match_source"),
-                )
-                sz_note = f"跟随目标输出 {vw}×{vh}"
+            vres_mode = str(self.video_aspect_dropdown.value or self._saved_t2v_res)
+            if n_ref_v > 0 or n_ref_i > 0 or has_end:
+                if vres_mode in ("auto", "match_source"):
+                    vw, vh, _ = resolve_adaptive_media_dimensions(
+                        capability="video_gen",
+                        model_record=self._active_model_record(),
+                        ref_images=self._pending_ref_images,
+                        end_image=self._pending_end_image or None,
+                        ref_videos=self._pending_ref_videos,
+                        strict_source_size=(vres_mode == "match_source"),
+                    )
+                    sz_note = f"跟随目标输出 {vw}×{vh}"
+                else:
+                    res_lbl = "自定义尺寸" if vres_mode == "custom" else vres_mode.replace("x", "×")
+                    sz_note = f"保留 {res_lbl}（可选「跟随参考」）"
                 self.vid_ref_hint_txt.value = f"{self.vid_ref_hint_txt.value} · {sz_note}" if self.vid_ref_hint_txt.value else sz_note
 
             for b in (self.video_init_btn, self.video_end_btn, self.video_ref_vid_btn, self.video_ref_aud_btn):
@@ -629,10 +646,13 @@ class LocalAiComposerAttachmentsMixin:
             self._show_context_details(session)
             return True
         focus = parts[1] if len(parts) == 2 else ""
-        if len(session["messages"]) - checkpoint(session).get("through", 0) < 3:
+        after_msgs = session["messages"][checkpoint(session).get("through", 0):]
+        user_cnt = sum(1 for m in after_msgs if isinstance(m, dict) and m.get("role") == "user")
+        if user_cnt < 2:
             self._toast("暂无可压缩的旧对话，将保留最近一轮原文")
             return True
-        if self.gen_queue.has_active_tasks():
+        from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+        if self.gen_queue.has_active_tasks() or LocalAiGenQueueService.has_any_active_task():
             self._toast("请等待当前生成任务结束后再压缩")
             return True
         self.prompt_input.value = ""
@@ -817,38 +837,75 @@ class LocalAiComposerAttachmentsMixin:
         )
         self._saved_page.show_dialog(dlg)
 
+    def _persist_media_param(self, key: str, value: str) -> None:
+        val = str(value or "").strip()
+        if not val:
+            return
+        self.config_service.set_config_value(key, val)
+
     def _on_img_resolution_change(self, e=None) -> None:
         val = str(self.aspect_dropdown.value or "768x768")
         if val != "auto":
             self._saved_t2i_res = val
+            self._persist_media_param("local_ai_img_res", val)
         is_custom = val == "custom"
         self.img_custom_w_tf.visible = is_custom
         self.img_custom_h_tf.visible = is_custom
         self._update_reference_button_badges()
         self._safe_update(self.image_gen_bar)
 
+    def _on_img_custom_dim_commit(self, e=None) -> None:
+        self._persist_media_param("local_ai_img_custom_w", self.img_custom_w_tf.value)
+        self._persist_media_param("local_ai_img_custom_h", self.img_custom_h_tf.value)
+
     def _on_img_steps_change(self, e=None) -> None:
-        is_custom = str(self.steps_dropdown.value or "") == "custom"
+        val = str(self.steps_dropdown.value or "8")
+        self._persist_media_param("local_ai_img_steps", val)
+        is_custom = val == "custom"
         self.img_custom_steps_tf.visible = is_custom
         self._safe_update(self.image_gen_bar)
+
+    def _on_img_custom_steps_commit(self, e=None) -> None:
+        self._persist_media_param("local_ai_img_custom_steps", self.img_custom_steps_tf.value)
+
+    def _on_img_strength_change(self, e=None) -> None:
+        self._persist_media_param("local_ai_img_strength", self.img_strength_dropdown.value or "0.72")
+
+    def _on_img_format_change(self, e=None) -> None:
+        self._persist_media_param("local_ai_img_format", self.img_format_dropdown.value or "png")
 
     def _on_vid_resolution_change(self, e=None) -> None:
         val = str(self.video_aspect_dropdown.value or "480x272")
         if val not in ("auto", "match_source"):
             self._saved_t2v_res = val
+            self._persist_media_param("local_ai_vid_res", val)
         is_custom = val == "custom"
         self.vid_custom_w_tf.visible = is_custom
         self.vid_custom_h_tf.visible = is_custom
         self._update_reference_button_badges()
         self._safe_update(self.video_gen_bar)
 
+    def _on_vid_custom_dim_commit(self, e=None) -> None:
+        self._persist_media_param("local_ai_vid_custom_w", self.vid_custom_w_tf.value)
+        self._persist_media_param("local_ai_vid_custom_h", self.vid_custom_h_tf.value)
+
     def _on_video_duration_change(self, e=None) -> None:
         val = str(self.video_frames_dropdown.value or "1.0")
         if val != "auto":
             self._saved_t2v_dur = val
+            self._persist_media_param("local_ai_vid_dur", val)
         is_custom = val == "custom"
         self.video_custom_sec_tf.visible = is_custom
         self._safe_update(self.video_gen_bar)
+
+    def _on_vid_custom_sec_commit(self, e=None) -> None:
+        self._persist_media_param("local_ai_vid_custom_sec", self.video_custom_sec_tf.value)
+
+    def _on_video_steps_change(self, e=None) -> None:
+        self._persist_media_param("local_ai_vid_steps", self.video_steps_dropdown.value or "15")
+
+    def _on_video_format_change(self, e=None) -> None:
+        self._persist_media_param("local_ai_vid_format", self.video_format_dropdown.value or "mp4")
 
     def _on_tts_sr_change(self, e=None) -> None:
         is_custom = str(self.tts_sr_dropdown.value or "") == "custom"
@@ -934,20 +991,20 @@ class LocalAiComposerAttachmentsMixin:
                     lbl,
                     lambda path=r_img: self._remove_attachment("ref_img", path),
                     icon=ft.Icons.BRUSH_OUTLINED,
-                    on_preview=lambda path=r_img, t=lbl, slot_i=idx_r: open_image_preview(
+                    on_preview=lambda path=r_img, t=lbl: open_image_preview(
                         self._saved_page,
                         path,
                         title=t,
-                        on_save_edited=lambda new_p, si=slot_i: self._replace_pending_ref_image(si, new_p),
+                        on_save_edited=lambda new_p, old_p=path: self._replace_pending_ref_image(old_p, new_p),
                         apply_button_label="应用到参考图",
                         edited_output_dir=annot_dir,
                     ),
-                    on_edit=lambda path=r_img, t=lbl, slot_i=idx_r: open_image_preview(
+                    on_edit=lambda path=r_img, t=lbl: open_image_preview(
                         self._saved_page,
                         path,
                         title=t,
                         start_in_edit_mode=True,
-                        on_save_edited=lambda new_p, si=slot_i: self._replace_pending_ref_image(si, new_p),
+                        on_save_edited=lambda new_p, old_p=path: self._replace_pending_ref_image(old_p, new_p),
                         apply_button_label="应用到参考图",
                         edited_output_dir=annot_dir,
                     ),
@@ -1139,7 +1196,7 @@ class LocalAiComposerAttachmentsMixin:
                 for list_k in ("images", "videos", "audios", "docs", "ref_images", "ref_videos", "ref_audios"):
                     for p_item in msg.get(list_k) or []:
                         _add(p_item)
-                for str_k in ("init_image", "end_image", "speaker_audio"):
+                for str_k in ("init_image", "end_image", "speaker_audio", "speaker_audio_path"):
                     _add(msg.get(str_k))
 
         gen_q = getattr(self, "gen_queue", None)
@@ -1188,10 +1245,15 @@ class LocalAiComposerAttachmentsMixin:
         self._prune_cache_dir(base, keep_count=80)
         return base
 
-    def _replace_pending_ref_image(self, index: int, new_path: Path) -> None:
+    def _replace_pending_ref_image(self, old_ref: Any, new_path: Path) -> None:
         p_str = str(new_path)
-        if 0 <= index < len(self._pending_ref_images):
-            self._pending_ref_images[index] = p_str
+        if isinstance(old_ref, str):
+            if old_ref in self._pending_ref_images:
+                self._pending_ref_images[self._pending_ref_images.index(old_ref)] = p_str
+            elif p_str not in self._pending_ref_images:
+                self._pending_ref_images.append(p_str)
+        elif isinstance(old_ref, int) and 0 <= old_ref < len(self._pending_ref_images):
+            self._pending_ref_images[old_ref] = p_str
         elif p_str not in self._pending_ref_images:
             self._pending_ref_images.append(p_str)
         close_media_preview(self._saved_page)
@@ -1250,6 +1312,8 @@ class LocalAiComposerAttachmentsMixin:
             self._pending_speaker_audio = ""
             self.save_voice_preset_btn.visible = False
             has_preset_sel = str(self.tts_voice_dropdown.value or "").startswith("preset:")
+            if not has_preset_sel:
+                self.tts_ref_text_tf.value = ""
             self.tts_ref_text_tf.visible = has_preset_sel
             if self._active_capability() == "tts":
                 self.send_btn.content = "克隆并合成" if has_preset_sel else "生成语音"
@@ -1280,6 +1344,7 @@ class LocalAiComposerAttachmentsMixin:
             if str(self.tts_voice_dropdown.value or "").startswith("preset:"):
                 self.tts_voice_dropdown.value = ""
                 self.delete_voice_preset_btn.visible = False
+            self.tts_ref_text_tf.value = ""
             self.tts_ref_text_tf.visible = True
             self.save_voice_preset_btn.visible = True
             self.send_btn.content = "克隆并合成"
@@ -1367,27 +1432,43 @@ class LocalAiComposerAttachmentsMixin:
         if sel == "__upload__":
             self.tts_voice_dropdown.value = ""
             self.tts_voice_tf.visible = False
+            self.tts_voice_tf.value = ""
             self.delete_voice_preset_btn.visible = False
+            if not self._pending_speaker_audio:
+                self.tts_ref_text_tf.value = ""
+            self.tts_ref_text_tf.visible = supports_clone and bool(self._pending_speaker_audio)
+            if self._active_capability() == "tts":
+                self.send_btn.content = "克隆并合成" if (bool(self._pending_speaker_audio) and supports_clone) else "生成语音"
             self._safe_update(self.tts_bar)
+            self._safe_update(self.send_btn)
             if self._saved_page:
                 self._saved_page.run_task(self._on_pick_speaker_audio)
             return
         if sel == "__manage__":
             self.tts_voice_dropdown.value = ""
             self.tts_voice_tf.visible = False
+            self.tts_voice_tf.value = ""
             self.delete_voice_preset_btn.visible = False
+            if not self._pending_speaker_audio:
+                self.tts_ref_text_tf.value = ""
+            self.tts_ref_text_tf.visible = supports_clone and bool(self._pending_speaker_audio)
+            if self._active_capability() == "tts":
+                self.send_btn.content = "克隆并合成" if (bool(self._pending_speaker_audio) and supports_clone) else "生成语音"
             if hasattr(self, "_open_voice_library_tab"):
                 self._open_voice_library_tab()
             return
         self.tts_voice_tf.visible = (sel == "__custom__")
+        if sel != "__custom__":
+            self.tts_voice_tf.value = ""
         is_preset = sel.startswith("preset:")
         self.delete_voice_preset_btn.visible = is_preset
         if is_preset:
             pid = sel.split(":", 1)[1]
             presets = list_saved_voice_presets(Path(self.config_service.get_data_dir()))
             hit = next((p for p in presets if p["id"] == pid), None)
-            if hit and hit.get("ref_text") and not (self.tts_ref_text_tf.value or "").strip():
-                self.tts_ref_text_tf.value = hit["ref_text"]
+            self.tts_ref_text_tf.value = hit.get("ref_text", "") if hit else ""
+        elif not self._pending_speaker_audio:
+            self.tts_ref_text_tf.value = ""
         self.tts_ref_text_tf.visible = supports_clone and (bool(self._pending_speaker_audio) or is_preset)
         if self._active_capability() == "tts":
             has_clone_src = bool(self._pending_speaker_audio) or is_preset
@@ -1395,6 +1476,9 @@ class LocalAiComposerAttachmentsMixin:
         self._safe_update()
 
     def _open_save_voice_preset_dialog(self, audio_path: str = "", default_ref_text: str = "") -> None:
+        is_from_pending = (not audio_path) or (
+            bool(self._pending_speaker_audio) and str(audio_path) == str(self._pending_speaker_audio)
+        )
         src_p_str = str(audio_path or self._pending_speaker_audio or "").strip()
         if not src_p_str or not Path(src_p_str).is_file():
             self._toast("请先上传一段参考人声或选择音频后再存入音色库", error=True)
@@ -1406,9 +1490,10 @@ class LocalAiComposerAttachmentsMixin:
             hint_text="如：温柔女声旁白 / 我的声音",
             autofocus=True,
         )
+        init_ref_text = default_ref_text or ((self.tts_ref_text_tf.value or "").strip() if is_from_pending else "")
         ref_tf = workspace_text_field(
             label="样本原台词（选填，克隆还原度更高）",
-            value=default_ref_text or (self.tts_ref_text_tf.value or "").strip(),
+            value=init_ref_text,
             hint_text="这段参考音频里朗读的原文内容…",
             multiline=True,
             min_lines=2,
@@ -1420,23 +1505,39 @@ class LocalAiComposerAttachmentsMixin:
             if not nm:
                 self._toast("请输入音色名称", error=True)
                 return
+            saved_ref_text = (ref_tf.value or "").strip()
             try:
                 saved = save_voice_preset(
                     Path(self.config_service.get_data_dir()),
                     nm,
                     src_p,
-                    ref_text=(ref_tf.value or "").strip(),
+                    ref_text=saved_ref_text,
                 )
             except Exception as exc:
                 self._toast(f"保存音色失败: {exc}", error=True)
                 return
             close_dialog(self._saved_page, dlg)
+            if is_from_pending:
+                self._pending_speaker_audio = ""
+                self.save_voice_preset_btn.visible = False
+                self.pick_speaker_btn.content = "上传参考人声 (3~15秒)"
             rec = self._active_model_record()
             ref_pol = self._active_reference_policy(rec)
+            supports_clone = int(ref_pol.get("max_audios") or 0) > 0
             self._populate_tts_voice_dropdown(rec, ref_pol)
-            if int(ref_pol.get("max_audios") or 0) > 0 and not ((rec or {}).get("gguf_meta") or {}).get("embedded_voices"):
+            if supports_clone and not ((rec or {}).get("gguf_meta") or {}).get("embedded_voices"):
                 self.tts_voice_dropdown.value = f"preset:{saved['id']}"
                 self.delete_voice_preset_btn.visible = True
+                self.tts_ref_text_tf.value = saved_ref_text
+                self.tts_ref_text_tf.visible = True
+                if self._active_capability() == "tts":
+                    self.send_btn.content = "克隆并合成"
+            elif is_from_pending and not self._pending_speaker_audio:
+                self.tts_ref_text_tf.value = ""
+                self.tts_ref_text_tf.visible = False
+                if self._active_capability() == "tts":
+                    self.send_btn.content = "生成语音"
+            self._render_attachments_bar()
             if hasattr(self, "_refresh_media_library"):
                 self._refresh_media_library(do_update=(self._active_mode == "media"))
             self._toast(f"已存入音色库：{saved['name']}（可在「媒体库 → 音色库」查看与管理）")
@@ -1475,8 +1576,15 @@ class LocalAiComposerAttachmentsMixin:
         if delete_voice_preset(Path(self.config_service.get_data_dir()), pid):
             self.tts_voice_dropdown.value = ""
             self.delete_voice_preset_btn.visible = False
+            if not self._pending_speaker_audio:
+                self.tts_ref_text_tf.value = ""
             rec = self._active_model_record()
-            self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
+            ref_pol = self._active_reference_policy(rec)
+            supports_clone = int(ref_pol.get("max_audios") or 0) > 0
+            self._populate_tts_voice_dropdown(rec, ref_pol)
+            self.tts_ref_text_tf.visible = supports_clone and bool(self._pending_speaker_audio)
+            if self._active_capability() == "tts":
+                self.send_btn.content = "克隆并合成" if (bool(self._pending_speaker_audio) and supports_clone) else "生成语音"
             if hasattr(self, "_refresh_media_library"):
                 self._refresh_media_library(do_update=(self._active_mode == "media"))
             self._toast("已从常用音色库移除该音色")
@@ -1876,9 +1984,25 @@ class LocalAiComposerAttachmentsMixin:
             return True
         return False
 
+    def _has_open_dialog_or_overlay(self) -> bool:
+        page = getattr(self, "_saved_page", None)
+        if page is None:
+            return False
+        dialogs_ctrl = getattr(page, "_dialogs", None)
+        for d in getattr(dialogs_ctrl, "controls", None) or []:
+            if getattr(d, "open", False) is True and not isinstance(d, ft.SnackBar):
+                return True
+        for c in getattr(page, "overlay", None) or []:
+            if getattr(c, "open", False) is True and not isinstance(c, ft.SnackBar):
+                return True
+        legacy_dlg = getattr(page, "dialog", None)
+        if legacy_dlg is not None and getattr(legacy_dlg, "open", False) is True:
+            return True
+        return False
+
     def _on_prompt_paste_files(self, e) -> None:
         """响应输入框原生的 Ctrl+V / Cmd+V 粘贴截图、复制图片或本地文件事件。"""
-        if getattr(self, "_is_generating", False):
+        if getattr(self, "_is_generating", False) or self._has_open_dialog_or_overlay():
             return
         pasted_list = list(getattr(e, "files", None) or [])
         if not pasted_list:
@@ -1891,9 +2015,10 @@ class LocalAiComposerAttachmentsMixin:
             h.update(b[:4096])
         sig = f"pf:{len(pasted_list)}:{h.hexdigest()[:16]}"
         now = time.monotonic()
-        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45:
+        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45 and sig == getattr(self, "_last_clipboard_paste_sig", ""):
             return
 
+        pol = self._active_reference_policy()
         saved: list[Path] = []
         bare_names: list[str] = []
         for pf in pasted_list:
@@ -1902,6 +2027,8 @@ class LocalAiComposerAttachmentsMixin:
                 continue
             pf_name = str(getattr(pf, "name", "") or "")
             pf_mime = str(getattr(pf, "mime_type", "") or "")
+            if pf_mime.lower().startswith("image/") and self._active_model_record() is not None and int(pol.get("max_images") or 0) <= 0:
+                continue
             if pf_name:
                 bare_names.append(pf_name)
                 bare_names.append(Path(pf_name).name)
@@ -1914,7 +2041,7 @@ class LocalAiComposerAttachmentsMixin:
             self._last_clipboard_paste_sig = sig
             self._ingest_pasted_paths(saved, bare_names)
 
-    def _extract_system_clipboard_files_or_image(self) -> tuple[list[Path], list[str], str]:
+    def _extract_system_clipboard_files_or_image(self, *, allow_image: bool = True) -> tuple[list[Path], list[str], str]:
         """读取操作系统剪贴板中的复制文件路径或位图截图（纯文本不拦截，保持原生文本粘贴）。"""
         if sys.platform == "darwin":
             try:
@@ -1984,6 +2111,9 @@ class LocalAiComposerAttachmentsMixin:
             except Exception:
                 pass
 
+        if not allow_image:
+            return [], [], ""
+
         try:
             from services.platform_productivity_service import ClipboardHistoryService
 
@@ -1994,6 +2124,9 @@ class LocalAiComposerAttachmentsMixin:
                 im.save(buf, format="PNG")
                 png_bytes = buf.getvalue()
                 sig = f"clip_img:{hashlib.sha1(png_bytes[:8192]).hexdigest()[:16]}:{len(png_bytes)}"
+                now = time.monotonic()
+                if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45 and sig == getattr(self, "_last_clipboard_paste_sig", ""):
+                    return [], [], sig
                 dst = self._save_pasted_file_bytes("clipboard.png", "image/png", png_bytes)
                 if dst is not None:
                     return [dst], [], sig
@@ -2005,18 +2138,28 @@ class LocalAiComposerAttachmentsMixin:
         """在对话创作页支持全局 Cmd+V / Ctrl+V 直接粘贴截图、网页复制图片或本地文件。"""
         if self._active_mode != "studio" or getattr(self, "_is_generating", False):
             return False
+        if self._has_open_dialog_or_overlay():
+            return False
         key_up = str(getattr(e, "key", "") or "").upper()
         if key_up != "V" or not (getattr(e, "meta", False) or getattr(e, "ctrl", False)):
             return False
         if getattr(e, "shift", False) or getattr(e, "alt", False):
             return False
 
+        # 若 0.45s 内刚由输入框原生 on_paste_files 处理完同一次 Cmd+V（TIFF 与重编码 PNG 签名不同），直接去重避免双贴
         now = time.monotonic()
-        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45:
+        last_sig = str(getattr(self, "_last_clipboard_paste_sig", "") or "")
+        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45 and last_sig.startswith("pf:"):
             return False
 
-        paths, bare_names, sig = self._extract_system_clipboard_files_or_image()
+        pol = self._active_reference_policy()
+        allow_image = (self._active_model_record() is None) or int(pol.get("max_images") or 0) > 0
+        paths, bare_names, sig = self._extract_system_clipboard_files_or_image(allow_image=allow_image)
         if not paths:
+            return False
+
+        now = time.monotonic()
+        if (now - getattr(self, "_last_clipboard_paste_ts", 0.0)) < 0.45 and sig and sig == last_sig:
             return False
 
         self._last_clipboard_paste_ts = time.monotonic()
@@ -2032,6 +2175,14 @@ class LocalAiComposerAttachmentsMixin:
         _img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
         _vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v"}
         _aud_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+        _doc_exts = {
+            ".txt", ".md", ".markdown", ".csv", ".tsv", ".json", ".xml", ".yaml", ".yml",
+            ".log", ".py", ".js", ".jsx", ".ts", ".tsx", ".html", ".htm", ".css", ".scss",
+            ".pdf", ".docx", ".ini", ".cfg", ".conf", ".toml", ".sql", ".sh", ".bash", ".zsh",
+            ".bat", ".ps1", ".c", ".h", ".cpp", ".hpp", ".cc", ".java", ".go", ".rs", ".rb",
+            ".php", ".swift", ".kt", ".r", ".vue", ".svelte", ".env", ".gitignore", ".rst",
+            ".tex", ".svg",
+        }
         warn_msgs: list[str] = []
 
         for raw in files:
@@ -2041,10 +2192,15 @@ class LocalAiComposerAttachmentsMixin:
             ext = p.suffix.lower()
             p_str = str(p)
             if ext == ".gguf":
+                if self._is_generating or self._is_loading_model:
+                    warn_msgs.append("正在生成或加载模型，请完成后再拖入导入 .gguf 模型")
+                    continue
                 try:
                     rec = self.gguf_service.import_local_gguf(p)
                     self._selected_model_id = rec["id"]
                     self.config_service.set_config_value("local_ai_selected_model_id", rec["id"])
+                    self._current_session()["model_id"] = rec["id"]
+                    self.engine_service.save_sessions(self._sessions)
                     pol = self._active_reference_policy(rec)
                     cap = str(pol.get("capability") or "chat")
                     mode = str(pol.get("mode") or "")
@@ -2059,7 +2215,9 @@ class LocalAiComposerAttachmentsMixin:
                     elif pol.get("supports_end_image"):
                         if not self._pending_ref_images:
                             self._pending_ref_images = [p_str]
-                        elif not self._pending_end_image and p_str != self._pending_ref_images[0]:
+                        elif p_str == self._pending_ref_images[0]:
+                            warn_msgs.append("该图片已设为首帧，请拖入另一张图片作为尾帧")
+                        elif not self._pending_end_image:
                             self._pending_end_image = p_str
                         else:
                             self._pending_end_image = p_str
@@ -2112,6 +2270,11 @@ class LocalAiComposerAttachmentsMixin:
                 elif self._validate_and_cache_audio_candidate(p_str, pol):
                     if cap == "tts":
                         self._pending_speaker_audio = p_str
+                        if str(self.tts_voice_dropdown.value or "").startswith("preset:"):
+                            self.tts_voice_dropdown.value = ""
+                        self.delete_voice_preset_btn.visible = False
+                        self.save_voice_preset_btn.visible = True
+                        self.tts_ref_text_tf.value = ""
                         self.tts_ref_text_tf.visible = True
                         self.send_btn.content = "克隆并合成"
                         self.pick_speaker_btn.content = "更换参考人声 (1/1)"
@@ -2130,6 +2293,9 @@ class LocalAiComposerAttachmentsMixin:
                         else:
                             warn_msgs.append(f"当前模型最多支持 {max_auds} 段语音")
             else:
+                if ext not in _doc_exts:
+                    warn_msgs.append(f"暂不支持该文件格式（{ext or p.name}），请上传文本/代码、PDF 或 DOCX 文档")
+                    continue
                 max_docs = int(pol.get("max_docs") or 0)
                 if max_docs <= 0:
                     warn_msgs.append("当前生成模式不支持附加文档")

@@ -5,10 +5,31 @@
 调用远程 LLM 进行字幕修复或翻译，用户自行提供 base_url / api_key / model。
 """
 
+import ipaddress
 import re
+from urllib.parse import urlparse
 import httpx
 from typing import List, Dict, Any, Optional, Callable, Tuple
+from services._local_ai_engine.media_preprocess import split_think_and_answer
 from utils import logger
+
+
+def _is_loopback_url(url: str) -> bool:
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    try:
+        host = (urlparse(raw).hostname or "").strip().lower()
+    except Exception:
+        return False
+    if not host:
+        return False
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def parse_glossary_text(raw: str) -> List[Tuple[str, str]]:
@@ -88,7 +109,6 @@ class AISubtitleFixService:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
-        self.glossary: List[Tuple[str, str]] = []
 
     def set_glossary(self, glossary_or_text: Any) -> None:
         """设置翻译术语词典（支持原始多行文本或 [(原文, 期望译文), ...] 列表）。"""
@@ -135,7 +155,6 @@ class AISubtitleFixService:
         self.base_url = base_url
         self.api_key = api_key
         self.model = model
-        self.glossary: List[Tuple[str, str]] = []
 
     def set_glossary(self, glossary_or_text: Any) -> None:
         """设置翻译术语词典（支持原始多行文本或 [(原文, 期望译文), ...] 列表）。"""
@@ -176,12 +195,11 @@ class AISubtitleFixService:
         self.api_key = api_key
 
     def is_configured(self) -> bool:
-        """检查是否已配置（base_url / api_key / model 都必须非空）。"""
-        return bool(
-            self.base_url and self.base_url.strip()
-            and self.api_key and self.api_key.strip()
-            and self.model and self.model.strip()
-        )
+        """检查是否已配置（base_url / model 必填；回环地址允许空 api_key）。"""
+        has_base = bool(self.base_url and self.base_url.strip())
+        has_model = bool(self.model and self.model.strip())
+        has_key = bool(self.api_key and self.api_key.strip())
+        return has_base and has_model and (has_key or _is_loopback_url(self.base_url))
 
     @property
     def api_url(self) -> str:
@@ -240,10 +258,9 @@ class AISubtitleFixService:
 
 修复后的文本："""
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key}"
         
         data = {
             "model": self.model,
@@ -255,7 +272,7 @@ class AISubtitleFixService:
         }
         
         try:
-            with httpx.Client(timeout=120.0) as client:
+            with httpx.Client(timeout=120.0, trust_env=not _is_loopback_url(self.api_url)) as client:
                 response = client.post(self.api_url, json=data, headers=headers)
                 response.raise_for_status()
                 result = response.json()
@@ -270,10 +287,8 @@ class AISubtitleFixService:
                 
                 fixed_text = result["choices"][0]["message"]["content"].strip()
                 
-                # 移除可能的思考过程标签（qwen3 可能会返回 <think>...</think>）
-                if "<think>" in fixed_text and "</think>" in fixed_text:
-                    think_end = fixed_text.find("</think>")
-                    fixed_text = fixed_text[think_end + 8:].strip()
+                # 移除可能的思考过程标签（兼容未闭合的 <think>）
+                _, fixed_text = split_think_and_answer(fixed_text)
                 
                 return fixed_text
                 
@@ -432,10 +447,9 @@ class AISubtitleFixService:
 
 修复后的文本："""
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key}"
         
         data = {
             "model": self.model,
@@ -446,7 +460,7 @@ class AISubtitleFixService:
             "max_tokens": len(combined_text) * 3 + 200,
         }
         
-        with httpx.Client(timeout=120.0) as client:
+        with httpx.Client(timeout=120.0, trust_env=not _is_loopback_url(self.api_url)) as client:
             response = client.post(self.api_url, json=data, headers=headers)
             response.raise_for_status()
             result = response.json()
@@ -463,10 +477,8 @@ class AISubtitleFixService:
             
             fixed_text = result["choices"][0]["message"]["content"].strip()
             
-            # 移除可能的思考过程标签
-            if "<think>" in fixed_text and "</think>" in fixed_text:
-                think_end = fixed_text.find("</think>")
-                fixed_text = fixed_text[think_end + 8:].strip()
+            # 移除可能的思考过程标签（兼容未闭合的 <think>）
+            _, fixed_text = split_think_and_answer(fixed_text)
             
             return fixed_text
     
@@ -556,10 +568,9 @@ class AISubtitleFixService:
 
 翻译："""
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key}"
         
         data = {
             "model": self.model,
@@ -571,7 +582,7 @@ class AISubtitleFixService:
         }
         
         try:
-            with httpx.Client(timeout=120.0) as client:
+            with httpx.Client(timeout=120.0, trust_env=not _is_loopback_url(self.api_url)) as client:
                 response = client.post(self.api_url, json=data, headers=headers)
                 response.raise_for_status()
                 result = response.json()
@@ -586,10 +597,8 @@ class AISubtitleFixService:
                 
                 translated = result["choices"][0]["message"]["content"].strip()
                 
-                # 移除可能的思考过程标签
-                if "<think>" in translated and "</think>" in translated:
-                    think_end = translated.find("</think>")
-                    translated = translated[think_end + 8:].strip()
+                # 移除可能的思考过程标签（兼容未闭合的 <think>）
+                _, translated = split_think_and_answer(translated)
                 
                 return self._enforce_glossary_post(text, translated)
                 
@@ -762,10 +771,9 @@ class AISubtitleFixService:
 
 翻译："""
 
-        headers = {
-            "Authorization": f"Bearer {self.api_key}",
-            "Content-Type": "application/json"
-        }
+        headers = {"Content-Type": "application/json"}
+        if self.api_key and self.api_key.strip():
+            headers["Authorization"] = f"Bearer {self.api_key}"
         
         data = {
             "model": self.model,
@@ -776,7 +784,7 @@ class AISubtitleFixService:
             "max_tokens": len(combined_text) * 4 + 200,
         }
         
-        with httpx.Client(timeout=120.0) as client:
+        with httpx.Client(timeout=120.0, trust_env=not _is_loopback_url(self.api_url)) as client:
             response = client.post(self.api_url, json=data, headers=headers)
             response.raise_for_status()
             result = response.json()
@@ -793,10 +801,8 @@ class AISubtitleFixService:
             
             translated = result["choices"][0]["message"]["content"].strip()
             
-            # 移除可能的思考过程标签
-            if "<think>" in translated and "</think>" in translated:
-                think_end = translated.find("</think>")
-                translated = translated[think_end + 8:].strip()
+            # 移除可能的思考过程标签（兼容未闭合的 <think>）
+            _, translated = split_think_and_answer(translated)
             
             return self._enforce_glossary_post(combined_text, translated)
 

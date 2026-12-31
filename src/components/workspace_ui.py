@@ -1093,7 +1093,7 @@ def workspace_menu_item(
 
 
 def workspace_text_field(*args, **kwargs) -> ft.TextField:
-    """Create a standard input whose single-line border box matches 40px dropdowns and buttons."""
+    """Create a standard input whose single-line border box matches 36dp dropdowns and buttons."""
     is_multi = bool(kwargs.get("multiline"))
     if is_multi:
         # Columns otherwise let an editor shrink to TextField's intrinsic width.
@@ -1352,7 +1352,7 @@ def workspace_switch(*args, **kwargs) -> WorkspaceSwitch:
 
 
 def workspace_dropdown(*args, **kwargs) -> ft.Dropdown:
-    """Create a theme-aware selector with unified 38-40px border-box height and compact desktop menu rows."""
+    """Create a theme-aware selector with unified 36dp desktop height, auto-fit box width, and compact menu rows."""
     if not any(key in kwargs for key in ("border", "border_color", "border_radius")):
         kwargs["border"] = input_borders()
         kwargs.setdefault("filled", True)

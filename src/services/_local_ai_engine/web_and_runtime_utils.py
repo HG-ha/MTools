@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import html
+import ipaddress
 import math
 import os
 from pathlib import Path
@@ -13,22 +14,38 @@ import signal
 import socket
 import sys
 import time
+from urllib.parse import urljoin, urlparse
 import xml.etree.ElementTree as ET
 from typing import Any, Callable, Optional, Sequence
 from ._compat import httpx, subprocess
 from .web_query import release_sources, release_target, relevant_result
+
+_BINARY_DOC_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".ico", ".tiff",
+    ".mp3", ".wav", ".flac", ".m4a", ".ogg", ".aac", ".wma",
+    ".mp4", ".mov", ".mkv", ".webm", ".avi", ".m4v", ".flv", ".wmv",
+    ".zip", ".tar", ".gz", ".tgz", ".bz2", ".xz", ".7z", ".rar",
+    ".exe", ".dll", ".dylib", ".so", ".bin", ".gguf", ".safetensors",
+    ".onnx", ".pt", ".pth", ".pyc", ".pyd", ".db", ".sqlite", ".sqlite3",
+})
 
 
 def extract_document_text(file_path: Path, *, max_chars: int = 18000) -> str:
     """提取本地附件 (.pdf / .docx / 代码 / 文本) 的纯文本供本地大模型阅读问答。"""
     p = Path(file_path)
     ext = p.suffix.lower()
+    if ext in _BINARY_DOC_EXTS:
+        raise ValueError(f"不支持作为纯文本文档读取的二进制文件类型: {ext}")
     text = ""
+    extra_note = ""
     if ext == ".pdf":
         from pypdf import PdfReader
         reader = PdfReader(str(p))
+        total_pages = len(reader.pages)
         pages = [pg.extract_text() or "" for pg in reader.pages[:35]]
         text = "\n\n".join(pages)
+        if total_pages > 35:
+            extra_note = f"\n\n...[PDF 共 {total_pages} 页，已截取前 35 页]..."
     elif ext == ".docx":
         import mammoth
         with p.open("rb") as fh:
@@ -38,12 +55,26 @@ def extract_document_text(file_path: Path, *, max_chars: int = 18000) -> str:
         max_bytes = max(max_chars * 8, 512 * 1024)
         with p.open("rb") as fh:
             raw = fh.read(max_bytes)
-        text = raw.decode("utf-8", errors="replace")
+        if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+            try:
+                text = raw.decode("utf-16")
+            except UnicodeDecodeError as exc:
+                raise ValueError(f"UTF-16 文本解码失败: {exc}") from exc
+        else:
+            if b"\x00" in raw[:4096]:
+                raise ValueError("检测到二进制内容，拒绝作为纯文本读取")
+            try:
+                text = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                try:
+                    text = raw.decode("gb18030")
+                except UnicodeDecodeError:
+                    text = raw.decode("utf-8", errors="replace")
 
     clean = text.strip()
     if len(clean) > max_chars:
-        return clean[:max_chars] + f"\n\n...[文档较长，已截取前 {max_chars} 字]..."
-    return clean
+        return clean[:max_chars] + f"\n\n...[文档较长，已截取前 {max_chars} 字]..." + extra_note
+    return clean + extra_note
 
 
 def _strip_html_to_text(raw_html: str, *, max_chars: int = 1000) -> str:
@@ -52,6 +83,89 @@ def _strip_html_to_text(raw_html: str, *, max_chars: int = 1000) -> str:
     txt = html.unescape(txt)
     txt = re.sub(r"\s+", " ", txt).strip()
     return txt[:max_chars]
+
+
+def _is_public_url(url: str) -> bool:
+    """校验 URL 协议为 http/https 且解析出的所有 IP 均为公网地址（防御 SSRF 与 DNS 重绑定）。"""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").strip()
+    if not host:
+        return False
+    try:
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
+    except ValueError:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except OSError:
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        addr_raw = str(info[4][0]).split("%", 1)[0]
+        try:
+            ip = ipaddress.ip_address(addr_raw)
+        except ValueError:
+            return False
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+            ip = ip.ipv4_mapped
+        if (
+            not ip.is_global
+            or ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            return False
+    return True
+
+
+def _fetch_public_html_excerpt(
+    url: str,
+    headers: dict[str, str],
+    *,
+    max_bytes: int = 65536,
+    max_redirects: int = 4,
+) -> str:
+    """逐跳校验公网 IP 并以流式 64 KiB 硬上限读取网页 HTML 摘要。"""
+    cur_url = url
+    with httpx.Client(timeout=2.0, follow_redirects=False) as client:
+        for _ in range(max_redirects + 1):
+            if not _is_public_url(cur_url):
+                return ""
+            with client.stream("GET", cur_url, headers=headers) as pr:
+                if pr.status_code in (301, 302, 303, 307, 308):
+                    loc = (pr.headers.get("location") or "").strip()
+                    if not loc:
+                        return ""
+                    cur_url = urljoin(cur_url, loc)
+                    continue
+                if pr.status_code != 200 or "text/html" not in (pr.headers.get("content-type") or "").lower():
+                    return ""
+                buf = bytearray()
+                for chunk in pr.iter_bytes(8192):
+                    if not chunk:
+                        continue
+                    remaining = max_bytes - len(buf)
+                    if remaining <= 0:
+                        break
+                    buf.extend(chunk[:remaining])
+                    if len(buf) >= max_bytes:
+                        break
+                enc = pr.encoding or "utf-8"
+                try:
+                    html_text = buf.decode(enc, errors="replace")
+                except LookupError:
+                    html_text = buf.decode("utf-8", errors="replace")
+                return _strip_html_to_text(html_text, max_chars=750)
+    return ""
 
 
 def search_web_context(query: str, *, max_results: int = 5) -> list[dict[str, str]]:
@@ -120,14 +234,12 @@ def search_web_context(query: str, *, max_results: int = 5) -> list[dict[str, st
         except Exception:
             pass
 
-    # 为前 2 条高相关网页补充轻量正文摘要，提升实时问答准确度
+    # 为前 2 条高相关网页补充轻量正文摘要（严格公网 IP 校验 + 流式 64 KiB 上限）
     for item in results[:2]:
         try:
-            pr = httpx.get(item["url"], headers=headers, timeout=2.0, follow_redirects=True)
-            if pr.status_code == 200 and "text/html" in (pr.headers.get("content-type") or "").lower():
-                excerpt = _strip_html_to_text(pr.text[:65536], max_chars=750)
-                if len(excerpt) > len(item["snippet"]) + 40:
-                    item["excerpt"] = excerpt
+            excerpt = _fetch_public_html_excerpt(item["url"], headers, max_bytes=65536)
+            if len(excerpt) > len(item["snippet"]) + 40:
+                item["excerpt"] = excerpt
         except Exception:
             continue
 
@@ -312,9 +424,21 @@ def _enrich_record_gguf_meta(model_record: dict[str, Any]) -> dict[str, Any]:
         "embedded_voices": list(mm_meta.get("embedded_voices") or main_meta.get("embedded_voices") or (cached or {}).get("embedded_voices") or []),
         "default_voice": str(mm_meta.get("default_voice") or main_meta.get("default_voice") or (cached or {}).get("default_voice") or ""),
         "projector_type": str(mm_meta.get("projector_type") or main_meta.get("projector_type") or (cached or {}).get("projector_type") or ""),
-        "sampling_top_k": int(main_meta.get("sampling_top_k") or (cached or {}).get("sampling_top_k") or 0),
-        "sampling_top_p": float(main_meta.get("sampling_top_p") or (cached or {}).get("sampling_top_p") or 0.0),
-        "sampling_min_p": float(main_meta.get("sampling_min_p") or (cached or {}).get("sampling_min_p") or 0.0),
+        "sampling_top_k": (
+            int(main_meta["sampling_top_k"])
+            if main_meta.get("sampling_top_k") is not None
+            else (int(cached["sampling_top_k"]) if (cached or {}).get("sampling_top_k") is not None else None)
+        ),
+        "sampling_top_p": (
+            float(main_meta["sampling_top_p"])
+            if main_meta.get("sampling_top_p") is not None
+            else (float(cached["sampling_top_p"]) if (cached or {}).get("sampling_top_p") is not None else None)
+        ),
+        "sampling_min_p": (
+            float(main_meta["sampling_min_p"])
+            if main_meta.get("sampling_min_p") is not None
+            else (float(cached["sampling_min_p"]) if (cached or {}).get("sampling_min_p") is not None else None)
+        ),
     }
     model_record["gguf_meta"] = merged
     return merged

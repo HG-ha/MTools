@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import math
 import re
 import threading
 import time
@@ -81,15 +82,17 @@ class LocalAiGenerationWorkersMixin:
             return
         if retry_msg is not None:
             history = self._current_session()["messages"]
-            if (cap not in ("chat", "vision") or len(history) < 2 or history[-1] is not retry_msg
+            if (len(history) < 2 or history[-1] is not retry_msg
                     or history[-2].get("role") != "user"):
+                return
+            if cap not in ("chat", "vision") and not is_image_to_svg_model(rec):
                 return
             if any(not Path(p).is_file() for k in ("images", "audios", "docs") for p in history[-2].get(k) or []):
                 self._toast("原问题中的附件已失效，请重新上传", error=True)
                 return
         ref_pol = self._active_reference_policy(rec)
         is_img2svg = is_image_to_svg_model(rec)
-        if is_img2svg and not self._pending_images:
+        if is_img2svg and retry_msg is None and not self._pending_images:
             self._toast("该模型为「图转矢量 SVG」专用视觉模型，请先上传或拖入一张图片", error=True)
             if self._saved_page:
                 self._saved_page.run_task(self._on_pick_images)
@@ -127,6 +130,7 @@ class LocalAiGenerationWorkersMixin:
         }
         if cap == "tts" and self._pending_speaker_audio:
             user_msg["speaker_audio"] = Path(self._pending_speaker_audio).name
+            user_msg["speaker_audio_path"] = str(self._pending_speaker_audio)
 
         if retry_msg is None:
             self.prompt_input.value = ""
@@ -144,6 +148,7 @@ class LocalAiGenerationWorkersMixin:
                 if hit_p and Path(hit_p["audio_path"]).is_file():
                     speaker_for_run = hit_p["audio_path"]
                     user_msg["speaker_audio"] = f"音色库 · {hit_p['name']}"
+                    user_msg["speaker_audio_path"] = str(hit_p["audio_path"])
                     if not speaker_txt_for_run:
                         speaker_txt_for_run = hit_p.get("ref_text", "")
         self._pending_ref_images.clear()
@@ -158,14 +163,22 @@ class LocalAiGenerationWorkersMixin:
             raw_title = text or (Path(user_msg["images"][0]).name if user_msg["images"] else "新对话")
             session["title"] = raw_title[:18]
         session["updated_at"] = time.strftime("%H:%M")
+        retry_user_msg: Optional[dict[str, Any]] = None
+        if retry_msg is not None and session["messages"] and session["messages"][-1] is retry_msg:
+            if len(session["messages"]) >= 2:
+                retry_user_msg = session["messages"][-2]
+            session["messages"].pop()
         if retry_msg is None:
             session["messages"].append(user_msg)
         clean_name = _friendly_model_name(str(rec.get("title") or ""))
 
         def _parse_aligned_dim(raw_s: str, fallback: int, max_dim: int) -> int:
             try:
-                v = int(float((raw_s or "").strip()))
-            except ValueError:
+                vf = float((raw_s or "").strip())
+                if not math.isfinite(vf):
+                    raise ValueError("non-finite")
+                v = int(vf)
+            except (ValueError, OverflowError):
                 v = fallback
             return max(128, min(max_dim, int(round(v / 16.0)) * 16))
 
@@ -179,6 +192,7 @@ class LocalAiGenerationWorkersMixin:
                 elif res_sel == "custom":
                     img_w = _parse_aligned_dim(self.img_custom_w_tf.value, 1024, 2560)
                     img_h = _parse_aligned_dim(self.img_custom_h_tf.value, 1024, 2560)
+                    self._on_img_custom_dim_commit()
                 else:
                     w_str, h_str = res_sel.split("x", 1)
                     img_w, img_h = int(w_str), int(h_str)
@@ -188,11 +202,13 @@ class LocalAiGenerationWorkersMixin:
                         steps_val = max(1, min(150, int((self.img_custom_steps_tf.value or "25").strip())))
                     except ValueError:
                         steps_val = 25
+                    self._on_img_custom_steps_commit()
                 else:
                     steps_val = int(st_sel)
                 try:
-                    strength_val = max(0.05, min(1.0, float(self.img_strength_dropdown.value or "0.72")))
-                except ValueError:
+                    sf = float(self.img_strength_dropdown.value or "0.72")
+                    strength_val = max(0.05, min(1.0, sf)) if math.isfinite(sf) else 0.72
+                except (ValueError, OverflowError):
                     strength_val = 0.72
                 img_fmt_val = str(self.img_format_dropdown.value or "png").strip().lower()
                 task_params: dict[str, Any] = {
@@ -214,6 +230,7 @@ class LocalAiGenerationWorkersMixin:
                 elif vres_sel == "custom":
                     vid_w = _parse_aligned_dim(self.vid_custom_w_tf.value, 832, 1920)
                     vid_h = _parse_aligned_dim(self.vid_custom_h_tf.value, 480, 1920)
+                    self._on_vid_custom_dim_commit()
                 else:
                     vw_str, vh_str = vres_sel.split("x", 1)
                     vid_w, vid_h = int(vw_str), int(vh_str)
@@ -222,14 +239,18 @@ class LocalAiGenerationWorkersMixin:
                     v_sec, v_frames = 0.0, 0
                 elif dur_sel == "custom":
                     try:
-                        v_sec = min(max(float((self.video_custom_sec_tf.value or "2.0").strip()), 0.3), 12.0)
-                    except ValueError:
+                        vs = float((self.video_custom_sec_tf.value or "2.0").strip())
+                        v_sec = min(max(vs, 0.3), 12.0) if math.isfinite(vs) else 2.0
+                    except (ValueError, OverflowError):
                         v_sec = 2.0
                     v_frames = 0
+                    self._on_vid_custom_sec_commit()
                 else:
                     try:
                         num_v = float(dur_sel)
-                    except ValueError:
+                        if not math.isfinite(num_v):
+                            raise ValueError("non-finite")
+                    except (ValueError, OverflowError):
                         num_v = 1.0
                     if "." in dur_sel or num_v <= 8.0:
                         v_sec, v_frames = max(0.3, num_v), 0
@@ -389,15 +410,16 @@ class LocalAiGenerationWorkersMixin:
         if cap in ("tts", "music_gen"):
             sel_voice_key = str(self.tts_voice_dropdown.value or "").strip() if cap == "tts" else ""
             raw_tf_voice = (self.tts_voice_tf.value or "").strip()
-            if sel_voice_key == "__custom__":
-                voice_val = raw_tf_voice
-            elif sel_voice_key.startswith("preset:") or sel_voice_key == "__upload__":
-                voice_val = ""
-            elif sel_voice_key:
-                voice_val = sel_voice_key
+            if cap == "tts":
+                if sel_voice_key == "__custom__":
+                    voice_val = raw_tf_voice
+                elif sel_voice_key.startswith("preset:") or sel_voice_key in ("__upload__", "__manage__"):
+                    voice_val = ""
+                else:
+                    voice_val = sel_voice_key
             else:
-                voice_val = raw_tf_voice
-            lang_val = str(self.tts_lang_dropdown.value or "")
+                voice_val = ""
+            lang_val = str(self.tts_lang_dropdown.value or "") if cap == "tts" else ""
             mtags_val = (self.music_tags_tf.value or "").strip()
             if cap == "music_gen":
                 sr_sel = str(self.music_sr_dropdown.value or "0").strip()
@@ -411,13 +433,15 @@ class LocalAiGenerationWorkersMixin:
                 mdur_sel = str(self.music_dur_dropdown.value or "15").strip()
                 if mdur_sel == "custom":
                     try:
-                        aud_dur_sec = max(3.0, min(180.0, float((self.music_custom_dur_tf.value or "20").strip())))
-                    except ValueError:
+                        dv = float((self.music_custom_dur_tf.value or "20").strip())
+                        aud_dur_sec = max(3.0, min(180.0, dv)) if math.isfinite(dv) else 20.0
+                    except (ValueError, OverflowError):
                         aud_dur_sec = 20.0
                 else:
                     try:
-                        aud_dur_sec = max(3.0, min(180.0, float(mdur_sel)))
-                    except ValueError:
+                        dv = float(mdur_sel)
+                        aud_dur_sec = max(3.0, min(180.0, dv)) if math.isfinite(dv) else 15.0
+                    except (ValueError, OverflowError):
                         aud_dur_sec = 15.0
             else:
                 sr_sel = str(self.tts_sr_dropdown.value or "0").strip()
@@ -428,19 +452,24 @@ class LocalAiGenerationWorkersMixin:
                 spd_sel = str(self.tts_speed_dropdown.value or "1.0").strip()
                 if spd_sel == "custom":
                     try:
-                        aud_spd = max(0.5, min(2.0, float((self.tts_custom_speed_tf.value or "1.1").strip())))
-                    except ValueError:
+                        sv = float((self.tts_custom_speed_tf.value or "1.1").strip())
+                        aud_spd = max(0.5, min(2.0, sv)) if math.isfinite(sv) else 1.0
+                    except (ValueError, OverflowError):
                         aud_spd = 1.0
                 else:
                     try:
-                        aud_spd = max(0.5, min(2.0, float(spd_sel)))
-                    except ValueError:
+                        sv = float(spd_sel)
+                        aud_spd = max(0.5, min(2.0, sv)) if math.isfinite(sv) else 1.0
+                    except (ValueError, OverflowError):
                         aud_spd = 1.0
 
             if sr_sel == "custom":
                 try:
-                    aud_sr = max(8000, min(192000, int(float(custom_sr_raw))))
-                except ValueError:
+                    srf = float(custom_sr_raw)
+                    if not math.isfinite(srf):
+                        raise ValueError("non-finite")
+                    aud_sr = max(8000, min(192000, int(srf)))
+                except (ValueError, OverflowError):
                     aud_sr = 44100
             else:
                 try:
@@ -474,7 +503,7 @@ class LocalAiGenerationWorkersMixin:
         else:
             if is_img2svg:
                 # Unlimited-SVG 为纯图转矢量视觉模型，chat_template 无 role 分隔符，严格单轮仅发当前带图消息
-                history_wire = [user_msg]
+                history_wire = [retry_user_msg if retry_user_msg is not None else user_msg]
             else:
                 sys_prompt = ROLE_PRESETS.get(self._role_key, ROLE_PRESETS["general"])[1]
                 if session.get("context_instructions"):
@@ -540,9 +569,12 @@ class LocalAiGenerationWorkersMixin:
         live_state = self._active_live_state
         update_pending = threading.Event()
 
+        def _is_live_active() -> bool:
+            return bool(live_state and self._active_live_state is live_state)
+
         def _patch_live_card() -> None:
             update_pending.clear()
-            if live_state and self._active_live_state is live_state and self._chat_window_end is None:
+            if _is_live_active() and self._chat_window_end is None:
                 self._safe_update_many([live_state["card"]])
 
         def _refresh_live() -> None:
@@ -551,12 +583,28 @@ class LocalAiGenerationWorkersMixin:
                 update_pending.set()
                 self._run_on_ui(_patch_live_card)
 
+        def _apply_live_ui(mutate_fn, *, scroll_throttle: float = 0.0, scroll_animate: bool = False, settle: bool = False) -> None:
+            def _run() -> None:
+                if not _is_live_active():
+                    return
+                mutate_fn()
+                if self._chat_window_end is None:
+                    self._safe_update_many([live_state["card"]])
+                if scroll_throttle > 0:
+                    self._scroll_messages_to_bottom(animate=scroll_animate, throttle_s=scroll_throttle)
+                elif settle:
+                    self._scroll_messages_to_bottom(animate=scroll_animate, settle=True)
+
+            self._run_on_ui(_run)
+
         try:
             def _on_env_prog(ratio: float, msg_txt: str) -> None:
-                live_prog.visible = True
-                live_prog.value = ratio
-                live_status_txt.value = msg_txt
-                _refresh_live()
+                def _m() -> None:
+                    live_prog.visible = True
+                    live_prog.value = ratio
+                    live_status_txt.value = msg_txt
+
+                _apply_live_ui(_m)
 
             if not direct_retry and not is_img2svg and self._enable_web_search and not cancel_ev.is_set():
                 web_query = resolve_web_query(wire_messages)
@@ -566,8 +614,8 @@ class LocalAiGenerationWorkersMixin:
                     if not re.search(r"搜索|上网|查找|联网|搜一下|查一下|最新|官网", raw_query):
                         web_query = ""
                 if web_query:
-                    live_status_txt.value = f"正在检索「{web_query[:32]}」…"
-                    _refresh_live()
+                    _wq_preview = web_query[:32]
+                    _apply_live_ui(lambda q=_wq_preview: setattr(live_status_txt, "value", f"正在检索「{q}」…"))
                     web_sources = search_web_context(web_query, max_results=5)
                     if cancel_ev.is_set():
                         raise InterruptedError
@@ -590,28 +638,38 @@ class LocalAiGenerationWorkersMixin:
                 self._ensure_engine_installed_blocking("llama_cpp", on_status=_on_env_prog, cancel_event=cancel_ev)
 
             def _on_loading() -> None:
-                live_prog.visible = True
-                live_prog.value = None
-                live_status_txt.value = "正在加载模型，请稍候…"
-                _refresh_live()
+                def _m() -> None:
+                    live_prog.visible = True
+                    live_prog.value = None
+                    live_status_txt.value = "正在加载模型，请稍候…"
+
+                _apply_live_ui(_m)
 
             # 同一模型的设备、上下文或并发数也可能已变更。由引擎按完整启动参数判断能否复用。
             self.engine_service.load_model(rec, desktop_chat=True, cancel_event=cancel_ev, on_loading=_on_loading)
             if cancel_ev.is_set():
                 raise InterruptedError
-            self._refresh_max_tokens_chip_label()
-            self._safe_update_many([*self._refresh_top_status(), self.max_tokens_menu, self.context_chip])
             device_summary = str((self.engine_service.loaded_model or {}).get("llama_device_summary") or "")
-            if device_summary and live_perf_txt is not None and live_perf_box is not None:
-                live_perf_txt.value = device_summary
-                live_perf_txt.visible = live_perf_box.visible = True
-            live_prog.visible = False
-            live_status_txt.value = (
+            init_live_status = (
                 "正在编码 2048×2048 图片并绘制矢量路径…"
                 if is_img2svg
                 else ("正在思考…" if self._enable_thinking and not direct_retry else "正在回复…")
             )
-            _refresh_live()
+
+            def _after_load_ui() -> None:
+                self._refresh_max_tokens_chip_label()
+                self._safe_update_many([*self._refresh_top_status(), self.max_tokens_menu, self.context_chip])
+                if not _is_live_active():
+                    return
+                if device_summary and live_perf_txt is not None and live_perf_box is not None:
+                    live_perf_txt.value = device_summary
+                    live_perf_txt.visible = live_perf_box.visible = True
+                live_prog.visible = False
+                live_status_txt.value = init_live_status
+                if self._chat_window_end is None:
+                    self._safe_update_many([live_state["card"]])
+
+            self._run_on_ui(_after_load_ui)
 
             def _clean_live_preview_text(raw_ans: str) -> str:
                 if not raw_ans:
@@ -621,29 +679,41 @@ class LocalAiGenerationWorkersMixin:
                 s = re.sub(r"<\s*[\uff5c|][^<>\n]{1,60}[\uff5c|].*$", "", s, flags=re.DOTALL)
                 return s.strip()
 
+            first_prog_cleared = False
+
             def _on_chunk(pkt: dict[str, Any]) -> None:
-                nonlocal last_ui_push, saw_first_ans, device_summary
+                nonlocal last_ui_push, saw_first_ans, device_summary, first_prog_cleared
                 if pkt.get("context_expanding"):
-                    live_status_txt.value = f"正在扩展上下文，本轮需要约 {format_ctx_label(pkt['context_expanding'])}…"
-                    live_prog.visible = True
-                    if live_perf_box is not None:
-                        live_perf_box.visible = False
-                    _refresh_live()
+                    exp_lbl = format_ctx_label(pkt["context_expanding"])
+
+                    def _m_exp() -> None:
+                        live_status_txt.value = f"正在扩展上下文，本轮需要约 {exp_lbl}…"
+                        live_prog.visible = True
+                        if live_perf_box is not None:
+                            live_perf_box.visible = False
+
+                    _apply_live_ui(_m_exp)
                     return
-                if live_prog.visible:
-                    live_prog.visible = False
+                need_clear_prog = not first_prog_cleared
+                if need_clear_prog:
+                    first_prog_cleared = True
                     device_summary = str((self.engine_service.loaded_model or {}).get("llama_device_summary") or "")
-                    self._refresh_max_tokens_chip_label()
-                    self._safe_update_many([self.context_chip, self.max_tokens_menu])
                 if pkt.get("retry_without_thinking"):
-                    live_status_txt.value = "未收到正文，正在关闭思考重试…"
-                    live_think_box.visible = False
                     last_ui_push = 0.0
-                    _refresh_live()
+
+                    def _m_retry() -> None:
+                        if need_clear_prog and live_prog.visible:
+                            live_prog.visible = False
+                            self._refresh_max_tokens_chip_label()
+                            self._safe_update_many([self.context_chip, self.max_tokens_menu])
+                        live_status_txt.value = "未收到正文，正在关闭思考重试…"
+                        live_think_box.visible = False
+
+                    _apply_live_ui(_m_retry)
                     return
                 raw_ans = pkt.get("answer") or ""
                 now = time.monotonic()
-                is_milestone = (last_ui_push == 0.0) or (bool(raw_ans) and not saw_first_ans)
+                is_milestone = (last_ui_push == 0.0) or (bool(raw_ans) and not saw_first_ans) or need_clear_prog
                 if not is_milestone and (now - last_ui_push) < 0.12:
                     return
                 last_ui_push = now
@@ -651,37 +721,47 @@ class LocalAiGenerationWorkersMixin:
                 ans = _clean_live_preview_text(raw_ans)
                 tps = float(pkt.get("tps") or 0.0)
                 tok_cnt = int(pkt.get("tokens") or 0)
-                if th and not is_img2svg:
-                    live_think_box.visible = True
-                    live_think_txt.value = f"…{th[-600:]}" if len(th) > 600 else th
                 if ans:
                     saw_first_ans = True
-                    live_answer.visible = True
-                    limit = 900 if is_img2svg else 4096
-                    live_answer.value = f"…{ans[-limit:]}" if len(ans) > limit else ans
-                if live_perf_txt is not None and tps > 0:
-                    live_perf_txt.value = (
-                        f"{tps:.1f} tokens/s · 已生成 {tok_cnt} tokens"
-                        if tok_cnt > 0
-                        else f"{tps:.1f} tokens/s"
-                    )
-                    if device_summary:
-                        live_perf_txt.value += f" · {device_summary}"
-                    live_perf_txt.visible = True
-                    if live_perf_box is not None:
-                        live_perf_box.visible = True
-                if pkt.get("checking_results"):
-                    live_status_txt.value = "正在核对执行结果…"
-                elif is_img2svg:
-                    live_status_txt.value = (
-                        f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符"
-                        if ans
-                        else "正在编码图片并准备矢量输出…"
-                    )
-                else:
-                    live_status_txt.value = "正在输出…" if ans else "正在思考…"
-                _refresh_live()
-                self._scroll_messages_to_bottom(animate=False, throttle_s=0.24)
+                dev_sum_snap = device_summary
+                checking_res = bool(pkt.get("checking_results"))
+
+                def _m_chunk() -> None:
+                    if need_clear_prog and live_prog.visible:
+                        live_prog.visible = False
+                        self._refresh_max_tokens_chip_label()
+                        self._safe_update_many([self.context_chip, self.max_tokens_menu])
+                    if th and not is_img2svg:
+                        live_think_box.visible = True
+                        live_think_txt.value = f"…{th[-600:]}" if len(th) > 600 else th
+                    if ans:
+                        live_answer.visible = True
+                        limit = 900 if is_img2svg else 4096
+                        live_answer.value = f"…{ans[-limit:]}" if len(ans) > limit else ans
+                    if live_perf_txt is not None and tps > 0:
+                        perf_s = (
+                            f"{tps:.1f} tokens/s · 已生成 {tok_cnt} tokens"
+                            if tok_cnt > 0
+                            else f"{tps:.1f} tokens/s"
+                        )
+                        if dev_sum_snap:
+                            perf_s += f" · {dev_sum_snap}"
+                        live_perf_txt.value = perf_s
+                        live_perf_txt.visible = True
+                        if live_perf_box is not None:
+                            live_perf_box.visible = True
+                    if checking_res:
+                        live_status_txt.value = "正在核对执行结果…"
+                    elif is_img2svg:
+                        live_status_txt.value = (
+                            f"正在绘制矢量路径 · 已输出 {len(ans):,} 字符"
+                            if ans
+                            else "正在编码图片并准备矢量输出…"
+                        )
+                    else:
+                        live_status_txt.value = "正在输出…" if ans else "正在思考…"
+
+                _apply_live_ui(_m_chunk, scroll_throttle=0.24, scroll_animate=False)
 
             plan_items = []
 
@@ -690,30 +770,33 @@ class LocalAiGenerationWorkersMixin:
                 if live_steps_col is None:
                     return
                 steps_list = list(evt.get("steps") or [])
-                cur_step = evt.get("step") or {}
+                cur_step = dict(evt.get("step") or {})
                 if evt.get("plan"):
-                    plan_items = evt["plan"]
-                rows = [self._build_agent_step_row(st) for st in steps_list[-6:]]
-                if plan_items:
-                    rows.insert(0, self._build_agent_plan(plan_items))
-                live_steps_col.controls = rows
-                live_steps_col.visible = bool(rows)
+                    plan_items = list(evt["plan"])
+                plan_snap = list(plan_items)
                 ev_type = str(evt.get("type") or "")
-                if ev_type in ("step_start", "step_running"):
+                if ev_type in ("step_start", "step_running", "repair"):
                     saw_first_ans = False
-                    live_answer.value = ""
-                    live_answer.visible = False
-                    live_status_txt.value = f"执行步骤 {cur_step.get('step', 1)} · {cur_step.get('label', '')}…"
-                elif ev_type == "step_waiting":
-                    live_status_txt.value = "等待安全确认…"
-                elif ev_type == "repair":
-                    live_status_txt.value = "缺少执行结果，正在重新核对步骤…"
-                    live_answer.visible = False
-                    saw_first_ans = False
-                elif ev_type == "step_done":
-                    live_status_txt.value = "正在汇总工具结果…"
-                _refresh_live()
-                self._scroll_messages_to_bottom(animate=False, throttle_s=0.14)
+
+                def _m_step() -> None:
+                    rows = [self._build_agent_step_row(st) for st in steps_list[-6:]]
+                    if plan_snap:
+                        rows.insert(0, self._build_agent_plan(plan_snap))
+                    live_steps_col.controls = rows
+                    live_steps_col.visible = bool(rows)
+                    if ev_type in ("step_start", "step_running"):
+                        live_answer.value = ""
+                        live_answer.visible = False
+                        live_status_txt.value = f"执行步骤 {cur_step.get('step', 1)} · {cur_step.get('label', '')}…"
+                    elif ev_type == "step_waiting":
+                        live_status_txt.value = "等待安全确认…"
+                    elif ev_type == "repair":
+                        live_status_txt.value = "缺少执行结果，正在重新核对步骤…"
+                        live_answer.visible = False
+                    elif ev_type == "step_done":
+                        live_status_txt.value = "正在汇总工具结果…"
+
+                _apply_live_ui(_m_step, scroll_throttle=0.14, scroll_animate=False)
 
             def _on_confirm_request(ticket: ConfirmationTicket) -> None:
                 if live_confirm_box is None:
@@ -726,77 +809,77 @@ class LocalAiGenerationWorkersMixin:
                     self.agent_harness.broker.resolve(ticket.ticket_id, verdict)
                     _refresh_live()
 
-                action_btns: list[ft.Control] = [
-                    ft.FilledButton(
-                        "允许执行",
-                        icon=ft.Icons.CHECK_ROUNDED,
-                        on_click=lambda _: _resolve_ticket("allow_once"),
-                    ),
-                ]
-                if ticket.category_key:
+                def _m_confirm() -> None:
+                    action_btns: list[ft.Control] = [
+                        ft.FilledButton(
+                            "允许执行",
+                            icon=ft.Icons.CHECK_ROUNDED,
+                            on_click=lambda _: _resolve_ticket("allow_once"),
+                        ),
+                    ]
+                    if ticket.category_key:
+                        action_btns.append(
+                            ft.OutlinedButton(
+                                "本会话自动允许此类",
+                                icon=ft.Icons.DONE_ALL_ROUNDED,
+                                on_click=lambda _: _resolve_ticket("allow_session"),
+                            )
+                        )
                     action_btns.append(
-                        ft.OutlinedButton(
-                            "本会话自动允许此类",
-                            icon=ft.Icons.DONE_ALL_ROUNDED,
-                            on_click=lambda _: _resolve_ticket("allow_session"),
+                        ft.TextButton(
+                            "拒绝",
+                            icon=ft.Icons.CLOSE_ROUNDED,
+                            on_click=lambda _: _resolve_ticket("deny"),
                         )
                     )
-                action_btns.append(
-                    ft.TextButton(
-                        "拒绝",
-                        icon=ft.Icons.CLOSE_ROUNDED,
-                        on_click=lambda _: _resolve_ticket("deny"),
-                    )
-                )
 
-                live_confirm_box.content = ft.Container(
-                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
-                    border=ft.Border.all(1, ft.Colors.TERTIARY),
-                    border_radius=8,
-                    padding=10,
-                    content=ft.Column(
-                        controls=[
-                            ft.Row(
-                                [
-                                    ft.Icon(ft.Icons.SHIELD_OUTLINED, size=16, color=ft.Colors.TERTIARY),
-                                    ft.Text(f"安全确认 · {ticket.risk_label}", size=12, weight=ft.FontWeight.W_600),
-                                ],
-                                spacing=6,
-                            ),
-                            ft.Text(ticket.summary, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
-                            ft.Container(
-                                bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
-                                border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-                                border_radius=6,
-                                padding=8,
-                                content=ft.Text(
-                                    ticket.preview or "(无附加参数)",
-                                    size=11,
-                                    font_family=MONO_FONT_FAMILY,
-                                    selectable=True,
+                    live_confirm_box.content = ft.Container(
+                        bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                        border=ft.Border.all(1, ft.Colors.TERTIARY),
+                        border_radius=8,
+                        padding=10,
+                        content=ft.Column(
+                            controls=[
+                                ft.Row(
+                                    [
+                                        ft.Icon(ft.Icons.SHIELD_OUTLINED, size=16, color=ft.Colors.TERTIARY),
+                                        ft.Text(f"安全确认 · {ticket.risk_label}", size=12, weight=ft.FontWeight.W_600),
+                                    ],
+                                    spacing=6,
                                 ),
-                            ),
-                            ft.Row(
-                                controls=action_btns,
-                                spacing=8,
-                                run_spacing=6,
-                                wrap=True,
-                            ),
-                        ],
-                        spacing=6,
-                        tight=True,
-                        horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
-                    ),
-                )
-                live_confirm_box.visible = True
-                _refresh_live()
-                self._scroll_messages_to_bottom(animate=True, settle=True)
+                                ft.Text(ticket.summary, size=11, color=ft.Colors.ON_SURFACE_VARIANT),
+                                ft.Container(
+                                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOWEST,
+                                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                                    border_radius=6,
+                                    padding=8,
+                                    content=ft.Text(
+                                        ticket.preview or "(无附加参数)",
+                                        size=11,
+                                        font_family=MONO_FONT_FAMILY,
+                                        selectable=True,
+                                    ),
+                                ),
+                                ft.Row(
+                                    controls=action_btns,
+                                    spacing=8,
+                                    run_spacing=6,
+                                    wrap=True,
+                                ),
+                            ],
+                            spacing=6,
+                            tight=True,
+                            horizontal_alignment=ft.CrossAxisAlignment.STRETCH,
+                        ),
+                    )
+                    live_confirm_box.visible = True
+
+                _apply_live_ui(_m_confirm, scroll_animate=True, settle=True)
 
             lp_cur = self.engine_service.get_launch_params(rec["id"])
             eff_max_tok = self._effective_max_tokens_for_model(rec)
             def _context_status(label: str) -> None:
-                live_status_txt.value = label
-                _refresh_live()
+                _apply_live_ui(lambda lbl=label: setattr(live_status_txt, "value", lbl))
 
             context = DesktopContext(session, cancel_ev, _context_status)
             prior_revision = checkpoint(session).get("revision", 0)
@@ -807,7 +890,7 @@ class LocalAiGenerationWorkersMixin:
                     max_tokens=eff_max_tok, enable_thinking=self._enable_thinking and not direct_retry,
                     cancel_event=cancel_ev, on_chunk=_on_chunk, desktop_context=context,
                 )
-            elif str(rec.get("capability") or "chat") != "svg":
+            elif not is_img2svg and str(rec.get("capability") or "chat") != "svg":
                 res = self.agent_harness.run_turn(
                     wire_messages,
                     session_id=str(session.get("id") or "default"),
@@ -823,8 +906,9 @@ class LocalAiGenerationWorkersMixin:
             else:
                 if is_img2svg:
                     try:
-                        svg_temp = float(self.svg_temp_dropdown.value or "0.0")
-                    except (TypeError, ValueError):
+                        stf = float(self.svg_temp_dropdown.value or "0.0")
+                        svg_temp = stf if math.isfinite(stf) else 0.0
+                    except (TypeError, ValueError, OverflowError):
                         svg_temp = 0.0
                 else:
                     svg_temp = float(lp_cur.get("temperature", 0.7))
@@ -958,9 +1042,12 @@ class LocalAiGenerationWorkersMixin:
         cap = str(rec.get("capability") or "tts")
         try:
             def _on_prog(ratio: float, msg_txt: str) -> None:
-                live_prog.value = ratio
-                live_status_txt.value = msg_txt
-                self._safe_update(self.messages_col)
+                def _m() -> None:
+                    live_prog.value = ratio
+                    live_status_txt.value = msg_txt
+                    self._safe_update(self.messages_col)
+
+                self._run_on_ui(_m)
 
             self._ensure_engine_installed_blocking("llama_cpp", on_status=_on_prog, cancel_event=cancel_ev)
             if str(audio_fmt or "wav").lower() != "wav" or abs(float(speed or 1.0) - 1.0) >= 0.02:

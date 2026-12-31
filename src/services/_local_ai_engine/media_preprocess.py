@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import base64
+import html
 import io
 import json
 import math
@@ -31,25 +32,196 @@ class EngineUpgradeRequiredError(RuntimeError):
         self.ext_key = ext_key
 
 
+_THINK_TAG_RE = re.compile(r"<(/?)think>", flags=re.IGNORECASE)
+_FENCE_OPEN_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})(.*)$")
+_SVG_TAG_TOKEN_RE = re.compile(r"<(/?)svg\b(?:\"[^\"]*\"|'[^']*'|[^'\">])*>", flags=re.IGNORECASE)
+_OPEN_TAG_RE = re.compile(r"<[a-zA-Z](?:\"[^\"]*\"|'[^']*'|[^'\">])*>")
+_EVENT_ATTR_RE = re.compile(r"\s+on[a-z]+\s*=\s*(?:\"[^\"]*\"|'[^']*'|[^\s\"'=<>`]+)", flags=re.IGNORECASE)
+_URL_ATTR_RE = re.compile(
+    r"(\s+(?:xlink:)?(?:href|src|action|formaction)\s*=\s*)(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'=<>`]+))",
+    flags=re.IGNORECASE,
+)
+
+
+def _find_think_tags_outside_code(text: str) -> list[tuple[int, int, bool]]:
+    """扫描文本中不在 Markdown 围栏代码块与行内代码跨度内的 <think>/</think> 标签位置。"""
+    tags: list[tuple[int, int, bool]] = []
+    n = len(text)
+    i = 0
+    at_line_start = True
+    fence: Optional[tuple[str, int]] = None
+
+    while i < n:
+        if fence is not None:
+            nl = text.find("\n", i)
+            line_end = n if nl < 0 else nl + 1
+            line_body = text[i : (n if nl < 0 else nl)]
+            fc, flen = fence
+            if re.match(rf"^[ ]{{0,3}}{re.escape(fc)}{{{flen},}}[ \t\r]*$", line_body):
+                fence = None
+            i = line_end
+            at_line_start = True
+            continue
+
+        if at_line_start:
+            nl = text.find("\n", i)
+            line_body = text[i : (n if nl < 0 else nl)]
+            fm = _FENCE_OPEN_RE.match(line_body)
+            if fm:
+                fc_seq, info = fm.group(1), fm.group(2)
+                if not (fc_seq[0] == "`" and "`" in info):
+                    fence = (fc_seq[0], len(fc_seq))
+                    i = n if nl < 0 else nl + 1
+                    at_line_start = True
+                    continue
+
+        ch = text[i]
+        if ch == "`":
+            j = i
+            while j < n and text[j] == "`":
+                j += 1
+            run_len = j - i
+            search_pos = j
+            matched_end = -1
+            while search_pos < n:
+                nxt = text.find("`", search_pos)
+                if nxt < 0:
+                    break
+                k = nxt
+                while k < n and text[k] == "`":
+                    k += 1
+                if k - nxt == run_len:
+                    matched_end = k
+                    break
+                search_pos = k
+            if matched_end > 0:
+                i = matched_end
+            else:
+                i = j
+            at_line_start = False
+            continue
+
+        if ch == "<":
+            tm = _THINK_TAG_RE.match(text, i)
+            if tm:
+                tags.append((tm.start(), tm.end(), bool(tm.group(1))))
+                i = tm.end()
+                at_line_start = False
+                continue
+
+        if ch == "\n":
+            at_line_start = True
+        elif ch not in (" ", "\t", "\r"):
+            at_line_start = False
+        i += 1
+    return tags
+
+
 def split_think_and_answer(raw_text: str) -> tuple[str, str]:
-    """拆分模型输出中的 <think>...</think> 推理链与正式回答（兼容流式未闭合半标签）。"""
+    """拆分模型输出中的 <think>...</think> 推理链与正式回答（大小写无关、多块、忽略代码块、兼容流式未闭合半标签与无开标签的 </think>）。"""
     text = raw_text or ""
-    if "<think>" not in text:
+    if "think" not in text.lower():
         return "", text.strip()
-    after_open = text.split("<think>", 1)[1]
-    if "</think>" in after_open:
-        think_part, ans_part = after_open.split("</think>", 1)
-        return think_part.strip(), ans_part.strip()
-    return after_open.strip(), ""
+    tags = _find_think_tags_outside_code(text)
+    if not tags:
+        return "", text.strip()
+
+    think_parts: list[str] = []
+    ans_parts: list[str] = []
+    pos = 0
+    idx = 0
+    had_closed_think = False
+
+    while idx < len(tags):
+        t_start, t_end, is_close = tags[idx]
+        if is_close:
+            # 仅当前面尚无任何正文或思考块时，将前导文本视作缺失开标签的推理内容
+            if not think_parts and not "".join(ans_parts).strip():
+                lead = text[pos:t_start].strip()
+                if lead:
+                    think_parts.append(lead)
+                pos = t_end
+                had_closed_think = True
+            idx += 1
+            continue
+
+        close_idx = -1
+        for k in range(idx + 1, len(tags)):
+            if tags[k][2]:
+                close_idx = k
+                break
+        if close_idx >= 0:
+            c_start, c_end, _ = tags[close_idx]
+            ans_parts.append(text[pos:t_start])
+            th = text[t_end:c_start].strip()
+            if th:
+                think_parts.append(th)
+            pos = c_end
+            had_closed_think = True
+            idx = close_idx + 1
+        else:
+            at_doc_start = not text[:t_start].strip()
+            line_start = text.rfind("\n", 0, t_start) + 1
+            after_prev_on_newline = had_closed_think and not text[line_start:t_start].strip()
+            if at_doc_start or after_prev_on_newline:
+                ans_parts.append(text[pos:t_start])
+                th = text[t_end:].strip()
+                if th:
+                    think_parts.append(th)
+                pos = len(text)
+                break
+            idx += 1
+
+    if pos < len(text):
+        ans_parts.append(text[pos:])
+    return "\n\n".join(think_parts), "".join(ans_parts).strip()
+
+
+def _sanitize_svg_open_tag(match: re.Match[str]) -> str:
+    tag = _EVENT_ATTR_RE.sub("", match.group(0))
+
+    def _strip_js_url(am: re.Match[str]) -> str:
+        raw_val = am.group(2) if am.group(2) is not None else (am.group(3) if am.group(3) is not None else (am.group(4) or ""))
+        norm_val = re.sub(r"[\s\x00-\x1f]+", "", html.unescape(raw_val)).lower()
+        if norm_val.startswith("javascript:"):
+            return ""
+        return am.group(0)
+
+    return _URL_ATTR_RE.sub(_strip_js_url, tag)
 
 
 def extract_svg_block(text: str) -> str:
-    """提取回复中的完整 <svg>...</svg> 代码片段并剔除潜在脚本标签。"""
-    m = re.search(r"(<svg\b[^>]*>.*?</svg>)", text or "", flags=re.IGNORECASE | re.DOTALL)
-    if not m:
+    """按嵌套深度平衡提取回复中的完整 <svg>...</svg> 代码片段，并剔除脚本、事件处理器与 javascript: URI。"""
+    src = text or ""
+    start_m = _SVG_TAG_TOKEN_RE.search(src)
+    while start_m is not None and start_m.group(1):
+        start_m = _SVG_TAG_TOKEN_RE.search(src, start_m.end())
+    if start_m is None:
         return ""
-    svg = m.group(1)
-    svg = re.sub(r"<script\b[^>]*>.*?</script>", "", svg, flags=re.IGNORECASE | re.DOTALL)
+
+    start_pos = start_m.start()
+    end_pos = -1
+    if start_m.group(0).rstrip().endswith("/>"):
+        end_pos = start_m.end()
+    else:
+        depth = 1
+        scan_pos = start_m.end()
+        for tok in _SVG_TAG_TOKEN_RE.finditer(src, scan_pos):
+            tok_txt = tok.group(0)
+            if tok.group(1):
+                depth -= 1
+                if depth == 0:
+                    end_pos = tok.end()
+                    break
+            elif not tok_txt.rstrip().endswith("/>"):
+                depth += 1
+        if end_pos < 0:
+            return ""
+
+    svg = src[start_pos:end_pos]
+    svg = re.sub(r"<script\b[^>]*>.*?</script\s*>", "", svg, flags=re.IGNORECASE | re.DOTALL)
+    svg = re.sub(r"<script\b(?:\"[^\"]*\"|'[^']*'|[^'\">])*/?>", "", svg, flags=re.IGNORECASE)
+    svg = _OPEN_TAG_RE.sub(_sanitize_svg_open_tag, svg)
     return svg.strip()
 
 
@@ -226,10 +398,11 @@ def extract_video_frames_for_vlm(video_path: Path, *, max_frames: int = 4, max_s
             if not cap.isOpened():
                 return uris
             total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            n_pick = max(0, min(max_frames, total))
             indices = (
-                [int(round(i * (total - 1) / max(1, max_frames - 1))) for i in range(min(max_frames, total))]
+                [int(round(i * (total - 1) / max(1, n_pick - 1))) for i in range(n_pick)]
                 if total > 1
-                else [0]
+                else ([0] if max_frames > 0 else [])
             )
             for idx in indices:
                 if idx > 0:
@@ -520,9 +693,9 @@ def resolve_adaptive_media_dimensions(
                 return 768, 512, None
             return 512, 512, None
         if is_square:
-            return 768, 768, None
+            return _snap(768, min_side_px, max_internal), _snap(768, min_side_px, max_internal), None
         if is_portrait:
-            return 576, 1024, None
+            return _snap(576, min_side_px, max_internal), _snap(1024, min_side_px, max_internal), None
         if is_3_4:
             return _snap(672, min_side_px, max_internal), _snap(896, min_side_px, max_internal), None
         if is_landscape:

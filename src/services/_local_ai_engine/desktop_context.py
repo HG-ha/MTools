@@ -12,11 +12,15 @@ import httpx
 from .context_window import _count
 
 
+_ACTUAL_TOOL_CALL_RE = re.compile(r"<tool_call>\s*\{", re.IGNORECASE)
+
+
 def checkpoint(session: dict) -> dict:
     data = session.get("context_checkpoint")
-    if (isinstance(data, dict) and isinstance(data.get("through"), int)
-            and 0 < data["through"] < len(session["messages"]) and isinstance(data.get("summary"), str)
-            and data["summary"].strip() and session["messages"][data["through"]].get("role") == "user"):
+    through = data.get("through") if isinstance(data, dict) else None
+    if (isinstance(data, dict) and isinstance(through, int) and not isinstance(through, bool)
+            and 0 < through < len(session["messages"]) and isinstance(data.get("summary"), str)
+            and data["summary"].strip() and session["messages"][through].get("role") == "user"):
         return data
     return {}
 
@@ -86,25 +90,43 @@ def _summarize(client, base: str, ctx: int, prior: str, history: list[dict], foc
         raise ValueError("摘要输入仍过长，请扩大上下文后重试")
     chunks = []
     finished = False
-    with client.stream("POST", base + "/chat/completions", json=request, timeout=90.0) as response:
-        response.raise_for_status()
-        for line in response.iter_lines():
-            if cancel.is_set():
-                raise InterruptedError
-            if not line.startswith("data:"):
-                continue
-            data = line[5:].strip()
-            if data == "[DONE]":
-                break
-            choices = json.loads(data).get("choices") or []
-            if choices:
-                delta = choices[0].get("delta") or {}
-                if delta.get("content"):
-                    chunks.append(delta["content"])
-                if choices[0].get("finish_reason") == "stop":
-                    finished = True
+    variants = [
+        dict(request),
+        {k: v for k, v in request.items() if k != "reasoning_budget_tokens"},
+        {k: v for k, v in request.items() if k not in ("reasoning_budget_tokens", "chat_template_kwargs")},
+    ]
+    for idx, req_variant in enumerate(variants):
+        chunks = []
+        finished = False
+        retry_400 = False
+        with client.stream("POST", base + "/chat/completions", json=req_variant, timeout=90.0) as response:
+            if response.status_code == 400 and idx < len(variants) - 1:
+                retry_400 = True
+            else:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if cancel.is_set():
+                        raise InterruptedError
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        break
+                    try:
+                        parsed = json.loads(data)
+                    except json.JSONDecodeError:
+                        continue
+                    choices = parsed.get("choices") or [] if isinstance(parsed, dict) else []
+                    if choices:
+                        delta = choices[0].get("delta") or {}
+                        if delta.get("content"):
+                            chunks.append(delta["content"])
+                        if choices[0].get("finish_reason") == "stop":
+                            finished = True
+        if not retry_400:
+            break
     text = "".join(chunks).strip()
-    if not finished or not text or "<think>" in text or "<tool_call>" in text:
+    if not finished or not text or "<think>" in text or _ACTUAL_TOOL_CALL_RE.search(text):
         raise ValueError("模型没有返回完整摘要，已保留原上下文")
     return text
 

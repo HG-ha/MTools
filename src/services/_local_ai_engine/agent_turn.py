@@ -12,10 +12,25 @@ from mcp_server.schema_types import PARAM_SPECS, atomic_tool_name
 from .agent_catalog import canonical_id, rank_tools, tool_brief
 
 
-_INPUT_KEYS = ("input_path", "secondary_path", "file_path", "path", "src_path", "image_path", "video_path", "audio_path")
+_INPUT_KEYS = (
+    "input_path", "secondary_path", "file_path", "path", "src_path",
+    "image_path", "video_path", "audio_path",
+    "doc_path", "ref_images", "end_image_path", "speaker_file", "model_path",
+)
 _REF = re.compile(r"@(?:input|previous|original|result)\d+|@last", re.I)
 _CHAIN = re.compile(r"(?:然后|接着|随后|最后|之后|再(?:把|将)?|[；;→]|->|\bthen\b)", re.I)
-_FILE_TASK = re.compile(r"压缩|缩放|缩小|调.*尺寸|放大|裁剪|转成|转为|转换|去背景|抠图|去水印|导出|合并|拆分|resize|convert|compress", re.I)
+_FILE_TASK = re.compile(
+    r"压缩|压到|压成|压至|缩放|缩小|调.*尺寸|放大|裁剪|转成|转为|转换|"
+    r"去掉.{0,4}背景|背景.{0,4}(?:去掉|去除|移除|透明)|去背景|抠图|去水印|"
+    r"导出|合并|拆分|resize|convert|compress",
+    re.I,
+)
+_NON_EXEC_QUERY = re.compile(
+    r"怎么|如何|为什么|教程|步骤是什么|可不可以|不要|不用|别做|不能|只需解释|how to|"
+    r"吗|是否|是不是|能否|已经.{0,20}了吗",
+    re.I,
+)
+_NEGATED_FAILURE = re.compile(r"(?:没有|无|未|零|0)\s*(?:出现)?(?:失败|被拒绝|报错|错误)")
 _DONE = re.compile(r"已.{0,12}(?:完成|生成|保存|导出|成功|处理|转换|压缩|缩放)|成功.{0,10}(?:生成|处理|保存|转换)|(?:输出|文件|下载)(?:路径|地址|链接)|\b(?:saved|completed|successfully)\b", re.I)
 
 
@@ -113,7 +128,7 @@ class AgentTurn:
                 proposals[best[0]] = brief
         self.file_goal = bool(
             files and _FILE_TASK.search(self.query)
-            and not re.search(r"怎么|如何|为什么|教程|步骤是什么|可不可以|不要|不用|别做|不能|只需解释|how to", self.query, re.I)
+            and not _NON_EXEC_QUERY.search(self.query)
         )
         if self.file_goal or (len(proposals) > 1 and not re.search(r"怎么|如何|为什么", self.query)):
             self.plan = [{"tool_id": tid, "label": item["summary"], "status": "pending"}
@@ -137,7 +152,8 @@ class AgentTurn:
 
     def needs_evidence(self, answer: str) -> bool:
         """识别缺少执行证据的完成声明；询问缺少的参数、分析和失败说明可以正常结束。"""
-        if not _DONE.search(answer) or re.search(r"未能|无法|没有完成|尚未|未完成|失败|被拒绝", answer):
+        normalized_answer = _NEGATED_FAILURE.sub("", answer)
+        if not _DONE.search(answer) or re.search(r"未能|无法|没有完成|尚未|未完成|失败|被拒绝", normalized_answer):
             return False
         if self.file_goal and not any(k.startswith("@result") for k in self.refs):
             return True
@@ -147,7 +163,7 @@ class AgentTurn:
         if not operations and not self.file_goal:
             return False
         return not any(s["status"] == "ok" for s in operations) or any(
-            s["status"] == "pending" for s in self.plan if self.file_goal
+            s["status"] != "ok" for s in self.plan if self.file_goal
         )
 
     def recovery_tool(self) -> dict | None:
@@ -184,8 +200,14 @@ class AgentTurn:
             return args
         params = dict(args.get("params") or {})
         for key in _INPUT_KEYS:
-            if isinstance(params.get(key), str):
-                params[key] = _reference(params[key], self.refs)
+            val = params.get(key)
+            if isinstance(val, str):
+                if key == "ref_images" and "@" in val and "," in val:
+                    params[key] = ",".join(_reference(seg.strip(), self.refs) for seg in val.split(","))
+                else:
+                    params[key] = _reference(val, self.refs)
+            elif key == "ref_images" and isinstance(val, list):
+                params[key] = [_reference(str(v).strip(), self.refs) if isinstance(v, str) else v for v in val]
         multi = params.get("input_paths")
         if isinstance(multi, list) or (isinstance(multi, str) and "@" in multi):
             values = multi if isinstance(multi, list) else multi.split(",")

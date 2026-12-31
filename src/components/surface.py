@@ -91,6 +91,7 @@ class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
     def __init__(self, *args, **kwargs):
         self._explicit_menu_width = kwargs.get("menu_width") is not None
         self._explicit_menu_height = kwargs.get("menu_height") is not None
+        self._fixed_width = bool(kwargs.pop("fixed_width", False))
         if isinstance(kwargs.get("width"), (int, float)) and 0 < kwargs["width"] < 92:
             kwargs["width"] = 92
         super().__init__(*args, **kwargs)
@@ -107,9 +108,24 @@ class SurfaceDropdown(_SurfaceOpacity, ft.Dropdown):
             if units > max_units:
                 max_units = units
 
-        if not self._explicit_menu_width and isinstance(self.width, (int, float)) and self.width > 0:
-            comfortable_w = min(400, max(136, int(max_units * 7.5 + 48)))
-            self.menu_width = max(float(self.width), float(comfortable_w))
+        lbl_raw = getattr(self, "label", None)
+        lbl_units = (
+            sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in str(lbl_raw))
+            if isinstance(lbl_raw, str) and lbl_raw
+            else 0
+        )
+
+        if isinstance(self.width, (int, float)) and self.width > 0:
+            # 闭合态含左右内边距与右侧下拉箭头按钮，按东亚宽字符实测统一推导最小不截断宽度
+            if not self._fixed_width and (max_units > 0 or lbl_units > 0):
+                eff_units = max(min(max_units, 28), lbl_units)
+                min_box_w = min(300, max(92, int(eff_units * 7.5 + 72)))
+                if float(self.width) < float(min_box_w):
+                    self.width = float(min_box_w)
+
+            if not self._explicit_menu_width:
+                comfortable_w = min(400, max(136, int(max_units * 7.5 + 48)))
+                self.menu_width = max(float(self.width), float(comfortable_w))
 
         # Flutter DropdownMenu 的 menuHeight 为固定高度而非最大高度：
         # 选项较少时不设 menu_height 以紧密贴合内容（消除底部大片空白），仅在长列表（> 8 项）时限制滚动高度。

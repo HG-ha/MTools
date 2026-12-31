@@ -15,6 +15,7 @@ from mcp_server.runtime import get_config_service
 
 
 def _serialize_download_task(task: Any) -> dict[str, Any]:
+    speed_mbps = float(getattr(task, "speed_mbps", 0.0) or 0.0)
     return {
         "task_id": getattr(task, "task_id", ""),
         "model_id": getattr(task, "model_id", ""),
@@ -23,7 +24,8 @@ def _serialize_download_task(task: Any) -> dict[str, Any]:
         "progress": round(float(getattr(task, "progress", 0.0) or 0.0), 4),
         "downloaded_bytes": int(getattr(task, "downloaded_bytes", 0) or 0),
         "total_bytes": int(getattr(task, "total_bytes", 0) or 0),
-        "speed_bps": round(float(getattr(task, "speed_bps", 0.0) or 0.0), 1),
+        "speed_mbps": round(speed_mbps, 2),
+        "speed_bps": round(speed_mbps * 1024 * 1024, 1),
         "message": str(getattr(task, "message", "") or ""),
     }
 
@@ -99,9 +101,9 @@ def register(mcp) -> None:
         width: Annotated[int, Field(default=0, description="生图/生视频宽度（0 表示自动：生图 512，生视频 480）")] = 0,
         height: Annotated[int, Field(default=0, description="生图/生视频高度（0 表示自动：生图 512，生视频 272）")] = 0,
         duration_seconds: Annotated[float, Field(default=0.0, description="generate_video 视频秒数或 generate_audio 音乐生成秒数（3~180秒）")] = 0.0,
-        video_frames: Annotated[int, Field(default=9, description="generate_video 生成帧数（未指定 duration_seconds 时生效，自动对齐模型因果步长）")] = 9,
+        video_frames: Annotated[int, Field(default=0, description="generate_video 生成帧数（0 表示自动按参考媒体或默认时长适配；未指定 duration_seconds 时生效，自动对齐模型因果步长）")] = 0,
         fps: Annotated[int, Field(default=0, description="generate_video 帧率（0 表示自动匹配模型原生帧率，如 16 或 24）")] = 0,
-        steps: Annotated[int, Field(default=0, description="采样步数（0 表示自动：生图 8，生视频 10）")] = 0,
+        steps: Annotated[int, Field(default=0, description="采样步数（0 表示自动：生图 8，生视频 15，对齐 diffusion_mixin Turbo 蒸馏规则）")] = 0,
         cfg_scale: Annotated[float, Field(default=0.0, description="CFG 引导系数（0 表示使用模型最优默认）")] = 0.0,
         sampling_method: Annotated[str, Field(default="", description="生图/生视频扩散采样器（如 euler / euler_a / dpm++2m / heun / lcm，留空自动匹配）")] = "",
         strength: Annotated[float, Field(default=0.72, description="图生图重绘强度 0.05~1.0")] = 0.72,
@@ -115,7 +117,7 @@ def register(mcp) -> None:
         enable_thinking: Annotated[bool | None, Field(default=None, description="仅显式传入时控制模型思考模式")] = None,
         web_search: Annotated[bool, Field(default=False, description="已弃用，chat 始终直连模型")] = False,
         enable_agent: Annotated[bool, Field(default=False, description="已弃用，chat 不执行内置 Agent")] = False,
-        ctx_size: Annotated[int, Field(default=-1, description="上下文窗口大小（0 表示自动按模型原生上限，>0 如 131072/262144，-1 表示不修改）")] = -1,
+        ctx_size: Annotated[int | None, Field(default=None, description="上下文窗口大小（-1 表示按需自动扩展 AUTO_CONTEXT，0 表示自动按模型原生上限，>0 如 131072/262144，省略/null 表示不修改）")] = None,
         device_mode: Annotated[str, Field(default="", description="计算设备模式：auto 跟随全局设置 / gpu 强制显卡 / cpu 强制纯CPU / custom 自定义层数")] = "",
         n_gpu_layers: Annotated[int, Field(default=-999, description="GPU 卸载层数（-1 全量卸载，0 纯 CPU，-999 表示不修改）")] = -999,
         threads: Annotated[int, Field(default=-1, description="CPU 线程数（0 自动，-1 表示不修改）")] = -1,
@@ -215,7 +217,7 @@ def register(mcp) -> None:
                     items[k] = {
                         "state": info.state,
                         "version": info.version,
-                        "latest_version": info.latest_version,
+                        "latest_tag": info.latest_tag,
                         "update_available": info.update_available,
                         "path": str(info.path) if info.path else "",
                         "backend": ext_store.get_backend_preference(k) if k in ("llama_cpp", "sd_cpp") else "",
@@ -224,6 +226,8 @@ def register(mcp) -> None:
                 return ok({"extensions": items})
 
             if action == "install_extension":
+                from services.model_store import ACTIVE_DOWNLOAD_STATES
+
                 key = (ext_key or "llama_cpp").strip()
                 if key not in ("llama_cpp", "sd_cpp", "ffmpeg"):
                     return fail(f"不支持的扩展标识: {key}（可选: llama_cpp / sd_cpp / ffmpeg）")
@@ -233,8 +237,8 @@ def register(mcp) -> None:
                 if wait:
                     deadline = time.monotonic() + 300.0
                     while time.monotonic() < deadline:
-                        info = ext_store.inspect(key)
-                        if info.state not in ("queued", "installing"):
+                        job = ext_store.jobs.get(key)
+                        if job is None or job.state not in ACTIVE_DOWNLOAD_STATES:
                             break
                         time.sleep(0.2)
                 info = ext_store.inspect(key)
@@ -285,8 +289,13 @@ def register(mcp) -> None:
 
             if action == "configure_launch_params":
                 lp_updates: dict[str, Any] = {}
-                if ctx_size >= 0:
-                    lp_updates["ctx_size"] = 0 if ctx_size == 0 else max(256, int(ctx_size))
+                if ctx_size is not None:
+                    if int(ctx_size) < 0:
+                        lp_updates["ctx_size"] = -1
+                    elif int(ctx_size) == 0:
+                        lp_updates["ctx_size"] = 0
+                    else:
+                        lp_updates["ctx_size"] = max(256, int(ctx_size))
                 if max_tokens >= 0:
                     lp_updates["max_tokens"] = 0 if max_tokens == 0 else max(64, int(max_tokens))
                 if device_mode.strip().lower() in ("auto", "gpu", "cpu", "custom"):
@@ -335,8 +344,17 @@ def register(mcp) -> None:
                 return ok({"scope": "global", "effective_params": saved_lp})
 
             if action == "bind_global_ai":
-                bound_url = eng_svc.bind_as_default_mtools_ai(model_id=model_id.strip())
-                return ok({"api_base": bound_url, "model_id": model_id.strip() or (eng_svc.loaded_model or {}).get("id", "")})
+                target_id = model_id.strip()
+                target_rec = gguf_svc.get_installed_model(target_id) if target_id else eng_svc.loaded_model
+                if target_id and not target_rec:
+                    return fail(f"未找到已安装模型: {target_id}")
+                if target_rec and str(target_rec.get("capability") or "") not in ("chat", "vision", "svg"):
+                    return fail(
+                        f"模型 {target_rec.get('id', target_id)} 的能力为 {target_rec.get('capability')}，"
+                        "仅支持绑定 chat / vision / svg 模型为全局默认 AI"
+                    )
+                bound_url = eng_svc.bind_as_default_mtools_ai(model_id=target_id)
+                return ok({"api_base": bound_url, "model_id": target_id or (eng_svc.loaded_model or {}).get("id", "")})
 
             if action == "list_installed":
                 items = gguf_svc.list_installed_models()
@@ -453,7 +471,7 @@ def register(mcp) -> None:
                     wanted_caps = ("tts", "music_gen")
             elif action == "chat":
                 if image_path.strip() or ref_images.strip() or video_path.strip() or audio_path.strip():
-                    wanted_caps = ("vision",)
+                    wanted_caps = ("vision", "svg")
                 elif category == "svg":
                     wanted_caps = ("svg", "chat", "vision")
                 else:
@@ -486,7 +504,7 @@ def register(mcp) -> None:
                 )
 
             if action == "load_model":
-                info = eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
+                info = eng_svc.load_model(target_rec, ctx_size=ctx_size)
                 return ok({"loaded": target_rec["id"], **info})
 
             if action == "chat":
@@ -502,7 +520,7 @@ def register(mcp) -> None:
                 if not prompt.strip() and len(user_msg) == 2:
                     return fail("chat 需要提供 prompt、image_path、video_path、audio_path 或 doc_path")
 
-                eng_svc.load_model(target_rec, ctx_size=ctx_size if ctx_size >= 0 else None)
+                eng_svc.load_model(target_rec, ctx_size=ctx_size)
                 # 旧调用方可能仍携带 enable_agent / web_search，接口只负责模型推理。
                 res = eng_svc.stream_chat_completion(
                     [user_msg], direct=True, temperature=temperature, max_tokens=max_tokens,
@@ -519,7 +537,7 @@ def register(mcp) -> None:
                 else:
                     eff_w = width if width > 0 else 512
                     eff_h = height if height > 0 else 512
-                eff_steps = steps if steps > 0 else 6
+                eff_steps = steps if steps > 0 else 8
                 kw_img: dict[str, Any] = {
                     "negative_prompt": negative_prompt.strip(),
                     "width": eff_w,
@@ -541,7 +559,7 @@ def register(mcp) -> None:
 
                 if not prompt.strip():
                     return fail("generate_video 需要提供 prompt")
-                eff_steps = steps if steps > 0 else 10
+                eff_steps = steps if steps > 0 else 15
                 vid_pol = resolve_model_reference_policy(target_rec)
                 v_mode = str(vid_pol.get("mode") or "")
                 v_imgs = [Path(p) for p in _parse_path_list(image_path, ref_images)]
@@ -558,7 +576,7 @@ def register(mcp) -> None:
                     "width": eff_w,
                     "height": eff_h,
                     "duration_seconds": float(duration_seconds) if duration_seconds > 0 else 0.0,
-                    "video_frames": 0 if duration_seconds > 0 else max(1, int(video_frames or 9)),
+                    "video_frames": 0 if duration_seconds > 0 else max(0, int(video_frames or 0)),
                     "fps": max(0, int(fps)),
                     "steps": eff_steps,
                     "seed": seed,

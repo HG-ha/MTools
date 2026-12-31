@@ -529,6 +529,7 @@ class NativeAudioController:
                 self._mci_alias = ""
             self._kill_proc_locked()
             self._backend = "none"
+            self._init_attempted = False
 
 
 def _safe_ctrl_update(*controls: ft.Control) -> None:
@@ -862,7 +863,8 @@ def build_inline_video_player(
                 if ended:
                     state["playing"] = False
                     state["frame_idx"] = max(0, total_frames - 1)
-                    aud_ctrl.close()
+                    aud_ctrl.pause()
+                    aud_ctrl.seek(0.0)
                     play_btn.icon = ft.Icons.PLAY_ARROW_ROUNDED
                     slider.value = float(max(1, total_frames - 1))
                     time_lbl.value = f"{_fmt_media_time(duration_s)} / {_fmt_media_time(duration_s)}"

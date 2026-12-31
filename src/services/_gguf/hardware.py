@@ -7,19 +7,23 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import threading
 import time
 from typing import Any, Callable, Optional
 import psutil
 
 
 _GPU_PROBE_CACHE: dict[str, Any] = {"ts": 0.0, "gpus": None}
+_GPU_CACHE_LOCK = threading.Lock()
 
 
 def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
     """跨平台探测独立显卡名称、总显存与空闲显存（支持 NVIDIA nvidia-smi、Linux AMD/Intel sysfs、Windows 64位注册表）。"""
     now_mono = time.monotonic()
-    cached_gpus = _GPU_PROBE_CACHE.get("gpus")
-    if not refresh and cached_gpus is not None and (now_mono - float(_GPU_PROBE_CACHE.get("ts") or 0.0)) < 15.0:
+    with _GPU_CACHE_LOCK:
+        cached_gpus = _GPU_PROBE_CACHE.get("gpus")
+        cached_ts = float(_GPU_PROBE_CACHE.get("ts") or 0.0)
+    if not refresh and cached_gpus is not None and (now_mono - cached_ts) < 15.0:
         return list(cached_gpus)
 
     gpus: list[dict[str, Any]] = []
@@ -33,28 +37,42 @@ def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
                 [nvsmi, "--query-gpu=index,name,memory.total,memory.free", "--format=csv,noheader,nounits"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=3,
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
             if res.returncode == 0 and res.stdout.strip():
                 for line in res.stdout.strip().splitlines():
                     parts = [p.strip() for p in line.split(",")]
-                    if len(parts) >= 4:
-                        tot_gb = round(float(parts[2]) / 1024.0, 1)
-                        free_gb = round(float(parts[3]) / 1024.0, 1)
-                        if tot_gb >= 1.0:
-                            gpus.append({
-                                "index": int(parts[0]) if parts[0].isdigit() else len(gpus),
-                                "name": parts[1],
-                                "vram_gb": tot_gb,
-                                "free_vram_gb": free_gb,
-                                "vendor": "nvidia",
-                            })
+                    if len(parts) < 4:
+                        continue
+                    try:
+                        tot_s, free_s = parts[2], parts[3]
+                        if not tot_s or tot_s.startswith("[") or tot_s.upper() in ("N/A", "NA"):
+                            continue
+                        tot_gb = round(float(tot_s) / 1024.0, 1)
+                        if tot_gb < 1.0:
+                            continue
+                        if not free_s or free_s.startswith("[") or free_s.upper() in ("N/A", "NA"):
+                            free_gb = round(tot_gb * 0.86, 1)
+                        else:
+                            free_gb = max(0.0, min(tot_gb, round(float(free_s) / 1024.0, 1)))
+                        gpus.append({
+                            "index": int(parts[0]) if parts[0].isdigit() else len(gpus),
+                            "name": parts[1],
+                            "vram_gb": tot_gb,
+                            "free_vram_gb": free_gb,
+                            "vendor": "nvidia",
+                        })
+                    except (ValueError, TypeError):
+                        continue
         except Exception:
             pass
     if gpus:
-        _GPU_PROBE_CACHE["ts"] = now_mono
-        _GPU_PROBE_CACHE["gpus"] = list(gpus)
+        with _GPU_CACHE_LOCK:
+            _GPU_PROBE_CACHE["ts"] = now_mono
+            _GPU_PROBE_CACHE["gpus"] = list(gpus)
         return gpus
 
     # 2. Linux AMD Radeon / Instinct / Intel Arc (内核 DRM sysfs，零子进程毫秒级读取)
@@ -87,6 +105,9 @@ def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
                 except Exception:
                     pass
         if gpus:
+            with _GPU_CACHE_LOCK:
+                _GPU_PROBE_CACHE["ts"] = now_mono
+                _GPU_PROBE_CACHE["gpus"] = list(gpus)
             return gpus
 
     # 3. Windows AMD Radeon / Intel Arc / 无 nvidia-smi 环境：读取注册表 64 位 qwMemorySize（规避 WMI 32 位 4GB 截断）
@@ -105,13 +126,36 @@ def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
                         with winreg.OpenKey(root_key, sub_name) as sk:
                             desc, _ = winreg.QueryValueEx(sk, "DriverDesc")
                             desc_s = str(desc or "").strip()
-                            if not desc_s or "basic render" in desc_s.lower() or "virtual" in desc_s.lower():
+                            desc_l = desc_s.lower()
+                            if not desc_s or any(
+                                bad in desc_l
+                                for bad in (
+                                    "basic render", "virtual", "remote display",
+                                    "indirect display", "parsec", "citrix", "mirror", "spacedesk",
+                                )
+                            ):
                                 continue
+                            # 过滤明显的核显/UMA 共享内存键与无有效 PCI 匹配信息的残留键
+                            if any(igpu in desc_l for igpu in ("uhd graphics", "hd graphics", "iris(r) plus", "iris(r) xe")) and "arc" not in desc_l:
+                                continue
+                            try:
+                                match_id, _ = winreg.QueryValueEx(sk, "MatchingDeviceId")
+                                match_s = str(match_id or "").strip().lower()
+                                if match_s and not match_s.startswith("pci\\"):
+                                    continue
+                            except OSError:
+                                pass
+                            try:
+                                drv_ver, _ = winreg.QueryValueEx(sk, "DriverVersion")
+                                if not str(drv_ver or "").strip():
+                                    continue
+                            except OSError:
+                                pass
                             mem_val = 0
                             for v_name in ("HardwareInformation.qwMemorySize", "HardwareInformation.MemorySize"):
                                 try:
                                     raw_v, _ = winreg.QueryValueEx(sk, v_name)
-                                    if isinstance(raw_v, int) and raw_v > 0:
+                                    if isinstance(raw_v, int) and not isinstance(raw_v, bool) and raw_v > 0:
                                         mem_val = raw_v
                                         break
                                     if isinstance(raw_v, (bytes, bytearray)) and len(raw_v) in (4, 8):
@@ -121,7 +165,13 @@ def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
                                 except OSError:
                                     continue
                             tot_gb = round(mem_val / (1024 ** 3), 1)
-                            if tot_gb >= 1.5:
+                            if (
+                                ("radeon(tm) graphics" in desc_l or "radeon graphics" in desc_l)
+                                and not any(d in desc_l for d in ("rx ", " pro ", "instinct", "radeon vii"))
+                                and tot_gb <= 2.5
+                            ):
+                                continue
+                            if 1.5 <= tot_gb <= 512.0:
                                 gpus.append({
                                     "index": len(gpus),
                                     "name": desc_s,
@@ -133,8 +183,9 @@ def _probe_discrete_gpus(*, refresh: bool = False) -> list[dict[str, Any]]:
                         continue
         except Exception:
             pass
-    _GPU_PROBE_CACHE["ts"] = now_mono
-    _GPU_PROBE_CACHE["gpus"] = list(gpus)
+    with _GPU_CACHE_LOCK:
+        _GPU_PROBE_CACHE["ts"] = now_mono
+        _GPU_PROBE_CACHE["gpus"] = list(gpus)
     return gpus
 
 
@@ -156,14 +207,22 @@ def detect_hardware_budget(gpu_device_id: int = 0, *, refresh: bool = False) -> 
             import ctypes
 
             libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
-            val_i = ctypes.c_int64(0)
-            sz_i = ctypes.c_size_t(ctypes.sizeof(val_i))
-            if libc.sysctlbyname(b"iogpu.wired_limit_mb", ctypes.byref(val_i), ctypes.byref(sz_i), None, 0) == 0:
-                wired_mb = int(val_i.value)
+            val_32 = ctypes.c_int32(0)
+            sz_i = ctypes.c_size_t(ctypes.sizeof(val_32))
+            if libc.sysctlbyname(b"iogpu.wired_limit_mb", ctypes.byref(val_32), ctypes.byref(sz_i), None, 0) == 0 and sz_i.value == 4:
+                wired_mb = max(0, int(val_32.value))
+            else:
+                val_64 = ctypes.c_int64(0)
+                sz_64 = ctypes.c_size_t(ctypes.sizeof(val_64))
+                if libc.sysctlbyname(b"iogpu.wired_limit_mb", ctypes.byref(val_64), ctypes.byref(sz_64), None, 0) == 0 and sz_64.value == 8:
+                    wired_mb = max(0, int(val_64.value))
         except Exception:
             wired_mb = 0
+        max_wired_mb = int(ram_gb * 1024)
+        if wired_mb > max_wired_mb:
+            wired_mb = max_wired_mb
         vram_gb = round(wired_mb / 1024.0, 1) if wired_mb >= 2048 else round(ram_gb * 0.70, 1)
-        free_vram_gb = round(min(vram_gb, max(avail_ram_gb, ram_gb * 0.62)), 1)
+        free_vram_gb = round(min(vram_gb, max(0.0, avail_ram_gb)), 1)
         gpu_name = "Apple 芯片统一内存"
         device_summary = f"Apple 芯片 · {ram_gb:.0f} GB 统一内存"
         effective_fast_gb = vram_gb

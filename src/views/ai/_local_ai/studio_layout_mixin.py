@@ -6,6 +6,7 @@ from __future__ import annotations
 import flet as ft
 from components.surface import SurfaceContainer
 from components.workspace_ui import (
+    WORKSPACE_CONTROL_HEIGHT,
     WorkspaceActionPill,
     workspace_switch,
     ResizableSplitRow,
@@ -55,9 +56,9 @@ class LocalAiStudioLayoutMixin:
 
         self.model_dropdown = workspace_dropdown(
             width=212,
-            height=32,
-            text_size=12,
-            content_padding=ft.Padding.only(left=10, right=4, top=2, bottom=2),
+            height=WORKSPACE_CONTROL_HEIGHT,
+            fixed_width=True,
+            text_size=12.5,
             hint_text="选择模型",
             options=[],
             visible=False,
@@ -107,8 +108,8 @@ class LocalAiStudioLayoutMixin:
         self.toggle_sidebar_icon_btn = ft.IconButton(
             icon=ft.Icons.VIEW_SIDEBAR_OUTLINED,
             icon_size=16,
-            width=30,
-            height=30,
+            width=34,
+            height=34,
             padding=0,
             tooltip="收起 / 展开历史对话侧栏",
             on_click=self._on_toggle_sidebar,
@@ -121,8 +122,8 @@ class LocalAiStudioLayoutMixin:
         )
         self.toggle_sidebar_btn = SurfaceContainer(
             surface_role="input",
-            width=32,
-            height=32,
+            width=WORKSPACE_CONTROL_HEIGHT,
+            height=WORKSPACE_CONTROL_HEIGHT,
             border_radius=7,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
@@ -375,39 +376,62 @@ class LocalAiStudioLayoutMixin:
             ("5.0", "5 秒（长镜头）"),
             ("custom", "自定义秒数…"),
         )
-        self._saved_t2i_res: str = "768x768"
-        self._saved_t2v_res: str = "480x272"
-        self._saved_t2v_dur: str = "1.0"
-        self._had_img_gen_ref: bool = False
-        self._had_vid_visual_ref: bool = False
-        self._had_vid_time_ref: bool = False
+        def _load_choice(key: str, allowed: set[str], default: str) -> str:
+            raw = str(self.config_service.get_config_value(key, default) or "").strip()
+            return raw if raw in allowed else default
 
-        # AI 绘画工具栏（无参考图时展示明确固定像素档位；挂载参考图后自动插入并切换至「跟随原图尺寸」）
+        def _load_text(key: str, default: str) -> str:
+            raw = str(self.config_service.get_config_value(key, default) or "").strip()
+            return raw or default
+
+        _img_size_keys = {k for k, _ in self._fixed_img_size_opts}
+        _vid_size_keys = {k for k, _ in self._fixed_vid_size_opts}
+        _vid_dur_keys = {k for k, _ in self._fixed_vid_dur_opts}
+        _img_step_keys = {"4", "8", "20", "28", "40", "custom"}
+        _img_strength_keys = {"0.45", "0.65", "0.72", "0.85"}
+        _img_fmt_keys = {"png", "jpg", "webp"}
+        _vid_step_keys = {"10", "15", "25", "35"}
+        _vid_fmt_keys = {"mp4", "mov", "mkv", "webm", "gif", "webp"}
+
+        self._saved_t2i_res: str = _load_choice("local_ai_img_res", _img_size_keys, "768x768")
+        self._saved_t2v_res: str = _load_choice("local_ai_vid_res", _vid_size_keys, "480x272")
+        self._saved_t2v_dur: str = _load_choice("local_ai_vid_dur", _vid_dur_keys, "1.0")
+        _init_img_steps = _load_choice("local_ai_img_steps", _img_step_keys, "8")
+        _init_img_strength = _load_choice("local_ai_img_strength", _img_strength_keys, "0.72")
+        _init_img_fmt = _load_choice("local_ai_img_format", _img_fmt_keys, "png")
+        _init_vid_steps = _load_choice("local_ai_vid_steps", _vid_step_keys, "15")
+        _init_vid_fmt = _load_choice("local_ai_vid_format", _vid_fmt_keys, "mp4")
+
+        # AI 绘画工具栏（挂载参考图后在下拉框中动态开放「跟随原图尺寸」，不强行覆盖当前已选参数）
         self.aspect_dropdown = workspace_dropdown(
             label="图像分辨率",
             width=216,
-            value="768x768",
+            value=self._saved_t2i_res,
             options=[ft.dropdown.Option(k, v) for k, v in self._fixed_img_size_opts],
             on_select=self._on_img_resolution_change,
         )
         self.img_custom_w_tf = workspace_text_field(
             label="宽(px)",
             hint_text="1024",
-            value="1024",
+            value=_load_text("local_ai_img_custom_w", "1024"),
             width=84,
-            visible=False,
+            visible=self._saved_t2i_res == "custom",
+            on_blur=self._on_img_custom_dim_commit,
+            on_submit=self._on_img_custom_dim_commit,
         )
         self.img_custom_h_tf = workspace_text_field(
             label="高(px)",
             hint_text="1024",
-            value="1024",
+            value=_load_text("local_ai_img_custom_h", "1024"),
             width=84,
-            visible=False,
+            visible=self._saved_t2i_res == "custom",
+            on_blur=self._on_img_custom_dim_commit,
+            on_submit=self._on_img_custom_dim_commit,
         )
         self.steps_dropdown = workspace_dropdown(
             label="采样步数",
             width=156,
-            value="8",
+            value=_init_img_steps,
             options=[
                 ft.dropdown.Option("4", "4 步 (Turbo 极速)"),
                 ft.dropdown.Option("8", "8 步 (蒸馏快速)"),
@@ -421,9 +445,11 @@ class LocalAiStudioLayoutMixin:
         self.img_custom_steps_tf = workspace_text_field(
             label="步数",
             hint_text="25",
-            value="25",
+            value=_load_text("local_ai_img_custom_steps", "25"),
             width=76,
-            visible=False,
+            visible=_init_img_steps == "custom",
+            on_blur=self._on_img_custom_steps_commit,
+            on_submit=self._on_img_custom_steps_commit,
         )
         self.init_img_btn = ft.OutlinedButton(
             "参考图",
@@ -434,24 +460,27 @@ class LocalAiStudioLayoutMixin:
         self.img_strength_dropdown = workspace_dropdown(
             label="重绘幅度",
             width=158,
-            value="0.72",
+            value=_init_img_strength,
             visible=False,
+            disabled=True,
             options=[
                 ft.dropdown.Option("0.45", "0.45 (保留原构图)"),
                 ft.dropdown.Option("0.65", "0.65 (均衡重绘)"),
                 ft.dropdown.Option("0.72", "0.72 (推荐幅度)"),
                 ft.dropdown.Option("0.85", "0.85 (大幅重构)"),
             ],
+            on_select=self._on_img_strength_change,
         )
         self.img_format_dropdown = workspace_dropdown(
             label="输出格式",
             width=136,
-            value="png",
+            value=_init_img_fmt,
             options=[
                 ft.dropdown.Option("png", "PNG (无损)"),
                 ft.dropdown.Option("jpg", "JPG (高画质)"),
                 ft.dropdown.Option("webp", "WebP (轻量)"),
             ],
+            on_select=self._on_img_format_change,
         )
         self.img_ref_hint_txt = ft.Text("", size=11, color=ft.Colors.ON_SURFACE_VARIANT)
         self.image_gen_bar = ft.Row(
@@ -473,57 +502,64 @@ class LocalAiStudioLayoutMixin:
             vertical_alignment=ft.CrossAxisAlignment.CENTER,
         )
 
-        # AI 视频工具栏（无参考素材时展示明确像素与秒数；挂载参考图/视频后自动插入并切换至「跟随参考比例 / 时长」）
+        # AI 视频工具栏（挂载参考素材后在下拉框中动态开放「跟随参考比例 / 时长」，不强行覆盖当前已选参数）
         self.video_aspect_dropdown = workspace_dropdown(
             label="视频分辨率",
             width=256,
-            value="480x272",
+            value=self._saved_t2v_res,
             options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_size_opts],
             on_select=self._on_vid_resolution_change,
         )
         self.vid_custom_w_tf = workspace_text_field(
             label="宽(px)",
             hint_text="832",
-            value="832",
+            value=_load_text("local_ai_vid_custom_w", "832"),
             width=84,
-            visible=False,
+            visible=self._saved_t2v_res == "custom",
+            on_blur=self._on_vid_custom_dim_commit,
+            on_submit=self._on_vid_custom_dim_commit,
         )
         self.vid_custom_h_tf = workspace_text_field(
             label="高(px)",
             hint_text="480",
-            value="480",
+            value=_load_text("local_ai_vid_custom_h", "480"),
             width=84,
-            visible=False,
+            visible=self._saved_t2v_res == "custom",
+            on_blur=self._on_vid_custom_dim_commit,
+            on_submit=self._on_vid_custom_dim_commit,
         )
         self.video_frames_dropdown = workspace_dropdown(
             label="视频时长",
             width=184,
-            value="1.0",
+            value=self._saved_t2v_dur,
             options=[ft.dropdown.Option(k, v) for k, v in self._fixed_vid_dur_opts],
             on_select=self._on_video_duration_change,
         )
         self.video_custom_sec_tf = workspace_text_field(
             label="自定义(秒)",
             hint_text="如 1.5",
-            value="2.5",
+            value=_load_text("local_ai_vid_custom_sec", "2.5"),
             width=88,
-            visible=False,
+            visible=self._saved_t2v_dur == "custom",
+            on_blur=self._on_vid_custom_sec_commit,
+            on_submit=self._on_vid_custom_sec_commit,
         )
         self.video_steps_dropdown = workspace_dropdown(
             label="采样步数",
             width=142,
-            value="15",
+            value=_init_vid_steps,
             options=[
                 ft.dropdown.Option("10", "10 步 (快速)"),
                 ft.dropdown.Option("15", "15 步 (推荐)"),
                 ft.dropdown.Option("25", "25 步 (精细)"),
                 ft.dropdown.Option("35", "35 步 (高精)"),
             ],
+            on_select=self._on_video_steps_change,
         )
         self.video_format_dropdown = workspace_dropdown(
             label="输出格式",
             width=154,
-            value="mp4",
+            value=_init_vid_fmt,
             options=[
                 ft.dropdown.Option("mp4", "MP4 (通用)"),
                 ft.dropdown.Option("mov", "MOV (苹果/剪辑)"),
@@ -532,6 +568,7 @@ class LocalAiStudioLayoutMixin:
                 ft.dropdown.Option("gif", "GIF (动图)"),
                 ft.dropdown.Option("webp", "WebP (轻量动图)"),
             ],
+            on_select=self._on_video_format_change,
         )
         self.video_init_btn = ft.OutlinedButton(
             "首帧图片",
@@ -950,16 +987,16 @@ class LocalAiStudioLayoutMixin:
             on_click=self._on_toggle_web_search,
         )
 
-        self._context_label = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT)
+        self._context_label = ft.Text(size=11, color=ft.Colors.ON_SURFACE_VARIANT, no_wrap=True)
         self.context_chip = SurfaceContainer(
             surface_role="card",
             content=ft.Row([
                 self._context_label,
                 ft.Icon(ft.Icons.TUNE_ROUNDED, size=14, color=ft.Colors.ON_SURFACE_VARIANT),
-            ], spacing=4, tight=True),
+            ], spacing=5, tight=True, vertical_alignment=ft.CrossAxisAlignment.CENTER),
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
-            border_radius=14, padding=ft.Padding.symmetric(horizontal=9, vertical=4),
+            border_radius=14, padding=ft.Padding.symmetric(horizontal=10, vertical=4),
             ink=True, on_click=self._on_context_settings,
         )
         init_max_tok = int(self.engine_service.get_launch_params(self._selected_model_id).get("max_tokens", 4096))
@@ -1141,7 +1178,7 @@ class LocalAiStudioLayoutMixin:
         self.market_search_box = SurfaceContainer(
             surface_role="input",
             width=242,
-            height=34,
+            height=WORKSPACE_CONTROL_HEIGHT,
             bgcolor=ft.Colors.SURFACE_CONTAINER_HIGH,
             border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
             border_radius=8,
@@ -1158,10 +1195,10 @@ class LocalAiStudioLayoutMixin:
         )
         self.market_sort_dropdown = workspace_dropdown(
             width=116,
-            height=34,
-            text_size=12,
+            height=WORKSPACE_CONTROL_HEIGHT,
+            text_size=12.5,
+            content_padding=ft.Padding.only(left=10, right=4, top=0, bottom=0),
             value=self._market_sort,
-            content_padding=ft.Padding.only(left=10, right=4, top=2, bottom=2),
             tooltip="切换模型广场排序维度",
             options=[
                 ft.dropdown.Option("trending", "实时热榜"),

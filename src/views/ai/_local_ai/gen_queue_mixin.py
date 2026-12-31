@@ -399,8 +399,10 @@ class LocalAiGenQueueMixin:
 
     # ── 4. 队列快照回调（零重建原位刷新） ─────────────────────────
 
-    def _on_gen_queue_snapshot(self, tasks: list[GenQueueTask]) -> None:
+    def _on_gen_queue_snapshot(self, tasks: list[GenQueueTask], *, _source_queue: Any = None) -> None:
         def _apply() -> None:
+            if _source_queue is not None and getattr(self, "_bound_gen_queue", None) is not _source_queue:
+                return
             dirty = self._refresh_gen_queue_pill(tasks)
             if dirty:
                 self._flush_queue_controls(dirty)
@@ -536,8 +538,10 @@ class LocalAiGenQueueMixin:
 
     # ── 5. 任务完成回调（回写会话、刷新视图与提示） ───────────────
 
-    def _on_gen_queue_task_complete(self, task: GenQueueTask) -> None:
+    def _on_gen_queue_task_complete(self, task: GenQueueTask, *, _source_queue: Any = None) -> None:
         def _apply() -> None:
+            if _source_queue is not None and getattr(self, "_bound_gen_queue", None) is not _source_queue:
+                return
             label = "图片生成" if task.kind == "image_gen" else "视频生成"
             matched_msg: Optional[dict[str, Any]] = None
 
@@ -727,7 +731,7 @@ class LocalAiGenQueueMixin:
             on_click=self._on_toggle_gen_queue_pause,
         )
         clear_btn = ft.OutlinedButton(
-            "清空已完成",
+            "清空已结束",
             icon=ft.Icons.CLEANING_SERVICES_OUTLINED,
             height=30,
             style=ft.ButtonStyle(
@@ -984,10 +988,22 @@ class LocalAiGenQueueMixin:
         queued_total = len(queued_order)
 
         filtered = self._order_tasks_for_display(self._filter_tasks(all_tasks, self._gen_queue_filter))
+        sess_ids = {str(s.get("id") or "") for s in (getattr(self, "_sessions", None) or [])}
         struct_sig = (
             self._gen_queue_filter,
             paused,
-            tuple((t.id, t.state, queued_pos_map.get(t.id, 0), t.output_path, t.error) for t in filtered),
+            tuple(
+                (
+                    t.id,
+                    t.state,
+                    queued_pos_map.get(t.id, 0),
+                    t.output_path,
+                    bool(t.output_path and Path(t.output_path).is_file()) if t.state == "done" else False,
+                    (t.session_id in sess_ids) if t.state == "done" else False,
+                    t.error,
+                )
+                for t in filtered
+            ),
         )
 
         card_refs: dict[str, dict[str, Any]] = refs["card_refs"]
@@ -1885,7 +1901,7 @@ class LocalAiGenQueueMixin:
         prompt = str(snap.get("prompt") or "")
         params = dict(snap.get("params") or {})
 
-        # 恢复模型选择（若仍已安装）并持久化
+        # 恢复模型选择（若仍已安装）并持久化，避免覆盖已有不同模型的非空对话
         model_restored = False
         if model_id and self.gguf_service.get_installed_model(model_id) is not None:
             self._selected_model_id = model_id
@@ -1900,7 +1916,13 @@ class LocalAiGenQueueMixin:
                 try:
                     cur_s = self._current_session()
                     if isinstance(cur_s, dict):
-                        cur_s["model_id"] = model_id
+                        cur_mid = str(cur_s.get("model_id") or "").strip()
+                        if cur_s.get("messages") and cur_mid and cur_mid != model_id and hasattr(self, "_make_new_session_dict"):
+                            new_s = self._make_new_session_dict(model_id=model_id)
+                            self._sessions.insert(0, new_s)
+                            self._current_session_id = new_s["id"]
+                        else:
+                            cur_s["model_id"] = model_id
                         self.engine_service.save_sessions(self._sessions)
                 except Exception:
                     pass
@@ -1913,6 +1935,7 @@ class LocalAiGenQueueMixin:
         cur_cap = self._active_capability() if hasattr(self, "_active_capability") else kind
         cap_matches = (cur_cap == kind)
         missing_refs = 0
+        before_ref_cnt = 0
         if cap_matches:
             raw_ref_imgs = [str(p) for p in (params.get("ref_images") or []) if p]
             raw_end_img = str(params.get("end_image") or "").strip()
@@ -1935,9 +1958,24 @@ class LocalAiGenQueueMixin:
             self._pending_end_image = valid_end_img
             self._pending_ref_videos = list(valid_ref_vids)
             self._pending_ref_audios = list(valid_ref_auds)
+            before_ref_cnt = (
+                len(self._pending_ref_images)
+                + (1 if self._pending_end_image else 0)
+                + len(self._pending_ref_videos)
+                + len(self._pending_ref_audios)
+            )
 
         # 先同步能力工具栏，确保包含参考素材对应的动态下拉项（如 auto / match_source）
         self._sync_composer_for_capability()
+        dropped_refs = 0
+        if cap_matches:
+            after_ref_cnt = (
+                len(self._pending_ref_images)
+                + (1 if self._pending_end_image else 0)
+                + len(self._pending_ref_videos)
+                + len(self._pending_ref_audios)
+            )
+            dropped_refs = max(0, before_ref_cnt - after_ref_cnt)
 
         if cap_matches:
             if kind == "image_gen":
@@ -1945,6 +1983,12 @@ class LocalAiGenQueueMixin:
             else:
                 self._apply_video_params_to_composer(params)
 
+        if hasattr(self, "_refresh_top_status"):
+            self._refresh_top_status()
+        if hasattr(self, "_refresh_session_list"):
+            self._refresh_session_list()
+        if hasattr(self, "_render_current_conversation"):
+            self._render_current_conversation()
         self._render_attachments_bar()
         self._safe_update()
 
@@ -1955,6 +1999,8 @@ class LocalAiGenQueueMixin:
             notes.append("当前模型类型不匹配，仅已回填提示词")
         elif missing_refs > 0:
             notes.append(f"{missing_refs} 个参考文件已不存在")
+        if dropped_refs > 0:
+            notes.append(f"{dropped_refs} 个参考素材与当前模型限制不兼容已移除")
         suffix = f"（{'；'.join(notes)}）" if notes else ""
         self._toast(f"已回填提示词与生成参数{suffix}")
 

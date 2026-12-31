@@ -404,11 +404,19 @@ def test_local_ai_engine_streaming_think_svg_and_global_binding(tmp_path: Path) 
         assert len(chunks) >= 2
 
         bound_url = eng.bind_as_default_mtools_ai()
-        assert bound_url == f"http://127.0.0.1:{port}/v1"
+        from services.local_ai_api_server import LocalAiApiServer
+        api_srv = LocalAiApiServer.instance(cfg)
+        assert api_srv.is_running is True
+        assert bound_url == api_srv.base_url
         assert cfg.get_config_value("ai_translate_base_url") == bound_url
         assert cfg.get_config_value("video_subtitle_ai_fix_base_url") == bound_url
         assert cfg.get_config_value("video_subtitle_use_ai_fix") is True
     finally:
+        try:
+            from services.local_ai_api_server import LocalAiApiServer
+            LocalAiApiServer.instance(cfg).stop()
+        except Exception:
+            pass
         eng.shutdown_all()
         srv.shutdown()
         srv.server_close()
@@ -589,8 +597,9 @@ def test_tiny_image_and_retry_from_saved_conversation(tmp_path: Path) -> None:
         assert stream.call_count == 1 and not stream.call_args.kwargs["enable_thinking"]
         assert stream.call_args.args[0][-1] == question
         assert view.prompt_input.value == "还没发的草稿"
-        assert session["messages"][:2] == [question, blank]
-        assert session["messages"][-1]["content"] == "图标"
+        assert len(session["messages"]) == 2
+        assert session["messages"][0] == question
+        assert session["messages"][1]["content"] == "图标"
 
 
 def test_engine_upgrade_required_error_on_unknown_architecture(tmp_path: Path) -> None:
@@ -694,14 +703,41 @@ def test_web_search_context_and_prompt_formatting() -> None:
         def __init__(self, status_code: int, text: str, content_type: str = "text/html") -> None:
             self.status_code = status_code
             self.text = text
+            self.encoding = "utf-8"
             self.headers = {"content-type": content_type}
+
+        def iter_bytes(self, _chunk_size: int = 8192):
+            yield self.text.encode("utf-8")
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+    class _FakeClient:
+        def __init__(self, **_kw) -> None:
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            return False
+
+        def stream(self, _method: str, url: str, **_kw):
+            return _FakeResp(200, sample_html, "text/html; charset=utf-8")
 
     def _fake_get(url: str, **_kw):
         if "bing.com/search" in url:
             return _FakeResp(200, sample_rss, "application/rss+xml")
         return _FakeResp(200, sample_html, "text/html; charset=utf-8")
 
-    with patch("services.local_ai_engine_service.httpx.get", side_effect=_fake_get):
+    with (
+        patch("services.local_ai_engine_service.httpx.get", side_effect=_fake_get),
+        patch("services._local_ai_engine.web_and_runtime_utils.httpx.Client", _FakeClient),
+        patch("services._local_ai_engine.web_and_runtime_utils._is_public_url", return_value=True),
+    ):
         sources = search_web_context("Python 3.13 新特性", max_results=4)
 
     assert len(sources) == 1  # Flet 与本次 Python 3.13 问题无关
@@ -1187,11 +1223,11 @@ def test_mcp_local_ai_and_media_enhance_interpolation_completeness(tmp_path: Pat
     ):
         r_img = json.loads(call_handler("mtools_local_ai", action="generate_image", prompt="cat"))
         assert r_img["ok"] is True
-        assert seen_calls["img"] == ("local:Z-Image", 512, 512, 6)
+        assert seen_calls["img"] == ("local:Z-Image", 512, 512, 8)
 
         r_vid = json.loads(call_handler("mtools_local_ai", action="generate_video", prompt="waves", video_frames=9))
         assert r_vid["ok"] is True
-        assert seen_calls["vid"] == ("local:Wan21-Video", 480, 272, 9, 10)
+        assert seen_calls["vid"] == ("local:Wan21-Video", 480, 272, 9, 15)
 
         r_music = json.loads(
             call_handler("mtools_local_ai", action="generate_audio", prompt="清晨阳光", music_tags="acoustic pop, 96 BPM")
@@ -2272,9 +2308,9 @@ def test_unfinished_download_persistence_orphan_part_recovery_and_market_search_
     assert view.installed_empty_box.visible is False
     assert _walk_layout_violations(view) == []
 
-    # 3. 验证模型广场 34px 等高搜索框焦点态与清空交互无任何布局违规
+    # 3. 验证模型广场统一 36dp 等高搜索框焦点态与清空交互无任何布局违规
     view._switch_to_mode("market")
-    assert view.market_search_box.height == 34
+    assert view.market_search_box.height == 36
     view._set_market_search_focus(True)
     view.market_search_tf.value = "qwen"
     view._on_market_search_change(None)
@@ -4816,6 +4852,36 @@ def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoratio
         with Image.open(res_unet_fb["image_path"]) as im_fb_out:
             assert im_fb_out.size == (950, 633)
 
+        # 3b. 回归测试：通过任务队列执行「跟随原图」(width=0, height=0) 时不得被 `or 768` 吞掉，输出必须精确还原 950x633
+        from services._local_ai_engine.gen_queue_service import GenQueueTask, LocalAiGenQueueService
+
+        q_svc = LocalAiGenQueueService(cfg, eng)
+        seen_sd_wh.clear()
+        q_task = GenQueueTask(
+            id="q_auto_img",
+            kind="image_gen",
+            session_id="sess_auto",
+            model_id=str(dit_rec["id"]),
+            model_title=str(dit_rec["title"]),
+            prompt="keep original size",
+            params={
+                "width": 0,
+                "height": 0,
+                "steps": 4,
+                "strength": 0.72,
+                "output_format": "png",
+                "ref_images": [str(odd_img)],
+            },
+        )
+        with (
+            patch.object(eng, "is_engine_installed", return_value=True),
+            patch("services.gguf_model_service.GgufModelService.get_installed_model", return_value=dit_rec),
+        ):
+            q_res = q_svc._default_run_task(q_task, threading.Event(), lambda r, m: None)
+        with Image.open(q_res["output_path"]) as im_q_out:
+            assert im_q_out.size == (950, 633)
+        assert seen_sd_wh[-1][0] % 16 == 0 and seen_sd_wh[-1][1] % 16 == 0
+
     # 4. 验证视频生成自适应跟随 9:16 竖屏参考图/参考视频比例（MiniMax-H3 自动对齐 32px 网格）
     portrait_ref = tmp_path / "portrait_char.png"
     Image.new("RGB", (720, 1280), (60, 80, 110)).save(portrait_ref)
@@ -4842,7 +4908,7 @@ def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoratio
     )
     assert (vw_strict, vh_strict) == (704, 1280)
 
-    # 5. 验证 UI 分辨率/时长下拉框：无参考素材时仅显示明确固定预设（绝不出现「自适应/跟随」），挂载参考素材后才动态插入并自动切换「跟随原图/参考」，移除后自动恢复原固定预设
+    # 5. 验证 UI 分辨率/时长下拉框：无参考素材时仅显示明确固定预设；挂载参考素材后动态插入「跟随原图/参考」但不强行覆盖用户已选参数；参数可持久化且重绘强度下拉常驻防跳动
     from views.ai.local_ai_view import LocalAiView
 
     page = _fake_page()
@@ -4854,25 +4920,40 @@ def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoratio
     assert view.video_frames_dropdown.value == "1.0"
     assert "auto" not in [o.key for o in view.video_frames_dropdown.options]
 
-    # 用户在纯文生图模式下手动选择 1024x1024
-    view.aspect_dropdown.value = "1024x1024"
-    view._on_img_resolution_change(None)
-    assert view._saved_t2i_res == "1024x1024"
+    # 支持重绘幅度的单底图模型：无图时可见但禁用（防止工具栏横向跳动），挂图后启用
+    z_ui_rec = {"id": "m_zimg_ui", "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF", "title": "Z-Image-Turbo", "capability": "image_gen"}
+    with patch.object(view, "_active_model_record", return_value=z_ui_rec):
+        view._sync_composer_for_capability()
+        assert view.img_strength_dropdown.visible is True
+        assert view.img_strength_dropdown.disabled is True
 
-    # 挂载 950x633 参考图：自动插入并选中「跟随原图 (950 × 633)」
-    view._pending_ref_images = [str(odd_img)]
-    view._render_attachments_bar()
-    assert view.aspect_dropdown.options[0].key == "auto"
-    assert "950 × 633" in str(view.aspect_dropdown.options[0].text)
-    assert view.aspect_dropdown.value == "auto"
+        # 用户在纯文生图模式下手动选择 1024x1024
+        view.aspect_dropdown.value = "1024x1024"
+        view._on_img_resolution_change(None)
+        assert view._saved_t2i_res == "1024x1024"
 
-    # 移除参考图：自动移除「跟随原图」选项，并恢复用户先前的 1024x1024 固定预设
-    view._remove_attachment("ref_img", str(odd_img))
-    assert "auto" not in [o.key for o in view.aspect_dropdown.options]
-    assert view.aspect_dropdown.value == "1024x1024"
+        # 挂载 950x633 参考图：动态插入「跟随原图 (950 × 633)」，但保留用户已选 1024x1024 不强行重置
+        view._pending_ref_images = [str(odd_img)]
+        view._render_attachments_bar()
+        assert view.aspect_dropdown.options[0].key == "auto"
+        assert "950 × 633" in str(view.aspect_dropdown.options[0].text)
+        assert view.aspect_dropdown.value == "1024x1024"
+        assert "1024×1024" in str(view.img_ref_hint_txt.value)
+        assert view.img_strength_dropdown.visible is True
+        assert view.img_strength_dropdown.disabled is False
 
-    # 视频模式：用户先选 640x360 与 3.0 秒，再挂载参考视频，验证分辨率与时长均动态切换为跟随，移除后均恢复固定预设
-    view.video_aspect_dropdown.value = "640x360"
+        # 用户主动切换为「跟随原图」后，移除参考图自动移除该选项并恢复 1024x1024
+        view.aspect_dropdown.value = "auto"
+        view._on_img_resolution_change(None)
+        assert "950×633" in str(view.img_ref_hint_txt.value)
+        view._remove_attachment("ref_img", str(odd_img))
+        assert "auto" not in [o.key for o in view.aspect_dropdown.options]
+        assert view.aspect_dropdown.value == "1024x1024"
+        assert view.img_strength_dropdown.visible is True
+        assert view.img_strength_dropdown.disabled is True
+
+    # 视频模式：用户先选 640x368 与 3.0 秒，再挂载参考视频，验证仅动态开放跟随选项且不覆盖已选参数
+    view.video_aspect_dropdown.value = "640x368"
     view._on_vid_resolution_change(None)
     view.video_frames_dropdown.value = "3.0"
     view._on_video_duration_change(None)
@@ -4887,16 +4968,66 @@ def test_adaptive_and_unsupported_resolution_alignment_and_exact_edit_restoratio
     view._render_attachments_bar()
     vid_opt_keys = [o.key for o in view.video_aspect_dropdown.options]
     assert vid_opt_keys[:2] == ["auto", "match_source"]
-    assert view.video_aspect_dropdown.value == "auto"
+    assert view.video_aspect_dropdown.value == "640x368"
     assert view.video_frames_dropdown.options[0].key == "auto"
-    assert view.video_frames_dropdown.value == "auto"
+    assert view.video_frames_dropdown.value == "3.0"
 
+    view.video_aspect_dropdown.value = "auto"
+    view._on_vid_resolution_change(None)
+    view.video_frames_dropdown.value = "auto"
+    view._on_video_duration_change(None)
     view._remove_attachment("ref_vid", str(sample_vid))
     assert not ({"auto", "match_source"} & {o.key for o in view.video_aspect_dropdown.options})
-    assert view.video_aspect_dropdown.value == "640x360"
+    assert view.video_aspect_dropdown.value == "640x368"
     assert "auto" not in [o.key for o in view.video_frames_dropdown.options]
     assert view.video_frames_dropdown.value == "3.0"
+
+    # 6. 验证自定义与常规参数均持久化至 config_service，重建视图后自动恢复
+    view.aspect_dropdown.value = "custom"
+    view._on_img_resolution_change(None)
+    view.img_custom_w_tf.value = "1216"
+    view.img_custom_h_tf.value = "832"
+    view._on_img_custom_dim_commit()
+    view.steps_dropdown.value = "custom"
+    view._on_img_steps_change(None)
+    view.img_custom_steps_tf.value = "30"
+    view._on_img_custom_steps_commit()
+    view.img_strength_dropdown.value = "0.65"
+    view._on_img_strength_change(None)
+    view.img_format_dropdown.value = "webp"
+    view._on_img_format_change(None)
+
+    view.video_aspect_dropdown.value = "custom"
+    view._on_vid_resolution_change(None)
+    view.vid_custom_w_tf.value = "960"
+    view.vid_custom_h_tf.value = "544"
+    view._on_vid_custom_dim_commit()
+    view.video_frames_dropdown.value = "custom"
+    view._on_video_duration_change(None)
+    view.video_custom_sec_tf.value = "3.5"
+    view._on_vid_custom_sec_commit()
+    view.video_steps_dropdown.value = "25"
+    view._on_video_steps_change(None)
+    view.video_format_dropdown.value = "mov"
+    view._on_video_format_change(None)
+
+    view2 = LocalAiView(page, cfg)
+    assert view2.aspect_dropdown.value == "custom"
+    assert view2.img_custom_w_tf.value == "1216" and view2.img_custom_w_tf.visible is True
+    assert view2.img_custom_h_tf.value == "832" and view2.img_custom_h_tf.visible is True
+    assert view2.steps_dropdown.value == "custom"
+    assert view2.img_custom_steps_tf.value == "30" and view2.img_custom_steps_tf.visible is True
+    assert view2.img_strength_dropdown.value == "0.65"
+    assert view2.img_format_dropdown.value == "webp"
+    assert view2.video_aspect_dropdown.value == "custom"
+    assert view2.vid_custom_w_tf.value == "960" and view2.vid_custom_w_tf.visible is True
+    assert view2.vid_custom_h_tf.value == "544" and view2.vid_custom_h_tf.visible is True
+    assert view2.video_frames_dropdown.value == "custom"
+    assert view2.video_custom_sec_tf.value == "3.5" and view2.video_custom_sec_tf.visible is True
+    assert view2.video_steps_dropdown.value == "25"
+    assert view2.video_format_dropdown.value == "mov"
     assert _walk_layout_violations(view) == []
+    assert _walk_layout_violations(view2) == []
 
 
 def test_studio_paste_image_tool_validation_tps_footer_intrinsic_bubble_and_autoscroll(tmp_path: Path) -> None:

@@ -52,7 +52,11 @@ def main(page: ft.Page) -> None:
     try:
         config_service.activate_process_temp_dir()
         from utils.lifecycle import AppLifecycleRegistry
-        AppLifecycleRegistry.register("process_temp_dir", lambda: config_service.cleanup_temp_dir(max_age_seconds=0.0))
+        AppLifecycleRegistry.register(
+            "process_temp_dir",
+            lambda: config_service.cleanup_temp_dir(max_age_seconds=0.0),
+            priority=100,
+        )
     except Exception as exc:
         logger.debug("绑定进程临时缓存目录失败: %s", exc)
 
@@ -268,6 +272,21 @@ def main(page: ft.Page) -> None:
         if e.type in (ft.WindowEventType.MAXIMIZE, ft.WindowEventType.UNMAXIMIZE,
                       ft.WindowEventType.CLOSE):
             _schedule_window_state_save(immediate=True)
+            if e.type == ft.WindowEventType.CLOSE:
+                tb = getattr(main_view, "title_bar", None)
+                hiding_to_tray = bool(tb is not None and getattr(tb, "_mac_tray_ready", lambda: False)())
+                if not hiding_to_tray:
+                    try:
+                        from utils.lifecycle import AppLifecycleRegistry
+                        shutdown_t = threading.Thread(
+                            target=AppLifecycleRegistry.shutdown_all,
+                            name="MToolsCloseShutdown",
+                            daemon=True,
+                        )
+                        shutdown_t.start()
+                        shutdown_t.join(timeout=1.5)
+                    except Exception:
+                        pass
         elif e.type in (ft.WindowEventType.MOVED, ft.WindowEventType.RESIZED):
             _schedule_window_state_save(immediate=False)
 

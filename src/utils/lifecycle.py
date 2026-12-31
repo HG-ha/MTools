@@ -19,14 +19,16 @@ class AppLifecycleRegistry:
 
     _lock = threading.RLock()
     _cleanup_callbacks: dict[str, Callable[[], None]] = {}
+    _cleanup_priorities: dict[str, int] = {}
     _atexit_registered = False
 
     @classmethod
-    def register(cls, key: str, callback: Callable[[], None]) -> None:
+    def register(cls, key: str, callback: Callable[[], None], *, priority: int = 50) -> None:
         if not key or not callable(callback):
             return
         with cls._lock:
             cls._cleanup_callbacks[key] = callback
+            cls._cleanup_priorities[key] = int(priority)
             if not cls._atexit_registered:
                 cls._atexit_registered = True
                 atexit.register(cls.shutdown_all)
@@ -35,6 +37,7 @@ class AppLifecycleRegistry:
     def unregister(cls, key: str) -> None:
         with cls._lock:
             cls._cleanup_callbacks.pop(key, None)
+            cls._cleanup_priorities.pop(key, None)
 
     @classmethod
     def active_keys(cls) -> list[str]:
@@ -44,9 +47,13 @@ class AppLifecycleRegistry:
     @classmethod
     def shutdown_all(cls) -> None:
         with cls._lock:
-            items = list(cls._cleanup_callbacks.items())
+            items = list(enumerate(cls._cleanup_callbacks.items()))
+            priorities = dict(cls._cleanup_priorities)
             cls._cleanup_callbacks.clear()
-        for _, fn in reversed(items):
+            cls._cleanup_priorities.clear()
+        # 优先级数值越小越先关闭（网关/MCP 10 -> 队列 20 -> 默认/引擎 50 -> 临时目录清理 100）；同优先级按 LIFO 逆序
+        items.sort(key=lambda entry: (priorities.get(entry[1][0], 50), -entry[0]))
+        for _, (_, fn) in items:
             try:
                 fn()
             except Exception:

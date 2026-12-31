@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import threading
@@ -388,9 +390,9 @@ class GgufInstalledMixin:
     def get_cached_repo_size(self, repo_id: str) -> int:
         return int(self._size_cache.get(repo_id.lower(), 0))
 
-    def hardware_info(self) -> dict[str, Any]:
-        if self._hw_cache is None:
-            self._hw_cache = detect_hardware_budget()
+    def hardware_info(self, refresh: bool = False) -> dict[str, Any]:
+        if refresh or self._hw_cache is None:
+            self._hw_cache = detect_hardware_budget(refresh=True) if refresh else detect_hardware_budget()
         return self._hw_cache
 
     def _load_installed_raw(self) -> list[dict[str, Any]]:
@@ -554,6 +556,7 @@ class GgufInstalledMixin:
                                 ("llm_vision", "llm_vision_path", "rel_llm_vision_path"),
                                 ("embeddings_connectors", "embeddings_connectors_path", "rel_embeddings_connectors_path"),
                                 ("clip_l", "clip_l_path", "rel_clip_l_path"),
+                                ("clip_vision", "clip_vision_path", "rel_clip_vision_path"),
                             ):
                                 if str(item.get(p_field) or "").strip():
                                     continue
@@ -633,6 +636,7 @@ class GgufInstalledMixin:
                 def _record_files(rec_obj: dict[str, Any]) -> tuple[str, ...]:
                     return (
                         *(rec_obj.get("shard_paths") or [rec_obj.get("model_path")]),
+                        *(rec_obj.get("alias_backing_paths") or []),
                         rec_obj.get("mmproj_path") or "",
                         rec_obj.get("ple_path") or "",
                         rec_obj.get("vae_path") or "",
@@ -645,20 +649,49 @@ class GgufInstalledMixin:
                         rec_obj.get("clip_vision_path") or "",
                     )
 
+                models_root_res = self.models_root.resolve()
+                remaining_raw: set[Path] = set()
+                remaining_resolved: set[Path] = set()
+                for o in remaining:
+                    for op_str in _record_files(o):
+                        if not op_str:
+                            continue
+                        try:
+                            remaining_raw.add(Path(os.path.abspath(str(op_str))))
+                            remaining_resolved.add(Path(str(op_str)).resolve())
+                        except Exception:
+                            pass
+
                 for p_str in _record_files(target):
                     if not p_str:
                         continue
-                    # 保护被其他已安装量化版本共用的 mmproj / VAE / 编码器文件
-                    still_used = any(p_str in _record_files(o) for o in remaining)
-                    if not still_used:
-                        p = Path(p_str)
-                        if p.is_file() and p.resolve().is_relative_to(self.models_root.resolve()):
+                    p = Path(str(p_str))
+                    p_abs = Path(os.path.abspath(str(p_str)))
+                    # 保护被其他已安装量化版本共用的 mmproj / VAE / 编码器 / alias 底层目标文件
+                    if p.is_symlink():
+                        tgt_res = p.resolve()
+                        if p.parent.resolve().is_relative_to(models_root_res) and p_abs not in remaining_raw:
+                            p.unlink(missing_ok=True)
+                        if (
+                            tgt_res.is_file()
+                            and tgt_res.is_relative_to(models_root_res)
+                            and tgt_res not in remaining_resolved
+                            and tgt_res not in remaining_raw
+                        ):
+                            tgt_res.unlink(missing_ok=True)
+                    elif p.is_file():
+                        p_res = p.resolve()
+                        if (
+                            p_res.is_relative_to(models_root_res)
+                            and p_res not in remaining_resolved
+                            and p_res not in remaining_raw
+                        ):
                             p.unlink(missing_ok=True)
                 parent_dir = Path(str(target.get("model_path", ""))).parent
                 if (
                     parent_dir.is_dir()
                     and parent_dir != self.models_root
-                    and parent_dir.resolve().is_relative_to(self.models_root.resolve())
+                    and parent_dir.resolve().is_relative_to(models_root_res)
                     and not any(parent_dir.iterdir())
                 ):
                     parent_dir.rmdir()
@@ -738,6 +771,19 @@ class GgufInstalledMixin:
         aux_paths = [p for p in (mmp_str, ple_str, vae_str, te_str, clip_l_str, clip_g_str, clip_vis_str) if p]
         sz = mp.stat().st_size + sum(Path(ap).stat().st_size for ap in aux_paths if Path(ap).is_file())
         entry_id = f"local:{mp.stem}"
+        with self._lock:
+            existing_items = self._load_installed_raw()
+            clash = next(
+                (
+                    x for x in existing_items
+                    if x.get("id") == entry_id
+                    and str(Path(str(x.get("model_path") or "")).resolve()) != str(mp)
+                ),
+                None,
+            )
+            if clash is not None:
+                short_h = hashlib.sha256(str(mp).encode("utf-8")).hexdigest()[:8]
+                entry_id = f"local:{mp.stem}:{short_h}"
 
         record = {
             "id": entry_id,

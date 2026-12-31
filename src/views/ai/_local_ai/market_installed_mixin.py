@@ -106,6 +106,15 @@ class LocalAiMarketInstalledMixin:
             return svc_hit
         return None
 
+    def _cancel_market_search_timer(self) -> None:
+        timer = getattr(self, "_search_debounce_timer", None)
+        if timer is not None:
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+            self._search_debounce_timer = None
+
     def _apply_selected_repo_from_rows(self, rows: list[dict[str, Any]], *, allow_async_inspect: bool = True) -> None:
         if not rows:
             return
@@ -116,6 +125,7 @@ class LocalAiMarketInstalledMixin:
         self._selected_repo = rows[0]
         cached_info = self._lookup_cached_inspected(rows[0]["repo_id"])
         if cached_info is not None:
+            self._inspecting_repo_id = ""
             self._inspected_repo_data = cached_info
             self._render_variant_details()
         else:
@@ -128,15 +138,25 @@ class LocalAiMarketInstalledMixin:
         if not any(int(r.get("rec_bytes") or 0) <= 0 and not r.get("_size_probed") for r in window):
             return
         probe_gen = self._market_probe_gen
+        owner_svc = self.gguf_service
+
+        def _on_upd() -> None:
+            def _ui() -> None:
+                if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
+                    return
+                self._render_market_repo_list()
+                self._safe_update()
+
+            self._run_on_ui(_ui)
 
         def _probe_worker() -> None:
-            self.gguf_service.enrich_repos_with_sizes(
+            owner_svc.enrich_repos_with_sizes(
                 rows,
                 start_index=start_idx,
                 max_probe=max_probe,
                 batch_size=max_probe,
-                cancel_check=lambda: self._market_probe_gen != probe_gen,
-                on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
+                cancel_check=lambda: self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen,
+                on_updated=_on_upd,
             )
 
         threading.Thread(target=_probe_worker, daemon=True, name="gguf-slice-probe").start()
@@ -170,6 +190,7 @@ class LocalAiMarketInstalledMixin:
         threading.Thread(target=_warm_worker, daemon=True, name="gguf-cat-prewarm").start()
 
     def _on_market_cat_change(self, cat: str) -> None:
+        self._cancel_market_search_timer()
         if cat == self._market_category and self._market_repos:
             return
         self._market_category = cat
@@ -215,6 +236,7 @@ class LocalAiMarketInstalledMixin:
             self._refresh_market_feed(force=False)
 
     def _on_market_sort_change(self, e=None) -> None:
+        self._cancel_market_search_timer()
         new_sort = str(getattr(self.market_sort_dropdown, "value", "") or "trending").strip() or "trending"
         if new_sort == self._market_sort:
             return
@@ -253,16 +275,25 @@ class LocalAiMarketInstalledMixin:
         val = (self.market_search_tf.value or "").strip()
         self._clear_search_btn.visible = bool(val)
         self._safe_update(self.market_search_box)
-        if self._search_debounce_timer is not None:
-            self._search_debounce_timer.cancel()
+        self._cancel_market_search_timer()
         self._market_page = 1
         self._market_visible_limit = 20
         self._market_has_more = True
-        self._search_debounce_timer = threading.Timer(0.45, lambda: self._refresh_market_feed(force=True))
+        owner_dir = getattr(self, "_last_data_dir", None)
+        self._search_debounce_timer = threading.Timer(
+            0.45,
+            lambda: self._run_on_ui(
+                lambda: (
+                    (owner_dir is None or getattr(self, "_last_data_dir", None) == owner_dir)
+                    and self._refresh_market_feed(force=True)
+                )
+            ),
+        )
         self._search_debounce_timer.daemon = True
         self._search_debounce_timer.start()
 
     def _on_clear_market_search(self, e=None) -> None:
+        self._cancel_market_search_timer()
         self.market_search_tf.value = ""
         self._clear_search_btn.visible = False
         self._market_page = 1
@@ -280,6 +311,7 @@ class LocalAiMarketInstalledMixin:
         self._refresh_market_feed(force=False)
 
     def _refresh_market_feed(self, *, force: bool = False, silent: bool = False) -> None:
+        self._cancel_market_search_timer()
         query = (self.market_search_tf.value or "").strip()
         cat = self._market_category
         sort_by = self._market_sort
@@ -323,9 +355,19 @@ class LocalAiMarketInstalledMixin:
 
         self._market_probe_gen += 1
         probe_gen = self._market_probe_gen
+        owner_svc = self.gguf_service
+
+        def _on_size_upd() -> None:
+            def _ui() -> None:
+                if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
+                    return
+                self._render_market_repo_list()
+                self._safe_update()
+
+            self._run_on_ui(_ui)
 
         def _worker() -> None:
-            rows = self.gguf_service.fetch_official_feed(
+            rows = owner_svc.fetch_official_feed(
                 category=cat,
                 query=query,
                 force_refresh=force,
@@ -333,38 +375,45 @@ class LocalAiMarketInstalledMixin:
                 page=1,
                 limit=60,
             )
-            if self._market_probe_gen != probe_gen:
+
+            def _apply_feed() -> None:
+                if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
+                    return
+                if not query and rows:
+                    self._market_mem_cache[(cat, sort_by)] = rows
+                    self._record_known_repos(rows)
+                self._market_searching = False
+                self._market_repos = rows
+                self._market_has_more = len(rows) >= 16 and sort_by != "curated"
+                self._last_scroll_probe_idx = -1
+                if rows:
+                    if silent and self._selected_repo is not None and self._selected_repo["repo_id"] in {r["repo_id"] for r in rows}:
+                        pass
+                    elif self._selected_repo is None or self._selected_repo["repo_id"] not in {r["repo_id"] for r in rows}:
+                        self._selected_repo = rows[0]
+                        cached_info = self._lookup_cached_inspected(rows[0]["repo_id"])
+                        self._inspected_repo_data = cached_info
+                        if cached_info is not None:
+                            self._inspecting_repo_id = ""
+                            self._render_variant_details()
+                self._render_market_repo_list()
+                self._safe_update()
+                if self._selected_repo and self._inspected_repo_data is None:
+                    self._inspect_repo_async(self._selected_repo)
+
+            self._run_on_ui(_apply_feed)
+            if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
                 return
-            if not query and rows:
-                self._market_mem_cache[(cat, sort_by)] = rows
-                self._record_known_repos(rows)
-            self._market_searching = False
-            self._market_repos = rows
-            self._market_has_more = len(rows) >= 16 and sort_by != "curated"
-            self._last_scroll_probe_idx = -1
-            if rows:
-                if silent and self._selected_repo is not None and self._selected_repo["repo_id"] in {r["repo_id"] for r in rows}:
-                    pass
-                elif self._selected_repo is None or self._selected_repo["repo_id"] not in {r["repo_id"] for r in rows}:
-                    self._selected_repo = rows[0]
-                    cached_info = self._lookup_cached_inspected(rows[0]["repo_id"])
-                    self._inspected_repo_data = cached_info
-                    if cached_info is not None:
-                        self._render_variant_details()
-            self._render_market_repo_list()
-            self._safe_update()
-            if self._selected_repo and self._inspected_repo_data is None:
-                self._inspect_repo_async(self._selected_repo)
             # 仅探测首屏可见的前 8 款模型体积（1 次批量回调），后续模型随滚动视口按需探测，彻底消除 60 次全表刷新的卡顿
-            self.gguf_service.enrich_repos_with_sizes(
+            owner_svc.enrich_repos_with_sizes(
                 rows,
                 start_index=0,
                 max_probe=8,
                 batch_size=8,
-                cancel_check=lambda: self._market_probe_gen != probe_gen,
-                on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
+                cancel_check=lambda: self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen,
+                on_updated=_on_size_upd,
             )
-            if not query:
+            if not query and self.gguf_service is owner_svc:
                 self._warm_categories_in_background(sort_by)
 
         threading.Thread(target=_worker, daemon=True, name="gguf-feed-sync").start()
@@ -393,10 +442,11 @@ class LocalAiMarketInstalledMixin:
         self._market_render_sig = None
         self._render_market_repo_list()
         self._safe_update()
+        owner_svc = self.gguf_service
 
         def _more_worker() -> None:
             try:
-                more_rows = self.gguf_service.fetch_official_feed(
+                more_rows = owner_svc.fetch_official_feed(
                     category=cat,
                     query=query,
                     force_refresh=True,
@@ -406,26 +456,30 @@ class LocalAiMarketInstalledMixin:
                 )
             except Exception:
                 more_rows = []
-            if self._market_probe_gen != probe_gen:
-                return
-            existing_keys = {r["repo_id"].lower() for r in self._market_repos}
-            appended = [r for r in more_rows if r["repo_id"].lower() not in existing_keys]
-            prev_len = len(self._market_repos)
-            if appended:
-                self._market_repos.extend(appended)
-                if not query:
-                    self._record_known_repos(appended)
-                self._market_page = next_page
-                self._market_visible_limit = min(len(self._market_repos), self._market_visible_limit + 18)
-                self._market_has_more = len(appended) >= 4
-            else:
-                self._market_has_more = False
-            self._market_loading_more = False
-            self._market_render_sig = None
-            self._render_market_repo_list()
-            self._safe_update()
-            if appended:
-                self._probe_visible_slice_async(self._market_repos, start_idx=prev_len, max_probe=8)
+
+            def _apply_more() -> None:
+                if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
+                    return
+                existing_keys = {r["repo_id"].lower() for r in self._market_repos}
+                appended = [r for r in more_rows if r["repo_id"].lower() not in existing_keys]
+                prev_len = len(self._market_repos)
+                if appended:
+                    self._market_repos.extend(appended)
+                    if not query:
+                        self._record_known_repos(appended)
+                    self._market_page = next_page
+                    self._market_visible_limit = min(len(self._market_repos), self._market_visible_limit + 18)
+                    self._market_has_more = len(appended) >= 4
+                else:
+                    self._market_has_more = False
+                self._market_loading_more = False
+                self._market_render_sig = None
+                self._render_market_repo_list()
+                self._safe_update()
+                if appended:
+                    self._probe_visible_slice_async(self._market_repos, start_idx=prev_len, max_probe=8)
+
+            self._run_on_ui(_apply_more)
 
         threading.Thread(target=_more_worker, daemon=True, name="gguf-feed-more").start()
 
@@ -456,16 +510,26 @@ class LocalAiMarketInstalledMixin:
         self._last_scroll_probe_idx = approx_idx
         self._scroll_probe_busy = True
         probe_gen = self._market_probe_gen
+        owner_svc = self.gguf_service
+
+        def _on_scroll_upd() -> None:
+            def _ui() -> None:
+                if self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen:
+                    return
+                self._render_market_repo_list()
+                self._safe_update()
+
+            self._run_on_ui(_ui)
 
         def _scroll_worker() -> None:
             try:
-                self.gguf_service.enrich_repos_with_sizes(
+                owner_svc.enrich_repos_with_sizes(
                     repos,
                     start_index=max(0, approx_idx - 1),
                     max_probe=6,
                     batch_size=6,
-                    cancel_check=lambda: self._market_probe_gen != probe_gen,
-                    on_updated=lambda: (self._render_market_repo_list(), self._safe_update()),
+                    cancel_check=lambda: self.gguf_service is not owner_svc or self._market_probe_gen != probe_gen,
+                    on_updated=_on_scroll_upd,
                 )
             finally:
                 self._scroll_probe_busy = False
@@ -679,6 +743,7 @@ class LocalAiMarketInstalledMixin:
         self._selected_repo = repo
         cached_info = self._lookup_cached_inspected(repo["repo_id"])
         if cached_info is not None:
+            self._inspecting_repo_id = ""
             self._inspected_repo_data = cached_info
             self._render_variant_details()
             self._render_market_repo_list()
@@ -691,6 +756,7 @@ class LocalAiMarketInstalledMixin:
     def _inspect_repo_async(self, repo: dict[str, Any]) -> None:
         rid = repo["repo_id"]
         self._inspecting_repo_id = rid
+        owner_svc = self.gguf_service
         self.variant_detail_col.visible = False
         self.variant_empty_box.visible = True
         self.variant_empty_box.content = ft.Column(
@@ -713,63 +779,72 @@ class LocalAiMarketInstalledMixin:
                     inspect_kw["tags"] = repo["tags"]
                 if repo.get("capability") in specific_caps:
                     inspect_kw["hint_capability"] = repo["capability"]
-                info = self.gguf_service.inspect_repo_variants(rid, **inspect_kw)
-                if self._inspecting_repo_id != rid:
-                    return
-                if repo.get("capability") in specific_caps and info.get("capability") not in specific_caps:
-                    info["capability"] = repo["capability"]
-                    info["io_modalities"] = resolve_model_io_modalities({
-                        **repo,
-                        "capability": info["capability"],
-                        "has_mmproj": bool(info.get("mmproj")),
-                        "clip_vision": info.get("clip_vision"),
-                        "_size_probed": True,
-                    })
-                repo["capability"] = info["capability"]
-                repo["has_mmproj"] = bool(info.get("mmproj"))
-                repo["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(repo)
-                repo["_size_probed"] = True
-                self._market_inspected_cache[rid.lower()] = info
-                self._inspected_repo_data = info
-                self._render_variant_details()
-                self._render_market_repo_list()
+                info = owner_svc.inspect_repo_variants(rid, **inspect_kw)
+
+                def _apply_ok() -> None:
+                    if self.gguf_service is not owner_svc or self._inspecting_repo_id != rid:
+                        return
+                    if repo.get("capability") in specific_caps and info.get("capability") not in specific_caps:
+                        info["capability"] = repo["capability"]
+                        info["io_modalities"] = resolve_model_io_modalities({
+                            **repo,
+                            "capability": info["capability"],
+                            "has_mmproj": bool(info.get("mmproj")),
+                            "clip_vision": info.get("clip_vision"),
+                            "_size_probed": True,
+                        })
+                    repo["capability"] = info["capability"]
+                    repo["has_mmproj"] = bool(info.get("mmproj"))
+                    repo["io_modalities"] = info.get("io_modalities") or resolve_model_io_modalities(repo)
+                    repo["_size_probed"] = True
+                    self._market_inspected_cache[rid.lower()] = info
+                    self._inspected_repo_data = info
+                    self._render_variant_details()
+                    self._render_market_repo_list()
+                    self._safe_update()
+
+                self._run_on_ui(_apply_ok)
             except Exception as exc:
-                if self._inspecting_repo_id != rid:
-                    return
                 err_msg = str(exc).strip() or "暂时无法连接模型源，请检查网络或代理设置后重试"
-                self.variant_detail_col.visible = False
-                self.variant_empty_box.visible = True
-                self.variant_empty_box.content = ft.Column(
-                    [
-                        ft.Icon(ft.Icons.CLOUD_OFF_OUTLINED, size=30, color=ft.Colors.ERROR),
-                        ft.Text("无法获取该模型的远程文件列表", size=13, weight=ft.FontWeight.W_600),
-                        ft.Container(
-                            width=380,
-                            content=ft.Text(
-                                err_msg,
-                                size=12,
-                                color=ft.Colors.ON_SURFACE_VARIANT,
-                                text_align=ft.TextAlign.CENTER,
+
+                def _apply_err() -> None:
+                    if self.gguf_service is not owner_svc or self._inspecting_repo_id != rid:
+                        return
+                    self.variant_detail_col.visible = False
+                    self.variant_empty_box.visible = True
+                    self.variant_empty_box.content = ft.Column(
+                        [
+                            ft.Icon(ft.Icons.CLOUD_OFF_OUTLINED, size=30, color=ft.Colors.ERROR),
+                            ft.Text("无法获取该模型的远程文件列表", size=13, weight=ft.FontWeight.W_600),
+                            ft.Container(
+                                width=380,
+                                content=ft.Text(
+                                    err_msg,
+                                    size=12,
+                                    color=ft.Colors.ON_SURFACE_VARIANT,
+                                    text_align=ft.TextAlign.CENTER,
+                                ),
                             ),
-                        ),
-                        ft.Row(
-                            [
-                                ft.FilledTonalButton("重新尝试", icon=ft.Icons.REFRESH, on_click=lambda _: self._inspect_repo_async(repo)),
-                                ft.OutlinedButton("配置 HF 镜像", icon=ft.Icons.TUNE_ROUNDED, on_click=lambda _: self._switch_to_mode("server")),
-                                ft.OutlinedButton("导入本地模型", icon=ft.Icons.FILE_OPEN_OUTLINED, on_click=self._on_import_local_gguf),
-                            ],
-                            spacing=8,
-                            run_spacing=6,
-                            wrap=True,
-                            alignment=ft.MainAxisAlignment.CENTER,
-                        ),
-                    ],
-                    spacing=8,
-                    tight=True,
-                    alignment=ft.MainAxisAlignment.CENTER,
-                    horizontal_alignment=ft.CrossAxisAlignment.CENTER,
-                )
-            self._safe_update()
+                            ft.Row(
+                                [
+                                    ft.FilledTonalButton("重新尝试", icon=ft.Icons.REFRESH, on_click=lambda _: self._inspect_repo_async(repo)),
+                                    ft.OutlinedButton("配置 HF 镜像", icon=ft.Icons.TUNE_ROUNDED, on_click=lambda _: self._switch_to_mode("server")),
+                                    ft.OutlinedButton("导入本地模型", icon=ft.Icons.FILE_OPEN_OUTLINED, on_click=self._on_import_local_gguf),
+                                ],
+                                spacing=8,
+                                run_spacing=6,
+                                wrap=True,
+                                alignment=ft.MainAxisAlignment.CENTER,
+                            ),
+                        ],
+                        spacing=8,
+                        tight=True,
+                        alignment=ft.MainAxisAlignment.CENTER,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                    )
+                    self._safe_update()
+
+                self._run_on_ui(_apply_err)
 
         threading.Thread(target=_worker, daemon=True, name="gguf-inspect").start()
 
@@ -1085,7 +1160,11 @@ class LocalAiMarketInstalledMixin:
                 friendly_msg = (
                     f"正在下载 {pct}%{spd}"
                     if task.state == "downloading"
-                    else ("已暂停，点击「继续下载」可接着上次进度下载" if task.state == "paused" else "网络中断，点击「继续下载」即可断点续传")
+                    else (
+                        "等待排队下载"
+                        if task.state == "queued"
+                        else ("已暂停，点击「继续下载」可接着上次进度下载" if task.state == "paused" else "网络中断，点击「继续下载」即可断点续传")
+                    )
                 )
                 v_prog_txt = ft.Text(
                     friendly_msg,
@@ -1147,7 +1226,7 @@ class LocalAiMarketInstalledMixin:
             if ref:
                 desc_txt = ref.get("desc")
                 prog_bar = ref.get("bar")
-                new_msg = f"正在下载 {pct}%{spd_str}"
+                new_msg = f"正在下载 {pct}%{spd_str}" if task.state == "downloading" else "等待排队下载"
                 if isinstance(desc_txt, ft.Text) and desc_txt.value != new_msg:
                     desc_txt.value = new_msg
                     dirty.append(desc_txt)
@@ -1158,50 +1237,70 @@ class LocalAiMarketInstalledMixin:
         return dirty
 
     def _on_global_download_task_update(self, task: GgufDownloadTask) -> None:
-        is_removed = task.model_id not in self.gguf_service.tasks
-        prev_state = self._last_task_ui_states.get(task.model_id)
-
-        # 纯进度跳动（任务状态未发生迁移）：仅局部刷新进度条与文字叶子节点，绝不重建按钮树或调用整页 update()
-        if (
-            not is_removed
-            and task.state == prev_state
-            and task.state in ("queued", "downloading")
-            and (self._active_mode != "installed" or task.model_id in self._installed_dl_refs)
-            and (
-                self._active_mode != "market"
-                or not self._inspected_repo_data
-                or self._inspected_repo_data.get("repo_id") != task.repo_id
-                or task.model_id in self._market_dl_refs
-            )
-        ):
-            dirty_ctrls = self._refresh_top_status()
-            dirty_ctrls.extend(self._patch_download_task_progress_in_place(task))
-            if dirty_ctrls:
-                self._safe_update_many(dirty_ctrls)
+        bound_svc = getattr(self, "_bound_gguf_service", None)
+        if bound_svc is not None and bound_svc is not self.gguf_service:
             return
 
-        if is_removed:
-            self._last_task_ui_states.pop(task.model_id, None)
-        else:
-            self._last_task_ui_states[task.model_id] = task.state
+        def _apply() -> None:
+            cur_svc = self.gguf_service
+            bound_now = getattr(self, "_bound_gguf_service", None)
+            if bound_now is not None and bound_now is not cur_svc:
+                return
+            is_removed = task.model_id not in cur_svc.tasks
+            prev_state = self._last_task_ui_states.get(task.model_id)
 
-        if task.state == "complete":
-            cur_sess = self._current_session()
-            if cur_sess.get("model_id") and not self.gguf_service.get_installed_model(str(cur_sess["model_id"])):
-                cur_sess["model_id"] = task.model_id
-                self.engine_service.save_sessions(self._sessions)
-            self._refresh_installed_dropdown()
-            self._selected_model_id = task.model_id
-            self.model_dropdown.value = task.model_id
-            self.config_service.set_config_value("local_ai_selected_model_id", task.model_id)
-            self._sync_composer_for_capability()
-            self._toast(f"「{_friendly_model_name(task.title)}」下载完成，可以开始使用了")
-        self._refresh_top_status()
-        if self._active_mode == "market":
-            self._render_variant_details()
-        elif self._active_mode == "installed":
-            self._render_installed_list()
-        self._safe_update()
+            # 纯进度跳动（任务状态未发生迁移）：仅局部刷新进度条与文字叶子节点，绝不重建按钮树或调用整页 update()
+            if (
+                not is_removed
+                and task.state == prev_state
+                and task.state in ("queued", "downloading")
+                and (self._active_mode != "installed" or task.model_id in self._installed_dl_refs)
+                and (
+                    self._active_mode != "market"
+                    or not self._inspected_repo_data
+                    or self._inspected_repo_data.get("repo_id") != task.repo_id
+                    or task.model_id in self._market_dl_refs
+                )
+            ):
+                dirty_ctrls = self._refresh_top_status()
+                dirty_ctrls.extend(self._patch_download_task_progress_in_place(task))
+                if dirty_ctrls:
+                    self._safe_update_many(dirty_ctrls)
+                return
+
+            if is_removed:
+                self._last_task_ui_states.pop(task.model_id, None)
+            else:
+                self._last_task_ui_states[task.model_id] = task.state
+
+            if task.state == "complete":
+                cur_sess = self._current_session()
+                sess_mid = str(cur_sess.get("model_id") or "").strip()
+                if sess_mid and not cur_svc.get_installed_model(sess_mid):
+                    cur_sess["model_id"] = task.model_id
+                    self.engine_service.save_sessions(self._sessions)
+                should_auto_select = (
+                    not self._selected_model_id
+                    and not self._is_generating
+                    and not self._is_loading_model
+                )
+                if should_auto_select:
+                    self._selected_model_id = task.model_id
+                    self.config_service.set_config_value("local_ai_selected_model_id", task.model_id)
+                self._refresh_installed_dropdown()
+                if should_auto_select:
+                    self.model_dropdown.value = task.model_id
+                    self._sync_composer_for_capability()
+                    self._render_current_conversation()
+                self._toast(f"「{_friendly_model_name(task.title)}」下载完成，可以开始使用了")
+            self._refresh_top_status()
+            if self._active_mode == "market":
+                self._render_variant_details()
+            elif self._active_mode == "installed":
+                self._render_installed_list()
+            self._safe_update()
+
+        self._run_on_ui(_apply)
 
     def _start_download_variant(self, repo_id: str, variant: dict[str, Any], source: str, capability: str) -> None:
         self.gguf_service.start_variant_download(
@@ -1561,26 +1660,35 @@ class LocalAiMarketInstalledMixin:
             self._toast("本地手动导入的分卷模型请将全部 -0000X-of-0000N.gguf 分卷放入同一文件夹", error=True)
             return
         self._toast("正在查询仓库缺失分卷信息并准备续传…")
+        owner_svc = self.gguf_service
 
         def _worker() -> None:
             try:
-                detail = self.gguf_service.inspect_repo_variants(rid, source=src)
+                detail = owner_svc.inspect_repo_variants(rid, source=src)
                 variants = list(detail.get("variants") or [])
                 chosen = next((v for v in variants if str(v.get("quant") or "").upper() == quant.upper()), None)
                 if chosen is None and variants:
                     chosen = variants[0]
                 if chosen is None:
                     raise RuntimeError("未找到对应的远程分卷信息")
-                self.gguf_service.start_variant_download(
+                if self.gguf_service is not owner_svc:
+                    return
+                owner_svc.start_variant_download(
                     rid,
                     chosen,
                     source=str(detail.get("source") or src),
                     capability=str(detail.get("capability") or cap),
                 )
-                self._refresh_top_status()
-                self._render_installed_list()
-                self._toast("已开始下载缺失分卷（已有主文件已自动跳过，可在上方「下载任务」查看进度）")
-                self._safe_update()
+
+                def _apply_ok() -> None:
+                    if self.gguf_service is not owner_svc:
+                        return
+                    self._refresh_top_status()
+                    self._render_installed_list()
+                    self._toast("已开始下载缺失分卷（已有主文件已自动跳过，可在上方「下载任务」查看进度）")
+                    self._safe_update()
+
+                self._run_on_ui(_apply_ok)
             except Exception as exc:
                 self._toast(f"补全分卷失败：{exc}", error=True)
 
@@ -1608,6 +1716,13 @@ class LocalAiMarketInstalledMixin:
     def _on_delete_model(self, model_id: str) -> None:
         if (self._is_generating or self._is_loading_model) and self._selected_model_id == model_id:
             self._toast("当前模型正在使用，暂时无法移除")
+            return
+        gen_q = getattr(self, "gen_queue", None)
+        if gen_q is not None and any(
+            t.state in ("queued", "running") and t.model_id == model_id
+            for t in gen_q.list_tasks()
+        ):
+            self._toast("后台任务队列中有正在排队或运行的任务使用该模型，请先取消相关任务后再移除", error=True)
             return
         active_id = (self.engine_service.loaded_model or {}).get("id", "")
         try:
@@ -1653,14 +1768,21 @@ class LocalAiMarketInstalledMixin:
 
     def _on_check_model_updates(self, e=None) -> None:
         self._toast("正在检查模型更新…")
+        owner_svc = self.gguf_service
 
         def _worker() -> None:
-            cnt = self.gguf_service.check_installed_updates()
-            self._render_installed_list()
-            if cnt > 0:
-                self._toast(f"发现 {cnt} 款模型有可用更新")
-            else:
-                self._toast("当前所有模型均为最新版本")
-            self._safe_update()
+            cnt = owner_svc.check_installed_updates()
+
+            def _apply() -> None:
+                if self.gguf_service is not owner_svc:
+                    return
+                self._render_installed_list()
+                if cnt > 0:
+                    self._toast(f"发现 {cnt} 款模型有可用更新")
+                else:
+                    self._toast("当前所有模型均为最新版本")
+                self._safe_update()
+
+            self._run_on_ui(_apply)
 
         threading.Thread(target=_worker, daemon=True, name="gguf-upd-check").start()

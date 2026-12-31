@@ -4,12 +4,16 @@
 from __future__ import annotations
 
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import subprocess
 import threading
 from typing import Any, Optional
+from urllib.parse import urlparse
 
 import flet as ft
 
@@ -88,6 +92,25 @@ def _classify_media_ext(path: Path) -> str:
     return ""
 
 
+def _safe_mcp_server_id(raw: str) -> str:
+    """将任意服务名（含中文/特殊字符）转换为非空 ASCII ID，避免 upsert_server 丢弃并抛出 StopIteration。"""
+    raw_s = str(raw or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", raw_s).strip("-")
+    if slug:
+        return slug
+    digest = hashlib.sha1((raw_s or "mcp").encode("utf-8")).hexdigest()[:8]
+    return f"mcp-{digest}"
+
+
+def _format_mcp_args(args: list[Any]) -> str:
+    items = [str(a) for a in (args or [])]
+    if not items:
+        return ""
+    if os.name == "nt":
+        return subprocess.list2cmdline(items)
+    return " ".join(shlex.quote(a) for a in items)
+
+
 class LocalAiMediaAndMcpMixin:
     """本地 AI 视图：独立「媒体库」与「MCP 工具」标签页。"""
 
@@ -99,6 +122,7 @@ class LocalAiMediaAndMcpMixin:
         self._media_category: str = "all"
         self._media_items: list[dict[str, Any]] = []
         self._selected_media_path: str = ""
+        self._last_inspected_media_path: str = ""
 
         self.media_cat_tabs, self._set_media_cat_tab = segmented_tabs(
             [
@@ -281,17 +305,10 @@ class LocalAiMediaAndMcpMixin:
 
                 svg_code = str(msg.get("svg_code") or "")
                 svg_p = str(msg.get("svg_path") or "")
-                if svg_code and not (svg_p and Path(svg_p).is_file()):
-                    try:
-                        saved_svg = self.engine_service.save_svg_artifact(svg_code)
-                        if saved_svg:
-                            msg["svg_path"] = saved_svg
-                            svg_p = saved_svg
-                    except Exception:
-                        pass
-
                 raw_paths: list[str] = []
                 for key in ("image_path", "video_path", "audio_path", "svg_path"):
+                    if key == "svg_path" and msg.get("svg_deleted"):
+                        continue
                     val = str(msg.get(key) or "").strip()
                     if val:
                         raw_paths.append(val)
@@ -569,6 +586,9 @@ class LocalAiMediaAndMcpMixin:
             )
             if self.media_list_col.parent is not None and isinstance(self.media_list_col.parent, ft.Column):
                 self.media_list_col.parent.controls[0] = self.media_empty_box
+            if getattr(self, "_active_mode", "") == "media" and getattr(self, "_last_inspected_media_path", ""):
+                stop_all_inline_media_players()
+                self._last_inspected_media_path = ""
             self.media_empty_box.visible = True
             self.media_list_col.visible = False
             self.media_list_col.controls = []
@@ -706,12 +726,17 @@ class LocalAiMediaAndMcpMixin:
         self._render_media_inspector(selected, filtered)
 
     def _render_media_inspector(self, item: dict[str, Any], current_list: list[dict[str, Any]]) -> None:
-        stop_all_inline_media_players()
-        self.media_detail_empty_box.visible = False
-        self.media_detail_col.visible = True
-
         kind = item["kind"]
         p_str = item["path"]
+        prev_p = getattr(self, "_last_inspected_media_path", "")
+        if getattr(self, "_active_mode", "") == "media" and (
+            prev_p != p_str or (prev_p and not Path(prev_p).is_file())
+        ):
+            stop_all_inline_media_players()
+        if getattr(self, "_active_mode", "") == "media":
+            self._last_inspected_media_path = p_str
+        self.media_detail_empty_box.visible = False
+        self.media_detail_col.visible = True
         k_lbl, k_tone, k_ico = _MEDIA_KIND_META.get(kind, ("媒体", "neutral", ft.Icons.PERM_MEDIA_OUTLINED))
         if kind == "audio" and item.get("audio_kind"):
             k_lbl = item["audio_kind"]
@@ -1120,11 +1145,15 @@ class LocalAiMediaAndMcpMixin:
                     if int(c_pol.get("max_audios") or 0) > 0:
                         self._selected_model_id = str(cand["id"])
                         self.model_dropdown.value = self._selected_model_id
+                        self.config_service.set_config_value("local_ai_selected_model_id", self._selected_model_id)
                         self._current_session()["model_id"] = self._selected_model_id
+                        self.engine_service.save_sessions(self._sessions)
                         break
         self._pending_speaker_audio = ""
         self._switch_to_mode("studio")
         self._sync_composer_for_capability()
+        self._refresh_top_status()
+        self._render_current_conversation()
         opt_key = f"preset:{pid}"
         valid_keys = {o.key for o in (self.tts_voice_dropdown.options or [])}
         if opt_key in valid_keys:
@@ -1213,14 +1242,23 @@ class LocalAiMediaAndMcpMixin:
                 return
             if is_voice_preset and preset_id:
                 delete_voice_preset(Path(self.config_service.get_data_dir()), preset_id)
-                if str(self.tts_voice_dropdown.value or "") == f"preset:{preset_id}":
+                was_selected = str(self.tts_voice_dropdown.value or "") == f"preset:{preset_id}"
+                if was_selected:
                     self.tts_voice_dropdown.value = ""
                     self.delete_voice_preset_btn.visible = False
+                    if not self._pending_speaker_audio:
+                        self.tts_ref_text_tf.value = ""
                 rec = self._active_model_record()
+                ref_pol = self._active_reference_policy(rec)
                 if rec and str(rec.get("capability")) == "tts":
-                    self._populate_tts_voice_dropdown(rec, self._active_reference_policy(rec))
+                    self._populate_tts_voice_dropdown(rec, ref_pol)
+                    if was_selected:
+                        supports_clone = int(ref_pol.get("max_audios") or 0) > 0
+                        self.tts_ref_text_tf.visible = supports_clone and bool(self._pending_speaker_audio)
+                        self.send_btn.content = "克隆并合成" if (bool(self._pending_speaker_audio) and supports_clone) else "生成语音"
             else:
                 try:
+                    resolved_target = p_obj.resolve()
                     cleanup_inline_audio_cache_for_media(p_obj)
                     p_obj.unlink(missing_ok=True)
                     if item.get("kind") == "video":
@@ -1236,6 +1274,26 @@ class LocalAiMediaAndMcpMixin:
                             )
                             if not other_same_stem:
                                 legacy_sidecar.unlink(missing_ok=True)
+                    sessions_changed = False
+                    for sess in self._sessions or []:
+                        for msg in sess.get("messages") or []:
+                            if not isinstance(msg, dict) or msg.get("role") != "assistant":
+                                continue
+                            svg_ref = str(msg.get("svg_path") or "").strip()
+                            if svg_ref:
+                                try:
+                                    if Path(svg_ref).resolve() == resolved_target:
+                                        msg["svg_path"] = ""
+                                        msg["svg_deleted"] = True
+                                        sessions_changed = True
+                                except OSError:
+                                    pass
+                    if sessions_changed:
+                        try:
+                            self.engine_service.save_sessions(self._sessions)
+                        except Exception:
+                            pass
+                        self._conv_render_sig = None
                 except OSError as exc:
                     self._toast(f"删除失败：{exc}", error=True)
                     return
@@ -1886,6 +1944,7 @@ class LocalAiMediaAndMcpMixin:
 
     def _on_test_ext_mcp(self, srv: dict[str, Any]) -> None:
         sid = srv["id"]
+        owner_dir = getattr(self, "_last_data_dir", None)
         self._mcp_probing_ids.add(sid)
         self._mcp_probe_errors.pop(sid, None)
         self._selected_mcp_id = sid
@@ -1893,18 +1952,28 @@ class LocalAiMediaAndMcpMixin:
         self._safe_update()
 
         def _probe() -> None:
+            tools_res: Optional[list[dict[str, Any]]] = None
+            err_res = ""
             try:
-                tools = self.agent_harness.external_mcp.list_tools(srv, force_refresh=True)
-                self._mcp_probed_tools[sid] = list(tools)
-                self._mcp_probe_errors.pop(sid, None)
-                self._toast(f"连接成功：{srv.get('name') or sid} 共提供 {len(tools)} 个 MCP 工具")
+                tools_res = list(self.agent_harness.external_mcp.list_tools(srv, force_refresh=True))
             except Exception as exc:
-                self._mcp_probe_errors[sid] = str(exc)
-                self._toast(f"MCP 连接失败：{exc}", error=True)
-            finally:
+                err_res = str(exc)
+
+            def _apply() -> None:
+                if owner_dir is not None and getattr(self, "_last_data_dir", None) != owner_dir:
+                    return
+                if tools_res is not None:
+                    self._mcp_probed_tools[sid] = tools_res
+                    self._mcp_probe_errors.pop(sid, None)
+                    self._toast(f"连接成功：{srv.get('name') or sid} 共提供 {len(tools_res)} 个 MCP 工具")
+                else:
+                    self._mcp_probe_errors[sid] = err_res
+                    self._toast(f"MCP 连接失败：{err_res}", error=True)
                 self._mcp_probing_ids.discard(sid)
                 self._render_external_mcp_list()
                 self._safe_update()
+
+            self._run_on_ui(_apply)
 
         threading.Thread(target=_probe, daemon=True, name="ext-mcp-probe").start()
 
@@ -1924,25 +1993,37 @@ class LocalAiMediaAndMcpMixin:
         for k, cfg in mp.items():
             if not isinstance(cfg, dict):
                 continue
+            raw_args = cfg.get("args")
+            if raw_args is None:
+                arg_list: list[str] = []
+            elif isinstance(raw_args, list):
+                arg_list = [str(a) for a in raw_args]
+            else:
+                raise ValueError(f"MCP 服务「{k}」的 args 字段必须为数组 (list)")
             url_s = str(cfg.get("url") or "").strip()
+            url_is_sse = bool(url_s and urlparse(url_s).path.rstrip("/").endswith("/sse"))
             t_mode = str(
                 cfg.get("transport")
-                or ("sse" if url_s.endswith("/sse") else ("streamable_http" if url_s else "stdio"))
+                or ("sse" if url_is_sse else ("streamable_http" if url_s else "stdio"))
             )
-            saved = self.agent_harness.external_mcp.upsert_server(
-                {
-                    "id": str(k),
-                    "name": str(cfg.get("name") or k),
-                    "enabled": bool(cfg.get("enabled", True)),
-                    "transport": t_mode,
-                    "command": str(cfg.get("command") or ""),
-                    "args": list(cfg.get("args") or []),
-                    "env": dict(cfg.get("env") or {}),
-                    "url": url_s,
-                    "headers": dict(cfg.get("headers") or {}),
-                    "auto_approve_actions": bool(cfg.get("auto_approve_actions", False)),
-                }
-            )
+            srv_payload: dict[str, Any] = {
+                "id": _safe_mcp_server_id(str(k)),
+                "name": str(cfg.get("name") or k),
+                "enabled": bool(cfg.get("enabled", True)),
+                "transport": t_mode,
+                "command": str(cfg.get("command") or ""),
+                "args": arg_list,
+                "env": dict(cfg.get("env") or {}),
+                "url": url_s,
+                "headers": dict(cfg.get("headers") or {}),
+                "auto_approve_actions": bool(cfg.get("auto_approve_actions", False)),
+            }
+            if cfg.get("timeout_sec") is not None:
+                try:
+                    srv_payload["timeout_sec"] = int(cfg["timeout_sec"])
+                except (TypeError, ValueError):
+                    pass
+            saved = self.agent_harness.external_mcp.upsert_server(srv_payload)
             last_id = saved["id"]
             added += 1
         if last_id:
@@ -2018,7 +2099,7 @@ class LocalAiMediaAndMcpMixin:
         args_tf = workspace_text_field(
             label="命令参数（空格分隔，仅 stdio 使用）",
             hint_text="例如：-y @modelcontextprotocol/server-filesystem /Users/me/Docs",
-            value=" ".join(shlex.quote(str(a)) if " " in str(a) else str(a) for a in (init_srv.get("args") or [])),
+            value=_format_mcp_args(init_srv.get("args") or []),
             visible=init_trans == "stdio",
         )
         init_env_map = (init_srv.get("env") if init_trans == "stdio" else init_srv.get("headers")) or {}
@@ -2056,16 +2137,25 @@ class LocalAiMediaAndMcpMixin:
             if not nm or not target:
                 self._toast("请填写服务名称及启动命令/URL", error=True)
                 return
-            arg_list = (
-                shlex.split(args_tf.value or "")
-                if t_mode == "stdio" and (args_tf.value or "").strip()
-                else []
-            )
+            if t_mode == "stdio" and (args_tf.value or "").strip():
+                try:
+                    arg_list = shlex.split(args_tf.value or "", posix=(os.name != "nt"))
+                except ValueError as exc:
+                    self._toast(f"命令参数格式有误（请检查引号配对）：{exc}", error=True)
+                    return
+                if os.name == "nt":
+                    arg_list = [
+                        a[1:-1] if len(a) >= 2 and a[0] == a[-1] and a[0] in ('"', "'") else a
+                        for a in arg_list
+                    ]
+            else:
+                arg_list = []
             kv_dict = _parse_kv_lines(env_or_hdr_tf.value or "")
             old_id = str(init_srv.get("id") or "")
+            safe_id = old_id if is_edit and old_id else _safe_mcp_server_id(nm)
             saved = self.agent_harness.external_mcp.upsert_server(
                 {
-                    "id": old_id if is_edit and old_id else nm,
+                    "id": safe_id,
                     "name": nm,
                     "enabled": bool(init_srv.get("enabled", True)),
                     "transport": t_mode,
@@ -2075,6 +2165,7 @@ class LocalAiMediaAndMcpMixin:
                     "url": "" if t_mode == "stdio" else target,
                     "headers": {} if t_mode == "stdio" else kv_dict,
                     "auto_approve_actions": bool(init_srv.get("auto_approve_actions", False)),
+                    "timeout_sec": init_srv.get("timeout_sec", 25),
                 }
             )
             self._selected_mcp_id = saved["id"]

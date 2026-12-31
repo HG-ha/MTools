@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 from pathlib import Path
+import os
 import re
+import threading
 import time
 import xml.etree.ElementTree as ET
 from typing import Any, Optional
@@ -185,22 +187,32 @@ def _inspect_svg_preview_meta(svg_code: str) -> str:
 
 
 def _strip_svg_block_from_markdown(ans_txt: str, svg_code: str) -> str:
-    """当消息已提取完整 SVG 预览卡片时，剔除正文中的大段原始 <svg> XML 代码，仅保留伴随文字说明。"""
+    """当消息已提取完整 SVG 预览卡片时，仅剔除正文中与 svg_code 匹配的原始 <svg> 代码，保留行内代码与其它说明。"""
     if not ans_txt or not svg_code:
         return ans_txt
-    cleaned = re.sub(
-        r"```(?:svg|xml|html)?\s*<svg\b[^>]*>.*?</svg>\s*```",
-        "",
-        ans_txt,
+    target_norm = " ".join(svg_code.strip().split())
+    if not target_norm:
+        return ans_txt
+
+    token_re = re.compile(
+        r"(?P<fence>`{3,})(?:svg|xml|html)?[ \t]*\r?\n?(?P<fsvg><svg\b[^>]*>.*?</svg>)\s*(?P=fence)"
+        r"|(?P<inline>`+)[\s\S]*?(?P=inline)"
+        r"|(?P<bare><svg\b[^>]*>.*?</svg>)",
         flags=re.IGNORECASE | re.DOTALL,
     )
-    cleaned = re.sub(
-        r"<svg\b[^>]*>.*?</svg>",
-        "",
-        cleaned,
-        flags=re.IGNORECASE | re.DOTALL,
-    )
-    return cleaned.strip()
+
+    def _replace(match: re.Match[str]) -> str:
+        fsvg = match.group("fsvg")
+        if fsvg is not None:
+            return "" if " ".join(fsvg.strip().split()) == target_norm else match.group(0)
+        if match.group("inline") is not None:
+            return match.group(0)
+        bare = match.group("bare")
+        if bare is not None:
+            return "" if " ".join(bare.strip().split()) == target_norm else match.group(0)
+        return match.group(0)
+
+    return token_re.sub(_replace, ans_txt).strip()
 
 
 def _friendly_model_name(raw: str) -> str:
@@ -432,46 +444,94 @@ def format_embedded_voice_option(voice_id: str) -> tuple[int, str]:
     return 80, f"{pretty} ({vid})" if pretty.lower() != low or "_" in vid else f"预置音色 · {pretty} ({vid})"
 
 
+_VOICE_PRESETS_LOCK = threading.Lock()
+
+
 def _voice_presets_dir(data_dir: Path) -> Path:
     return Path(data_dir) / "models" / "gguf" / "voice_presets"
 
 
-def list_saved_voice_presets(data_dir: Path) -> list[dict[str, str]]:
-    """读取用户保存在本地常用音色库中的参考人声预设（供所有零样本克隆 TTS 模型共享选用）。"""
+def _resolve_preset_audio_path(vdir_resolved: Path, fname: str) -> Optional[Path]:
+    if not fname:
+        return None
+    try:
+        ap = (vdir_resolved / fname).resolve()
+        if not ap.is_relative_to(vdir_resolved):
+            return None
+        return ap
+    except (OSError, ValueError):
+        return None
+
+
+def _read_raw_voice_presets_strict(vdir: Path) -> list[dict[str, str]]:
+    """严格读取 presets.json：文件不存在返回 []；文件损坏则抛异常，避免写操作静默覆盖丢失用户数据。"""
     import json
 
-    vdir = _voice_presets_dir(data_dir)
     idx_file = vdir / "presets.json"
+    if not idx_file.exists():
+        return []
+    raw = json.loads(idx_file.read_text(encoding="utf-8"))
+    if not isinstance(raw, list):
+        raise ValueError("presets.json 格式异常（顶层不是数组）")
     out: list[dict[str, str]] = []
-    if idx_file.is_file():
+    for it in raw:
+        if not isinstance(it, dict):
+            continue
+        pid = str(it.get("id") or "").strip()
+        name = str(it.get("name") or "").strip()
+        fname = str(it.get("audio_file") or "").strip()
+        if not (pid and name and fname):
+            continue
+        out.append({
+            "id": pid,
+            "name": name,
+            "audio_file": fname,
+            "ref_text": str(it.get("ref_text") or "").strip(),
+        })
+    return out
+
+
+def _write_voice_presets_atomic(vdir: Path, items: list[dict[str, str]]) -> None:
+    import json
+
+    vdir.mkdir(parents=True, exist_ok=True)
+    idx_file = vdir / "presets.json"
+    tmp_file = vdir / f"presets.json.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        tmp_file.write_text(json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp_file, idx_file)
+    except Exception:
         try:
-            items = json.loads(idx_file.read_text(encoding="utf-8"))
-            if isinstance(items, list):
-                for it in items:
-                    if not isinstance(it, dict):
-                        continue
-                    pid = str(it.get("id") or "").strip()
-                    name = str(it.get("name") or "").strip()
-                    fname = str(it.get("audio_file") or "").strip()
-                    if not (pid and name and fname):
-                        continue
-                    ap = vdir / fname
-                    if ap.is_file():
-                        out.append({
-                            "id": pid,
-                            "name": name,
-                            "audio_file": fname,
-                            "audio_path": str(ap),
-                            "ref_text": str(it.get("ref_text") or "").strip(),
-                        })
-        except Exception:
+            tmp_file.unlink(missing_ok=True)
+        except OSError:
             pass
+        raise
+
+
+def list_saved_voice_presets(data_dir: Path) -> list[dict[str, str]]:
+    """读取用户保存在本地常用音色库中的参考人声预设（供所有零样本克隆 TTS 模型共享选用）。"""
+    vdir = _voice_presets_dir(data_dir)
+    out: list[dict[str, str]] = []
+    try:
+        vdir_res = vdir.resolve()
+        items = _read_raw_voice_presets_strict(vdir)
+    except Exception:
+        return out
+    for it in items:
+        ap = _resolve_preset_audio_path(vdir_res, it["audio_file"])
+        if ap is not None and ap.is_file():
+            out.append({
+                "id": it["id"],
+                "name": it["name"],
+                "audio_file": it["audio_file"],
+                "audio_path": str(ap),
+                "ref_text": it.get("ref_text", ""),
+            })
     return out
 
 
 def save_voice_preset(data_dir: Path, name: str, src_audio: Path, ref_text: str = "") -> dict[str, str]:
-    """将一段参考音频复制存入本地常用音色库。"""
-    import json
+    """将一段参考音频复制存入本地常用音色库（原子落盘，遇到损坏索引时不覆盖原文件）。"""
     import shutil
     import uuid
 
@@ -480,94 +540,93 @@ def save_voice_preset(data_dir: Path, name: str, src_audio: Path, ref_text: str 
         raise FileNotFoundError(f"参考音频文件不存在: {src_p}")
     clean_name = str(name or "").strip() or src_p.stem[:24] or "自定义音色"
     vdir = _voice_presets_dir(data_dir)
-    vdir.mkdir(parents=True, exist_ok=True)
     pid = uuid.uuid4().hex[:10]
     ext = src_p.suffix.lower() if src_p.suffix.lower() in (".wav", ".mp3", ".flac", ".m4a", ".ogg") else ".wav"
     fname = f"voice_{pid}{ext}"
-    dst_p = vdir / fname
-    shutil.copy2(src_p, dst_p)
-
-    current = list_saved_voice_presets(data_dir)
-    raw_items = [
-        {
-            "id": it["id"],
-            "name": it["name"],
-            "audio_file": it["audio_file"],
-            "ref_text": it.get("ref_text", ""),
+    with _VOICE_PRESETS_LOCK:
+        try:
+            raw_items = _read_raw_voice_presets_strict(vdir)
+        except Exception as exc:
+            raise RuntimeError(f"音色库索引文件已损坏，已阻止覆盖写入：{exc}") from exc
+        vdir.mkdir(parents=True, exist_ok=True)
+        dst_p = vdir / fname
+        shutil.copy2(src_p, dst_p)
+        new_rec = {
+            "id": pid,
+            "name": clean_name,
+            "audio_file": fname,
+            "ref_text": str(ref_text or "").strip(),
         }
-        for it in current
-    ]
-    new_rec = {
-        "id": pid,
-        "name": clean_name,
-        "audio_file": fname,
-        "ref_text": str(ref_text or "").strip(),
-    }
-    raw_items.insert(0, new_rec)
-    (vdir / "presets.json").write_text(json.dumps(raw_items, ensure_ascii=False, indent=2), encoding="utf-8")
+        raw_items.insert(0, new_rec)
+        try:
+            _write_voice_presets_atomic(vdir, raw_items)
+        except Exception:
+            try:
+                dst_p.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     return {**new_rec, "audio_path": str(dst_p)}
 
 
 def delete_voice_preset(data_dir: Path, preset_id: str) -> bool:
-    """从本地常用音色库删除指定音色预设。"""
-    import json
-
+    """从本地常用音色库删除指定音色预设（原子落盘，遇到损坏索引时不覆盖原文件）。"""
     pid = str(preset_id or "").strip()
     if not pid:
         return False
     vdir = _voice_presets_dir(data_dir)
-    current = list_saved_voice_presets(data_dir)
-    kept: list[dict[str, str]] = []
-    removed = False
-    for it in current:
-        if it["id"] == pid:
-            removed = True
-            try:
-                Path(it["audio_path"]).unlink(missing_ok=True)
-            except OSError:
-                pass
-        else:
-            kept.append({
-                "id": it["id"],
-                "name": it["name"],
-                "audio_file": it["audio_file"],
-                "ref_text": it.get("ref_text", ""),
-            })
-    if removed:
-        vdir.mkdir(parents=True, exist_ok=True)
-        (vdir / "presets.json").write_text(json.dumps(kept, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _VOICE_PRESETS_LOCK:
+        try:
+            vdir_res = vdir.resolve()
+            current = _read_raw_voice_presets_strict(vdir)
+        except Exception as exc:
+            raise RuntimeError(f"音色库索引文件已损坏，已阻止覆盖写入：{exc}") from exc
+        kept: list[dict[str, str]] = []
+        removed_paths: list[Path] = []
+        removed = False
+        for it in current:
+            if it["id"] == pid:
+                removed = True
+                ap = _resolve_preset_audio_path(vdir_res, it["audio_file"])
+                if ap is not None:
+                    removed_paths.append(ap)
+            else:
+                kept.append(it)
+        if removed:
+            _write_voice_presets_atomic(vdir, kept)
+            for ap in removed_paths:
+                try:
+                    ap.unlink(missing_ok=True)
+                except OSError:
+                    pass
     return removed
 
 
 def update_voice_preset(data_dir: Path, preset_id: str, name: str, ref_text: str = "") -> bool:
-    """修改本地常用音色库中指定音色的名称与样本原台词。"""
-    import json
-
+    """修改本地常用音色库中指定音色的名称与样本原台词（原子落盘，遇到损坏索引时不覆盖原文件）。"""
     pid = str(preset_id or "").strip()
     clean_name = str(name or "").strip()
     if not pid or not clean_name:
         return False
     vdir = _voice_presets_dir(data_dir)
-    current = list_saved_voice_presets(data_dir)
-    updated = False
-    raw_items: list[dict[str, str]] = []
-    for it in current:
-        if it["id"] == pid:
-            updated = True
-            raw_items.append({
-                "id": it["id"],
-                "name": clean_name,
-                "audio_file": it["audio_file"],
-                "ref_text": str(ref_text or "").strip(),
-            })
-        else:
-            raw_items.append({
-                "id": it["id"],
-                "name": it["name"],
-                "audio_file": it["audio_file"],
-                "ref_text": it.get("ref_text", ""),
-            })
-    if updated:
-        vdir.mkdir(parents=True, exist_ok=True)
-        (vdir / "presets.json").write_text(json.dumps(raw_items, ensure_ascii=False, indent=2), encoding="utf-8")
+    with _VOICE_PRESETS_LOCK:
+        try:
+            current = _read_raw_voice_presets_strict(vdir)
+        except Exception as exc:
+            raise RuntimeError(f"音色库索引文件已损坏，已阻止覆盖写入：{exc}") from exc
+        updated = False
+        raw_items: list[dict[str, str]] = []
+        for it in current:
+            if it["id"] == pid:
+                updated = True
+                raw_items.append({
+                    "id": it["id"],
+                    "name": clean_name,
+                    "audio_file": it["audio_file"],
+                    "ref_text": str(ref_text or "").strip(),
+                })
+            else:
+                raw_items.append(it)
+        if updated:
+            _write_voice_presets_atomic(vdir, raw_items)
     return updated

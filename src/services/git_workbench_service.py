@@ -675,17 +675,17 @@ class GitWorkbenchService:
                 text = "\n".join(lines).strip()
         return text.strip("\"'` \n")
 
-    def suggest_commit_message(
+    def suggest_commit_message_with_meta(
         self,
         status: dict[str, Any],
         diff_text: str,
         *,
         llm_fn: Optional[Callable[[str], str]] = None,
-    ) -> str:
-        """根据状态与 diff 生成 Conventional Commit 提交信息；可选接入 LLM 润色。"""
+    ) -> tuple[str, bool]:
+        """根据状态与 diff 生成 Conventional Commit 提交信息，并返回 (message, used_llm)。"""
         heuristic = self._build_heuristic_commit(status, diff_text)
         if llm_fn is None:
-            return heuristic
+            return heuristic, False
 
         staged = list(status.get("staged") or [])
         target_items = staged if staged else (list(status.get("unstaged") or []) + list(status.get("untracked") or []))
@@ -702,10 +702,21 @@ class GitWorkbenchService:
         try:
             refined = self._clean_llm_commit(llm_fn(prompt))
             if refined:
-                return refined
+                return refined, True
         except Exception:
             pass
-        return heuristic
+        return heuristic, False
+
+    def suggest_commit_message(
+        self,
+        status: dict[str, Any],
+        diff_text: str,
+        *,
+        llm_fn: Optional[Callable[[str], str]] = None,
+    ) -> str:
+        """根据状态与 diff 生成 Conventional Commit 提交信息；可选接入 LLM 润色。"""
+        msg, _used_llm = self.suggest_commit_message_with_meta(status, diff_text, llm_fn=llm_fn)
+        return msg
 
     def build_review_summary(self, diff_text: str) -> dict[str, Any]:
         """分析 unified diff 的增删行数并检测常见风险模式。"""

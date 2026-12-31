@@ -20,22 +20,28 @@ import ast
 import asyncio
 from dataclasses import dataclass, field
 import hashlib
+import ipaddress
+import itertools
 import json
+import locale
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
+from urllib.parse import urlparse
 import uuid
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 from mcp_server.tool_ids import TOOL_ID_MAP
 from services._local_ai_engine.agent_catalog import canonical_id
 from services._local_ai_engine.agent_turn import AgentTurn
 from services._local_ai_engine.desktop_context import DesktopContext, checkpoint
+from services._local_ai_engine.web_and_runtime_utils import _terminate_proc_tree
 
 
 # ── 1. 宽松 JSON 修复与多格式 Tool-Call / 复读检测 ──
@@ -98,7 +104,7 @@ def repair_llm_json(raw: Any) -> dict[str, Any]:
         try:
             lit = ast.literal_eval(sub)
             if isinstance(lit, dict):
-                return {str(k): v for k, v in lit.items()}
+                return json.loads(json.dumps({str(k): v for k, v in lit.items()}, ensure_ascii=False, default=str))
         except Exception:
             pass
     return {}
@@ -112,13 +118,15 @@ def extract_inline_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
 
     for idx, m in enumerate(_QWEN_TOOL_CALL_RE.finditer(text)):
         obj = repair_llm_json(m.group(1))
-        name = str(obj.get("name") or (obj.get("function") or {}).get("name") or "").strip()
+        fn_field = obj.get("function")
+        nested_name = fn_field.get("name") if isinstance(fn_field, dict) else None
+        name = str(obj.get("name") or nested_name or "").strip()
         if not name:
             continue
         args = obj.get("arguments") if "arguments" in obj else obj.get("parameters", {})
         if not isinstance(args, dict):
             args = repair_llm_json(args)
-        args_json = json.dumps(args, ensure_ascii=False)
+        args_json = json.dumps(args, ensure_ascii=False, default=str)
         calls.append({
             "id": f"call_xml_{idx}_{uuid.uuid4().hex[:6]}",
             "type": "function",
@@ -139,7 +147,7 @@ def extract_inline_tool_calls(text: str) -> tuple[str, list[dict[str, Any]]]:
                 args_dsml[k] = json.loads(v_raw)
             except Exception:
                 args_dsml[k] = v_raw
-        args_json = json.dumps(args_dsml, ensure_ascii=False)
+        args_json = json.dumps(args_dsml, ensure_ascii=False, default=str)
         calls.append({
             "id": f"call_dsml_{idx}_{uuid.uuid4().hex[:6]}",
             "type": "function",
@@ -464,15 +472,25 @@ class AgentConfirmationBroker:
         timeout_sec: float = 300.0,
     ) -> str:
         deadline = time.monotonic() + max(5.0, timeout_sec)
-        while time.monotonic() < deadline:
+        while True:
             if cancel_event is not None and cancel_event.is_set():
                 self.resolve(ticket.ticket_id, "deny")
                 break
-            if ticket.event.wait(timeout=0.15):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.resolve(ticket.ticket_id, "deny")
+                break
+            if ticket.event.wait(timeout=min(0.15, remaining)):
                 break
         with self._lock:
             self._tickets.pop(ticket.ticket_id, None)
-        return ticket.verdict or "deny"
+            return ticket.verdict or "deny"
+
+    def clear_session_grants(self, session_id: str) -> None:
+        if not session_id:
+            return
+        with self._lock:
+            self._session_grants.pop(session_id, None)
 
     def cancel_session(self, session_id: str) -> None:
         with self._lock:
@@ -484,6 +502,106 @@ class AgentConfirmationBroker:
 
 
 # ── 4. 外部 MCP 客户端桥接 (stdio + streamable_http + sse) ──
+
+_VALID_MCP_TRANSPORTS = frozenset({"stdio", "sse", "streamable_http"})
+_METADATA_HOSTS = frozenset({"metadata.google.internal", "169.254.169.254", "fd00:ec2::254"})
+
+
+def _safe_timeout_sec(raw: Any, default: int = 25) -> int:
+    if isinstance(raw, bool) or raw is None or raw == "":
+        return default
+    try:
+        val = int(float(raw))
+    except (TypeError, ValueError):
+        return default
+    return max(5, min(120, val))
+
+
+def _slugify_server_id(raw_id: Any, fallback_name: Any = "") -> str:
+    base = str(raw_id or fallback_name or "").strip()
+    slug = re.sub(r"[^A-Za-z0-9._-]+", "-", base).strip(".-_")
+    if slug:
+        return slug
+    if base:
+        return f"mcp-{hashlib.sha1(base.encode('utf-8')).hexdigest()[:8]}"
+    return "mcp"
+
+
+def _validate_mcp_url(raw_url: str) -> str:
+    url = str(raw_url or "").strip()
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"不支持或无效的 MCP URL（仅允许 http/https）: {url}")
+    host_low = parsed.hostname.strip().lower().rstrip(".")
+    if host_low in _METADATA_HOSTS:
+        raise ValueError(f"出于安全策略，禁止连接云元数据地址: {parsed.hostname}")
+    try:
+        ip = ipaddress.ip_address(host_low)
+        if ip.is_link_local:
+            raise ValueError(f"出于安全策略，禁止连接链路本地地址: {parsed.hostname}")
+    except ValueError as exc:
+        if "禁止连接" in str(exc):
+            raise
+    return url
+
+
+def _run_coro_with_cancel(
+    coro,
+    timeout_s: float,
+    cancel_event: Optional[threading.Event] = None,
+):
+    """在独立事件循环中执行协程，支持 cancel_event 中断与运行中事件循环线程隔离。"""
+    async def _runner():
+        task = asyncio.create_task(coro)
+        deadline = time.monotonic() + max(1.0, float(timeout_s))
+        try:
+            while not task.done():
+                if cancel_event is not None and cancel_event.is_set():
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    raise InterruptedError("已取消外部 MCP 调用")
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    task.cancel()
+                    try:
+                        await task
+                    except asyncio.CancelledError:
+                        pass
+                    raise TimeoutError(f"外部 MCP 调用超时（>{int(timeout_s)}s）")
+                done, _ = await asyncio.wait({task}, timeout=min(0.1, remaining))
+                if done:
+                    break
+            return task.result()
+        except asyncio.CancelledError as exc:
+            task.cancel()
+            raise InterruptedError("已取消外部 MCP 调用") from exc
+
+    try:
+        asyncio.get_running_loop()
+        in_running_loop = True
+    except RuntimeError:
+        in_running_loop = False
+
+    if not in_running_loop:
+        return asyncio.run(_runner())
+
+    box: dict[str, Any] = {}
+
+    def _worker() -> None:
+        try:
+            box["result"] = asyncio.run(_runner())
+        except BaseException as exc:
+            box["error"] = exc
+
+    th = threading.Thread(target=_worker, daemon=True, name="McpAsyncBridge")
+    th.start()
+    th.join()
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
 
 def detect_cua_driver_binary() -> Optional[Path]:
     candidates = [
@@ -527,6 +645,7 @@ class ExternalMcpManager:
     def __init__(self, config_service: Any) -> None:
         self.config_service = config_service
         self._tools_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+        self._cache_epoch: int = 0
         self._lock = threading.RLock()
 
     def list_servers(self) -> list[dict[str, Any]]:
@@ -541,44 +660,73 @@ class ExternalMcpManager:
         for s in servers:
             if not isinstance(s, dict):
                 continue
-            sid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(s.get("id") or s.get("name") or "").strip()).strip("-")
-            if not sid or sid in seen:
+            sid = _slugify_server_id(s.get("id"), s.get("name"))
+            sid_key = sid.lower()
+            if not sid or sid_key in seen:
                 continue
-            seen.add(sid)
+            seen.add(sid_key)
+            raw_transport = str(
+                s.get("transport") or ("streamable_http" if s.get("url") else "stdio")
+            ).strip().lower()
+            if raw_transport not in _VALID_MCP_TRANSPORTS:
+                raise ValueError(f"不支持的 MCP transport: {raw_transport}（可选: stdio / sse / streamable_http）")
+            raw_args = s.get("args")
+            clean_args = [str(a) for a in raw_args if a is not None] if isinstance(raw_args, (list, tuple)) else []
+            raw_env = s.get("env")
+            clean_env = (
+                {str(k): str(v) for k, v in raw_env.items() if str(k).strip()}
+                if isinstance(raw_env, dict)
+                else {}
+            )
+            raw_headers = s.get("headers")
+            clean_headers = (
+                {str(k): str(v) for k, v in raw_headers.items() if str(k).strip()}
+                if isinstance(raw_headers, dict)
+                else {}
+            )
+            timeout_val = _safe_timeout_sec(s.get("timeout_sec"), default=25)
             cleaned.append({
                 "id": sid,
                 "name": str(s.get("name") or sid).strip(),
                 "enabled": bool(s.get("enabled", True)),
-                "transport": str(s.get("transport") or ("streamable_http" if s.get("url") else "stdio")).lower(),
+                "transport": raw_transport,
                 "command": str(s.get("command") or "").strip(),
-                "args": [str(a) for a in (s.get("args") or []) if str(a).strip()],
-                "env": {str(k): str(v) for k, v in (s.get("env") or {}).items()},
+                "args": clean_args,
+                "env": clean_env,
                 "url": str(s.get("url") or "").strip(),
-                "headers": {str(k): str(v) for k, v in (s.get("headers") or {}).items()},
+                "headers": clean_headers,
                 "auto_approve_actions": bool(s.get("auto_approve_actions", False)),
-                "timeout_sec": max(5, min(120, int(s.get("timeout_sec") or 25))),
+                "timeout_sec": timeout_val,
             })
-        self.config_service.set_config_value(self.CONFIG_KEY, cleaned)
         with self._lock:
+            self.config_service.set_config_value(self.CONFIG_KEY, cleaned)
+            self._cache_epoch += 1
             self._tools_cache.clear()
 
     def upsert_server(self, server_dict: dict[str, Any]) -> dict[str, Any]:
-        cur = self.list_servers()
-        sid = re.sub(r"[^A-Za-z0-9._-]+", "-", str(server_dict.get("id") or server_dict.get("name") or "mcp")).strip("-")
-        server_dict = {**server_dict, "id": sid}
-        replaced = False
-        for i, item in enumerate(cur):
-            if item["id"] == sid:
-                cur[i] = server_dict
-                replaced = True
-                break
-        if not replaced:
-            cur.append(server_dict)
-        self.save_servers(cur)
-        return next(x for x in self.list_servers() if x["id"] == sid)
+        with self._lock:
+            cur = self.list_servers()
+            sid = _slugify_server_id(server_dict.get("id"), server_dict.get("name"))
+            sid_low = sid.lower()
+            entry = {**server_dict, "id": sid}
+            replaced = False
+            for i, item in enumerate(cur):
+                if str(item.get("id") or "").lower() == sid_low:
+                    cur[i] = entry
+                    replaced = True
+                    break
+            if not replaced:
+                cur.append(entry)
+            self.save_servers(cur)
+            found = next((x for x in self.list_servers() if str(x.get("id") or "").lower() == sid_low), None)
+            if found is None:
+                raise ValueError(f"保存 MCP 服务失败: {sid}")
+            return found
 
     def remove_server(self, server_id: str) -> None:
-        self.save_servers([s for s in self.list_servers() if s["id"] != server_id])
+        target_low = str(server_id or "").strip().lower()
+        with self._lock:
+            self.save_servers([s for s in self.list_servers() if str(s.get("id") or "").lower() != target_low])
 
     def find_enabled_server(self, key: str) -> Optional[dict[str, Any]]:
         k = (key or "").strip().lower()
@@ -592,47 +740,68 @@ class ExternalMcpManager:
     async def _with_session_async(self, server: dict[str, Any], op_coro):
         from mcp import ClientSession, StdioServerParameters
         from mcp.client.sse import sse_client
-        from mcp.client.stdio import stdio_client
-        from mcp.client.streamable_http import streamable_http_client
+        from mcp.client.stdio import get_default_environment, stdio_client
+        from mcp.client.streamable_http import create_mcp_http_client, streamable_http_client
 
-        transport = str(server.get("transport") or "stdio").lower()
+        transport = str(server.get("transport") or "stdio").strip().lower()
+        timeout_s = float(_safe_timeout_sec(server.get("timeout_sec"), default=25))
         if transport == "stdio":
             cmd = str(server.get("command") or "").strip()
             if not cmd:
                 raise RuntimeError(f"MCP 服务 {server['id']} 未配置启动命令")
-            env_merged = os.environ.copy()
-            env_merged.update({str(k): str(v) for k, v in (server.get("env") or {}).items()})
+            env_merged = dict(get_default_environment())
+            env_raw = server.get("env")
+            if isinstance(env_raw, dict):
+                env_merged.update({str(k): str(v) for k, v in env_raw.items() if str(k).strip()})
             params = StdioServerParameters(command=cmd, args=list(server.get("args") or []), env=env_merged)
             with open(os.devnull, "w", encoding="utf-8") as devnull:
-                async with stdio_client(params, errlog=devnull) as (read_s, write_s):
+                async with stdio_client(params, errlog=devnull) as streams:
+                    read_s, write_s = streams[0], streams[1]
                     async with ClientSession(read_s, write_s) as sess:
                         await sess.initialize()
                         return await op_coro(sess)
         elif transport == "sse":
-            url = str(server.get("url") or "").strip()
-            async with sse_client(url, headers=server.get("headers") or None) as (read_s, write_s):
+            url = _validate_mcp_url(str(server.get("url") or ""))
+            headers = dict(server.get("headers") or {}) if isinstance(server.get("headers"), dict) else {}
+            async with sse_client(
+                url,
+                headers=headers or None,
+                timeout=timeout_s,
+                sse_read_timeout=max(timeout_s, 60.0),
+                httpx_client_factory=create_mcp_http_client,
+            ) as streams:
+                read_s, write_s = streams[0], streams[1]
                 async with ClientSession(read_s, write_s) as sess:
                     await sess.initialize()
                     return await op_coro(sess)
         else:
-            import httpx
+            import httpx2
 
-            url = str(server.get("url") or "").strip()
-            headers = dict(server.get("headers") or {})
-            async with httpx.AsyncClient(headers=headers or None, timeout=30.0) as hc:
-                async with streamable_http_client(url, http_client=hc) as (read_s, write_s):
+            url = _validate_mcp_url(str(server.get("url") or ""))
+            headers = dict(server.get("headers") or {}) if isinstance(server.get("headers"), dict) else {}
+            timeout_cfg = httpx2.Timeout(timeout_s, read=max(timeout_s, 60.0))
+            async with create_mcp_http_client(headers=headers or None, timeout=timeout_cfg) as hc:
+                async with streamable_http_client(url, http_client=hc) as streams:
+                    read_s, write_s = streams[0], streams[1]
                     async with ClientSession(read_s, write_s) as sess:
                         await sess.initialize()
                         return await op_coro(sess)
 
-    def list_tools(self, server: dict[str, Any], *, force_refresh: bool = False) -> list[dict[str, Any]]:
+    def list_tools(
+        self,
+        server: dict[str, Any],
+        *,
+        force_refresh: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> list[dict[str, Any]]:
         sid = server["id"]
         with self._lock:
             cached = self._tools_cache.get(sid)
             if not force_refresh and cached and (time.monotonic() - cached[0]) < 300.0:
                 return list(cached[1])
+            epoch = self._cache_epoch
 
-        timeout_s = float(server.get("timeout_sec") or 20)
+        timeout_s = float(_safe_timeout_sec(server.get("timeout_sec"), default=20))
 
         async def _fetch(sess):
             from mcp.types import PaginatedRequestParams
@@ -659,16 +828,35 @@ class ExternalMcpManager:
                     raise RuntimeError("MCP 工具目录分页异常，请检查服务返回的游标")
                 seen.add(cursor)
 
-        tools = asyncio.run(asyncio.wait_for(self._with_session_async(server, _fetch), timeout=timeout_s))
+        tools = _run_coro_with_cancel(self._with_session_async(server, _fetch), timeout_s, cancel_event)
         with self._lock:
-            self._tools_cache[sid] = (time.monotonic(), tools)
+            if self._cache_epoch == epoch:
+                self._tools_cache[sid] = (time.monotonic(), tools)
         return tools
 
-    def call_tool(self, server: dict[str, Any], tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
-        timeout_s = float(server.get("timeout_sec") or 30)
+    def call_tool(
+        self,
+        server: dict[str, Any],
+        tool_name: str,
+        arguments: dict[str, Any],
+        *,
+        cancel_event: Optional[threading.Event] = None,
+    ) -> dict[str, Any]:
+        timeout_s = float(_safe_timeout_sec(server.get("timeout_sec"), default=30))
 
         async def _invoke(sess):
+            from mcp import types as mcp_types
+
             res = await sess.call_tool(tool_name, arguments or {})
+            input_req_cls = getattr(mcp_types, "InputRequiredResult", None)
+            if input_req_cls is not None and isinstance(res, input_req_cls):
+                return {
+                    "ok": False,
+                    "server": server["id"],
+                    "tool": tool_name,
+                    "output": "",
+                    "error": "外部 MCP 工具要求额外的交互式输入 (InputRequiredResult)，当前不支持自动应答",
+                }
             is_err = bool(getattr(res, "is_error", False) or getattr(res, "isError", False))
             texts: list[str] = []
             for blk in getattr(res, "content", []) or []:
@@ -692,7 +880,7 @@ class ExternalMcpManager:
                 result["error"] = result["output"][:500] or "MCP 服务返回执行错误"
             return result
 
-        return asyncio.run(asyncio.wait_for(self._with_session_async(server, _invoke), timeout=timeout_s))
+        return _run_coro_with_cancel(self._with_session_async(server, _invoke), timeout_s, cancel_event)
 
 
 # ── 5. MTools 内置进程内工具目录确保初始化 ──
@@ -788,54 +976,313 @@ class LocalAgentHarness:
 
     # ── 工具风险判定 ──
 
+    _SENSITIVE_FILE_NAMES = frozenset({
+        ".env", "config.json", "config.dat", ".vault_key", "mcp_profiles.dat",
+        ".npmrc", ".pypirc", ".netrc", ".git-credentials",
+        "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa",
+        "credentials", "credentials.json", ".credentials",
+    })
+    _SENSITIVE_DIR_NAMES = frozenset({".ssh", ".aws", ".gnupg", ".kube", ".docker", ".azure"})
+    _SAFE_SANDBOX_OUTPUT_TOOL_IDS = frozenset({
+        # 图片（排除 image.search 外发搜索）
+        "image.compress", "image.format", "image.resize", "image.crop", "image.rotate",
+        "image.background", "image.watermark", "image.watermark_remove", "image.info",
+        "image.exif", "image.qrcode", "image.to_base64", "image.gif", "image.enhance",
+        "image.depth", "image.face_swap", "image.puzzle.merge", "image.puzzle.split",
+        "image.ocr", "image.color_space", "image.border", "image.face_blur",
+        "image.qrcode_decode", "image.doc_scan", "image.app_icon", "image.screenshot_beautify",
+        "image.dedup", "image.diff", "image.palette", "image.filter", "image.blind_watermark",
+        "image.social_ascii", "image.subtitle_long", "image.sprite_sheet", "image.exif_gps",
+        "image.wcag_wallpaper", "image.scroll_stitch",
+        # 音频（排除 audio.live_transcribe 麦克风录音）
+        "audio.format", "audio.compress", "audio.speed", "audio.vocal_extraction",
+        "audio.to_text", "audio.text_to_speech", "audio.edit", "audio.effects",
+        "audio.split_track",
+        # 视频（排除 video.screen_record 录屏）
+        "video.compress", "video.convert", "video.extract_audio", "video.speed",
+        "video.vocal_separation", "video.watermark", "video.repair", "video.enhance",
+        "video.interpolation", "video.subtitle_remove", "video.subtitle", "video.ts_merge",
+        "video.silence_remove", "video.trim_merge", "video.to_gif", "video.media_info",
+        "video.subtitle_tool", "video.transform", "video.bgm_mix", "video.contact_sheet",
+        "video.compose_fx", "video.depth", "video.face_swap",
+        # 纯离线文档/计算/转换工具（默认输出到 get_output_dir 或内存返回）
+        "others.pdf_tool", "others.docx_tool", "others.id_photo", "others.file_hash",
+        "others.svg_tool", "others.archive_tool", "others.pii_redact", "others.unit_calc",
+        "others.data_chart", "others.shamir_secret", "others.excel_tool",
+        "others.pptx_epub_tool", "others.screen_ruler_picker",
+        # 纯离线开发格式化/编码/计算工具
+        "dev.base64_to_image", "dev.encoding", "dev.json_viewer", "dev.encoder_decoder",
+        "dev.regex_tester", "dev.timestamp_tool", "dev.jwt_tool", "dev.uuid_generator",
+        "dev.color_tool", "dev.format_convert", "dev.text_diff", "dev.crypto_tool",
+        "dev.sql_formatter", "dev.cron_tool", "dev.subnet_calc", "dev.json_to_code",
+        "dev.curl_convert", "dev.json_query_diff", "dev.csv_tool", "dev.url_parser",
+        "dev.radix_calc", "dev.keygen", "dev.text_process", "dev.mock_data",
+        "dev.chmod_cheatsheet", "dev.totp_tool", "dev.docker_convert", "dev.config_gen",
+        "dev.id_inspector", "dev.unicode_inspector", "dev.log_analyzer", "dev.web_css_tool",
+        "dev.llm_token", "dev.hex_inspector", "dev.git_changelog", "dev.mermaid_table",
+        "dev.har_analyzer", "dev.infra_config_tool",
+    })
+    _CONFIRM_TOOL_LABELS: dict[str, str] = {
+        "others.file_encrypt": "文件加密或解密",
+        "dev.ftp_server": "启动 FTP 服务",
+        "dev.local_server": "启动本地 HTTP 服务",
+        "dev.reverse_proxy": "启动反向代理",
+        "dev.http_client": "发起 HTTP 网络请求",
+        "dev.http_bench": "发起 HTTP 压测",
+        "dev.http_probe": "发起 HTTP 探测",
+        "dev.redis_manager": "操作 Redis 数据库",
+        "dev.sqlite_viewer": "操作 SQLite 数据库",
+        "others.folder_watcher": "监控本地目录",
+        "others.clipboard_history": "访问系统剪贴板",
+        "others.file_to_url": "发送本地数据",
+        "others.image_to_url": "发送本地数据",
+        "others.lan_transfer": "局域网传输",
+        "image.search": "发送本地数据",
+        "others.batch_rename": "批量或系统操作",
+        "others.dir_sync": "批量或系统操作",
+        "others.workflow": "批量或系统操作",
+        "others.windows_update": "批量或系统操作",
+        "dev.remote_manager": "批量或系统操作",
+        "dev.docker_panel": "批量或系统操作",
+        "dev.cloud_dns": "批量或系统操作",
+        "dev.git_workbench": "批量或系统操作",
+    }
+
+    @staticmethod
+    def _format_preview(text: str, *, max_chars: int = 4000) -> tuple[str, bool]:
+        if len(text) <= max_chars:
+            return text, False
+        omitted_chars = len(text) - max_chars
+        omitted_lines = text[max_chars:].count("\n")
+        notice = (
+            f"\n\n…[预览已截断：省略后续 {omitted_chars} 个字符 / {omitted_lines} 行，"
+            f"共 {len(text)} 字符。为防止误授权，本次仅允许单次确认]"
+        )
+        return text[:max_chars] + notice, True
+
+    @classmethod
+    def _is_sensitive_read_path(cls, target: Path, config_service: Any = None) -> bool:
+        try:
+            candidates = [target.expanduser(), target.resolve()]
+        except Exception:
+            candidates = [target]
+        home = Path.home()
+        home_sensitive_dirs = [
+            home / ".ssh",
+            home / ".aws",
+            home / ".gnupg",
+            home / ".kube",
+            home / ".docker",
+            home / ".azure",
+            home / ".config" / "gcloud",
+        ]
+        cfg_dir = getattr(config_service, "_config_dir", None)
+        for cand in candidates:
+            name_low = cand.name.lower()
+            if name_low in cls._SENSITIVE_FILE_NAMES or name_low.startswith(".env."):
+                return True
+            parts_low = {part.lower() for part in cand.parts}
+            if parts_low & cls._SENSITIVE_DIR_NAMES:
+                return True
+            for sdir in home_sensitive_dirs:
+                try:
+                    sd_res = sdir.resolve()
+                    if cand == sd_res or cand.is_relative_to(sd_res):
+                        return True
+                except Exception:
+                    continue
+            if cfg_dir is not None:
+                try:
+                    cd_res = Path(cfg_dir).resolve()
+                    if (cand == cd_res or cand.is_relative_to(cd_res)) and name_low in {
+                        "config.dat", "config.json", ".vault_key",
+                    }:
+                        return True
+                except Exception:
+                    continue
+        return False
+
+    def _is_allowed_read_path(
+        self,
+        target: Path,
+        session_id: str,
+        attached_files: Optional[Sequence[str]] = None,
+    ) -> bool:
+        try:
+            rp = target.resolve()
+        except Exception:
+            return False
+        roots = [
+            self.session_workspace(session_id).resolve(),
+            Path(self.config_service.get_output_dir()).resolve(),
+            Path(self.config_service.get_temp_dir()).resolve(),
+        ]
+        if any(rp == root or rp.is_relative_to(root) for root in roots):
+            return True
+        for raw_f in attached_files or ():
+            try:
+                fp = Path(str(raw_f)).expanduser().resolve()
+                if rp == fp:
+                    return True
+            except Exception:
+                continue
+        return False
+
+    def _is_managed_output_dir_path(self, target: Path, session_id: str) -> bool:
+        if self._is_managed_safe_write_path(target, session_id):
+            return True
+        try:
+            rp = target.resolve()
+            out_root = Path(self.config_service.get_output_dir()).resolve()
+            return rp == out_root or rp.is_relative_to(out_root)
+        except Exception:
+            return False
+
     def _classify_call_risk(
         self,
         name: str,
         args: dict[str, Any],
         session_id: str,
+        *,
+        attached_files: Optional[Sequence[str]] = None,
     ) -> tuple[str, str, str, str, str]:
         """返回 (tier, risk_label, category_key, summary, preview_code)。"""
-        if name in ("mtools_search", "fs_list_or_grep", "fs_read_file", "mcp_discover"):
+        if name in ("mtools_search", "mcp_discover"):
             return POLICY_READ, "只读查询", "", "", ""
 
+        if name in ("fs_list_or_grep", "fs_read_file"):
+            target = self._resolve_path(str(args.get("path") or ""), session_id)
+            if self._is_sensitive_read_path(target, self.config_service):
+                return (
+                    POLICY_CONFIRM,
+                    "敏感文件拦截",
+                    "",
+                    f"出于安全策略，禁止访问敏感凭据或配置文件：{target}",
+                    str(target),
+                )
+            if self._is_allowed_read_path(target, session_id, attached_files):
+                return POLICY_READ, "只读查询", "", "", ""
+            grant_dir = target.parent if target.is_file() else target
+            preview, truncated = self._format_preview(f"路径: {target}")
+            cat_key = "" if truncated else f"fs_read_external:{grant_dir}"
+            return (
+                POLICY_CONFIRM,
+                "读取外部文件",
+                cat_key,
+                f"请求读取工作区外路径：{target}",
+                preview,
+            )
+
         if name == "mtools_invoke":
-            tid = str(args.get("tool_id") or "").strip()
+            tid = canonical_id(str(args.get("tool_id") or ""))
             params = args.get("params") if isinstance(args.get("params"), dict) else {}
-            if tid == "mtools_local_ai" and params.get("action") not in ("list_installed", "extensions_status"):
-                return (POLICY_CONFIRM, "本地模型操作", "", f"请求执行 {params.get('action', '')}",
-                        json.dumps(params, ensure_ascii=False)[:500])
-            if tid in {"others.file_to_url", "others.image_to_url", "others.lan_transfer", "image.search"}:
-                return (POLICY_CONFIRM, "发送本地数据", "", f"请求使用 {tid} 发送文件或数据",
-                        json.dumps(params, ensure_ascii=False)[:500])
-            if tid in {"others.batch_rename", "others.dir_sync", "others.workflow", "others.windows_update",
-                       "dev.remote_manager", "dev.docker_panel", "dev.cloud_dns", "dev.git_workbench"}:
-                return (POLICY_CONFIRM, "批量或系统操作", "", f"请求执行 {tid}",
-                        json.dumps(params, ensure_ascii=False)[:500])
-            out_p = str(params.get("output_path") or params.get("output_dir") or "").strip()
-            if out_p:
-                target = Path(out_p).expanduser()
-                if not self._is_managed_safe_write_path(target, session_id):
+            params_json = json.dumps(params, ensure_ascii=False, indent=2, default=str)
+            preview_params, truncated = self._format_preview(params_json)
+
+            if tid == "mtools_local_ai":
+                if params.get("action") in ("list_installed", "extensions_status"):
+                    return POLICY_READ, "只读查询", "", "", ""
+                return (
+                    POLICY_CONFIRM,
+                    "本地模型操作",
+                    "",
+                    f"请求执行 {params.get('action', '')}",
+                    preview_params,
+                )
+
+            if tid == "dev.mcp_inspector":
+                tr = str(params.get("transport") or "").strip().lower()
+                has_cmd = bool(str(params.get("command_line") or "").strip())
+                is_stdio = tr == "stdio" or (has_cmd and tr not in ("sse", "streamable_http", "http"))
+                if is_stdio:
                     return (
-                        POLICY_CONFIRM,
-                        "写入外部文件",
-                        "fs_write_external",
-                        f"MTools 工具 {tid} 请求写入工作区外的路径",
-                        f"tool_id: {tid}\noutput: {target}\nparams: {json.dumps(params, ensure_ascii=False)[:400]}",
+                        POLICY_HIGH_RISK_EXEC,
+                        "MCP Inspector 启动本地进程",
+                        "" if truncated else "exec:mcp_stdio",
+                        "请求通过 dev.mcp_inspector (stdio) 启动本地命令",
+                        preview_params,
                     )
-            return POLICY_SANDBOX_WRITE, "内置工具执行", "", "", ""
+                return (
+                    POLICY_CONFIRM,
+                    "MCP Inspector 远程连接",
+                    "",
+                    f"请求通过 dev.mcp_inspector ({tr or 'http'}) 连接外部 MCP 服务",
+                    preview_params,
+                )
+
+            out_p = str(params.get("output_path") or params.get("output_dir") or "").strip()
+            inferred_dest = ""
+            if out_p:
+                inferred_dest = str(Path(out_p).expanduser())
+            else:
+                for in_key in ("input_path", "file_path", "path", "src_path"):
+                    raw_in = str(params.get(in_key) or "").strip()
+                    if raw_in:
+                        try:
+                            inferred_dest = f"{Path(raw_in).expanduser().parent}（未指定 output_path，可能写入输入目录）"
+                        except Exception:
+                            inferred_dest = raw_in
+                        break
+
+            if tid in self._SAFE_SANDBOX_OUTPUT_TOOL_IDS:
+                if out_p:
+                    target = self._resolve_path(out_p, session_id)
+                    if not self._is_managed_output_dir_path(target, session_id):
+                        ext_preview, ext_trunc = self._format_preview(
+                            f"tool_id: {tid}\noutput: {target}\nparams:\n{params_json}"
+                        )
+                        return (
+                            POLICY_CONFIRM,
+                            "写入外部文件",
+                            "" if ext_trunc else "fs_write_external",
+                            f"MTools 工具 {tid} 请求写入工作区外的路径",
+                            ext_preview,
+                        )
+                return POLICY_SANDBOX_WRITE, "内置工具执行", "", "", ""
+
+            # 默认拒绝（Deny-by-default）：未列入白名单或敏感工具一律需要确认
+            risk_label = self._CONFIRM_TOOL_LABELS.get(tid, "工具安全确认")
+            dest_line = f"\n目标路径: {inferred_dest}" if inferred_dest else ""
+            full_preview, _ = self._format_preview(f"tool_id: {tid}{dest_line}\nparams:\n{params_json}")
+            return (
+                POLICY_CONFIRM,
+                risk_label,
+                "",
+                f"请求执行 {tid}" + (f"（目标：{inferred_dest}）" if inferred_dest else ""),
+                full_preview,
+            )
 
         if name == "fs_write_or_patch":
             target = self._resolve_path(str(args.get("path") or ""), session_id)
+            if self._is_sensitive_read_path(target, self.config_service):
+                return (
+                    POLICY_CONFIRM,
+                    "敏感文件拦截",
+                    "",
+                    f"出于安全策略，禁止修改敏感凭据或配置文件：{target}",
+                    str(target),
+                )
             if self._is_managed_safe_write_path(target, session_id):
                 return POLICY_SANDBOX_WRITE, "会话工作区写入", "", "", ""
-            mode = "局部替换" if args.get("old_string") else "写入/覆写"
-            snippet = str(args.get("new_string") if args.get("old_string") else args.get("content") or "")[:360]
+            if args.get("old_string"):
+                mode = "局部替换" + (" (全部匹配)" if args.get("replace_all") else "")
+                old_s = str(args.get("old_string") or "")
+                new_s = "" if args.get("new_string") is None else str(args.get("new_string"))
+                body = (
+                    f"路径: {target}\n模式: {mode}\n"
+                    f"--- 原文本 (old_string) ---\n{old_s}\n"
+                    f"+++ 新文本 (new_string) +++\n{new_s}"
+                )
+            else:
+                mode = "写入/覆写"
+                body = f"路径: {target}\n内容:\n{str(args.get('content') or '')}"
+            preview, truncated = self._format_preview(body)
             return (
                 POLICY_CONFIRM,
                 "修改外部文件",
-                "fs_write_external",
+                "" if truncated else "fs_write_external",
                 f"请求{mode}沙箱外文件：{target}",
-                f"路径: {target}\n内容预览:\n{snippet}",
+                preview,
             )
 
         if name == "mcp_call":
@@ -848,27 +1295,34 @@ class LocalAgentHarness:
             if srv and srv.get("auto_approve_actions"):
                 return POLICY_SANDBOX_WRITE, "外部 MCP 自动允许", "", "", ""
             t_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else {}
+            body = (
+                f"server: {srv_key}\ntool: {t_name}\narguments: "
+                f"{json.dumps(t_args, ensure_ascii=False, indent=2, default=str)}"
+            )
+            preview, truncated = self._format_preview(body)
             return (
                 POLICY_CONFIRM,
                 "外部 MCP 动作",
-                f"mcp_action:{srv_key.lower()}:{t_name}",
+                "" if truncated else f"mcp_action:{srv_key.lower()}:{t_name}",
                 f"请求调用外部 MCP [{srv_key}] 的工具 {t_name}",
-                f"server: {srv_key}\ntool: {t_name}\narguments: {json.dumps(t_args, ensure_ascii=False, indent=2)[:420]}",
+                preview,
             )
 
         if name == "exec_command":
             kind = str(args.get("kind") or "python").lower()
             code = str(args.get("code") or "").strip()
             label = "执行 Python 脚本" if kind == "python" else "执行终端 Shell 命令"
+            preview, truncated = self._format_preview(code)
             return (
                 POLICY_HIGH_RISK_EXEC,
                 label,
-                f"exec:{kind}",
+                "" if truncated else f"exec:{kind}",
                 f"Agent 请求在会话工作目录中{label}",
-                code[:800],
+                preview,
             )
 
-        return POLICY_CONFIRM, "未知工具调用", f"unknown:{name}", f"调用 {name}", json.dumps(args, ensure_ascii=False)[:300]
+        fallback_preview, _ = self._format_preview(json.dumps(args, ensure_ascii=False, default=str))
+        return POLICY_CONFIRM, "未知工具调用", "", f"调用 {name}", fallback_preview
 
     # ── 8 项核心原语具体实现 ──
 
@@ -894,20 +1348,12 @@ class LocalAgentHarness:
         if tid == "mtools_local_ai":
             mcp_tool = "mtools_local_ai"
         elif tid in TOOL_ID_MAP:
-            mcp_tool, default_act = TOOL_ID_MAP[tid]
-            if params.get("action") and params["action"] != default_act:
-                return {"ok": False, "error": f"{tid} 对应 {default_act}，不允许改用其他 action，请重新检索 tool_id"}
-            params["action"] = default_act
-            if tid == "dev.encoding" and params.get("encoding_action") == "convert":
-                params["action"] = "encoding_convert"
-            params.pop("encoding_action", None)
-            if tid == "dev.json_viewer" and params.get("json_action") == "minify":
-                params["action"] = "json_minify"
-            params.pop("json_action", None)
-            if tid == "dev.websocket_client":
-                mcp_tool = "mtools_websocket"
-                if "ws_action" in params:
-                    params["action"] = params.pop("ws_action")
+            from mcp_server.register_dispatch import resolve_tool_dispatch
+
+            try:
+                mcp_tool, params = resolve_tool_dispatch(tid, params, strict_action=True)
+            except ValueError as exc:
+                return {"ok": False, "error": str(exc)}
         else:
             return {"ok": False, "error": f"未知的 tool_id '{tid}'，请先用 mtools_search 查询准确的 tool_id"}
 
@@ -978,9 +1424,10 @@ class LocalAgentHarness:
                 if target_key in accepted and not out.get(target_key):
                     out[target_key] = str(first_path_val)
 
-        # mtools_image 的 quality 支持数值百分比自动映射为 high/medium/low
-        if mcp_tool == "mtools_image" and isinstance(out.get("quality"), (int, float)):
-            q_num = float(out["quality"])
+        # mtools_image 的 quality 支持数值百分比自动映射为 high/medium/low（排除 bool 被误判为 int）
+        q_val = out.get("quality")
+        if mcp_tool == "mtools_image" and isinstance(q_val, (int, float)) and not isinstance(q_val, bool):
+            q_num = float(q_val)
             out["quality"] = "high" if q_num >= 80 else ("medium" if q_num >= 50 else "low")
 
         if not has_var_kw:
@@ -993,6 +1440,16 @@ class LocalAgentHarness:
         img_exts = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
         vid_exts = {".mp4", ".mov", ".mkv", ".webm", ".avi"}
         aud_exts = {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}
+        excluded_keys = {
+            "input", "inputs", "input_path", "input_paths", "src", "src_path", "source",
+            "original", "secondary_path", "available_attached_files", "ref_images",
+            "ref_videos", "ref_audios", "speaker_file", "entries", "matches", "images",
+            "videos", "audios", "docs", "pending_steps", "plan", "errors", "groups",
+            "files_checked", "skipped", "deleted",
+        }
+        output_list_keys = {"output_paths", "outputs", "generated_files", "saved_files"}
+        exact_output_keys = {"image_path", "video_path", "audio_path", "file_path", "svg_path", "dest", "destination"}
+        output_tags = ("output", "saved", "result_path", "generated_file", "exported", "artifact")
 
         def _record_path(val: str) -> None:
             s = str(val or "").strip()
@@ -1013,12 +1470,23 @@ class LocalAgentHarness:
         if isinstance(obj, dict):
             for k, v in obj.items():
                 kl = str(k).lower()
-                if isinstance(v, str) and any(tag in kl for tag in ("output", "image_path", "video_path", "audio_path", "saved", "dest", "result_path", "file_path")):
+                if kl in excluded_keys or kl.startswith("input_") or kl.startswith("src_"):
+                    continue
+                if isinstance(v, str) and (kl in exact_output_keys or any(tag in kl for tag in output_tags)):
                     _record_path(v)
-                elif isinstance(v, (dict, list)):
-                    if isinstance(v, list) and kl not in ("output_paths", "outputs", "generated_files", "saved_files", "files"):
-                        v = [item for item in v if isinstance(item, dict)]
+                elif isinstance(v, dict):
                     LocalAgentHarness._harvest_artifacts_from_dict(v, artifacts)
+                elif isinstance(v, list):
+                    if kl in output_list_keys:
+                        for it in v[:30]:
+                            if isinstance(it, str):
+                                _record_path(it)
+                            elif isinstance(it, dict):
+                                LocalAgentHarness._harvest_artifacts_from_dict(it, artifacts)
+                    else:
+                        for it in v[:30]:
+                            if isinstance(it, dict):
+                                LocalAgentHarness._harvest_artifacts_from_dict(it, artifacts)
         elif isinstance(obj, list):
             for it in obj[:30]:
                 if isinstance(it, str):
@@ -1028,16 +1496,26 @@ class LocalAgentHarness:
 
     def _exec_fs_list_or_grep(self, args: dict[str, Any], session_id: str) -> dict[str, Any]:
         target = self._resolve_path(str(args.get("path") or ""), session_id)
+        if self._is_sensitive_read_path(target, self.config_service):
+            return {"ok": False, "error": f"出于安全策略，禁止访问敏感凭据或配置文件: {target.name}"}
         pattern = str(args.get("pattern") or "").strip()
         if not target.exists():
             return {"ok": False, "error": f"路径不存在: {target}"}
 
+        skip_dirs = {".git", "node_modules", ".venv", "__pycache__"}
         if not pattern:
             if target.is_file():
-                return {"ok": True, "path": str(target), "type": "file", "size_bytes": target.stat().st_size}
+                try:
+                    return {"ok": True, "path": str(target), "type": "file", "size_bytes": target.stat().st_size}
+                except OSError as exc:
+                    return {"ok": False, "error": f"无法读取文件信息: {exc}"}
             entries: list[dict[str, Any]] = []
-            for p in sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))[:80]:
-                if p.name.startswith(".") and p.name in (".DS_Store", ".git"):
+            try:
+                children = sorted(target.iterdir(), key=lambda x: (not x.is_dir(), x.name.lower()))
+            except OSError as exc:
+                return {"ok": False, "error": f"无法读取目录: {exc}"}
+            for p in children:
+                if p.name in (".DS_Store", ".git") or self._is_sensitive_read_path(p, self.config_service):
                     continue
                 try:
                     entries.append({
@@ -1046,6 +1524,8 @@ class LocalAgentHarness:
                     })
                 except OSError:
                     continue
+                if len(entries) >= 80:
+                    break
             return {"ok": True, "directory": str(target), "entries": entries}
 
         try:
@@ -1053,20 +1533,46 @@ class LocalAgentHarness:
         except re.error:
             rx = re.compile(re.escape(pattern), re.IGNORECASE)
 
-        files = [target] if target.is_file() else [
-            p for p in target.rglob("*")
-            if p.is_file() and not any(part.startswith(".") for part in p.parts[-3:]) and p.stat().st_size < 2_000_000
-        ][:80]
+        files: list[Path] = []
+        if target.is_file():
+            files.append(target)
+        else:
+            for root, dirnames, filenames in os.walk(target, followlinks=False):
+                dirnames[:] = sorted(
+                    d for d in dirnames
+                    if not d.startswith(".") and d not in skip_dirs and d.lower() not in self._SENSITIVE_DIR_NAMES
+                )
+                for fn in sorted(filenames):
+                    if fn.startswith("."):
+                        continue
+                    fp = Path(root) / fn
+                    if self._is_sensitive_read_path(fp, self.config_service):
+                        continue
+                    try:
+                        if fp.is_symlink() or not fp.is_file() or fp.stat().st_size >= 2_000_000:
+                            continue
+                    except OSError:
+                        continue
+                    files.append(fp)
+                    if len(files) >= 80:
+                        break
+                if len(files) >= 80:
+                    break
+
         hits: list[str] = []
         for fp in files:
             try:
-                for lineno, line in enumerate(fp.read_text(encoding="utf-8", errors="ignore").splitlines(), start=1):
-                    if rx.search(line):
-                        rel = fp.name if target.is_file() else str(fp.relative_to(target))
-                        hits.append(f"{rel}:{lineno}: {line.strip()[:180]}")
-                        if len(hits) >= 50:
-                            return {"ok": True, "pattern": pattern, "matches": hits, "truncated": True}
-            except Exception:
+                with fp.open("r", encoding="utf-8", errors="ignore") as fh:
+                    for lineno, line in enumerate(fh, start=1):
+                        if lineno > 20000:
+                            break
+                        sample = line.rstrip("\r\n")[:2000]
+                        if rx.search(sample):
+                            rel = fp.name if target.is_file() else str(fp.relative_to(target))
+                            hits.append(f"{rel}:{lineno}: {sample.strip()[:180]}")
+                            if len(hits) >= 50:
+                                return {"ok": True, "pattern": pattern, "matches": hits, "truncated": True}
+            except (OSError, re.error):
                 continue
         return {"ok": True, "pattern": pattern, "matches": hits}
 
@@ -1074,6 +1580,8 @@ class LocalAgentHarness:
         from services.local_ai_engine_service import extract_document_text
 
         target = self._resolve_path(str(args.get("path") or ""), session_id)
+        if self._is_sensitive_read_path(target, self.config_service):
+            return {"ok": False, "error": f"出于安全策略，禁止读取敏感凭据或配置文件: {target.name}"}
         if not target.is_file():
             return {"ok": False, "error": f"文件不存在: {target}"}
 
@@ -1084,42 +1592,100 @@ class LocalAgentHarness:
 
         start = max(1, int(args.get("start_line") or 1))
         limit = max(1, min(300, int(args.get("limit_lines") or 120)))
-        lines = target.read_text(encoding="utf-8", errors="replace").splitlines()
-        total = len(lines)
-        sliced = lines[start - 1 : start - 1 + limit]
-        numbered = "\n".join(f"{idx:4d} | {ln}" for idx, ln in enumerate(sliced, start=start))
-        return {
+        max_chars = 8000
+        included_lines: list[str] = []
+        used_chars = 0
+        truncated = False
+        has_more = False
+        total_lines: Optional[int] = None
+        try:
+            file_size = target.stat().st_size
+        except OSError as exc:
+            return {"ok": False, "error": f"读取文件失败: {exc}"}
+
+        with target.open("r", encoding="utf-8", errors="replace") as fh:
+            skipped_lines = 0
+            for _ in itertools.islice(fh, start - 1):
+                skipped_lines += 1
+            for idx_off, raw_line in enumerate(itertools.islice(fh, limit + 1)):
+                if idx_off >= limit:
+                    has_more = True
+                    break
+                lineno = start + idx_off
+                clean_line = raw_line.rstrip("\r\n")
+                formatted = f"{lineno:4d} | {clean_line}"
+                sep_len = 1 if included_lines else 0
+                if used_chars + sep_len + len(formatted) > max_chars:
+                    if not included_lines:
+                        included_lines.append(formatted[:max_chars])
+                        used_chars = len(included_lines[0])
+                    truncated = True
+                    has_more = True
+                    break
+                included_lines.append(formatted)
+                used_chars += sep_len + len(formatted)
+
+            if file_size <= 10 * 1024 * 1024:
+                remaining_lines = sum(1 for _ in fh)
+                total_lines = skipped_lines + len(included_lines) + (1 if has_more else 0) + remaining_lines
+
+        end_line = (start - 1 + len(included_lines)) if included_lines else (start - 1)
+        result: dict[str, Any] = {
             "ok": True,
             "path": str(target),
             "start_line": start,
-            "end_line": start - 1 + len(sliced),
-            "total_lines": total,
-            "content": numbered[:8000],
+            "end_line": end_line,
+            "content": "\n".join(included_lines),
+            "truncated": bool(truncated or has_more),
         }
+        if total_lines is not None:
+            result["total_lines"] = total_lines
+        return result
+
+    @staticmethod
+    def _atomic_write_text(target: Path, text: str) -> None:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+            os.replace(tmp_name, target)
+        except Exception:
+            try:
+                Path(tmp_name).unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
 
     def _exec_fs_write_or_patch(self, args: dict[str, Any], session_id: str, artifacts: dict[str, list[str]]) -> dict[str, Any]:
         target = self._resolve_path(str(args.get("path") or ""), session_id)
+        if self._is_sensitive_read_path(target, self.config_service):
+            return {"ok": False, "error": f"出于安全策略，禁止修改敏感凭据或配置文件: {target.name}"}
         old_s = str(args.get("old_string") or "")
-        new_s = str(args.get("new_string") or "")
         if old_s:
+            if "new_string" not in args or args.get("new_string") is None:
+                return {"ok": False, "error": "局部替换模式缺少必填参数 new_string"}
+            new_s = str(args["new_string"])
             if not target.is_file():
                 return {"ok": False, "error": f"待修改文件不存在: {target}"}
             cur = target.read_text(encoding="utf-8", errors="replace")
             cnt = cur.count(old_s)
             if cnt == 0:
                 return {"ok": False, "error": "未找到匹配的 old_string，请先用 fs_read_file 确认原文"}
-            updated = cur.replace(old_s, new_s, 1)
-            target.write_text(updated, encoding="utf-8")
+            replace_all = bool(args.get("replace_all"))
+            if cnt > 1 and not replace_all:
+                return {"ok": False, "error": f"找到 {cnt} 处匹配的 old_string，请提供更多上下文使其唯一，或传 replace_all=true"}
+            updated = cur.replace(old_s, new_s) if replace_all else cur.replace(old_s, new_s, 1)
+            self._atomic_write_text(target, updated)
             self._harvest_artifacts_from_dict({"file_path": str(target)}, artifacts)
-            return {"ok": True, "path": str(target), "mode": "patched", "bytes": len(updated.encode("utf-8"))}
+            return {"ok": True, "path": str(target), "mode": "patched", "replacements": cnt if replace_all else 1, "bytes": len(updated.encode("utf-8"))}
 
         content = str(args.get("content") or "")
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content, encoding="utf-8")
+        self._atomic_write_text(target, content)
         self._harvest_artifacts_from_dict({"file_path": str(target)}, artifacts)
         return {"ok": True, "path": str(target), "mode": "written", "bytes": len(content.encode("utf-8"))}
 
-    def _exec_mcp_discover(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _exec_mcp_discover(self, args: dict[str, Any], *, cancel_event: Optional[threading.Event] = None) -> dict[str, Any]:
         srv_q = str(args.get("server") or "").strip()
         q = str(args.get("query") or "").strip().lower()
         enabled = [s for s in self.external_mcp.list_servers() if s.get("enabled", True)]
@@ -1138,7 +1704,7 @@ class LocalAgentHarness:
         srv = self.external_mcp.find_enabled_server(srv_q)
         if not srv:
             return {"ok": False, "error": f"未找到已启用的外部 MCP 服务 '{srv_q}'"}
-        tools = self.external_mcp.list_tools(srv)
+        tools = self.external_mcp.list_tools(srv, cancel_event=cancel_event)
         exact = next((t for t in tools if t["name"].lower() == q), None)
         if exact:
             return {"ok": True, "server": srv["id"], "tool": exact}
@@ -1155,26 +1721,31 @@ class LocalAgentHarness:
             "hint": "将 query 设为某个具体工具名可获取其完整 input_schema，随后用 mcp_call 调用。",
         }
 
-    def _exec_mcp_call(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _exec_mcp_call(self, args: dict[str, Any], *, cancel_event: Optional[threading.Event] = None) -> dict[str, Any]:
         srv_q = str(args.get("server") or "").strip()
         t_name = str(args.get("tool") or "").strip()
         t_args = args.get("arguments") if isinstance(args.get("arguments"), dict) else repair_llm_json(args.get("arguments"))
         srv = self.external_mcp.find_enabled_server(srv_q)
         if not srv:
             return {"ok": False, "error": f"外部 MCP 服务 '{srv_q}' 未启用或不存在"}
-        spec = next((t for t in self.external_mcp.list_tools(srv) if t["name"] == t_name), None)
+        spec = next((t for t in self.external_mcp.list_tools(srv, cancel_event=cancel_event) if t["name"] == t_name), None)
         if spec is None:
             return {"ok": False, "error": f"服务 {srv['id']} 未声明工具 {t_name}，请重新发现工具"}
         schema = spec.get("input_schema") or {}
         if schema:
             from jsonschema import Draft202012Validator
+            from jsonschema.exceptions import SchemaError
             from referencing import Registry
+            from referencing.exceptions import Unresolvable
 
-            validator = Draft202012Validator(schema, registry=Registry())
-            issue = next(validator.iter_errors(t_args), None)
+            try:
+                validator = Draft202012Validator(schema, registry=Registry())
+                issue = next(validator.iter_errors(t_args), None)
+            except (SchemaError, Unresolvable) as exc:
+                return {"ok": False, "error": f"MCP 工具参数 Schema 校验失败：{exc}"}
             if issue:
                 return {"ok": False, "error": f"MCP 参数校验失败：{issue.message[:240]}", "input_schema": schema}
-        return self.external_mcp.call_tool(srv, t_name, t_args)
+        return self.external_mcp.call_tool(srv, t_name, t_args, cancel_event=cancel_event)
 
     def _exec_command(
         self,
@@ -1188,48 +1759,108 @@ class LocalAgentHarness:
         if not code:
             return {"ok": False, "error": "code 不能为空"}
         ws = self.session_workspace(session_id)
-        before_files = {p.resolve(): p.stat().st_mtime for p in ws.rglob("*") if p.is_file()}
-
-        if kind == "python":
-            cmd = [sys.executable, "-c", code]
-        else:
-            cmd = (["cmd.exe", "/c", code] if sys.platform == "win32" else ["/bin/zsh", "-lc", code])
-
-        proc = subprocess.Popen(
-            cmd,
-            cwd=str(ws),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-        t0 = time.monotonic()
-        timeout_s = 45.0
-        while True:
-            if cancel_event is not None and cancel_event.is_set():
-                proc.kill()
-                proc.wait()
-                raise InterruptedError("已停止命令执行")
-            if (time.monotonic() - t0) > timeout_s:
-                proc.kill()
-                proc.wait()
-                return {"ok": False, "error": f"执行超时（超过 {int(timeout_s)} 秒已自动终止）"}
+        before_files: dict[Path, float] = {}
+        for p in ws.rglob("*"):
             try:
-                # 等待的同时持续排空两个管道，避免大输出阻塞到超时。
-                out_s, err_s = proc.communicate(timeout=0.15)
-                break
-            except subprocess.TimeoutExpired:
+                if p.is_file():
+                    before_files[p.resolve()] = p.stat().st_mtime
+            except OSError:
                 continue
+
+        tmp_script: Optional[Path] = None
+        proc_env: Optional[dict[str, str]] = None
+        proc_encoding = "utf-8"
+        try:
+            temp_dir = Path(self.config_service.get_temp_dir())
+            temp_dir.mkdir(parents=True, exist_ok=True)
+            is_multiline = ("\n" in code) or ("\r" in code)
+
+            if kind == "python":
+                if getattr(sys, "frozen", False):
+                    py_bin = shutil.which("python3") or shutil.which("python")
+                    if not py_bin:
+                        return {"ok": False, "error": "当前打包环境未检测到可用 Python 解释器，无法执行 Python 脚本"}
+                else:
+                    py_bin = sys.executable
+                proc_env = os.environ.copy()
+                proc_env["PYTHONUTF8"] = "1"
+                proc_env["PYTHONIOENCODING"] = "utf-8"
+                if is_multiline:
+                    fd, tmp_name = tempfile.mkstemp(prefix="mtools_agent_", suffix=".py", dir=str(temp_dir))
+                    tmp_script = Path(tmp_name)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write(code)
+                    cmd = [py_bin, str(tmp_script)]
+                else:
+                    cmd = [py_bin, "-c", code]
+            else:
+                if sys.platform == "win32":
+                    proc_encoding = locale.getpreferredencoding(False) or "utf-8"
+                    if is_multiline:
+                        fd, tmp_name = tempfile.mkstemp(prefix="mtools_agent_", suffix=".cmd", dir=str(temp_dir))
+                        tmp_script = Path(tmp_name)
+                        with os.fdopen(fd, "w", encoding=proc_encoding, errors="replace", newline="\r\n") as fh:
+                            fh.write("@echo off\n" + code + "\n")
+                        cmd = ["cmd.exe", "/c", str(tmp_script)]
+                    else:
+                        cmd = ["cmd.exe", "/c", code]
+                else:
+                    shell_bin = shutil.which("zsh") or shutil.which("bash") or "/bin/sh"
+                    if is_multiline:
+                        fd, tmp_name = tempfile.mkstemp(prefix="mtools_agent_", suffix=".sh", dir=str(temp_dir))
+                        tmp_script = Path(tmp_name)
+                        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                            fh.write(code + "\n")
+                        cmd = [shell_bin, str(tmp_script)]
+                    else:
+                        cmd = [shell_bin, "-c", code]
+
+            proc = subprocess.Popen(
+                cmd,
+                cwd=str(ws),
+                env=proc_env,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding=proc_encoding,
+                errors="replace",
+                start_new_session=(sys.platform != "win32"),
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            t0 = time.monotonic()
+            timeout_s = 45.0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    _terminate_proc_tree(proc, close_streams=True)
+                    raise InterruptedError("已停止命令执行")
+                if (time.monotonic() - t0) > timeout_s:
+                    _terminate_proc_tree(proc, close_streams=True)
+                    return {"ok": False, "error": f"执行超时（超过 {int(timeout_s)} 秒已自动终止）"}
+                try:
+                    # 等待的同时持续排空两个管道，避免大输出阻塞到超时。
+                    out_s, err_s = proc.communicate(timeout=0.15)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if tmp_script is not None:
+                try:
+                    tmp_script.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
         new_files: list[str] = []
         for p in ws.rglob("*"):
-            if p.is_file():
-                rp = p.resolve()
-                if rp not in before_files or p.stat().st_mtime > before_files[rp]:
-                    new_files.append(str(rp))
-                    self._harvest_artifacts_from_dict({"file_path": str(rp)}, artifacts)
+            try:
+                if p.is_file():
+                    rp = p.resolve()
+                    mtime = p.stat().st_mtime
+                    if rp not in before_files or mtime > before_files[rp]:
+                        new_files.append(str(rp))
+                        self._harvest_artifacts_from_dict({"file_path": str(rp)}, artifacts)
+            except OSError:
+                continue
 
         return {
             "ok": proc.returncode == 0,
@@ -1373,8 +2004,14 @@ class LocalAgentHarness:
             return True
         if re.search(r"你能做什么|你会干什么|你能干什么|有什么工具|有哪些功能|能用哪些", last_text):
             return True
-        if any(s.get("enabled", True) and s["id"].casefold() in last_text.casefold()
-               for s in self.external_mcp.list_servers()):
+        if any(
+            s.get("enabled", True)
+            and (
+                s["id"].casefold() in last_text.casefold()
+                or (s.get("name") and str(s["name"]).casefold() in last_text.casefold())
+            )
+            for s in self.external_mcp.list_servers()
+        ):
             return True
         if not re.search(
             r"文件|查询|批量|处理|导出|提取|生成|运行|查找|创建|测试|写入|检查|修改|保存|打开|提取|合并|下载|统计|调用|工作流|"
@@ -1447,6 +2084,7 @@ class LocalAgentHarness:
         accumulated_thinking: list[str] = []
 
         seen_idempotent_sigs: set[str] = set()
+        seen_call_ids: set[str] = set()
         completed_actions: dict[str, dict] = {}
         consec_fail_tool = ""
         consec_fail_count = 0
@@ -1540,12 +2178,15 @@ class LocalAgentHarness:
                     else:
                         fixed_args["params"] = repair_llm_json(fixed_args["params"])
                 parsed_args_list.append(fixed_args)
+                raw_cid = str(raw_tc.get("id") or f"call_{uuid.uuid4().hex[:8]}").strip()
+                cid = raw_cid if (raw_cid and raw_cid not in seen_call_ids) else f"{raw_cid or 'call'}_{uuid.uuid4().hex[:6]}"
+                seen_call_ids.add(cid)
                 sanitized_calls.append({
-                    "id": str(raw_tc.get("id") or f"call_{uuid.uuid4().hex[:8]}"),
+                    "id": cid,
                     "type": "function",
                     "function": {
                         "name": fn_name,
-                        "arguments": json.dumps(fixed_args, ensure_ascii=False),
+                        "arguments": json.dumps(fixed_args, ensure_ascii=False, default=str),
                     },
                 })
             tool_calls = sanitized_calls
@@ -1593,7 +2234,9 @@ class LocalAgentHarness:
                     on_step_event({"type": "step_start", "step": step_rec, "steps": steps_trace})
 
                 t_step0 = time.perf_counter()
-                tier, risk_label, cat_key, confirm_summary, confirm_preview = self._classify_call_risk(t_name, t_args, session_id)
+                tier, risk_label, cat_key, confirm_summary, confirm_preview = self._classify_call_risk(
+                    t_name, t_args, session_id, attached_files=list(task.refs.values()),
+                )
 
                 # 守护 1：只读幂等重复去重 (Loom22 §11)
                 if force_summary_break:
@@ -1605,6 +2248,9 @@ class LocalAgentHarness:
                 elif binding_error:
                     obs = {"ok": False, "error": binding_error, "available_refs": list(task.refs)}
                     step_rec.update(status="error", detail=binding_error[:120])
+                elif risk_label == "敏感文件拦截":
+                    obs = {"ok": False, "error": confirm_summary}
+                    step_rec.update(status="error", detail=confirm_summary[:120])
                 elif canonical_sig in completed_actions:
                     obs = {**completed_actions[canonical_sig], "skipped_duplicate": True,
                            "hint": "已成功执行过相同操作，复用现有结果。请继续下一步或汇总。"}
@@ -1667,6 +2313,16 @@ class LocalAgentHarness:
 
                         if tier == POLICY_READ and obs.get("ok") is not False:
                             seen_idempotent_sigs.add(canonical_sig)
+                        elif tier != POLICY_READ:
+                            # 任意变更类调用后清空只读幂等缓存，防止编辑后读取/检测读到过期结果
+                            seen_idempotent_sigs.clear()
+                            if t_name in ("fs_write_or_patch", "exec_command", "mcp_call") or tier != POLICY_SANDBOX_WRITE:
+                                completed_actions.clear()
+                            elif obs.get("output_path"):
+                                new_out = str(obs["output_path"])
+                                for k_sig, prev_obs in list(completed_actions.items()):
+                                    if isinstance(prev_obs, dict) and str(prev_obs.get("output_path") or "") == new_out:
+                                        completed_actions.pop(k_sig, None)
 
                         is_ok = bool(obs.get("ok", True)) and not obs.get("error")
                         step_rec["status"] = "ok" if is_ok else "error"
@@ -1688,7 +2344,9 @@ class LocalAgentHarness:
                         else:
                             consec_fail_tool = ""
                             consec_fail_count = 0
-                            if tier != POLICY_READ:
+                            if tier != POLICY_READ and t_name not in ("exec_command", "mcp_call") and (
+                                t_name == "fs_write_or_patch" or tier == POLICY_SANDBOX_WRITE
+                            ):
                                 completed_actions[canonical_sig] = obs
 
                 task.finish_step(step_rec, obs)
@@ -1783,9 +2441,9 @@ class LocalAgentHarness:
         if name == "fs_write_or_patch":
             return self._exec_fs_write_or_patch(args, session_id, artifacts)
         if name == "mcp_discover":
-            return self._exec_mcp_discover(args)
+            return self._exec_mcp_discover(args, cancel_event=cancel_event)
         if name == "mcp_call":
-            return self._exec_mcp_call(args)
+            return self._exec_mcp_call(args, cancel_event=cancel_event)
         if name == "exec_command":
             return self._exec_command(args, session_id, artifacts, cancel_event)
         return {"ok": False, "error": f"未知的 Agent 工具 '{name}'"}

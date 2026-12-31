@@ -11,6 +11,7 @@ import time
 from typing import Optional, Tuple
 
 from utils import logger
+from utils.lifecycle import AppLifecycleRegistry
 
 from .config_service import ConfigService
 
@@ -58,6 +59,7 @@ class McpServerService:
         self._requested_host: Optional[str] = None
         self._requested_port: Optional[int] = None
         self._bound_port: Optional[int] = None
+        AppLifecycleRegistry.register("mcp_server_service", self.stop, priority=10)
 
     @property
     def is_running(self) -> bool:

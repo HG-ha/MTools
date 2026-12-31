@@ -80,7 +80,7 @@ class GenQueueTask:
             raise ValueError("queue task entry must be a dict")
         raw_params = raw.get("params")
         safe_params = copy.deepcopy(raw_params) if isinstance(raw_params, dict) else {}
-        raw_state = str(raw.get("state") or "queued").strip().lower()
+        raw_state = str(raw.get("state") or "").strip().lower()
         error_val = str(raw.get("error") or "")
         status_val = str(raw.get("status_text") or "")
         if raw_state not in _QUEUE_ALL_STATES:
@@ -724,6 +724,7 @@ class LocalAiGenQueueService:
             # 进程级全局执行锁：避免切换 data_dir 时双队列 worker 并发抢占同一引擎单例
             if not _GLOBAL_EXEC_LOCK.acquire(blocking=True, timeout=0.25):
                 continue
+            lock_held = True
 
             try:
                 # 若同一引擎正在执行对话或语音合成，暂缓抢占 GPU，避免误杀活跃会话
@@ -734,6 +735,7 @@ class LocalAiGenQueueService:
                     tts_busy = tts_proc is not None and tts_proc.poll() is None
                     if active_gen > 0 or tts_busy:
                         _GLOBAL_EXEC_LOCK.release()
+                        lock_held = False
                         time.sleep(0.25)
                         continue
 
@@ -763,12 +765,16 @@ class LocalAiGenQueueService:
                 self._emit_snapshot()
 
                 def _on_progress(ratio: float, msg: str, tid: str = task_snapshot.id) -> None:
+                    if cancel_ev.is_set():
+                        return
                     now = time.monotonic()
                     clamped = max(0.0, min(0.99, _safe_float(ratio, 0.0)))
                     should_emit = False
                     with self._lock:
+                        if cancel_ev.is_set():
+                            return
                         cur = next((x for x in self._tasks if x.id == tid), None)
-                        if cur is not None and cur.state == "running":
+                        if cur is not None and cur.state == "running" and not cancel_ev.is_set():
                             cur.progress = clamped
                             if msg:
                                 cur.status_text = str(msg).strip()
@@ -830,7 +836,8 @@ class LocalAiGenQueueService:
                 if done_copy is not None:
                     self._emit_complete(done_copy)
             finally:
-                if _GLOBAL_EXEC_LOCK.locked():
+                if lock_held:
+                    lock_held = False
                     try:
                         _GLOBAL_EXEC_LOCK.release()
                     except RuntimeError:
@@ -875,16 +882,18 @@ class LocalAiGenQueueService:
         if task.kind == "image_gen":
             ref_imgs = _validate_ref_paths(p.get("ref_images"), "参考图片")
             on_progress(0.10, "正在规整参考素材并绘制画面…" if ref_imgs else "正在绘制画面…")
+            raw_s = p.get("strength")
+            strength = float(0.72 if raw_s in (None, "") else raw_s)
             res = self.engine_service.generate_image(
                 rec,
                 task.prompt,
-                width=int(p.get("width") or 768),
-                height=int(p.get("height") or 768),
+                width=int(p.get("width") or 0),
+                height=int(p.get("height") or 0),
                 steps=int(p.get("steps") or 8),
                 seed=-1,
                 init_image=ref_imgs[0] if len(ref_imgs) == 1 else None,
                 ref_images=ref_imgs if ref_imgs else None,
-                strength=float(p.get("strength") or 0.72),
+                strength=strength,
                 output_format=str(p.get("output_format") or "png"),
                 cancel_event=cancel_ev,
                 on_progress=lambda r, m: on_progress(max(0.10, float(r or 0.0)), m),
@@ -906,7 +915,25 @@ class LocalAiGenQueueService:
         ref_vids = _validate_ref_paths(p.get("ref_videos"), "参考视频", allow_dir=True)
         ref_auds = _validate_ref_paths(p.get("ref_audios"), "参考音频")
         on_progress(0.10, "正在规整参考素材并合成动态视频画面…")
-        v_mode = str(p.get("v_mode") or "")
+        v_mode = str(p.get("v_mode") or "").strip()
+        if not v_mode:
+            try:
+                from services.gguf_model_service import resolve_model_reference_policy
+
+                v_mode = str((resolve_model_reference_policy(rec) or {}).get("mode") or "")
+            except Exception:
+                v_mode = ""
+        if v_mode != "ref2va":
+            if len(ref_imgs) > 1:
+                raise ValueError(f"当前视频模式（{v_mode or 'single'}）不支持传入多张参考图片（当前 {len(ref_imgs)} 张）。")
+            if v_mode == "control_video" and len(ref_vids) > 1:
+                raise ValueError(f"动作控制视频模式最多支持 1 段控制视频（当前 {len(ref_vids)} 段）。")
+            if v_mode != "control_video" and ref_vids:
+                raise ValueError(f"当前视频模式（{v_mode or 'single'}）不支持传入参考视频。")
+            if v_mode == "speech_to_video" and len(ref_auds) > 1:
+                raise ValueError(f"音频驱动视频模式最多支持 1 段驱动音频（当前 {len(ref_auds)} 段）。")
+            if v_mode != "speech_to_video" and ref_auds:
+                raise ValueError(f"当前视频模式（{v_mode or 'single'}）不支持传入参考音频。")
         res = self.engine_service.generate_video(
             rec,
             task.prompt,
@@ -927,9 +954,9 @@ class LocalAiGenQueueService:
             cancel_event=cancel_ev,
             on_progress=lambda r, m: on_progress(max(0.10, float(r or 0.0)), m),
         )
-        out_dur = res.get("duration_s") or round(int(res.get("frames", 17)) / 16.0, 1)
         out_frames = res.get("frames", int(p.get("video_frames") or 17))
         out_fps = res.get("fps", 16)
+        out_dur = res.get("duration_s") or round(int(out_frames) / float(out_fps or 16), 1)
         out_w = res.get("width", int(p.get("width") or 0))
         out_h = res.get("height", int(p.get("height") or 0))
         out_fmt = str(res.get("format") or Path(res["video_path"]).suffix.lstrip(".") or "mp4").upper()

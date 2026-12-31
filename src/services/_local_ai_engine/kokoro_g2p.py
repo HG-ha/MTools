@@ -122,7 +122,7 @@ def normalize_zh_numbers(text: str) -> str:
     s = text or ""
     # 1) 四位年份（如 2026年 -> 二零二六年）
     s = re.sub(
-        r"\b([12]\d{3})\s*年",
+        r"(?<!\d)([12]\d{3})\s*年",
         lambda m: "".join(_ZH_DIGITS[int(c)] for c in m.group(1)) + "年",
         s,
     )
@@ -310,7 +310,7 @@ def _english_word_to_ipa(word: str, en_lex: dict[str, str]) -> str:
         if hit:
             return hit
     # 驼峰词或全大写缩写（如 MTools -> M + Tools, CPU -> C + P + U）
-    parts = re.findall(r"[A-Z](?=[A-Z][a-z]|\b)|[A-Z]?[a-z]+|[A-Z]+", word)
+    parts = re.findall(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+", word)
     if len(parts) > 1 or (word.isupper() and len(word) <= 6):
         letters_or_parts = list(word) if (word.isupper() and len(parts) <= 1) else parts
         sub_ipas: list[str] = []
@@ -412,16 +412,22 @@ def split_kokoro_ipa_chunks(ipa_text: str, max_chars: int = 340) -> list[str]:
         if not p:
             continue
         if len(p) > max_chars:
-            # 极长无标点单句按空格词界二次切分
+            # 极长无标点单句按空格词界二次切分；超长无空格词循环切片避免截断丢字
             words = p.split(" ")
             for w in words:
+                if not w:
+                    continue
                 cand = f"{cur} {w}".strip() if cur else w
                 if len(cand) <= max_chars:
                     cur = cand
                 else:
                     if cur:
                         chunks.append(cur)
-                    cur = w[:max_chars]
+                        cur = ""
+                    while len(w) > max_chars:
+                        chunks.append(w[:max_chars])
+                        w = w[max_chars:]
+                    cur = w
             continue
         cand = f"{cur} {p}".strip() if cur else p
         if len(cand) <= max_chars:

@@ -42,7 +42,7 @@ _LOCAL_TASK = re.compile(
     r"|(?:写|编写|生成|修改|调试).{0,16}(?:代码|脚本|程序|函数|工具)|^(?:翻译|改写|润色|总结|解释一下)"
 )
 _TRIM = " \t\r\n？?。、！!，,~…"
-_LOCAL = re.compile(r"(?i)(?:(?<![a-z])[a-z]:[\\/]|/(?:home|users|tmp|var)/|https?://(?:localhost|127\.)|\b(?:token|password|api_key|secret)\s*[:=])")
+_LOCAL = re.compile(r"(?i)(?:(?<![a-z])[a-z]:[\\/]|/(?:home|users|tmp|var)/|\blocalhost(?::\d+)?\b|\b127\.\d+\.\d+\.\d+\b|\b(?:token|password|api_key|secret)\s*[:=])")
 _PACKAGE = r"[a-zA-Z][a-zA-Z0-9_.-]{0,80}"
 _RELEASE = re.compile(
     rf"(?:(?P<registry>pypi|python\s*包)\s*)?(?P<name>{_PACKAGE}(?:/{_PACKAGE})?)"

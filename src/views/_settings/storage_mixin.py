@@ -230,6 +230,31 @@ class SettingsStorageMixin:
             has_active_gen_queue = LocalAiGenQueueService.has_any_active_task()
         except Exception:
             pass
+        has_active_engine_ops = False
+        try:
+            from services.local_ai_engine_service import LocalAiEngineService
+            eng = LocalAiEngineService._instance
+            if eng is not None:
+                sd_p = getattr(eng, "_sd_proc", None)
+                tts_p = getattr(eng, "_tts_proc", None)
+                has_active_engine_ops = bool(
+                    getattr(eng, "_active_sd_ops", 0) > 0
+                    or getattr(eng, "_active_tts_ops", 0) > 0
+                    or getattr(eng, "_active_generations", 0) > 0
+                    or (sd_p is not None and sd_p.poll() is None)
+                    or (tts_p is not None and tts_p.poll() is None)
+                )
+        except Exception:
+            pass
+        has_running_api_server = False
+        try:
+            from services.local_ai_api_server import LocalAiApiServer
+            api_srv = LocalAiApiServer._instance
+            if api_srv is not None:
+                has_running_api_server = bool(api_srv.is_running)
+        except Exception:
+            pass
+        protect_runtime_temp = has_active_gen_queue or has_active_engine_ops or has_running_api_server
 
         def _dir_size(root: Path) -> int:
             total = 0
@@ -305,7 +330,13 @@ class SettingsStorageMixin:
                         continue
                     if child.name.startswith(protected_updater_prefixes):
                         continue
-                    if has_active_gen_queue and child.name.startswith(("mtools_sdimg_ref_", "mtools_sdvid_ref_")):
+                    if protect_runtime_temp and child.name.startswith((
+                        "mtools_sdimg_ref_",
+                        "mtools_sdvid_ref_",
+                        "mtools_tts_spk_",
+                        "mtools_kokoro_chunks_",
+                        "mtools_api_",
+                    )):
                         continue
                     try:
                         if child.is_symlink():
@@ -584,6 +615,12 @@ class SettingsStorageMixin:
         if hasattr(self, "storage_summary_text"):
             self._refresh_storage_stats_async()
 
+    def _restore_storage_radio_ui(self) -> None:
+        is_custom = self.config_service.get_data_dir().resolve() != self.config_service._get_default_data_dir().resolve()
+        self.dir_type_radio.value = "custom" if is_custom else "default"
+        self.browse_button.disabled = not is_custom
+        self._page.update()
+
     def _storage_change_available(self):
         from services.model_store import ACTIVE_DOWNLOAD_STATES, get_model_store
         store = get_model_store(self.config_service)
@@ -595,29 +632,73 @@ class SettingsStorageMixin:
         has_active_gguf = any(t.state in ("queued", "downloading") for t in gguf_tasks)
         has_running_queue = LocalAiGenQueueService.has_any_running_task()
         if has_running_queue:
-            is_custom = self.config_service.get_data_dir().resolve() != self.config_service._get_default_data_dir().resolve()
-            self.dir_type_radio.value = "custom" if is_custom else "default"
-            self.browse_button.disabled = not is_custom
-            self._page.update()
+            self._restore_storage_radio_ui()
             self._show_snackbar("请先等待或取消正在执行的本地 AI 生图/生视频任务，再更改数据目录。", ft.Colors.ORANGE)
             return False
+        has_active_engine = False
+        try:
+            from services.local_ai_engine_service import LocalAiEngineService
+            eng = LocalAiEngineService._instance
+            if eng is not None:
+                sd_p = getattr(eng, "_sd_proc", None)
+                tts_p = getattr(eng, "_tts_proc", None)
+                has_active_engine = bool(
+                    getattr(eng, "_active_generations", 0) > 0
+                    or getattr(eng, "_active_llama_loads", 0) > 0
+                    or getattr(eng, "_active_tts_ops", 0) > 0
+                    or getattr(eng, "_active_sd_ops", 0) > 0
+                    or (sd_p is not None and sd_p.poll() is None)
+                    or (tts_p is not None and tts_p.poll() is None)
+                )
+        except Exception:
+            pass
+        if has_active_engine:
+            if hasattr(self, "_restore_storage_radio_ui"):
+                self._restore_storage_radio_ui()
+            self._show_snackbar("请先停止正在执行的本地 AI 推理或生成任务，再更改数据目录。", ft.Colors.ORANGE)
+            return False
         if has_active_gguf or any(job.state in ACTIVE_DOWNLOAD_STATES for job in [*store.jobs.copy().values(), *extension_store.jobs.copy().values()]):
-            is_custom = self.config_service.get_data_dir().resolve() != self.config_service._get_default_data_dir().resolve()
-            self.dir_type_radio.value = "custom" if is_custom else "default"
-            self.browse_button.disabled = not is_custom
-            self._page.update()
+            if hasattr(self, "_restore_storage_radio_ui"):
+                self._restore_storage_radio_ui()
             self._show_snackbar("请先等待模型或扩展安装完成，或在管理界面取消任务后，再更改数据目录。", ft.Colors.ORANGE)
             return False
+        return True
+
+    def _quiesce_local_ai_for_storage_change(self, *, stop_api_server: bool = False) -> list:
+        """在用户确认切换/迁移数据目录后才暂停队列并关闭推理服务，返回被暂停的队列实例列表以便失败恢复。"""
+        paused_insts: list = []
         try:
+            from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
+            with LocalAiGenQueueService._instances_lock:
+                insts = list(LocalAiGenQueueService._instances.values())
+            for inst in insts:
+                if not getattr(inst, "_paused", False):
+                    paused_insts.append(inst)
             LocalAiGenQueueService.pause_all_instances()
         except Exception:
             pass
+        if stop_api_server:
+            try:
+                from services.local_ai_api_server import LocalAiApiServer
+                api_srv = LocalAiApiServer._instance
+                if api_srv is not None:
+                    api_srv.stop()
+            except Exception:
+                pass
         try:
             from services.local_ai_engine_service import LocalAiEngineService
             LocalAiEngineService.instance(self.config_service).shutdown_all()
         except Exception:
             pass
-        return True
+        return paused_insts
+
+    @staticmethod
+    def _resume_paused_queues(paused_insts: list) -> None:
+        for inst in paused_insts or []:
+            try:
+                inst.set_paused(False)
+            except Exception:
+                pass
 
     def _on_dir_type_change(self, e: ft.ControlEvent) -> None:
         """目录类型切换事件处理。
@@ -655,6 +736,7 @@ class SettingsStorageMixin:
                 self._show_migrate_dialog(old_dir, default_dir)
             else:
                 # 没有数据，直接切换
+                paused_insts = self._quiesce_local_ai_for_storage_change(stop_api_server=True)
                 if self.config_service.reset_to_default_dir():
                     try:
                         from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
@@ -665,6 +747,7 @@ class SettingsStorageMixin:
                     # 单选按钮已经在用户点击时更新了，这里不需要再更新
                     self._show_snackbar("已切换到默认数据目录", ft.Colors.GREEN)
                 else:
+                    self._resume_paused_queues(paused_insts)
                     # 切换失败，恢复单选按钮状态
                     self.dir_type_radio.value = "custom"
                     self.browse_button.disabled = False
@@ -710,6 +793,7 @@ class SettingsStorageMixin:
                 # 没有数据，直接更改目录
                 default_dir = self.config_service._get_default_data_dir()
                 is_custom_dir = (new_res != default_dir.resolve())
+                paused_insts = self._quiesce_local_ai_for_storage_change(stop_api_server=True)
                 if self.config_service.set_data_dir(folder_path, is_custom=is_custom_dir):
                     try:
                         from services._local_ai_engine.gen_queue_service import LocalAiGenQueueService
@@ -726,6 +810,7 @@ class SettingsStorageMixin:
                     
                     self._show_snackbar("数据目录已更新", ft.Colors.GREEN)
                 else:
+                    self._resume_paused_queues(paused_insts)
                     self._show_snackbar("更新数据目录失败", ft.Colors.RED)
 
     def _show_migrate_dialog(self, old_dir: Path, new_dir: Path) -> None:
@@ -739,13 +824,19 @@ class SettingsStorageMixin:
             """选择迁移数据"""
             page = getattr(self, '_saved_page', self._page)
             close_dialog(page, dialog)
+            if not self._storage_change_available():
+                return
+            paused_insts = self._quiesce_local_ai_for_storage_change(stop_api_server=True)
             # 显示迁移进度对话框
-            self._show_migrate_progress_dialog(old_dir, new_dir)
+            self._show_migrate_progress_dialog(old_dir, new_dir, paused_insts=paused_insts)
         
         def on_no_migrate(e):
             """不迁移数据"""
             page = getattr(self, '_saved_page', self._page)
             close_dialog(page, dialog)
+            if not self._storage_change_available():
+                return
+            paused_insts = self._quiesce_local_ai_for_storage_change(stop_api_server=True)
             # 直接更改目录
             default_dir = self.config_service._get_default_data_dir()
             is_custom_dir = (new_dir.resolve() != default_dir.resolve())
@@ -765,6 +856,7 @@ class SettingsStorageMixin:
                 
                 self._show_snackbar("数据目录已更新（未迁移旧数据）", ft.Colors.ORANGE)
             else:
+                self._resume_paused_queues(paused_insts)
                 self._show_snackbar("更新数据目录失败", ft.Colors.RED)
         
         def on_cancel(e):
@@ -842,7 +934,7 @@ class SettingsStorageMixin:
         if page:
             page.show_dialog(dialog)
 
-    def _show_migrate_progress_dialog(self, old_dir: Path, new_dir: Path) -> None:
+    def _show_migrate_progress_dialog(self, old_dir: Path, new_dir: Path, *, paused_insts: Optional[list] = None) -> None:
         """显示数据迁移进度对话框。
         
         Args:
@@ -932,8 +1024,10 @@ class SettingsStorageMixin:
                     await asyncio.sleep(0.5)  # 稍微延迟一下，让用户看到成功消息
                     self._show_delete_old_data_dialog(old_dir)
                 else:
+                    self._resume_paused_queues(paused_insts or [])
                     self._show_snackbar("更新配置失败", ft.Colors.RED)
             else:
+                self._resume_paused_queues(paused_insts or [])
                 self._show_snackbar(f"✗ {message}", ft.Colors.RED)
         
         page = getattr(self, '_saved_page', self._page)

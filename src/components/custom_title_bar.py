@@ -1180,6 +1180,9 @@ class CustomTitleBar(ft.Container):
         except Exception:
             pass
         
+        # 启动保底线程：若清理或 destroy 阻塞未能退出，强制终止
+        threading.Thread(target=lambda: (threading.Event().wait(1.5), os._exit(0)), daemon=True).start()
+        
         # 保存窗口状态并停止后台剪贴板监听
         try:
             if self.config_service:
@@ -1193,9 +1196,6 @@ class CustomTitleBar(ft.Container):
             AppLifecycleRegistry.shutdown_all()
         except Exception:
             pass
-        
-        # 启动保底线程：若 destroy 未能退出，强制终止
-        threading.Thread(target=lambda: (threading.Event().wait(1.5), os._exit(0)), daemon=True).start()
         
         # 异步销毁 Flutter 窗口（窗口关闭后 Flet 会自行结束进程）
         async def _do_destroy():

@@ -265,16 +265,17 @@ class DiffusionRuntimeMixin:
             dst_path.unlink(missing_ok=True)
             raise
 
-    @staticmethod
     def _convert_video_output_format(
+        self,
         src_path: Path,
         fmt: str,
         ffmpeg_bin: Optional[Path],
         *,
         fps: int = 16,
         cancel_event: Optional[threading.Event] = None,
+        timeout: Optional[float] = None,
     ) -> Path:
-        target_fmt = DiffusionRuntimeMixin._normalize_video_format(fmt)
+        target_fmt = self._normalize_video_format(fmt)
         if src_path.suffix.lower().lstrip(".") == target_fmt:
             return src_path
         if ffmpeg_bin is None or not ffmpeg_bin.is_file():
@@ -284,6 +285,7 @@ class DiffusionRuntimeMixin:
             )
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消视频格式转换")
+        eff_timeout = self.get_inference_timeout_s() if timeout is None else float(timeout)
         dst_path = src_path.with_suffix(f".{target_fmt}")
         try:
             if target_fmt in ("mov", "mkv"):
@@ -292,7 +294,7 @@ class DiffusionRuntimeMixin:
                     copy_cmd.extend(["-movflags", "+faststart"])
                 copy_cmd.append(str(dst_path))
                 rc, _ = _run_ffmpeg_cancelable(
-                    copy_cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label=f"视频转封装 {target_fmt.upper()}"
+                    copy_cmd, cancel_event=cancel_event, timeout=eff_timeout, err_label=f"视频转封装 {target_fmt.upper()}"
                 )
                 if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
                     dst_path.unlink(missing_ok=True)
@@ -305,7 +307,7 @@ class DiffusionRuntimeMixin:
                         fb_cmd.extend(["-movflags", "+faststart"])
                     fb_cmd.append(str(dst_path))
                     rc_fb, err_fb = _run_ffmpeg_cancelable(
-                        fb_cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label=f"视频转码 {target_fmt.upper()}"
+                        fb_cmd, cancel_event=cancel_event, timeout=eff_timeout, err_label=f"视频转码 {target_fmt.upper()}"
                     )
                     if rc_fb != 0:
                         raise RuntimeError(f"视频转封装 {target_fmt.upper()} 失败: {err_fb[-300:]}")
@@ -317,7 +319,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 WebM"
+                    cmd, cancel_event=cancel_event, timeout=eff_timeout, err_label="视频转码 WebM"
                 )
                 if rc != 0:
                     raise RuntimeError(f"视频转码 WebM 失败: {err[-300:]}")
@@ -333,7 +335,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 GIF"
+                    cmd, cancel_event=cancel_event, timeout=eff_timeout, err_label="视频转码 GIF"
                 )
                 if rc != 0:
                     raise RuntimeError(f"视频转码 GIF 失败: {err[-300:]}")
@@ -346,7 +348,7 @@ class DiffusionRuntimeMixin:
                     str(dst_path),
                 ]
                 rc, err = _run_ffmpeg_cancelable(
-                    cmd, cancel_event=cancel_event, timeout=self.get_inference_timeout_s(), err_label="视频转码 WebP"
+                    cmd, cancel_event=cancel_event, timeout=eff_timeout, err_label="视频转码 WebP"
                 )
                 if rc != 0 or not dst_path.is_file() or dst_path.stat().st_size == 0:
                     dst_path.unlink(missing_ok=True)
@@ -412,7 +414,71 @@ class DiffusionRuntimeMixin:
             dst_path.unlink(missing_ok=True)
             raise
 
+    def _resolve_sd_multi_gpu_backend_tag(self, comp: dict[str, Any]) -> str:
+        """非 macOS 多卡时仅在后端明确匹配 cuda/vulkan/rocm 时拼接设备索引，避免误传 vulkanN。"""
+        dev_id = int(comp.get("gpu_device_id") or 0)
+        if dev_id <= 0 or sys.platform == "darwin":
+            return ""
+        bk = str(comp.get("sd_backend") or "").strip().lower()
+        if bk in ("", "auto"):
+            try:
+                from services.extension_store import get_extension_store
+
+                info = get_extension_store(self.config_service).inspect("sd_cpp")
+                bk = str(getattr(info, "backend", "") or "").strip().lower()
+            except Exception:
+                bk = ""
+        if bk in ("cuda", "vulkan", "rocm"):
+            return f"{bk}{dev_id}"
+        from utils.logger import logger
+
+        logger.warning(f"sd_cpp 后端 '{bk or 'unknown'}' 无法可靠映射多卡设备索引 {dev_id}，已跳过显式 --backend 参数")
+        return ""
+
     def generate_image(
+        self,
+        model_record: dict[str, Any],
+        prompt: str,
+        *,
+        negative_prompt: str = "",
+        width: int = 768,
+        height: int = 768,
+        steps: int = 8,
+        cfg_scale: Optional[float] = None,
+        seed: int = -1,
+        sampling_method: str = "",
+        init_image: Optional[Path] = None,
+        ref_images: Optional[Sequence[Path | str]] = None,
+        strength: float = 0.72,
+        output_format: str = "png",
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._active_sd_ops = int(getattr(self, "_active_sd_ops", 0)) + 1
+        try:
+            return self._generate_image_impl(
+                model_record,
+                prompt,
+                negative_prompt=negative_prompt,
+                width=width,
+                height=height,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                sampling_method=sampling_method,
+                init_image=init_image,
+                ref_images=ref_images,
+                strength=strength,
+                output_format=output_format,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+        finally:
+            with self._lock:
+                self._active_sd_ops = max(0, int(getattr(self, "_active_sd_ops", 0)) - 1)
+
+    def _generate_image_impl(
         self,
         model_record: dict[str, Any],
         prompt: str,
@@ -625,9 +691,9 @@ class DiffusionRuntimeMixin:
                 if not comp["sd_use_gpu"]:
                     c.extend(["--backend", "cpu"])
                 elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
-                    bk = str(comp["sd_backend"])
-                    dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
-                    c.extend(["--backend", dev_tag])
+                    dev_tag = self._resolve_sd_multi_gpu_backend_tag(comp)
+                    if dev_tag:
+                        c.extend(["--backend", dev_tag])
                 if int(comp["effective_threads"]) > 0:
                     c.extend(["-t", str(int(comp["effective_threads"]))])
                 off_flags = (
@@ -783,6 +849,7 @@ class DiffusionRuntimeMixin:
                     oom_retried = True
                     if on_progress:
                         on_progress(0.05, "检测到显存紧张，已自动切换显存+内存分层卸载重试…")
+                    attempts[idx_a:] = [(f, True) for f, _ in attempts[idx_a:]]
                     attempts.insert(idx_a, (m_flag, True))
                     continue
                 if (not res_fallback_retried) and self._is_resolution_error_log(list(tail_logs)):
@@ -854,6 +921,7 @@ class DiffusionRuntimeMixin:
         width: int,
         height: int,
         video_frames: int = 1,
+        vae_path: str = "",
     ) -> tuple[list[str], bool]:
         """返回 (预置显存卸载参数, 是否为可通过 --offload-to-cpu 节省显存的独立显卡架构)。"""
         if not comp.get("sd_use_gpu"):
@@ -903,7 +971,7 @@ class DiffusionRuntimeMixin:
             return [], True
         # MiniMax-H3 原版视频 VAE 内置 256×256 分块与对应 RoPE 布局，显存紧张时仅做 --offload-to-cpu，
         # 不强加 --vae-tile-size 512x512 以避免视频画面出现规则小方块/网格伪影。
-        if int(video_frames) > 1 and self._is_h3_native_tiled_video_vae(model_record):
+        if int(video_frames) > 1 and self._is_h3_native_tiled_video_vae(model_record, vae_path=vae_path):
             return ["--offload-to-cpu"], True
         return ["--offload-to-cpu", "--vae-tiling", "--vae-tile-size", "512x512", "--vae-tile-overlap", "0.25"], True
 
@@ -915,13 +983,73 @@ class DiffusionRuntimeMixin:
         width: int,
         height: int,
         video_frames: int = 1,
+        vae_path: str = "",
     ) -> list[str]:
         flags, _ = self._resolve_sd_vram_offload_plan(
-            model_record, comp, width=width, height=height, video_frames=video_frames
+            model_record, comp, width=width, height=height, video_frames=video_frames, vae_path=vae_path
         )
         return flags
 
     def generate_video(
+        self,
+        model_record: dict[str, Any],
+        prompt: str,
+        *,
+        negative_prompt: str = "",
+        width: int = 832,
+        height: int = 480,
+        duration_seconds: float = 0.0,
+        video_frames: int = 17,
+        fps: int = 0,
+        steps: int = 15,
+        cfg_scale: float = 0.0,
+        seed: int = -1,
+        sampling_method: str = "",
+        init_image: Optional[Path] = None,
+        end_image: Optional[Path] = None,
+        ref_images: Optional[Sequence[Path | str]] = None,
+        ref_videos: Optional[Sequence[Path | str]] = None,
+        ref_audios: Optional[Sequence[Path | str]] = None,
+        driving_audio: Optional[Path] = None,
+        control_video: Optional[Path] = None,
+        strict_source_size: bool = False,
+        output_format: str = "",
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            self._active_sd_ops = int(getattr(self, "_active_sd_ops", 0)) + 1
+        try:
+            return self._generate_video_impl(
+                model_record,
+                prompt,
+                negative_prompt=negative_prompt,
+                width=width,
+                height=height,
+                duration_seconds=duration_seconds,
+                video_frames=video_frames,
+                fps=fps,
+                steps=steps,
+                cfg_scale=cfg_scale,
+                seed=seed,
+                sampling_method=sampling_method,
+                init_image=init_image,
+                end_image=end_image,
+                ref_images=ref_images,
+                ref_videos=ref_videos,
+                ref_audios=ref_audios,
+                driving_audio=driving_audio,
+                control_video=control_video,
+                strict_source_size=strict_source_size,
+                output_format=output_format,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+        finally:
+            with self._lock:
+                self._active_sd_ops = max(0, int(getattr(self, "_active_sd_ops", 0)) - 1)
+
+    def _generate_video_impl(
         self,
         model_record: dict[str, Any],
         prompt: str,
@@ -985,11 +1113,11 @@ class DiffusionRuntimeMixin:
         is_h3_native_tiled = self._is_h3_native_tiled_video_vae(
             model_record, meta=meta, model_path=model_path, vae_path=orig_vae_path
         )
-        spatial_grid = 32 if is_h3_av else 16
+        spatial_grid, vid_min_px, _ = _resolve_diffusion_spatial_grid(model_record, "video_gen")
         auto_vid_dims = int(width or 0) <= 0 or int(height or 0) <= 0
         if not auto_vid_dims:
-            width = max(128, min(1920, int(round(int(width) / float(spatial_grid))) * spatial_grid))
-            height = max(128, min(1920, int(round(int(height) / float(spatial_grid))) * spatial_grid))
+            width = max(vid_min_px, min(1920, int(round(int(width) / float(spatial_grid))) * spatial_grid))
+            height = max(vid_min_px, min(1920, int(round(int(height) / float(spatial_grid))) * spatial_grid))
         steps = max(1, min(100, int(steps)))
         ref_policy = resolve_model_reference_policy(model_record)
         v_mode = str(ref_policy.get("mode") or "first_frame")
@@ -1010,18 +1138,9 @@ class DiffusionRuntimeMixin:
                 in_ref_vids.append(Path(control_video))
                 control_video = None
         has_ctrl_vid = bool(control_video and (Path(control_video).is_file() or Path(control_video).is_dir()))
-        if v_mode == "control_video" and not has_ctrl_vid and in_ref_vids:
-            control_video = in_ref_vids[0]
-            has_ctrl_vid = True
-            in_ref_vids = []
-
         in_ref_auds = [Path(p) for p in (ref_audios or []) if p and Path(p).is_file()]
         has_drv_aud = bool(driving_audio and Path(driving_audio).is_file())
-        if v_mode == "speech_to_video" and not has_drv_aud and in_ref_auds:
-            driving_audio = in_ref_auds[0]
-            has_drv_aud = True
-            in_ref_auds = []
-        elif v_mode == "ref2va" and has_drv_aud and Path(driving_audio) not in in_ref_auds:
+        if v_mode == "ref2va" and has_drv_aud and Path(driving_audio) not in in_ref_auds:
             in_ref_auds.insert(0, Path(driving_audio))
             has_drv_aud = False
 
@@ -1037,12 +1156,23 @@ class DiffusionRuntimeMixin:
             raise ValueError(f"当前模型最多支持 {max_v_imgs} 张参考图片（当前传入 {len(in_ref_imgs)} 张）。")
         if (in_ref_vids or has_ctrl_vid) and max_v_vids <= 0:
             raise ValueError(f"当前模型（{title_for_err}）不支持视频参考输入（仅 Ref2VA 或动作控制变体支持）。")
-        if len(in_ref_vids) > max_v_vids:
-            raise ValueError(f"当前模型最多支持 {max_v_vids} 段参考视频（当前传入 {len(in_ref_vids)} 段）。")
+        total_vids = len(in_ref_vids) + (1 if has_ctrl_vid and Path(control_video) not in in_ref_vids else 0)
+        if total_vids > max_v_vids:
+            raise ValueError(f"当前模型最多支持 {max_v_vids} 段参考视频（当前传入 {total_vids} 段）。")
         if (in_ref_auds or has_drv_aud) and max_v_auds <= 0:
             raise ValueError(f"当前模型（{title_for_err}）不支持音频参考输入（仅 Ref2VA 或 S2V 音频驱动变体支持）。")
-        if len(in_ref_auds) > max_v_auds:
-            raise ValueError(f"当前模型最多支持 {max_v_auds} 段参考音频（当前传入 {len(in_ref_auds)} 段）。")
+        total_auds = len(in_ref_auds) + (1 if has_drv_aud and Path(driving_audio) not in in_ref_auds else 0)
+        if total_auds > max_v_auds:
+            raise ValueError(f"当前模型最多支持 {max_v_auds} 段参考音频（当前传入 {total_auds} 段）。")
+
+        if v_mode == "control_video" and not has_ctrl_vid and in_ref_vids:
+            control_video = in_ref_vids[0]
+            has_ctrl_vid = True
+            in_ref_vids = []
+        if v_mode == "speech_to_video" and not has_drv_aud and in_ref_auds:
+            driving_audio = in_ref_auds[0]
+            has_drv_aud = True
+            in_ref_auds = []
 
         if auto_vid_dims:
             width, height, _ = resolve_adaptive_media_dimensions(
@@ -1132,7 +1262,7 @@ class DiffusionRuntimeMixin:
 
         comp = self.resolve_compute_policy(str(model_record.get("id") or ""))
         vid_offload_flags, can_vid_discrete_offload = self._resolve_sd_vram_offload_plan(
-            model_record, comp, width=int(width), height=int(height), video_frames=int(eff_frames)
+            model_record, comp, width=int(width), height=int(height), video_frames=int(eff_frames), vae_path=orig_vae_path
         )
         ref_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_sdvid_ref_"))
         try:
@@ -1154,9 +1284,9 @@ class DiffusionRuntimeMixin:
             if not comp["sd_use_gpu"]:
                 cmd.extend(["--backend", "cpu"])
             elif int(comp["gpu_device_id"]) > 0 and sys.platform != "darwin":
-                bk = str(comp["sd_backend"])
-                dev_tag = f"cuda{comp['gpu_device_id']}" if bk == "cuda" else f"vulkan{comp['gpu_device_id']}"
-                cmd.extend(["--backend", dev_tag])
+                dev_tag = self._resolve_sd_multi_gpu_backend_tag(comp)
+                if dev_tag:
+                    cmd.extend(["--backend", dev_tag])
             if int(comp["effective_threads"]) > 0:
                 cmd.extend(["-t", str(int(comp["effective_threads"]))])
             if "--offload-to-cpu" in vid_offload_flags:

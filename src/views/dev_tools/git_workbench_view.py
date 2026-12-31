@@ -32,6 +32,7 @@ from services import ConfigService
 from services.git_workbench_service import GitWorkbenchError, GitWorkbenchService
 from utils import logger
 from utils.file_utils import get_directory_path
+from utils.lifecycle import close_dialog
 from utils.tool_handoff import build_handoff_menu
 
 _MAX_DIFF_LINES = 600
@@ -1298,12 +1299,18 @@ class GitWorkbenchView(ft.Container):
         self._page.show_dialog(dlg)
 
     def _build_local_llm_callable(self) -> Optional[Callable[[str], str]]:
-        """若本地 AI 推理引擎已加载对话模型，返回轻量调用函数；否则返回 None。"""
+        """若本地 AI 推理引擎已加载闲置对话/视觉模型，返回轻量直通调用函数；否则返回 None。"""
         try:
             from services.local_ai_engine_service import LocalAiEngineService
 
             engine = LocalAiEngineService.instance(self.config_service)
-            if not getattr(engine, "api_base_url", None):
+            loaded = getattr(engine, "loaded_model", None)
+            if (
+                not getattr(engine, "api_base_url", None)
+                or not isinstance(loaded, dict)
+                or str(loaded.get("capability") or "") not in ("chat", "vision")
+                or int(getattr(engine, "_active_generations", 0) or 0) > 0
+            ):
                 return None
 
             def _call(prompt: str) -> str:
@@ -1312,6 +1319,7 @@ class GitWorkbenchView(ft.Container):
                     temperature=0.2,
                     max_tokens=160,
                     enable_thinking=False,
+                    direct=True,
                 )
                 return str(res.get("answer") or "").strip()
 
@@ -1331,8 +1339,9 @@ class GitWorkbenchView(ft.Container):
                 if not diff_txt.strip():
                     diff_txt = self.git_service.get_diff(self.current_repo, staged=False)
                 llm_fn = self._build_local_llm_callable()
-                msg = self.git_service.suggest_commit_message(self.status_data, diff_txt, llm_fn=llm_fn)
-                return msg, llm_fn is not None
+                return self.git_service.suggest_commit_message_with_meta(
+                    self.status_data, diff_txt, llm_fn=llm_fn
+                )
 
             msg, used_llm = await asyncio.to_thread(_work)
             self.commit_input.value = msg

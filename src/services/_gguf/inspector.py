@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import re
 from stat import S_ISREG as stat_is_reg
 import struct
 import threading
@@ -33,11 +34,39 @@ _GGUF_HEADER_CACHE: dict[tuple[str, int, int, int, int], dict[str, Any]] = {}
 _GGUF_CACHE_LOCK = threading.Lock()
 
 
-def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 2560) -> dict[str, Any]:
+_KEEP_ARR_CAP = 1024
+_MAX_TENSOR_NDIMS = 16
+_MAX_ARRAY_DEPTH = 8
+_MAX_NESTED_ARRAY_STEPS = 262_144
+
+
+def _safe_int(val: Any, default: int = 0) -> int:
+    if isinstance(val, bool) or val is None:
+        return default
+    if isinstance(val, int):
+        return val
+    if isinstance(val, float):
+        return int(val)
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            try:
+                return int(float(s))
+            except ValueError:
+                return default
+    return default
+
+
+def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 20000) -> dict[str, Any]:
     """零依赖毫秒级解析任意 .gguf 二进制文件头与张量签名，动态识别架构、上下文、模板与多模态/扩散布局。"""
     p = Path(file_path)
     out: dict[str, Any] = {
         "valid_gguf": False,
+        "partial_scan": False,
         "architecture": "",
         "gguf_type": "",
         "name": "",
@@ -83,6 +112,8 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             hit = _GGUF_HEADER_CACHE.get(cache_key)
             if hit is not None:
                 return dict(hit)
+        file_size = int(st.st_size)
+        nested_steps_left = _MAX_NESTED_ARRAY_STEPS
         with p.open("rb") as f:
             if f.read(4) != b"GGUF":
                 return out
@@ -91,31 +122,50 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                 return out
 
             def _read_exact(n: int) -> bytes:
+                if n < 0 or f.tell() + n > file_size:
+                    raise struct.error("truncated gguf header")
                 b = f.read(n)
                 if len(b) != n:
                     raise struct.error("truncated gguf header")
                 return b
 
+            def _safe_seek_rel(delta: int) -> None:
+                if delta < 0:
+                    raise ValueError("negative gguf seek")
+                if f.tell() + delta > file_size:
+                    raise struct.error("gguf seek past end of file")
+                if delta > 0:
+                    f.seek(delta, 1)
+
+            def _consume_nested_step() -> None:
+                nonlocal nested_steps_left
+                nested_steps_left -= 1
+                if nested_steps_left < 0:
+                    raise ValueError("gguf nested array step budget exceeded")
+
             def _read_str(decode: bool = True) -> str:
                 (ln,) = struct.unpack("<Q", _read_exact(8))
+                if f.tell() + ln > file_size:
+                    raise struct.error("gguf string past end of file")
                 if not decode or ln > 8_388_608:
-                    if ln > 0:
-                        f.seek(ln, 1)
+                    _safe_seek_rel(ln)
                     return ""
                 return _read_exact(ln).decode("utf-8", errors="replace")
 
             def _skip_str_array(count: int) -> None:
                 """大块缓冲跳过 15万~25万词表/BPE 字符串数组，避免几十万次小块 read 与 UTF-8 解码。"""
+                if count < 0 or count > (file_size // 8):
+                    raise struct.error("gguf string array exceeds file size")
                 chunk_sz = 2_097_152
                 buf = b""
                 pos = 0
                 buf_len = 0
                 rem = count
                 while rem > 0:
-                    if buf_len - pos < 8:
+                    while buf_len - pos < 8:
                         tail = buf[pos:] if pos < buf_len else b""
                         more = f.read(chunk_sz)
-                        if not more and len(tail) < 8:
+                        if not more:
                             raise struct.error("truncated gguf string array")
                         buf = tail + more
                         pos = 0
@@ -126,7 +176,7 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                     if slen <= avail:
                         pos += slen
                     else:
-                        f.seek(slen - avail, 1)
+                        _safe_seek_rel(slen - avail)
                         buf = b""
                         pos = 0
                         buf_len = 0
@@ -134,7 +184,9 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                 if pos < buf_len:
                     f.seek(-(buf_len - pos), 1)
 
-            def _read_val(vtype: int, keep: bool = True) -> Any:
+            def _read_val(vtype: int, keep: bool = True, depth: int = 0) -> Any:
+                if depth > _MAX_ARRAY_DEPTH:
+                    raise ValueError("gguf array nesting too deep")
                 if vtype == 0:
                     return struct.unpack("<B", _read_exact(1))[0]
                 if vtype == 1:
@@ -155,17 +207,40 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
                     return _read_str(decode=keep)
                 if vtype == 9:
                     atype, alen = struct.unpack("<IQ", _read_exact(12))
-                    if not keep or alen > 48:
-                        elem_sz = _GGUF_SCALAR_SIZES.get(atype)
+                    if alen > file_size:
+                        raise struct.error("gguf array length exceeds file size")
+                    elem_sz = _GGUF_SCALAR_SIZES.get(atype)
+                    if not keep:
                         if elem_sz is not None:
-                            f.seek(alen * elem_sz, 1)
+                            _safe_seek_rel(alen * elem_sz)
                         elif atype == 8 and alen > 64:
                             _skip_str_array(alen)
                         else:
                             for _ in range(alen):
-                                _read_val(atype, keep=False)
+                                _consume_nested_step()
+                                _read_val(atype, keep=False, depth=depth + 1)
                         return []
-                    return [_read_val(atype, keep=True) for _ in range(alen)]
+                    if alen > _KEEP_ARR_CAP:
+                        kept: list[Any] = []
+                        if atype == 8:
+                            kept = [_read_str(decode=True) for _ in range(_KEEP_ARR_CAP)]
+                            rem = alen - _KEEP_ARR_CAP
+                            if rem > 64:
+                                _skip_str_array(rem)
+                            else:
+                                for _ in range(rem):
+                                    _read_str(decode=False)
+                            return kept
+                        kept = [_read_val(atype, keep=True, depth=depth + 1) for _ in range(_KEEP_ARR_CAP)]
+                        rem = alen - _KEEP_ARR_CAP
+                        if elem_sz is not None:
+                            _safe_seek_rel(rem * elem_sz)
+                        else:
+                            for _ in range(rem):
+                                _consume_nested_step()
+                                _read_val(atype, keep=False, depth=depth + 1)
+                        return kept
+                    return [_read_val(atype, keep=True, depth=depth + 1) for _ in range(alen)]
                 if vtype == 10:
                     return struct.unpack("<Q", _read_exact(8))[0]
                 if vtype == 11:
@@ -176,11 +251,13 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
 
             meta: dict[str, Any] = {}
             reached_tensors = True
+            partial_scan = False
             for idx in range(n_kv):
                 if idx >= max_kv:
                     # 继续跳过剩余 KV 以便采样头部张量名（上限 2048 项防极端超大头）
                     if n_kv > 2048:
                         reached_tensors = False
+                        partial_scan = True
                         break
                     _read_str(decode=False)
                     (vt,) = struct.unpack("<I", _read_exact(4))
@@ -197,18 +274,18 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             tensor_samples: list[tuple[str, tuple[int, ...]]] = []
             if reached_tensors:
                 for _ in range(min(n_tensors, max_tensors)):
-                    try:
-                        tname = _read_str()
-                        (ndims,) = struct.unpack("<I", _read_exact(4))
-                        dims = struct.unpack(f"<{ndims}Q", _read_exact(8 * ndims))
-                        _read_exact(12)  # tensor_type (uint32) + offset (uint64)
-                        tensor_samples.append((tname, dims))
-                    except Exception:
-                        break
+                    tname = _read_str()
+                    (ndims,) = struct.unpack("<I", _read_exact(4))
+                    if ndims > _MAX_TENSOR_NDIMS:
+                        raise ValueError(f"invalid gguf tensor ndims: {ndims}")
+                    dims = struct.unpack(f"<{ndims}Q", _read_exact(8 * ndims))
+                    _read_exact(12)  # tensor_type (uint32) + offset (uint64)
+                    tensor_samples.append((tname, dims))
     except Exception:
         return out
 
     out["valid_gguf"] = True
+    out["partial_scan"] = partial_scan
     out["n_tensors"] = int(n_tensors)
     out["n_kv"] = int(n_kv)
     arch = str(meta.get("general.architecture") or "").strip().lower()
@@ -225,10 +302,10 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
     ctx_val = meta.get(f"{arch}.context_length") if arch else None
     if ctx_val is None:
         for k, v in meta.items():
-            if k.endswith(".context_length") and isinstance(v, int):
+            if k.endswith(".context_length") and isinstance(v, int) and not isinstance(v, bool):
                 ctx_val = v
                 break
-    out["context_length"] = int(ctx_val) if isinstance(ctx_val, int) and ctx_val > 0 else 0
+    out["context_length"] = int(ctx_val) if isinstance(ctx_val, int) and not isinstance(ctx_val, bool) and ctx_val > 0 else 0
 
     raw_tpl = meta.get("tokenizer.chat_template")
     if isinstance(raw_tpl, str) and raw_tpl.strip():
@@ -236,13 +313,13 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         out["supports_thinking_kwarg"] = ("enable_thinking" in raw_tpl) or ("<think>" in raw_tpl)
 
     s_topk = meta.get("general.sampling.top_k")
-    if isinstance(s_topk, int) and s_topk > 0:
+    if isinstance(s_topk, int) and not isinstance(s_topk, bool) and s_topk > 0:
         out["sampling_top_k"] = int(s_topk)
     s_topp = meta.get("general.sampling.top_p")
-    if isinstance(s_topp, (int, float)) and 0.0 < float(s_topp) <= 1.0:
+    if isinstance(s_topp, (int, float)) and not isinstance(s_topp, bool) and 0.0 < float(s_topp) <= 1.0:
         out["sampling_top_p"] = round(float(s_topp), 4)
     s_minp = meta.get("general.sampling.min_p")
-    if isinstance(s_minp, (int, float)) and 0.0 <= float(s_minp) < 1.0:
+    if isinstance(s_minp, (int, float)) and not isinstance(s_minp, bool) and 0.0 <= float(s_minp) < 1.0:
         out["sampling_min_p"] = round(float(s_minp), 4)
 
     raw_vis = bool(meta.get("clip.has_vision_encoder"))
@@ -255,8 +332,12 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
     model_hint = str(meta.get("model") or meta.get("general.basename") or "").strip().lower()
     out["model_hint"] = model_hint
 
+    has_voice_bank = any(t.startswith("voice.") for t, _ in tensor_samples) or any(
+        k.endswith(".voices") and isinstance(v, list) and bool(v) for k, v in meta.items()
+    )
     is_gen_aud = bool(
         raw_gen_aud
+        or has_voice_bank
         or proj_gen.endswith("_gen")
         or proj_aud.endswith("_gen")
         or proj_gen in _GEN_AUDIO_PROJECTORS
@@ -269,20 +350,18 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
     )
     out["has_vision_encoder"] = raw_vis
     out["has_audio_encoder"] = bool(raw_aud or raw_gen_aud)
-    out["has_gen_audio_encoder"] = bool(is_gen_aud or (raw_aud and not raw_vis and not is_in_aud))
-    out["has_input_audio_encoder"] = bool(is_in_aud or (raw_aud and raw_vis and not is_gen_aud))
+    out["has_gen_audio_encoder"] = bool(is_gen_aud)
+    out["has_input_audio_encoder"] = bool(is_in_aud or (raw_aud and not is_gen_aud))
 
-    out["vision_max_pixels"] = int(meta.get("clip.vision.image_max_pixels") or 0)
-    out["vision_image_size"] = int(meta.get("clip.vision.image_size") or meta.get("clip.vision.preproc_image_size") or 0)
-    out["vision_patch_size"] = int(meta.get("clip.vision.patch_size") or 0)
+    out["vision_max_pixels"] = _safe_int(meta.get("clip.vision.image_max_pixels"), 0)
+    out["vision_image_size"] = _safe_int(meta.get("clip.vision.image_size"), 0) or _safe_int(meta.get("clip.vision.preproc_image_size"), 0)
+    out["vision_patch_size"] = _safe_int(meta.get("clip.vision.patch_size"), 0)
     out["vision_merge_size"] = max(
         1,
-        int(meta.get("clip.vision.spatial_merge_size") or meta.get("clip.vision.merge_size") or 1),
+        _safe_int(meta.get("clip.vision.spatial_merge_size"), 0) or _safe_int(meta.get("clip.vision.merge_size"), 1),
     )
-    out["vision_max_tiles"] = int(
-        meta.get("clip.vision.preproc_max_tiles") or meta.get("clip.vision.max_slice_nums") or 0
-    )
-    out["vision_query_num"] = int(meta.get("clip.minicpmv_query_num") or 0)
+    out["vision_max_tiles"] = _safe_int(meta.get("clip.vision.preproc_max_tiles"), 0) or _safe_int(meta.get("clip.vision.max_slice_nums"), 0)
+    out["vision_query_num"] = _safe_int(meta.get("clip.minicpmv_query_num"), 0)
 
     tnames = [t[0] for t in tensor_samples]
     has_token_embd = any(t.startswith(("token_embd.", "tok_embeddings.")) for t in tnames)
@@ -312,21 +391,37 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             break
     out["patch_in_channels"] = patch_in_ch
 
-    # 扩散与视频张量家族签名（零文件名依赖识别 Z-Image / Z-Image-L2P / Flux.2~3 / Qwen-Image / MiniMax-H3 / Wan 变体）
+    # 扩散与视频张量家族签名：优先依据 explicit arch，再回退到张量前缀签名（防 lumina2 误判 z_image、泛型 .adaln_proj. 误判 H3）
     t_family = ""
-    if arch == "z_image_l2p" or any(t.startswith("z_image_l2p.") for t in tnames):
+    if arch == "z_image_l2p":
         t_family = "z_image_l2p"
-    elif arch == "ming_image" or any(t.startswith("ming_image.") for t in tnames):
+    elif arch == "ming_image":
+        t_family = "ming_image"
+    elif arch == "z_image":
+        t_family = "z_image"
+    elif arch == "lumina2":
+        t_family = "lumina2"
+    elif arch in ("qwen_image", "qwen_image_layered"):
+        t_family = "qwen_image"
+    elif arch in ("minimax_h3_image", "minimax-h3-image"):
+        t_family = "minimax_h3_image"
+    elif arch in ("minimax_h3", "minimax-h3"):
+        t_family = "minimax_h3_av"
+    elif any(t.startswith("z_image_l2p.") for t in tnames):
+        t_family = "z_image_l2p"
+    elif any(t.startswith("ming_image.") for t in tnames):
         t_family = "ming_image"
     elif (
-        arch == "z_image"
-        or any(t.startswith("z_image.") for t in tnames)
-        or (any(t.startswith("cap_embedder.") for t in tnames) and any("noise_refiner" in t for t in tnames))
+        any(t.startswith("z_image.") for t in tnames)
+        or (
+            arch not in ("lumina2", "flux", "flux2", "flux3")
+            and any(t.startswith("cap_embedder.") for t in tnames)
+            and any("noise_refiner" in t for t in tnames)
+        )
     ):
         t_family = "z_image"
     elif (
-        arch in ("qwen_image", "qwen_image_layered")
-        or any(t.startswith(("qwen_image.", "boogu.")) for t in tnames)
+        any(t.startswith(("qwen_image.", "boogu.")) for t in tnames)
         # Qwen-Image 2.1：门控 MLP（img_mlp.gate_up），leejet 转换的 GGUF 头部没有 general.architecture
         or any("transformer_blocks." in t and t.endswith(".img_mlp.gate_up.weight") for t in tnames)
     ):
@@ -335,9 +430,15 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         t.startswith(("audio_patch_proj.", "model.diffusion_model.audio_patch_proj.")) for t in tnames
     ):
         t_family = "minimax_h3_av"
-    elif any(t == "adaln_t_table" or ".adaln_proj." in t for t in tnames):
-        t_family = "minimax_h3_image"
     elif (
+        any(t == "adaln_t_table" or t.endswith(".adaln_t_table") for t in tnames)
+        or (
+            any(".adaln_proj." in t for t in tnames)
+            and any(k in f"{gname} {model_hint} {p.name}".lower() for k in ("minimax-h3", "minimax_h3", "minimaxh3", "h3-image", "h3_image", "mmh3"))
+        )
+    ):
+        t_family = "minimax_h3_image"
+    elif arch not in _GGUF_VIDEO_ARCHS and (
         any(".image_cond" in t or t.startswith("ref_time_in.") for t in tnames)
         or model_hint.startswith(("f3-image", "f2-image", "flux-3", "flux-2"))
     ):
@@ -405,9 +506,10 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
 
     has_spk_kv = any(k.startswith("clip.audio.spk.") or "spk_emb" in k.lower() for k in meta)
     has_spk_tag = "voice-cloning" in out["tags"]
-    has_spk_proj = ("spkenc" in proj_aud) or any(
-        tok in (proj_gen or proj_aud)
-        for tok in ("chatterbox", "qwen3tts", "pockettts", "voxcpm", "zonos", "fish", "outetts", "cosyvoice", "spark", "f5")
+    _spk_proj_str = proj_gen or (proj_aud if not is_in_aud else "")
+    has_spk_proj = ("spkenc" in proj_aud) or _spk_proj_str == "spark" or any(
+        tok in _spk_proj_str
+        for tok in ("chatterbox", "qwen3tts", "pockettts", "voxcpm", "zonos", "fish", "outetts", "cosyvoice", "sparktts", "spark_tts", "f5tts", "f5_tts")
     )
     has_spk_tensor = any(
         t.startswith(("a.spk.", "a.ve.", "spk.", "spk_enc.", "speaker_encoder."))
@@ -427,10 +529,23 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             and (bool(out["projector_type"]) or out["has_gen_audio_encoder"] or out["has_input_audio_encoder"])
         )
     )
+    is_vision_encoder_only = (
+        arch in ("clip_vision", "siglip", "eva", "eva02", "vit", "dinov2", "dinov3", "open_clip")
+        or (
+            raw_vis
+            and not has_dit_blocks
+            and not has_token_embd
+            and arch not in _GGUF_IMAGE_ARCHS
+            and arch not in _GGUF_VIDEO_ARCHS
+        )
+    )
     if is_mmproj_hdr:
         out["aux_role"] = (
             "mmproj_audio"
-            if (out["has_gen_audio_encoder"] and not out["has_vision_encoder"])
+            if (
+                (out["has_gen_audio_encoder"] or out["has_input_audio_encoder"] or out["has_audio_encoder"])
+                and not out["has_vision_encoder"]
+            )
             else "mmproj_vision"
         )
     elif _is_ple_or_ngram_gguf(fname_low) or (
@@ -439,17 +554,10 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
         and out["context_length"] == 0
     ):
         out["aux_role"] = "ple"
-    elif has_first_stage or has_cond_stage:
-        out["diffusion_layout"] = "bundled"
-    elif (
-        bool(t_family)
-        or (has_dit_blocks and not has_token_embd)
-        or (arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS)
-    ):
-        out["diffusion_layout"] = "standalone_dit"
-    elif arch in ("pig", "vae", "taesd") or (
+    elif (arch in ("pig", "vae", "taesd") and not t_family and not has_dit_blocks) or (
         not has_token_embd
         and not has_dit_blocks
+        and not has_cond_stage
         and any(t.startswith(("decoder.conv", "encoder.conv", "conv1.", "decoder.head")) for t in tnames)
     ):
         if _is_audio_vae_name(fname_low) or any(t.startswith(("vocoder.", "mel_")) for t in tnames):
@@ -467,6 +575,16 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
             out["aux_role"] = "clip_g"
         else:
             out["aux_role"] = "clip_l"
+    elif is_vision_encoder_only:
+        out["aux_role"] = "clip_vision"
+    elif has_first_stage or has_cond_stage:
+        out["diffusion_layout"] = "bundled"
+    elif (
+        bool(t_family)
+        or (has_dit_blocks and not has_token_embd)
+        or (arch in _GGUF_VIDEO_ARCHS or arch in _GGUF_IMAGE_ARCHS)
+    ):
+        out["diffusion_layout"] = "standalone_dit"
 
     if cache_key is not None:
         with _GGUF_CACHE_LOCK:
@@ -479,8 +597,8 @@ def inspect_gguf_file(file_path: Path, *, max_kv: int = 256, max_tensors: int = 
 def select_sibling_projector(model: Path, siblings: list[Path]) -> Optional[Path]:
     """共享目录中的视觉投影器优先匹配同名主模型，不能被无关的纯文本模型抢用。"""
     main = inspect_gguf_file(model)
-    projectors = []
-    peers = []
+    projectors: list[tuple[Path, dict[str, Any]]] = []
+    peers: list[tuple[Path, dict[str, Any]]] = []
     for path in siblings:
         if path.suffix.lower() != ".gguf":
             continue
@@ -489,19 +607,53 @@ def select_sibling_projector(model: Path, siblings: list[Path]) -> Optional[Path
         if role.startswith("mmproj") or "mmproj" in path.name.lower():
             projectors.append((path, meta))
         elif not role and meta.get("context_length"):
-            peers.append(meta)
+            peers.append((path, meta))
 
-    def score(weight: dict, projector: dict) -> int:
+    def _stem_base(s: str) -> str:
+        b = re.sub(r"^mmproj[-_.]?", "", s.casefold())
+        b = re.sub(
+            r"[-_.](?:bf16|fp16|fp32|f16|f32|ud-[a-z0-9_]+|iq\d[a-z0-9_]*|q\d[a-z0-9_]*)(?:[-_.]|$).*$",
+            "",
+            b,
+        )
+        return b.strip("-_.")
+
+    def score(weight_path: Path, weight: dict[str, Any], projector_path: Path, projector: dict[str, Any]) -> int:
         name = str(projector.get("name") or "").casefold()
         if name and name == str(weight.get("name") or "").casefold():
             return 2
         family = projector.get("model_hint")
-        return int(bool(family and family in (weight.get("model_hint"), weight.get("architecture"))))
+        if family and family in (weight.get("model_hint"), weight.get("architecture")):
+            return 1
+        w_stem = _stem_base(weight_path.stem)
+        p_stem = _stem_base(projector_path.stem)
+        if len(w_stem) >= 4 and len(p_stem) >= 4 and (p_stem == w_stem or p_stem.startswith(w_stem) or w_stem.startswith(p_stem)):
+            return 1
+        return 0
 
-    candidates = []
+    main_arch = str(main.get("architecture") or "").lower()
+    main_tags = {str(t).lower() for t in (main.get("tags") or [])}
+    main_low = f"{model.name} {main.get('name') or ''} {main_arch}".lower()
+    is_audio_or_tts_main = (
+        main_arch in _GGUF_TTS_ARCHS
+        or bool(main_tags & (_TTS_TAGS | _MUSIC_GEN_TAGS | {"audio-text-to-text", "automatic-speech-recognition"}))
+        or infer_repo_capability(main_low, list(main_tags)) in ("tts", "music_gen")
+        or any(k in main_low for k in ("audio", "omni", "whisper", "asr", "speech", "voxtral", "ultravox", "tts", "voice", "music", "yue"))
+    )
+
+    candidates: list[tuple[int, Path]] = []
     for path, projector in projectors:
-        own = score(main, projector)
-        if any(score(peer, projector) > own for peer in peers):
+        role = str(projector.get("aux_role") or "")
+        is_audio_proj = (role == "mmproj_audio") or (
+            bool(projector.get("has_gen_audio_encoder"))
+            or (bool(projector.get("has_audio_encoder")) and not bool(projector.get("has_vision_encoder")))
+        )
+        if is_audio_proj and not is_audio_or_tts_main and peers:
+            continue
+        own = score(model, main, path, projector)
+        if peers and own <= 0:
+            continue
+        if any(score(peer_path, peer_meta, path, projector) > own for peer_path, peer_meta in peers):
             continue
         candidates.append((own, path))
     if not candidates:
@@ -530,7 +682,13 @@ def resolve_dynamic_capability(
     if (
         bool(all_tags & _MUSIC_GEN_TAGS)
         or mm_proj in ("yue2_gen", "music3", "acestep")
-        or any(k in combined_name for k in ("minimax-music", "yue2", "yue-", "acestep", "ace-step", "musicgen"))
+        or any(
+            k in combined_name
+            for k in (
+                "minimax-music", "yue2", "yue-", "acestep", "ace-step",
+                "ace-music", "acemusic", "yingmusic", "songbloom", "diffrhythm", "musicgen",
+            )
+        )
     ):
         return "music_gen"
     if (
@@ -546,7 +704,7 @@ def resolve_dynamic_capability(
     if t_family == "minimax_h3_image":
         return "image_gen"
     if (
-        (arch in _GGUF_VIDEO_ARCHS and name_hint != "image_gen")
+        (arch in _GGUF_VIDEO_ARCHS)
         or t_family == "minimax_h3_av"
         or m.get("has_vace_tensors")
         or m.get("has_flf_tensors")
@@ -663,7 +821,13 @@ def _collect_local_binary_traits(
         cv_raw = str(item.get("clip_vision_path") or "").strip()
         has_clip_vis = bool(cv_raw and Path(cv_raw).is_file())
         lv_raw = str(item.get("llm_vision_path") or "").strip()
-        ext_comp = resolve_external_diffusion_companions(str(item.get("repo_id") or ""), mp.name)
+        ext_comp = resolve_external_diffusion_companions(
+            str(item.get("repo_id") or ""),
+            mp.name,
+            architecture=str(main_meta.get("architecture") or ""),
+            tensor_family=str(main_meta.get("tensor_family") or ""),
+            qwen_image_v21=bool(main_meta.get("qwen_image_v21")),
+        )
         has_llm_vis = bool(lv_raw and Path(lv_raw).is_file()) or bool(ext_comp.get("llm_vision"))
 
     return main_meta, mm_meta, is_local, has_mmproj, has_clip_vis, has_llm_vis

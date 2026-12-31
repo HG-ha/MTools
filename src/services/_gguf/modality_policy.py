@@ -10,6 +10,119 @@ from .catalog import _SHARD_RE, _is_ple_or_ngram_gguf
 from .inspector import inspect_gguf_file, is_image_to_svg_model, _collect_local_binary_traits
 
 
+_AUDIO_ONLY_ARCH_MARKERS: tuple[str, ...] = (
+    "qwen2-audio", "qwen2_audio", "qwen3-audio", "qwen3_audio",
+    "voxtral", "ultravox", "whisper",
+)
+_NO_CLONE_TTS_MARKERS: tuple[str, ...] = (
+    "customvoice", "custom_voice", "custom-voice",
+    "voicedesign", "voice_design", "voice-design",
+    "no-clone", "no_clone", "noclone",
+)
+_CLONE_TTS_RE = re.compile(
+    r"(?:^|[-_.\s/])("
+    r"chatterbox|outetts|voxcpm\d*|cosyvoice\d*|zonos\d*|indextts\d*|index[-_]tts\d*|"
+    r"f5[-_]tts|f5tts|spark[-_]?tts|qwen3[-_]?tts|pocket[-_]?tts|"
+    r"fish[-_]?speech|voice[-_]?clone|clone"
+    r")(?:$|[-_.\s/])"
+)
+_H3_VIDEO_MARKERS: tuple[str, ...] = (
+    "minimax-h3", "minimax_h3", "minimaxh3", "hyperflow-h3", "hyperflow_h3", "mmh3",
+)
+_S2V_RE = re.compile(r"(?:^|[-_.\s/])s2v(?:$|[-_.\s/])")
+_T2V_RE = re.compile(r"(?:^|[-_.\s/])t2v(?:$|[-_.\s/])")
+_I2V_OR_TI2V_RE = re.compile(r"(?:^|[-_.\s/])(?:i2v|ti2v)(?:$|[-_.\s/])")
+
+
+def _classify_video_input_flags(
+    rec: dict[str, Any],
+    main_meta: dict[str, Any],
+    low: str,
+    is_local: bool,
+    has_clip_vis: bool,
+) -> tuple[bool, bool, bool, bool, bool]:
+    """统一判定视频生成模型的输入条件模式，确保 io_modalities 与 reference_policy 优先级严格一致。
+
+    返回 (is_ref2va, is_s2v, is_ctrl_vid, is_flf, is_pure_t2v)。
+    """
+    arch = str(main_meta.get("architecture") or "").lower()
+    t_family = str(main_meta.get("tensor_family") or "").lower()
+    has_audio_vae = bool(
+        rec.get("audio_vae")
+        or (
+            str(rec.get("audio_vae_path") or "").strip()
+            and (not is_local or Path(str(rec.get("audio_vae_path"))).is_file())
+        )
+    )
+    has_audio_enc = bool(
+        rec.get("audio_encoder")
+        or (
+            str(rec.get("audio_encoder_path") or "").strip()
+            and (not is_local or Path(str(rec.get("audio_encoder_path"))).is_file())
+        )
+    )
+    has_h3_marker = any(k in low for k in _H3_VIDEO_MARKERS) and not any(
+        k in low for k in ("h3-image", "h3_image")
+    )
+    is_av_dit = t_family == "minimax_h3_av" or (arch == "ltx2" and has_h3_marker)
+    explicit_flf_name = any(k in low for k in ("flf2v", "fl2va", "first-last", "first_last"))
+    explicit_t2v_only = bool(_T2V_RE.search(low)) and not any(
+        k in low for k in ("i2v", "ti2v", "ref2va", "fl2va", "flf2v")
+    )
+    is_h3_multi_repo = (
+        not is_local
+        and not explicit_flf_name
+        and not explicit_t2v_only
+        and has_h3_marker
+    )
+    is_ref2va = (
+        ("ref2va" in low)
+        or is_h3_multi_repo
+        or (
+            is_av_dit
+            and has_audio_vae
+            and not explicit_flf_name
+            and not explicit_t2v_only
+            and (has_h3_marker or t_family == "minimax_h3_av")
+        )
+    )
+    is_ctrl_vid = bool(main_meta.get("has_vace_tensors")) or any(
+        k in low for k in ("vace", "fun-control", "fun_control", "control-video", "control_video")
+    )
+    is_s2v = (
+        bool(main_meta.get("has_vid_audio_tensors"))
+        or has_audio_enc
+        or bool(_S2V_RE.search(low))
+    )
+    is_flf = (
+        bool(main_meta.get("has_flf_tensors"))
+        or explicit_flf_name
+        or (is_av_dit and not is_ref2va and not explicit_t2v_only and not bool(_I2V_OR_TI2V_RE.search(low)))
+    )
+    patch_in_ch = int(main_meta.get("patch_in_channels") or 0)
+    is_pure_t2v = (
+        not is_ref2va
+        and not is_s2v
+        and not is_ctrl_vid
+        and not is_flf
+        and not has_clip_vis
+        and not bool(main_meta.get("has_img_emb_tensors"))
+        and (
+            explicit_t2v_only
+            or (
+                bool(main_meta.get("valid_gguf"))
+                and patch_in_ch == 16
+                and (
+                    arch in ("wan", "wan2", "hunyuan_video", "cogvideo", "cogvideox", "mochi")
+                    or int(main_meta.get("n_tensors") or 0) >= 20
+                )
+                and not bool(_I2V_OR_TI2V_RE.search(low))
+            )
+        )
+    )
+    return is_ref2va, is_s2v, is_ctrl_vid, is_flf, is_pure_t2v
+
+
 def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
     """精准解析模型的输入模态与输出模态（如 文字/图片/视频/语音 输入 -> 文字/图片/视频/语音/音乐/SVG 输出）。
 
@@ -54,70 +167,14 @@ def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
             or any(k in low for k in ("z-image-l2p", "z_image_l2p", "zimagel2p", "ming-image", "ming_image", "sensenova"))
             or (
                 ("moss-image" in low or "moss_image" in low)
-                and is_local
                 and not has_llm_vis
             )
         )
         inputs = ["文字"] if is_pure_t2i else ["文字", "图片"]
         outputs = ["图片"]
     elif cap == "video_gen":
-        has_audio_vae = bool(
-            item.get("audio_vae")
-            or (
-                str(item.get("audio_vae_path") or "").strip()
-                and (not is_local or Path(str(item.get("audio_vae_path"))).is_file())
-            )
-        )
-        has_audio_enc = bool(
-            item.get("audio_encoder")
-            or (
-                str(item.get("audio_encoder_path") or "").strip()
-                and (not is_local or Path(str(item.get("audio_encoder_path"))).is_file())
-            )
-        )
-        is_av_dit = (t_family == "minimax_h3_av" or arch == "ltx2")
-        explicit_flf_name = any(k in low for k in ("flf2v", "fl2va", "first-last", "first_last"))
-        is_h3_multi_repo = (
-            not is_local
-            and not explicit_flf_name
-            and any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
-            and not any(k in low for k in ("h3-image", "h3_image"))
-        )
-        is_ref2va = ("ref2va" in low) or is_h3_multi_repo or (is_av_dit and has_audio_vae and not explicit_flf_name)
-        is_ctrl_vid = bool(main_meta.get("has_vace_tensors")) or any(
-            k in low for k in ("vace", "fun-control", "fun_control", "control-video", "control_video")
-        )
-        is_s2v = (
-            bool(main_meta.get("has_vid_audio_tensors"))
-            or has_audio_enc
-            or bool(re.search(r"(?:^|[-_.\s/])s2v(?:$|[-_.\s])", low))
-        )
-        is_flf = (
-            bool(main_meta.get("has_flf_tensors"))
-            or explicit_flf_name
-            or (is_av_dit and not is_ref2va and "t2v" not in low and "i2v" not in low)
-        )
-        patch_in_ch = int(main_meta.get("patch_in_channels") or 0)
-        is_pure_t2v = (
-            not is_ref2va
-            and not is_s2v
-            and not is_ctrl_vid
-            and not is_flf
-            and not has_clip_vis
-            and not bool(main_meta.get("has_img_emb_tensors"))
-            and (
-                (("t2v" in low) and ("i2v" not in low) and ("ti2v" not in low))
-                or (
-                    bool(main_meta.get("valid_gguf"))
-                    and patch_in_ch == 16
-                    and (
-                        arch in ("wan", "wan2", "hunyuan_video", "cogvideo", "cogvideox", "mochi")
-                        or int(main_meta.get("n_tensors") or 0) >= 20
-                    )
-                    and "i2v" not in low
-                    and "ti2v" not in low
-                )
-            )
+        is_ref2va, is_s2v, is_ctrl_vid, _is_flf, is_pure_t2v = _classify_video_input_flags(
+            item, main_meta, low, is_local, has_clip_vis
         )
         if is_ref2va:
             inputs = ["文字", "图片", "视频", "语音"]
@@ -133,13 +190,8 @@ def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
     elif cap == "tts":
         mm_valid = bool(mm_meta.get("valid_gguf"))
         main_valid = bool(main_meta.get("valid_gguf"))
-        clone_name_hit = any(
-            k in low
-            for k in (
-                "chatterbox", "outetts", "voxcpm", "cosyvoice", "zonos",
-                "f5", "spark", "qwen3-tts", "pockettts", "fish", "clone",
-            )
-        )
+        no_clone = any(k in low for k in _NO_CLONE_TTS_MARKERS)
+        clone_name_hit = (not no_clone) and bool(_CLONE_TTS_RE.search(low))
         if mm_valid or (main_valid and (main_meta.get("has_speaker_encoder") or main_meta.get("embedded_voices"))):
             supports_clone = bool(mm_meta.get("has_speaker_encoder") or main_meta.get("has_speaker_encoder"))
             if not supports_clone and not (mm_meta.get("embedded_voices") or main_meta.get("embedded_voices")):
@@ -152,15 +204,24 @@ def resolve_model_io_modalities(item: dict[str, Any]) -> dict[str, Any]:
         inputs = ["文字"]
         outputs = ["音乐"]
     elif cap == "svg":
-        is_img2svg = is_image_to_svg_model({**item, "capability": cap, "has_mmproj": has_mmproj, "gguf_meta": {**main_meta, **mm_meta}})
+        merged_svg_meta = {
+            **main_meta,
+            "projector_type": mm_meta.get("projector_type") or main_meta.get("projector_type") or "",
+            "tags": [*(main_meta.get("tags") or []), *(mm_meta.get("tags") or [])],
+        }
+        is_img2svg = is_image_to_svg_model({**item, "capability": cap, "has_mmproj": has_mmproj, "gguf_meta": merged_svg_meta})
         inputs = ["图片"] if is_img2svg else ["文字"]
         outputs = ["SVG"]
     elif cap == "vision":
         mm_valid = bool(mm_meta.get("valid_gguf"))
-        has_vis = bool(mm_meta.get("has_vision_encoder") or main_meta.get("has_vision_encoder")) if mm_valid else True
+        is_audio_only_arch = (
+            arch in _AUDIO_ONLY_ARCH_MARKERS
+            or any(k in low for k in _AUDIO_ONLY_ARCH_MARKERS)
+        ) and not any(k in low for k in ("-omni", "_omni", "minicpm-o"))
+        has_vis = bool(mm_meta.get("has_vision_encoder") or main_meta.get("has_vision_encoder")) if mm_valid else (not is_audio_only_arch)
         has_aud = bool(mm_meta.get("has_input_audio_encoder") or main_meta.get("has_input_audio_encoder")) or (
             not mm_valid
-            and any(k in low for k in ("-omni", "_omni", "minicpm-o", "qwen2.5-omni", "qwen3-omni", "voxtral", "qwen2-audio", "ultravox"))
+            and any(k in low for k in ("-omni", "_omni", "minicpm-o", "qwen2.5-omni", "qwen3-omni", *_AUDIO_ONLY_ARCH_MARKERS))
         )
         proj_low = str(mm_meta.get("projector_type") or main_meta.get("projector_type") or "").lower()
         is_ocr_only = proj_low in ("deepseekocr", "got_ocr", "nougat") or any(
@@ -244,7 +305,12 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
     }
 
     if cap == "svg":
-        if is_image_to_svg_model({**rec, "capability": cap, "has_mmproj": has_mmproj, "gguf_meta": {**main_meta, **mm_meta}}):
+        merged_svg_meta = {
+            **main_meta,
+            "projector_type": mm_meta.get("projector_type") or main_meta.get("projector_type") or "",
+            "tags": [*(main_meta.get("tags") or []), *(mm_meta.get("tags") or [])],
+        }
+        if is_image_to_svg_model({**rec, "capability": cap, "has_mmproj": has_mmproj, "gguf_meta": merged_svg_meta}):
             policy.update({
                 "mode": "img2svg",
                 "min_images": 1,
@@ -288,9 +354,10 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
                     "kontext",
                     "qwen-image", "qwen_image", "qwenimage",
                     "minimax-h3-image", "minimax_h3_image", "p-h3-image", "p_h3_image",
-                    "omnigen", "lumina-image-2", "lumina2", "moss-image", "moss_image", "fibo-edit",
+                    "omnigen", "lumina-image-2", "lumina2", "fibo-edit",
                 )
             )
+            or (("moss-image" in low or "moss_image" in low) and has_llm_vis)
         )
         if is_multi_ref_edit:
             policy.update({
@@ -329,41 +396,8 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
             })
             return policy
 
-        has_audio_vae = bool(
-            rec.get("audio_vae")
-            or (
-                str(rec.get("audio_vae_path") or "").strip()
-                and (not is_local or Path(str(rec.get("audio_vae_path"))).is_file())
-            )
-        )
-        has_audio_enc = bool(
-            rec.get("audio_encoder")
-            or (
-                str(rec.get("audio_encoder_path") or "").strip()
-                and (not is_local or Path(str(rec.get("audio_encoder_path"))).is_file())
-            )
-        )
-        is_av_dit = (t_family == "minimax_h3_av" or arch == "ltx2")
-        explicit_flf_name = any(k in low for k in ("flf2v", "fl2va", "first-last", "first_last"))
-        is_h3_multi_repo = (
-            not is_local
-            and not explicit_flf_name
-            and any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
-            and not any(k in low for k in ("h3-image", "h3_image"))
-        )
-        is_ref2va = ("ref2va" in low) or is_h3_multi_repo or (is_av_dit and has_audio_vae and not explicit_flf_name)
-        is_ctrl_vid = bool(main_meta.get("has_vace_tensors")) or any(
-            k in low for k in ("vace", "fun-control", "fun_control", "control-video", "control_video")
-        )
-        is_s2v = (
-            bool(main_meta.get("has_vid_audio_tensors"))
-            or has_audio_enc
-            or bool(re.search(r"(?:^|[-_.\s/])s2v(?:$|[-_.\s])", low))
-        )
-        is_flf = (
-            bool(main_meta.get("has_flf_tensors"))
-            or explicit_flf_name
-            or (is_av_dit and not is_ref2va and "t2v" not in low and "i2v" not in low)
+        is_ref2va, is_s2v, is_ctrl_vid, is_flf, _is_pure_t2v = _classify_video_input_flags(
+            rec, main_meta, low, is_local, bool(rec.get("clip_vision") or rec.get("clip_vision_path"))
         )
 
         if is_ref2va:
@@ -382,15 +416,6 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
                 "max_audio_duration_s": 30.0,
                 "recommended_audio_s": [2.0, 15.0],
                 "summary": "支持最多 4 张参考图 + 2 段参考视频（≤10秒/24fps 自动规整）+ 2 段参考音频",
-            })
-        elif is_flf:
-            policy.update({
-                "mode": "first_last_frame",
-                "max_images": 2,
-                "image_role": "first_last_frame",
-                "supports_end_image": True,
-                "max_image_side": 1920,
-                "summary": "支持首帧图 + 尾帧图（最多 2 张，自动统一宽高比；该变体不支持参考视频）",
             })
         elif is_s2v:
             policy.update({
@@ -416,6 +441,15 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
                 "video_role": "control_video",
                 "max_video_duration_s": 12.0,
                 "summary": "支持 1 张首帧图 + 1 段动作控制视频（≤12秒，自动抽帧转换为兼容序列）",
+            })
+        elif is_flf:
+            policy.update({
+                "mode": "first_last_frame",
+                "max_images": 2,
+                "image_role": "first_last_frame",
+                "supports_end_image": True,
+                "max_image_side": 1920,
+                "summary": "支持首帧图 + 尾帧图（最多 2 张，自动统一宽高比；该变体不支持参考视频）",
             })
         else:
             policy.update({
@@ -458,6 +492,9 @@ def resolve_model_reference_policy(item: Optional[dict[str, Any]], *, ctx_size: 
         has_img = "图片" in in_mods
         has_vid = "视频" in in_mods
         has_aud = "语音" in in_mods
+
+        if not has_img and not has_aud:
+            return policy
 
         if not has_img and has_aud:
             max_auds = 2 if eff_ctx >= 16384 else 1
@@ -578,7 +615,7 @@ def check_missing_gguf_shards(model_path_str: str, model_record: Optional[dict[s
     if m:
         prefix, _, total_s = m.group(1), m.group(2), m.group(3)
         total_n = int(total_s)
-        if total_n > 1:
+        if 1 < total_n <= 256:
             for idx in range(1, total_n + 1):
                 shard_name = f"{prefix}-{idx:05d}-of-{total_n:05d}.gguf"
                 sp = p.parent / shard_name

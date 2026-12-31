@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import re
+import shutil
 import threading
 import time
 import uuid
@@ -15,6 +16,50 @@ from ._compat import httpx, resolve_external_diffusion_companions
 from .catalog import _is_audio_vae_name, _is_ple_or_ngram_gguf, _is_visual_vae_name
 from .inspector import inspect_gguf_file, resolve_dynamic_capability
 from .installed_mixin import GgufDownloadTask
+from .remote_feed_mixin import _is_valid_repo_id
+
+
+_PATH_LOCKS_GUARD = threading.Lock()
+_PATH_LOCKS: dict[str, threading.Lock] = {}
+
+
+def _get_path_lock(path: Path) -> threading.Lock:
+    key = str(path.resolve(strict=False))
+    with _PATH_LOCKS_GUARD:
+        lk = _PATH_LOCKS.get(key)
+        if lk is None:
+            lk = threading.Lock()
+            _PATH_LOCKS[key] = lk
+        return lk
+
+
+def _acquire_path_lock(lk: threading.Lock, cancel_event: Optional[threading.Event] = None) -> None:
+    while not lk.acquire(timeout=0.2):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消下载")
+
+
+def _validated_alias_file(f_dir: Path, raw_fname: str, save_as_name: str) -> Optional[Path]:
+    sa = str(save_as_name or "").strip()
+    if not sa or sa == raw_fname:
+        return None
+    if (
+        sa != Path(sa).name
+        or "/" in sa
+        or "\\" in sa
+        or sa in (".", "..")
+        or ".." in Path(sa).parts
+    ):
+        raise ValueError(f"非法的别名文件名: {sa}")
+    base_res = f_dir.resolve()
+    cand = f_dir / sa
+    if cand.parent.resolve() != base_res:
+        raise ValueError(f"别名文件路径越界: {sa}")
+    if not cand.resolve(strict=False).is_relative_to(base_res):
+        if cand.is_symlink():
+            return cand
+        raise ValueError(f"别名文件路径越界: {sa}")
+    return cand
 
 
 class GgufDownloadMixin:
@@ -84,6 +129,13 @@ class GgufDownloadMixin:
         capability: str = "chat",
         on_update: Optional[Callable[[GgufDownloadTask], None]] = None,
     ) -> GgufDownloadTask:
+        if not _is_valid_repo_id(repo_id):
+            raise ValueError(f"非法的仓库标识: {repo_id}")
+        slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
+        dest_dir = self.models_root / slug
+        if not dest_dir.resolve(strict=False).is_relative_to(self.models_root.resolve()):
+            raise ValueError(f"非法的模型目录路径: {repo_id}")
+
         quant = str(variant["quant"])
         model_id = f"{repo_id}:{quant}"
         with self._lock:
@@ -105,9 +157,9 @@ class GgufDownloadMixin:
             self._save_unfinished_tasks_unlocked()
 
         def _worker() -> None:
-            slug = re.sub(r"[^A-Za-z0-9._-]+", "__", repo_id)
-            dest_dir = self.models_root / slug
             dest_dir.mkdir(parents=True, exist_ok=True)
+            if not dest_dir.resolve().is_relative_to(self.models_root.resolve()):
+                raise ValueError(f"非法的模型目录路径: {repo_id}")
             shared_dir = self.models_root / "_shared_aux"
 
             def _dir_for(fm: dict[str, Any]) -> Path:
@@ -155,12 +207,12 @@ class GgufDownloadMixin:
                     exp_b = int(fm.get("size") or 0)
                     sa_name = str(fm.get("save_as") or "").strip()
                     ff = f_dir / rf_name
-                    af = (f_dir / sa_name) if (sa_name and sa_name != rf_name) else None
+                    af = _validated_alias_file(f_dir, rf_name, sa_name)
                     pf = f_dir / f"{rf_name}.part"
                     is_shared_fm = bool(fm.get("shared"))
                     if self._is_ready_weight_file(ff, exp_b, is_shared_aux=is_shared_fm):
                         existing_at.append(ff.stat().st_size)
-                    elif af is not None and self._is_ready_weight_file(af, exp_b, is_shared_aux=is_shared_fm):
+                    elif af is not None and af.resolve(strict=False).is_relative_to(f_dir.resolve()) and self._is_ready_weight_file(af, exp_b, is_shared_aux=is_shared_fm):
                         existing_at.append(af.stat().st_size)
                     elif pf.is_file():
                         existing_at.append(pf.stat().st_size)
@@ -170,6 +222,7 @@ class GgufDownloadMixin:
 
                 completed_prior = 0
                 final_paths: list[Path] = []
+                alias_backing_paths: list[str] = []
                 for idx, f_meta in enumerate(all_files):
                     later_ready = suffix_ready[idx]
                     if task.cancel_event.is_set():
@@ -182,141 +235,171 @@ class GgufDownloadMixin:
                     save_as_name = str(f_meta.get("save_as") or "").strip()
                     fname = raw_fname
                     final_file = f_dir / raw_fname
-                    alias_file = (f_dir / save_as_name) if (save_as_name and save_as_name != raw_fname) else None
+                    alias_file = _validated_alias_file(f_dir, raw_fname, save_as_name)
                     part_file = f_dir / f"{raw_fname}.part"
 
                     def _ensure_alias_link(src_p: Path, dst_p: Optional[Path]) -> Path:
                         if dst_p is None or dst_p == src_p:
                             return src_p
-                        if self._is_ready_weight_file(dst_p, expected_sz, is_shared_aux=is_shared_aux):
+                        base_res = f_dir.resolve()
+                        if dst_p.resolve(strict=False).is_relative_to(base_res) and self._is_ready_weight_file(dst_p, expected_sz, is_shared_aux=is_shared_aux):
                             return dst_p
-                        dst_p.unlink(missing_ok=True)
+                        if dst_p.is_symlink() or dst_p.is_file():
+                            dst_p.unlink(missing_ok=True)
                         try:
                             dst_p.symlink_to(src_p.name)
+                            if not dst_p.resolve().is_relative_to(base_res):
+                                dst_p.unlink(missing_ok=True)
+                                raise ValueError(f"别名符号链接越界: {dst_p.name}")
                             return dst_p
                         except OSError:
                             try:
                                 os.link(src_p, dst_p)
                                 return dst_p
                             except OSError:
-                                src_p.replace(dst_p)
+                                tmp_copy = dst_p.with_name(f"{dst_p.name}.copytmp")
+                                try:
+                                    shutil.copy2(src_p, tmp_copy)
+                                    tmp_copy.replace(dst_p)
+                                except Exception:
+                                    tmp_copy.unlink(missing_ok=True)
+                                    raise
                                 return dst_p
 
-                    if self._is_ready_weight_file(final_file, expected_sz, is_shared_aux=is_shared_aux):
-                        linked_target = _ensure_alias_link(final_file, alias_file)
-                        completed_prior += linked_target.stat().st_size
-                        final_paths.append(linked_target)
-                        task.downloaded_bytes = completed_prior + later_ready
-                        if task.total_bytes > 0:
-                            task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
-                        _emit()
-                        continue
-                    if alias_file is not None and self._is_ready_weight_file(alias_file, expected_sz, is_shared_aux=is_shared_aux):
-                        completed_prior += alias_file.stat().st_size
-                        final_paths.append(alias_file)
-                        task.downloaded_bytes = completed_prior + later_ready
-                        if task.total_bytes > 0:
-                            task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
-                        _emit()
-                        continue
+                    path_lk = _get_path_lock(part_file)
+                    _acquire_path_lock(path_lk, task.cancel_event)
+                    try:
+                        if self._is_ready_weight_file(final_file, expected_sz, is_shared_aux=is_shared_aux):
+                            linked_target = _ensure_alias_link(final_file, alias_file)
+                            if alias_file is not None and linked_target != final_file:
+                                alias_backing_paths.append(str(final_file))
+                            completed_prior += linked_target.stat().st_size
+                            final_paths.append(linked_target)
+                            task.downloaded_bytes = completed_prior + later_ready
+                            if task.total_bytes > 0:
+                                task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
+                            _emit()
+                            continue
+                        if (
+                            alias_file is not None
+                            and alias_file.resolve(strict=False).is_relative_to(f_dir.resolve())
+                            and self._is_ready_weight_file(alias_file, expected_sz, is_shared_aux=is_shared_aux)
+                        ):
+                            if alias_file.is_symlink():
+                                tgt_res = alias_file.resolve()
+                                if tgt_res.is_file() and tgt_res.is_relative_to(f_dir.resolve()):
+                                    alias_backing_paths.append(str(tgt_res))
+                            elif final_file.is_file() and final_file != alias_file:
+                                alias_backing_paths.append(str(final_file))
+                            completed_prior += alias_file.stat().st_size
+                            final_paths.append(alias_file)
+                            task.downloaded_bytes = completed_prior + later_ready
+                            if task.total_bytes > 0:
+                                task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
+                            _emit()
+                            continue
 
-                    f_repo_id = str(f_meta.get("repo_id") or repo_id)
-                    f_source = str(f_meta.get("source") or source)
-                    urls = self._build_download_urls(f_repo_id, rel_path, f_source)
-                    file_ok = False
-                    last_err: Exception | None = None
-                    size_adjusted = False
-                    for cand_url in urls:
-                        if file_ok:
-                            break
-                        for _attempt_on_url in range(3):
-                            if task.cancel_event.is_set():
-                                raise InterruptedError()
-                            offset = part_file.stat().st_size if part_file.is_file() else 0
-                            headers = {"User-Agent": "MTools-Desktop"}
-                            if offset > 0:
-                                headers["Range"] = f"bytes={offset}-"
-                            made_progress = False
-                            hard_skip_url = False
-                            try:
-                                with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
-                                    with client.stream("GET", cand_url) as resp:
-                                        srv_total = self._extract_http_total_size(resp, offset)
-                                        if resp.status_code == 416:
-                                            auth_sz = srv_total if srv_total > 1024 else expected_sz
-                                            if auth_sz > 0 and offset == auth_sz:
-                                                part_file.replace(final_file)
-                                                file_ok = True
-                                                break
-                                            if offset > 0:
-                                                # 本地残留 .part 超出或与上游新版大小不一致，清理后从 0 重新拉取
-                                                part_file.unlink(missing_ok=True)
-                                                made_progress = True
-                                                continue
-                                            hard_skip_url = True
-                                            break
-                                        if resp.status_code not in (200, 206):
-                                            hard_skip_url = True
-                                            break
-                                        if srv_total > 1024 and expected_sz > 0 and srv_total != expected_sz and not size_adjusted:
-                                            task.total_bytes = max(1, task.total_bytes + (srv_total - expected_sz))
-                                            expected_sz = srv_total
-                                            size_adjusted = True
-                                        elif srv_total > 1024 and expected_sz <= 0:
-                                            expected_sz = srv_total
-                                        mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
-                                        if mode == "wb":
-                                            offset = 0
-                                        t_window = time.monotonic()
-                                        bytes_window = 0
-                                        cur_file_bytes = offset
-                                        with part_file.open(mode) as fh:
-                                            for chunk in resp.iter_bytes(131072):
-                                                if task.cancel_event.is_set():
-                                                    raise InterruptedError()
-                                                fh.write(chunk)
-                                                n = len(chunk)
-                                                if n > 0:
-                                                    made_progress = True
-                                                cur_file_bytes += n
-                                                bytes_window += n
-                                                task.downloaded_bytes = completed_prior + cur_file_bytes + later_ready
-                                                if task.total_bytes > 0:
-                                                    task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
-                                                dt = time.monotonic() - t_window
-                                                if dt >= 0.4:
-                                                    task.speed_mbps = round((bytes_window / 1048576.0) / dt, 1)
-                                                    t_window = time.monotonic()
-                                                    bytes_window = 0
-                                                task.message = (
-                                                    f"[{idx + 1}/{len(all_files)}] {fname} · "
-                                                    f"{task.downloaded_bytes / (1024 ** 3):.2f} / {max(task.total_bytes, 1) / (1024 ** 3):.2f} GB"
-                                                    + (f" ({task.speed_mbps} MB/s)" if task.speed_mbps > 0 else "")
-                                                )
-                                                _emit()
-                                actual_sz = part_file.stat().st_size if part_file.is_file() else 0
-                                auth_expected = srv_total if srv_total > 1024 else expected_sz
-                                if actual_sz == 0 or (auth_expected > 0 and actual_sz != auth_expected):
-                                    raise RuntimeError("连接中断，支持点击继续断点续传")
-                                part_file.replace(final_file)
-                                file_ok = True
+                        f_repo_id = str(f_meta.get("repo_id") or repo_id)
+                        f_source = str(f_meta.get("source") or source)
+                        urls = self._build_download_urls(f_repo_id, rel_path, f_source)
+                        file_ok = False
+                        last_err: Exception | None = None
+                        size_adjusted = False
+                        for cand_url in urls:
+                            if file_ok:
                                 break
-                            except InterruptedError:
-                                raise
-                            except Exception as exc:
-                                last_err = exc
-                                if hard_skip_url or not made_progress:
+                            for _attempt_on_url in range(3):
+                                if task.cancel_event.is_set():
+                                    raise InterruptedError()
+                                offset = part_file.stat().st_size if part_file.is_file() else 0
+                                headers = {"User-Agent": "MTools-Desktop"}
+                                if offset > 0:
+                                    headers["Range"] = f"bytes={offset}-"
+                                made_progress = False
+                                hard_skip_url = False
+                                try:
+                                    with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                                        with client.stream("GET", cand_url) as resp:
+                                            srv_total = self._extract_http_total_size(resp, offset)
+                                            if resp.status_code == 416:
+                                                auth_sz = srv_total if srv_total > 1024 else expected_sz
+                                                if auth_sz > 0 and offset == auth_sz:
+                                                    part_file.replace(final_file)
+                                                    file_ok = True
+                                                    break
+                                                if offset > 0:
+                                                    # 本地残留 .part 超出或与上游新版大小不一致，清理后从 0 重新拉取
+                                                    part_file.unlink(missing_ok=True)
+                                                    made_progress = True
+                                                    continue
+                                                hard_skip_url = True
+                                                break
+                                            if resp.status_code not in (200, 206):
+                                                hard_skip_url = True
+                                                break
+                                            if srv_total > 1024 and expected_sz > 0 and srv_total != expected_sz and not size_adjusted:
+                                                task.total_bytes = max(1, task.total_bytes + (srv_total - expected_sz))
+                                                expected_sz = srv_total
+                                                size_adjusted = True
+                                            elif srv_total > 1024 and expected_sz <= 0:
+                                                expected_sz = srv_total
+                                            mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
+                                            if mode == "wb":
+                                                offset = 0
+                                            t_window = time.monotonic()
+                                            bytes_window = 0
+                                            cur_file_bytes = offset
+                                            with part_file.open(mode) as fh:
+                                                for chunk in resp.iter_bytes(131072):
+                                                    if task.cancel_event.is_set():
+                                                        raise InterruptedError()
+                                                    fh.write(chunk)
+                                                    n = len(chunk)
+                                                    if n > 0:
+                                                        made_progress = True
+                                                    cur_file_bytes += n
+                                                    bytes_window += n
+                                                    task.downloaded_bytes = completed_prior + cur_file_bytes + later_ready
+                                                    if task.total_bytes > 0:
+                                                        task.progress = min(0.99, task.downloaded_bytes / task.total_bytes)
+                                                    dt = time.monotonic() - t_window
+                                                    if dt >= 0.4:
+                                                        task.speed_mbps = round((bytes_window / 1048576.0) / dt, 1)
+                                                        t_window = time.monotonic()
+                                                        bytes_window = 0
+                                                    task.message = (
+                                                        f"[{idx + 1}/{len(all_files)}] {fname} · "
+                                                        f"{task.downloaded_bytes / (1024 ** 3):.2f} / {max(task.total_bytes, 1) / (1024 ** 3):.2f} GB"
+                                                        + (f" ({task.speed_mbps} MB/s)" if task.speed_mbps > 0 else "")
+                                                    )
+                                                    _emit()
+                                    actual_sz = part_file.stat().st_size if part_file.is_file() else 0
+                                    auth_expected = srv_total if srv_total > 1024 else expected_sz
+                                    if actual_sz == 0 or (auth_expected > 0 and actual_sz != auth_expected):
+                                        raise RuntimeError("连接中断，支持点击继续断点续传")
+                                    part_file.replace(final_file)
+                                    file_ok = True
                                     break
-                                continue
+                                except InterruptedError:
+                                    raise
+                                except Exception as exc:
+                                    last_err = exc
+                                    if hard_skip_url or not made_progress:
+                                        break
+                                    continue
 
-                    if not file_ok:
-                        raise RuntimeError(
-                            f"魔搭社区与 HuggingFace 国内镜像 ({self.get_hf_mirror_url()}) 均无法下载该文件，请检查网络/代理或在「服务设置」更换 HF 镜像站后点击「继续下载」（断点进度已保留）。"
-                            + (f" 详情：{last_err}" if last_err else "")
-                        )
-                    linked_final = _ensure_alias_link(final_file, alias_file)
-                    completed_prior += linked_final.stat().st_size
-                    final_paths.append(linked_final)
+                        if not file_ok:
+                            raise RuntimeError(
+                                f"魔搭社区与 HuggingFace 国内镜像 ({self.get_hf_mirror_url()}) 均无法下载该文件，请检查网络/代理或在「服务设置」更换 HF 镜像站后点击「继续下载」（断点进度已保留）。"
+                                + (f" 详情：{last_err}" if last_err else "")
+                            )
+                        linked_final = _ensure_alias_link(final_file, alias_file)
+                        if alias_file is not None and linked_final != final_file:
+                            alias_backing_paths.append(str(final_file))
+                        completed_prior += linked_final.stat().st_size
+                        final_paths.append(linked_final)
+                    finally:
+                        path_lk.release()
 
                 shard_count = len(variant["files"])
                 main_shards = [str(p) for p in final_paths[:shard_count]]
@@ -327,6 +410,12 @@ class GgufDownloadMixin:
 
                 mmproj_saved = str(aux_saved["mmproj"]) if "mmproj" in aux_saved else ""
                 ple_saved = str(aux_saved["ple"]) if "ple" in aux_saved else ""
+                if not ple_saved:
+                    for bp in alias_backing_paths:
+                        if _is_ple_or_ngram_gguf(Path(bp).name):
+                            ple_saved = bp
+                            break
+                alias_backing_unique = sorted(set(alias_backing_paths))
                 vae_saved = str(aux_saved["vae"]) if "vae" in aux_saved else ""
                 audio_vae_saved = str(aux_saved["audio_vae"]) if "audio_vae" in aux_saved else ""
                 te_saved = str(aux_saved["te"]) if "te" in aux_saved else ""
@@ -363,6 +452,7 @@ class GgufDownloadMixin:
                     "model_path": main_shards[0],
                     "rel_model_path": _rel_or_empty(main_shards[0]),
                     "shard_paths": main_shards,
+                    "alias_backing_paths": alias_backing_unique,
                     "mmproj_path": mmproj_saved,
                     "rel_mmproj_path": _rel_or_empty(mmproj_saved),
                     "ple_path": ple_saved,
@@ -491,16 +581,20 @@ class GgufDownloadMixin:
                 if chosen is None:
                     raise RuntimeError(f"未能在仓库 {old.repo_id} 中定位对应量化版本")
                 with self._lock:
+                    if old.cancel_event.is_set() or self.tasks.get(model_id) is not old:
+                        return
                     old.state = "paused"
-                self.start_variant_download(
-                    old.repo_id,
-                    chosen,
-                    source=str(detail.get("source") or old.source or "modelscope"),
-                    capability=str(detail.get("capability") or old.capability or "chat"),
-                    on_update=on_update,
-                )
+                    self.start_variant_download(
+                        old.repo_id,
+                        chosen,
+                        source=str(detail.get("source") or old.source or "modelscope"),
+                        capability=str(detail.get("capability") or old.capability or "chat"),
+                        on_update=on_update,
+                    )
             except Exception as exc:
                 with self._lock:
+                    if self.tasks.get(model_id) is not old:
+                        return
                     old.state = "error"
                     old.message = f"获取续传信息失败: {exc}"
                     self._save_unfinished_tasks_unlocked()
@@ -538,7 +632,7 @@ class GgufDownloadMixin:
                 ):
                     if it.get(k):
                         used_files.add(Path(str(it[k])).resolve())
-                for sp in (it.get("shard_paths") or []):
+                for sp in [*(it.get("shard_paths") or []), *(it.get("alias_backing_paths") or [])]:
                     if sp:
                         used_files.add(Path(str(sp)).resolve())
 
@@ -672,6 +766,28 @@ class GgufDownloadMixin:
                         changed_local = True
                         break
 
+        def _persist_companion_fields() -> None:
+            if not (changed_local and rec.get("id")):
+                return
+            with self._lock:
+                items = self._load_installed_raw()
+                for it in items:
+                    if it.get("id") == rec["id"]:
+                        for k in (
+                            "vae_path", "rel_vae_path",
+                            "audio_vae_path", "rel_audio_vae_path",
+                            "te_path", "rel_te_path", "te_kind",
+                            "llm_vision_path", "rel_llm_vision_path",
+                            "clip_vision_path", "rel_clip_vision_path",
+                            "embeddings_connectors_path", "rel_embeddings_connectors_path",
+                            "clip_l_path", "rel_clip_l_path",
+                            "gguf_meta",
+                        ):
+                            if k in rec:
+                                it[k] = rec[k]
+                        break
+                self._save_installed_raw(items)
+
         repo_id = str(rec.get("repo_id") or "")
         ext_comp = resolve_external_diffusion_companions(
             repo_id,
@@ -681,6 +797,7 @@ class GgufDownloadMixin:
             qwen_image_v21=bool(meta.get("qwen_image_v21")),
         )
         if not ext_comp:
+            _persist_companion_fields()
             return rec
 
         existing_te_name = Path(str(rec.get("te_path") or "")).name.lower()
@@ -703,11 +820,13 @@ class GgufDownloadMixin:
                 cur_vis = str(rec.get(path_field) or "")
                 if cur_vis and Path(cur_vis).is_file():
                     continue
-                cand_shared = self.models_root / "_shared_aux" / Path(str((ext_comp.get(slot_key) or {}).get("path") or "x")).name
-                if ext_comp.get(slot_key) and cand_shared.is_file():
-                    rec[path_field] = str(cand_shared)
-                    rec[rel_field] = cand_shared.relative_to(self.models_root).as_posix()
-                    changed_local = True
+                c_vis_info = ext_comp.get(slot_key)
+                if c_vis_info:
+                    cand_shared = self.models_root / "_shared_aux" / Path(str(c_vis_info.get("path") or "x")).name
+                    if self._is_ready_weight_file(cand_shared, int(c_vis_info.get("size") or 0), is_shared_aux=True):
+                        rec[path_field] = str(cand_shared)
+                        rec[rel_field] = cand_shared.relative_to(self.models_root).as_posix()
+                        changed_local = True
                 continue
             comp_info = ext_comp.get(slot_key)
             if not comp_info:
@@ -732,25 +851,7 @@ class GgufDownloadMixin:
                 changed_local = True
 
         if not slot_defs:
-            if changed_local and rec.get("id"):
-                with self._lock:
-                    items = self._load_installed_raw()
-                    for it in items:
-                        if it.get("id") == rec["id"]:
-                            for k in (
-                                "vae_path", "rel_vae_path",
-                                "audio_vae_path", "rel_audio_vae_path",
-                                "te_path", "rel_te_path", "te_kind",
-                                "llm_vision_path", "rel_llm_vision_path",
-                                "clip_vision_path", "rel_clip_vision_path",
-                                "embeddings_connectors_path", "rel_embeddings_connectors_path",
-                                "clip_l_path", "rel_clip_l_path",
-                                "gguf_meta",
-                            ):
-                                if k in rec:
-                                    it[k] = rec[k]
-                            break
-                    self._save_installed_raw(items)
+            _persist_companion_fields()
             return rec
 
         shared_dir = self.models_root / "_shared_aux"
@@ -786,122 +887,115 @@ class GgufDownloadMixin:
                 fname = dst_file.name
                 exp_sz = int(comp_info.get("size") or 0)
                 part_file = shared_dir / f"{fname}.part"
-                urls = self._build_download_urls(
-                    str(comp_info["repo_id"]),
-                    str(comp_info["path"]),
-                    str(comp_info.get("source") or "modelscope"),
-                )
-                ok = False
-                last_err: Optional[Exception] = None
-                for cand_url in urls:
-                    if ok:
-                        break
-                    for _attempt_aux in range(3):
-                        if cancel_event and cancel_event.is_set():
-                            raise InterruptedError("已取消配套编码器下载")
-                        offset = part_file.stat().st_size if part_file.is_file() else 0
-                        headers = {"User-Agent": "MTools-Desktop"}
-                        if offset > 0:
-                            headers["Range"] = f"bytes={offset}-"
-                        made_progress = False
-                        hard_skip = False
-                        try:
-                            with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
-                                with client.stream("GET", cand_url) as resp:
-                                    srv_total = self._extract_http_total_size(resp, offset)
-                                    if resp.status_code == 416:
-                                        auth_sz = srv_total if srv_total > 1024 else exp_sz
-                                        if auth_sz > 0 and offset == auth_sz:
-                                            part_file.replace(dst_file)
-                                            ok = True
-                                            break
-                                        if offset > 0:
-                                            part_file.unlink(missing_ok=True)
-                                            made_progress = True
-                                            continue
-                                        hard_skip = True
-                                        break
-                                    if resp.status_code not in (200, 206):
-                                        hard_skip = True
-                                        break
-                                    if srv_total > 1024:
-                                        if exp_sz > 0 and srv_total != exp_sz:
-                                            total_b = max(1, total_b + (srv_total - exp_sz))
-                                        exp_sz = srv_total
-                                    mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
-                                    if mode == "wb":
-                                        offset = 0
-                                    cur_b = offset
-                                    t_win = time.monotonic()
-                                    win_b = 0
-                                    spd = 0.0
-                                    last_ui = 0.0
-                                    with part_file.open(mode) as fh:
-                                        for chunk in resp.iter_bytes(131072):
-                                            if cancel_event and cancel_event.is_set():
-                                                raise InterruptedError("已取消配套编码器下载")
-                                            fh.write(chunk)
-                                            n = len(chunk)
-                                            if n > 0:
-                                                made_progress = True
-                                            cur_b += n
-                                            win_b += n
-                                            now = time.monotonic()
-                                            if now - t_win >= 0.4:
-                                                spd = round((win_b / 1048576.0) / (now - t_win), 1)
-                                                t_win = now
-                                                win_b = 0
-                                            if on_progress and (now - last_ui >= 0.15):
-                                                last_ui = now
-                                                overall = done_prior + cur_b
-                                                ratio = min(0.95, max(0.02, overall / float(total_b)))
-                                                pct = int(ratio * 100)
-                                                spd_txt = f" · {spd} MB/s" if spd > 0 else ""
-                                                on_progress(
-                                                    ratio * 0.45,
-                                                    f"首次使用自动配齐配套编码器/VAE [{idx + 1}/{len(to_download)}] {fname} ({pct}%{spd_txt})…",
-                                                )
-                            got_sz = part_file.stat().st_size if part_file.is_file() else 0
-                            auth_expected = srv_total if srv_total > 1024 else exp_sz
-                            if got_sz == 0 or (auth_expected > 0 and got_sz != auth_expected):
-                                raise RuntimeError("连接中断，再次点击生成即可接着上次进度续传")
-                            part_file.replace(dst_file)
-                            ok = True
-                            break
-                        except InterruptedError:
-                            raise
-                        except Exception as exc:
-                            last_err = exc
-                            if hard_skip or not made_progress:
-                                break
-                            continue
-                if not ok:
-                    raise RuntimeError(
-                        f"自动下载该扩散模型所需的配套组件 {fname} 失败（断点进度已保留，再次点击生成即可续传）。"
-                        + (f" 详情：{last_err}" if last_err else "")
+                aux_lk = _get_path_lock(part_file)
+                _acquire_path_lock(aux_lk, cancel_event)
+                try:
+                    if self._is_ready_weight_file(dst_file, exp_sz, is_shared_aux=True):
+                        done_prior += dst_file.stat().st_size
+                        rec[path_field] = str(dst_file)
+                        rec[rel_field] = dst_file.relative_to(self.models_root).as_posix()
+                        changed_local = True
+                        continue
+                    urls = self._build_download_urls(
+                        str(comp_info["repo_id"]),
+                        str(comp_info["path"]),
+                        str(comp_info.get("source") or "modelscope"),
                     )
-                done_prior += dst_file.stat().st_size
-                rec[path_field] = str(dst_file)
-                rec[rel_field] = dst_file.relative_to(self.models_root).as_posix()
-                changed_local = True
+                    ok = False
+                    last_err: Optional[Exception] = None
+                    for cand_url in urls:
+                        if ok:
+                            break
+                        for _attempt_aux in range(3):
+                            if cancel_event and cancel_event.is_set():
+                                raise InterruptedError("已取消配套编码器下载")
+                            offset = part_file.stat().st_size if part_file.is_file() else 0
+                            headers = {"User-Agent": "MTools-Desktop"}
+                            if offset > 0:
+                                headers["Range"] = f"bytes={offset}-"
+                            made_progress = False
+                            hard_skip = False
+                            try:
+                                with httpx.Client(follow_redirects=True, timeout=45.0, headers=headers) as client:
+                                    with client.stream("GET", cand_url) as resp:
+                                        srv_total = self._extract_http_total_size(resp, offset)
+                                        if resp.status_code == 416:
+                                            auth_sz = srv_total if srv_total > 1024 else exp_sz
+                                            if auth_sz > 0 and offset == auth_sz:
+                                                part_file.replace(dst_file)
+                                                ok = True
+                                                break
+                                            if offset > 0:
+                                                part_file.unlink(missing_ok=True)
+                                                made_progress = True
+                                                continue
+                                            hard_skip = True
+                                            break
+                                        if resp.status_code not in (200, 206):
+                                            hard_skip = True
+                                            break
+                                        if srv_total > 1024:
+                                            if exp_sz > 0 and srv_total != exp_sz:
+                                                total_b = max(1, total_b + (srv_total - exp_sz))
+                                            exp_sz = srv_total
+                                        mode = "ab" if resp.status_code == 206 and offset > 0 else "wb"
+                                        if mode == "wb":
+                                            offset = 0
+                                        cur_b = offset
+                                        t_win = time.monotonic()
+                                        win_b = 0
+                                        spd = 0.0
+                                        last_ui = 0.0
+                                        with part_file.open(mode) as fh:
+                                            for chunk in resp.iter_bytes(131072):
+                                                if cancel_event and cancel_event.is_set():
+                                                    raise InterruptedError("已取消配套编码器下载")
+                                                fh.write(chunk)
+                                                n = len(chunk)
+                                                if n > 0:
+                                                    made_progress = True
+                                                cur_b += n
+                                                win_b += n
+                                                now = time.monotonic()
+                                                if now - t_win >= 0.4:
+                                                    spd = round((win_b / 1048576.0) / (now - t_win), 1)
+                                                    t_win = now
+                                                    win_b = 0
+                                                if on_progress and (now - last_ui >= 0.15):
+                                                    last_ui = now
+                                                    overall = done_prior + cur_b
+                                                    ratio = min(0.95, max(0.02, overall / float(total_b)))
+                                                    pct = int(ratio * 100)
+                                                    spd_txt = f" · {spd} MB/s" if spd > 0 else ""
+                                                    on_progress(
+                                                        ratio * 0.45,
+                                                        f"首次使用自动配齐配套编码器/VAE [{idx + 1}/{len(to_download)}] {fname} ({pct}%{spd_txt})…",
+                                                    )
+                                got_sz = part_file.stat().st_size if part_file.is_file() else 0
+                                auth_expected = srv_total if srv_total > 1024 else exp_sz
+                                if got_sz == 0 or (auth_expected > 0 and got_sz != auth_expected):
+                                    raise RuntimeError("连接中断，再次点击生成即可接着上次进度续传")
+                                part_file.replace(dst_file)
+                                ok = True
+                                break
+                            except InterruptedError:
+                                raise
+                            except Exception as exc:
+                                last_err = exc
+                                if hard_skip or not made_progress:
+                                    break
+                                continue
+                    if not ok:
+                        raise RuntimeError(
+                            f"自动下载该扩散模型所需的配套组件 {fname} 失败（断点进度已保留，再次点击生成即可续传）。"
+                            + (f" 详情：{last_err}" if last_err else "")
+                        )
+                    done_prior += dst_file.stat().st_size
+                    rec[path_field] = str(dst_file)
+                    rec[rel_field] = dst_file.relative_to(self.models_root).as_posix()
+                    changed_local = True
+                finally:
+                    aux_lk.release()
 
-        if changed_local and rec.get("id"):
-            with self._lock:
-                items = self._load_installed_raw()
-                for it in items:
-                    if it.get("id") == rec["id"]:
-                        for k in (
-                            "vae_path", "rel_vae_path",
-                            "audio_vae_path", "rel_audio_vae_path",
-                            "te_path", "rel_te_path", "te_kind",
-                            "llm_vision_path", "rel_llm_vision_path",
-                            "clip_vision_path", "rel_clip_vision_path",
-                            "embeddings_connectors_path", "rel_embeddings_connectors_path",
-                            "clip_l_path", "rel_clip_l_path",
-                            "gguf_meta",
-                        ):
-                            if k in rec:
-                                it[k] = rec[k]
-                        break
-                self._save_installed_raw(items)
+        _persist_companion_fields()
         return rec

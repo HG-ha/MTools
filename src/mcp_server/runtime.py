@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+import threading
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -14,23 +15,26 @@ if TYPE_CHECKING:
     from services.image_service import ImageService
     from services.translate_service import TranslateService
 
+_RUNTIME_LOCK = threading.RLock()
 _config_service: Optional["ConfigService"] = None
 
 
 def init_runtime(config_service: "ConfigService") -> None:
     """注入应用内 ConfigService，供 MCP 工具处理器使用。"""
     global _config_service
-    _config_service = config_service
-    get_image_service.cache_clear()
-    get_ffmpeg_service.cache_clear()
-    get_encoding_service.cache_clear()
-    get_translate_service.cache_clear()
+    with _RUNTIME_LOCK:
+        _config_service = config_service
+        get_image_service.cache_clear()
+        get_ffmpeg_service.cache_clear()
+        get_encoding_service.cache_clear()
+        get_translate_service.cache_clear()
 
 
 def get_config_service() -> "ConfigService":
-    if _config_service is None:
-        raise RuntimeError("MCP 运行时未初始化")
-    return _config_service
+    with _RUNTIME_LOCK:
+        if _config_service is None:
+            raise RuntimeError("MCP 运行时未初始化")
+        return _config_service
 
 
 @lru_cache(maxsize=1)

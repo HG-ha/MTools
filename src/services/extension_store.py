@@ -116,7 +116,7 @@ def _move_dir_resilient(src: Path, dst: Path, *, attempts: int = 8) -> None:
     try:
         if dst.exists():
             shutil.rmtree(dst, ignore_errors=True)
-        shutil.copytree(src, dst)
+        shutil.copytree(src, dst, symlinks=True)
     except Exception:
         shutil.rmtree(dst, ignore_errors=True)
         if last_exc is not None:
@@ -179,6 +179,17 @@ def select_ai_engine_asset(
     if not valid_assets:
         return None, eff_backend
 
+    def _is_arm_name(n: str) -> bool:
+        return ('arm64' in n) or ('aarch64' in n)
+
+    def _is_x64_name(n: str) -> bool:
+        return ('x86_64' in n) or ('amd64' in n) or ('x64' in n)
+
+    def _arch_match(n: str) -> bool:
+        if is_arm:
+            return _is_arm_name(n) and not _is_x64_name(n)
+        return _is_x64_name(n) and not _is_arm_name(n)
+
     def _pick(pred: Callable[[str], bool]) -> dict[str, Any] | None:
         for item in valid_assets:
             if pred(str(item.get('name', '')).lower()):
@@ -187,37 +198,35 @@ def select_ai_engine_asset(
 
     if key == 'llama_cpp':
         if sname == 'Darwin':
-            hit = _pick(lambda n: 'macos-arm64' in n) if is_arm else _pick(lambda n: 'macos-x64' in n)
+            hit = _pick(lambda n: ('macos' in n or 'darwin' in n) and _arch_match(n))
             return hit, ('metal' if is_arm else 'cpu')
 
         if sname == 'Windows':
-            arch_tok = 'arm64' if is_arm else 'x64'
             order = [eff_backend, 'vulkan', 'cpu']
             for bk in dict.fromkeys(order):
                 if bk == 'vulkan':
-                    hit = _pick(lambda n, a=arch_tok: f'win-vulkan-{a}' in n)
+                    hit = _pick(lambda n: 'win-vulkan' in n and _arch_match(n))
                 elif bk == 'cuda':
-                    hit = _pick(lambda n, a=arch_tok: 'win-cuda-' in n and a in n)
+                    hit = _pick(lambda n: 'win-cuda-' in n and _arch_match(n))
                 elif bk == 'rocm':
-                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and 'x64' in n)
+                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and _arch_match(n))
                 else:
-                    hit = _pick(lambda n, a=arch_tok: f'win-cpu-{a}' in n)
+                    hit = _pick(lambda n: 'win-cpu' in n and _arch_match(n))
                 if hit:
                     return hit, bk
 
         if sname == 'Linux':
-            arch_tok = 'arm64' if is_arm else 'x64'
             order = [eff_backend, 'vulkan', 'cpu']
             for bk in dict.fromkeys(order):
                 if bk == 'vulkan':
-                    hit = _pick(lambda n, a=arch_tok: f'ubuntu-vulkan-{a}' in n)
+                    hit = _pick(lambda n: 'ubuntu-vulkan' in n and _arch_match(n))
                 elif bk == 'cuda':
-                    hit = _pick(lambda n, a=arch_tok: 'ubuntu-cuda-' in n and a in n)
+                    hit = _pick(lambda n: 'ubuntu-cuda-' in n and _arch_match(n))
                 elif bk == 'rocm':
-                    hit = _pick(lambda n: 'ubuntu-rocm-' in n and 'x64' in n)
+                    hit = _pick(lambda n: 'ubuntu-rocm-' in n and _arch_match(n))
                 else:
                     hit = _pick(
-                        lambda n, a=arch_tok: f'ubuntu-{a}' in n
+                        lambda n: 'ubuntu-' in n and _arch_match(n)
                         and all(x not in n for x in ('vulkan', 'cuda', 'rocm', 'sycl', 'openvino'))
                     )
                 if hit:
@@ -225,20 +234,20 @@ def select_ai_engine_asset(
 
     elif key == 'sd_cpp':
         if sname == 'Darwin':
-            hit = _pick(lambda n: ('darwin' in n or 'macos' in n) and ('arm64' in n if is_arm else 'x86_64' in n or 'arm64' in n))
+            hit = _pick(lambda n: ('darwin' in n or 'macos' in n) and _arch_match(n))
             return hit, ('metal' if is_arm else 'cpu')
 
         if sname == 'Windows':
             order = [eff_backend, 'vulkan', 'cpu']
             for bk in dict.fromkeys(order):
                 if bk == 'vulkan':
-                    hit = _pick(lambda n: 'win-vulkan-x64' in n)
+                    hit = _pick(lambda n: 'win-vulkan' in n and _arch_match(n))
                 elif bk == 'cuda':
-                    hit = _pick(lambda n: 'win-cuda' in n and 'x64' in n)
+                    hit = _pick(lambda n: 'win-cuda' in n and _arch_match(n))
                 elif bk == 'rocm':
-                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and 'x64' in n)
+                    hit = _pick(lambda n: ('win-rocm' in n or 'win-hip' in n) and _arch_match(n))
                 else:
-                    hit = _pick(lambda n: 'win-cpu-x64' in n or 'win-avx2-x64' in n)
+                    hit = _pick(lambda n: ('win-cpu' in n or 'win-avx2' in n) and _arch_match(n))
                 if hit:
                     return hit, bk
 
@@ -246,12 +255,14 @@ def select_ai_engine_asset(
             order = [eff_backend, 'vulkan', 'cpu']
             for bk in dict.fromkeys(order):
                 if bk == 'vulkan':
-                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'vulkan' in n)
+                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'vulkan' in n and _arch_match(n))
                 elif bk == 'rocm':
-                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'rocm' in n)
+                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'rocm' in n and _arch_match(n))
+                elif bk == 'cuda':
+                    hit = _pick(lambda n: ('linux' in n or 'ubuntu' in n) and 'cuda' in n and _arch_match(n))
                 else:
                     hit = _pick(
-                        lambda n: ('linux' in n or 'ubuntu' in n)
+                        lambda n: ('linux' in n or 'ubuntu' in n) and _arch_match(n)
                         and all(x not in n for x in ('vulkan', 'rocm', 'cuda'))
                     )
                 if hit:
@@ -615,12 +626,15 @@ class ExtensionStore:
         now = time.monotonic()
         if not force and self._last_update_check_ts > 0 and (now - self._last_update_check_ts) < 21600:
             return self.scan()
+        any_ok = False
         for key in AI_ENGINE_KEYS:
             try:
                 self.resolve_latest_ai_release(key)
+                any_ok = True
             except Exception:
                 continue
-        self._last_update_check_ts = now
+        if any_ok:
+            self._last_update_check_ts = now
         return self.scan()
 
     def _run_pre_modify_hooks(self, key: str) -> None:
@@ -631,6 +645,20 @@ class ExtensionStore:
                 raise
             except Exception:
                 pass
+
+    def _ensure_no_active_tasks(self, key):
+        from services.model_store import get_model_store
+        store = get_model_store(self.config)
+        if any(getattr(ref(), '_model_task_active', False) for ref in store._runtimes):
+            raise RuntimeError('请等待当前模型处理任务结束后再更改扩展')
+        import psutil
+        directory = (self.root / key).resolve()
+        for process in psutil.Process().children(recursive=True):
+            try:
+                if Path(process.exe()).resolve().is_relative_to(directory):
+                    raise RuntimeError('扩展正在被处理任务使用，请结束任务后重试')
+            except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+                continue
 
     def _ensure_idle(self, key):
         from services.model_store import get_model_store
@@ -653,7 +681,8 @@ class ExtensionStore:
         with self._lock:
             if key in self.jobs and self.jobs[key].state in ACTIVE_DOWNLOAD_STATES:
                 return self.jobs[key]
-            self._ensure_idle(key)
+            # 提前拦截运行中的处理任务，但延后破坏性 pre-modify hook（卸载空闲 llama-server）至 _run() 替换阶段
+            self._ensure_no_active_tasks(key)
             if target_tag:
                 self._target_tags[key] = str(target_tag).strip()
             else:
@@ -688,7 +717,13 @@ class ExtensionStore:
         want_sha = (expected_sha256 or '').strip().lower()
 
         last_exc: Exception | None = None
+        skipped_unverified_mirror = False
         for src_tag, cand, proxy_url in candidates:
+            # 缺少官方 SHA-256 摘要时，拒绝信任第三方镜像，仅允许官方直连或 TLS 校验的本机加速隧道
+            is_third_party_mirror = src_tag not in ('官方直连', '本机GitHub加速') and cand != url
+            if is_third_party_mirror and not want_sha:
+                skipped_unverified_mirror = True
+                continue
             try:
                 dest.unlink(missing_ok=True)
                 headers = {'User-Agent': 'MTools-Desktop'}
@@ -740,7 +775,10 @@ class ExtensionStore:
                 dest.unlink(missing_ok=True)
                 last_exc = exc
                 continue
-        raise RuntimeError(f'下载失败: {last_exc}')
+        if last_exc is None and skipped_unverified_mirror:
+            raise RuntimeError('官方源未提供 SHA-256 摘要，已拒绝未校验的第三方镜像下载')
+        hint = '（部分无 SHA-256 摘要的第三方镜像已跳过）' if skipped_unverified_mirror else ''
+        raise RuntimeError(f'下载失败{hint}: {last_exc}')
 
     def _install_ai_engine(self, key: str, staging: Path, progress: Callable[[float, str], None]) -> tuple[bool, str]:
         wanted_tag = self._target_tags.pop(key, '')
@@ -766,26 +804,64 @@ class ExtensionStore:
             with zipfile.ZipFile(archive_path) as zf:
                 safe_extract_zip(zf, extracted)
         else:
+            extracted_root = extracted.resolve()
+
+            def _safe_tar_filter(member: tarfile.TarInfo, dest_path: str) -> tarfile.TarInfo:
+                filtered = tarfile.tar_filter(member, dest_path)
+                if filtered.issym() or filtered.islnk():
+                    link_target = filtered.linkname or ''
+                    if os.path.isabs(link_target) or link_target.startswith(('/', '\\')):
+                        raise RuntimeError(f'压缩包包含不安全的绝对链接: {filtered.name} -> {link_target}')
+                    if filtered.issym():
+                        resolved_target = (extracted_root / filtered.name).parent.joinpath(link_target).resolve()
+                    else:
+                        resolved_target = (extracted_root / link_target).resolve()
+                    if not resolved_target.is_relative_to(extracted_root):
+                        raise RuntimeError(f'压缩包包含越界链接: {filtered.name} -> {link_target}')
+                return filtered
+
             with tarfile.open(archive_path) as tf:
-                # 'tar' filter preserves internal relative .dylib/.so symlinks while blocking path traversal
-                tf.extractall(extracted, filter='tar')
+                # 包装 tar_filter 并事后全量复核软链，防止绝对路径或链式软链逃逸
+                tf.extractall(extracted, filter=_safe_tar_filter)
+            for dirpath, dirnames, filenames in os.walk(extracted, followlinks=False):
+                for entry in (*dirnames, *filenames):
+                    ep = Path(dirpath) / entry
+                    if ep.is_symlink():
+                        raw_target = os.readlink(ep)
+                        if os.path.isabs(raw_target) or raw_target.startswith(('/', '\\')):
+                            ep.unlink(missing_ok=True)
+                            raise RuntimeError(f'解压后检测到不安全的绝对软链: {ep.name} -> {raw_target}')
+                        if not ep.resolve().is_relative_to(extracted_root):
+                            ep.unlink(missing_ok=True)
+                            raise RuntimeError(f'解压后检测到越界软链: {ep.name} -> {raw_target}')
 
         target_exe = self.binaries(key, staging / 'tools' / key)[0].name
         matches = [p for p in extracted.rglob(target_exe) if p.is_file()]
         if not matches:
             return False, f'压缩包中未找到可执行文件 {target_exe}'
         bin_source_dir = matches[0].parent
+        sibling_lib_dir = bin_source_dir.parent / 'lib'
 
         candidate_root = staging / 'tools' / key
         candidate_bin = candidate_root / 'bin'
         candidate_bin.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(bin_source_dir), str(candidate_bin))
+        if (
+            bin_source_dir.name == 'bin'
+            and sibling_lib_dir.is_dir()
+            and not sibling_lib_dir.is_symlink()
+        ):
+            shutil.move(str(sibling_lib_dir), str(candidate_root / 'lib'))
 
         if platform.system() != 'Windows':
-            for item in candidate_bin.iterdir():
-                if item.is_file() and not item.is_symlink():
-                    if item.name == target_exe or item.suffix in ('', '.dylib', '.so') or '.so.' in item.name:
-                        item.chmod(item.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            scan_dirs = [candidate_bin]
+            if (candidate_root / 'lib').is_dir():
+                scan_dirs.append(candidate_root / 'lib')
+            for sdir in scan_dirs:
+                for item in sdir.iterdir():
+                    if item.is_file() and not item.is_symlink():
+                        if item.name == target_exe or item.suffix in ('', '.dylib', '.so') or '.so.' in item.name:
+                            item.chmod(item.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
             if platform.system() == 'Darwin':
                 subprocess.run(['xattr', '-cr', str(candidate_root)], capture_output=True, timeout=5)
 
@@ -860,9 +936,17 @@ class ExtensionStore:
                             try:
                                 rb_target = self.rollback_dir(key)
                                 rb_target.parent.mkdir(parents=True, exist_ok=True)
-                                if rb_target.exists():
-                                    shutil.rmtree(rb_target, ignore_errors=True)
-                                _move_dir_resilient(backup, rb_target)
+                                old_rb = Path(tmp) / 'old_rollback'
+                                if rb_target.is_symlink():
+                                    rb_target.unlink(missing_ok=True)
+                                elif rb_target.exists():
+                                    _move_dir_resilient(rb_target, old_rb)
+                                try:
+                                    _move_dir_resilient(backup, rb_target)
+                                except Exception:
+                                    if old_rb.exists() and not rb_target.exists():
+                                        _move_dir_resilient(old_rb, rb_target)
+                                    raise
                             except Exception:
                                 pass
                         job.state, job.progress, job.message = 'complete', 1, '安装完成'
@@ -892,18 +976,28 @@ class ExtensionStore:
                 raise RuntimeError('安装目录是外部目录的链接，不支持在此回退')
 
             cur_valid = destination.is_dir() and all(p.is_file() for p in self.binaries(key, destination))
-            with tempfile.TemporaryDirectory(prefix='.rb-swap-', dir=self.root) as swap_tmp:
-                swap_hold = Path(swap_tmp) / 'current'
+            swap_tmp = Path(tempfile.mkdtemp(prefix='.rb-swap-', dir=self.root))
+            swap_hold = swap_tmp / 'current'
+            cleanup_swap = False
+            try:
                 if destination.exists():
-                    destination.replace(swap_hold)
+                    _move_dir_resilient(destination, swap_hold)
                 try:
-                    rb_dir.replace(destination)
+                    _move_dir_resilient(rb_dir, destination)
                 except Exception:
-                    if swap_hold.exists():
-                        swap_hold.replace(destination)
+                    if swap_hold.exists() and not destination.exists():
+                        _move_dir_resilient(swap_hold, destination)
                     raise
                 if cur_valid and swap_hold.is_dir():
-                    swap_hold.replace(rb_dir)
+                    _move_dir_resilient(swap_hold, rb_dir)
+                cleanup_swap = True
+            except Exception as exc:
+                if swap_hold.exists():
+                    raise RuntimeError(f'回退失败，旧版本已保留在 {swap_hold}: {exc}') from exc
+                raise
+            finally:
+                if cleanup_swap:
+                    shutil.rmtree(swap_tmp, ignore_errors=True)
             self.jobs.pop(key, None)
             return self.inspect(key)
 

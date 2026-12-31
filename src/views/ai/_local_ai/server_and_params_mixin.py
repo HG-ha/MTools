@@ -70,7 +70,7 @@ class LocalAiServerParamsMixin:
         self.api_lan_switch = workspace_switch(
             label="允许局域网其他设备访问 (0.0.0.0)",
             value=bool(srv_cfg.get("allow_lan", False)),
-            on_change=self._on_save_api_server_settings,
+            on_change=self._on_toggle_api_lan,
         )
         self.api_key_tf = workspace_text_field(
             label="访问密钥 API Key（留空自动生成随机密钥）",
@@ -187,7 +187,7 @@ class LocalAiServerParamsMixin:
                 ft.dropdown.Option("30", "30 分钟无对话自动释放"),
                 ft.dropdown.Option("-1", "常驻内存（不自动释放）"),
             ],
-            on_select=self._on_save_launch_params,
+            on_select=self._on_save_keep_alive,
         )
         _saved_inf_to = str(int(self.config_service.get_config_value("local_ai_inference_timeout_minutes", 0) or 0))
         _inf_to_opts = ("0", "10", "30", "60", "120", "240")
@@ -503,39 +503,116 @@ class LocalAiServerParamsMixin:
         if hasattr(self, "_render_external_mcp_list"):
             self._render_external_mcp_list()
 
+    def _parse_api_port(self) -> int:
+        raw = (self.api_port_tf.value or "").strip()
+        if not raw:
+            port_val = 11435
+            self.api_port_tf.value = str(port_val)
+            return port_val
+        try:
+            port_val = int(raw)
+        except ValueError as exc:
+            raise ValueError("端口必须为 1024 ~ 65535 之间的整数") from exc
+        if port_val <= 0:
+            raise ValueError("端口不能为 0 或负数，请输入 1024 ~ 65535 之间的整数")
+        clamped = max(1024, min(65535, port_val))
+        if clamped != port_val:
+            self.api_port_tf.value = str(clamped)
+            self._toast(f"端口已自动调整为有效范围：{clamped}")
+        return clamped
+
+    def _restart_api_server_safely(self, *, port_val: int, lan_val: bool, old_port: int, old_lan: bool) -> str:
+        """重启 API 服务；若新端口或地址绑定失败则尽量回滚至原监听参数，避免运行中服务被意外关闭。"""
+        self.api_server.stop()
+        try:
+            return self.api_server.start(port=port_val, allow_lan=lan_val)
+        except Exception:
+            try:
+                self.api_server.start(port=old_port, allow_lan=old_lan)
+            except Exception:
+                pass
+            raise
+
     def _on_toggle_api_server(self, e=None) -> None:
         try:
             if self.api_server.is_running:
                 self.api_server.stop()
                 self._toast("已停止本地开放 API 服务")
             else:
-                port_val = int((self.api_port_tf.value or "11435").strip())
+                port_val = self._parse_api_port()
                 lan_val = bool(self.api_lan_switch.value)
                 key_val = (self.api_key_tf.value or "").strip()
-                self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 url = self.api_server.start(port=port_val, allow_lan=lan_val)
+                self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
                 self._toast(f"本地开放 API 服务已启动：{url}")
             self._refresh_server_pane_ui()
             self._safe_update()
+        except ValueError as exc:
+            self._toast(f"端口格式有误：{exc}", error=True)
+        except OSError as exc:
+            self._toast(f"端口绑定失败（可能被占用）：{exc}", error=True)
         except Exception as exc:
             self._toast(f"启动服务失败：{exc}", error=True)
 
+    def _on_toggle_api_lan(self, e=None) -> None:
+        srv_cfg = self.api_server.get_config()
+        old_lan = bool(srv_cfg.get("allow_lan", False))
+        old_port = int(getattr(self.api_server, "_bound_port", 0) or srv_cfg.get("port", 11435) or 11435)
+        lan_val = bool(self.api_lan_switch.value)
+        try:
+            if self.api_server.is_running and lan_val != old_lan:
+                self._restart_api_server_safely(
+                    port_val=old_port,
+                    lan_val=lan_val,
+                    old_port=old_port,
+                    old_lan=old_lan,
+                )
+            self.api_server.save_config({"allow_lan": lan_val})
+            self._refresh_server_pane_ui()
+            self._toast("已开启局域网访问" if lan_val else "已切换为仅本机访问")
+            self._safe_update()
+        except OSError as exc:
+            self.api_lan_switch.value = old_lan
+            self._refresh_server_pane_ui()
+            self._safe_update()
+            self._toast(f"切换监听地址失败：{exc}", error=True)
+        except Exception as exc:
+            self.api_lan_switch.value = old_lan
+            self._refresh_server_pane_ui()
+            self._safe_update()
+            self._toast(f"保存局域网设置失败：{exc}", error=True)
+
     def _on_save_api_server_settings(self, e=None) -> None:
         try:
-            port_val = max(1024, min(65535, int((self.api_port_tf.value or "11435").strip())))
+            srv_cfg = self.api_server.get_config()
+            old_lan = bool(srv_cfg.get("allow_lan", False))
+            old_port = int(getattr(self.api_server, "_bound_port", 0) or srv_cfg.get("port", 11435) or 11435)
+            port_val = self._parse_api_port()
             lan_val = bool(self.api_lan_switch.value)
             key_val = (self.api_key_tf.value or "").strip()
+            if self.api_server.is_running and (port_val != old_port or lan_val != old_lan):
+                self._restart_api_server_safely(
+                    port_val=port_val,
+                    lan_val=lan_val,
+                    old_port=old_port,
+                    old_lan=old_lan,
+                )
             self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
-            if self.api_server.is_running:
-                self.api_server.stop()
-                self.api_server.start(port=port_val, allow_lan=lan_val)
             self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
             self._refresh_server_pane_ui()
             self._toast("已更新 API 服务配置")
             self._safe_update()
-        except Exception as exc:
+        except ValueError as exc:
             self._toast(f"端口格式有误：{exc}", error=True)
+        except OSError as exc:
+            self._refresh_server_pane_ui()
+            self._safe_update()
+            self._toast(f"端口绑定失败（已尽量保持原服务）：{exc}", error=True)
+        except Exception as exc:
+            self._refresh_server_pane_ui()
+            self._safe_update()
+            self._toast(f"保存 API 服务配置失败：{exc}", error=True)
 
     def _on_copy_curl_snippet(self, e=None) -> None:
         base = self.api_server.base_url
@@ -564,15 +641,19 @@ class LocalAiServerParamsMixin:
     def _on_open_browser_api_docs(self, e=None) -> None:
         try:
             if not self.api_server.is_running:
-                port_val = max(1024, min(65535, int((self.api_port_tf.value or "11435").strip())))
+                port_val = self._parse_api_port()
                 lan_val = bool(self.api_lan_switch.value)
                 key_val = (self.api_key_tf.value or "").strip()
-                self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 self.api_server.start(port=port_val, allow_lan=lan_val)
+                self.api_server.save_config({"port": port_val, "allow_lan": lan_val, "api_key": key_val})
                 self.api_key_tf.value = str(self.api_server.get_config().get("api_key") or "")
                 self._refresh_server_pane_ui()
                 self._safe_update()
             webbrowser.open(self.api_server.docs_url)
+        except ValueError as exc:
+            self._toast(f"端口格式有误：{exc}", error=True)
+        except OSError as exc:
+            self._toast(f"端口绑定失败：{exc}", error=True)
         except Exception as exc:
             self._toast(f"打开文档页面失败：{exc}", error=True)
 
@@ -802,6 +883,14 @@ class LocalAiServerParamsMixin:
         )
         self._toast("已保存自启动策略")
 
+    def _on_save_keep_alive(self, e=None) -> None:
+        try:
+            ka_val = int(str(self.keep_alive_dropdown.value or "15").strip())
+        except (TypeError, ValueError):
+            ka_val = 15
+        self.engine_service.save_global_launch_params({"keep_alive_minutes": ka_val})
+        self._toast("已设为常驻内存（不自动释放）" if ka_val < 0 else f"已设置空闲 {ka_val} 分钟自动释放内存")
+
     def _on_save_inference_timeout(self, e=None) -> None:
         try:
             mins = max(0, int(str(self.inference_timeout_dropdown.value or "0").strip()))
@@ -838,8 +927,10 @@ class LocalAiServerParamsMixin:
 
     def _on_engine_backend_change(self, e=None) -> None:
         new_bk = str(self.param_backend_dropdown.value or "auto")
-        for k in ("llama_cpp", "sd_cpp"):
-            self.ext_store.set_backend_preference(k, new_bk)
+        self.ext_store.set_backend_preference("llama_cpp", new_bk)
+        sd_valid = {k for k, _ in self.ext_store.backend_options("sd_cpp")}
+        if new_bk in sd_valid:
+            self.ext_store.set_backend_preference("sd_cpp", new_bk)
         self.compute_policy_txt.value = self._format_compute_policy_summary()
         self._safe_update()
         self._toast(f"已将推理后端偏好切换为 {new_bk.upper()}；如已安装旧后端，可点击「管理加速组件」重装对应版本")
@@ -870,7 +961,11 @@ class LocalAiServerParamsMixin:
                 mtok_val = parse_max_tokens_input(mtok_sel, default=4096)
             dev_sel = str(self.param_ngl_dropdown.value or "auto")
             if dev_sel == "custom":
-                ngl_val = max(1, int((self.param_ngl_custom_tf.value or "24").strip()))
+                raw_ngl = int((self.param_ngl_custom_tf.value or "24").strip())
+                ngl_val = max(1, min(999, raw_ngl))
+                if ngl_val != raw_ngl:
+                    self.param_ngl_custom_tf.value = str(ngl_val)
+                    self._toast(f"自定义显卡层数已调整为有效范围：{ngl_val}")
                 dev_mode = "custom"
             elif dev_sel == "cpu":
                 ngl_val = 0
@@ -1073,6 +1168,7 @@ class LocalAiServerParamsMixin:
                     self.gguf_service.update_installed_model_capability(mid, new_cap)
                     if self._selected_model_id == mid:
                         self._sync_composer_for_capability()
+                        self._render_current_conversation()
                 self.engine_service.save_model_override(mid, new_ov)
                 self._refresh_max_tokens_chip_label()
                 self._render_installed_list()

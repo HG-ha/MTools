@@ -196,25 +196,79 @@ _SHARD_RE = re.compile(r"^(.*)-(\d{5})-of-(\d{5})\.gguf$", re.IGNORECASE)
 
 
 _QUANT_PATTERNS: list[tuple[str, int, str]] = [
-    ("Q4_K_M", 100, "推荐均衡"),
-    ("Q4_K_S", 94, "轻量均衡"),
+    ("UD-Q8_K_XL", 83, "动态 8-bit 旗舰"),
+    ("UD-Q6_K_XL", 85, "动态准无损"),
+    ("UD-Q5_K_XL", 91, "动态高质"),
+    ("UD-Q4_K_XL", 99, "动态推荐均衡"),
+    ("UD-Q3_K_XL", 72, "动态省内存"),
+    ("UD-Q2_K_XL", 58, "动态超紧凑"),
+    ("UD-IQ4_XS", 93, "动态高压缩"),
+    ("UD-IQ3_XXS", 64, "动态极小"),
+    ("UD-IQ2_XXS", 52, "动态超小"),
+    ("UD-IQ2_M", 56, "动态超紧凑"),
+    ("UD-IQ1_M", 48, "动态极限"),
+    ("UD-IQ1_S", 46, "动态极限"),
+    ("Q4_0_4_4", 77, "ARM 优化 4-bit"),
+    ("Q4_0_4_8", 77, "ARM 优化 4-bit"),
+    ("Q4_0_8_8", 77, "AVX 优化 4-bit"),
     ("IQ4_XS", 92, "高压缩省显存"),
     ("IQ4_NL", 91, "4-bit 均衡"),
+    ("IQ3_XXS", 62, "极限省内存"),
+    ("IQ3_K_M", 69, "极限小体积"),
+    ("IQ3_XS", 65, "极限省内存"),
+    ("IQ3_M", 68, "极限省内存"),
+    ("IQ3_S", 66, "极限省内存"),
+    ("IQ2_XXS", 50, "超小体积"),
+    ("IQ2_XS", 51, "超小体积"),
+    ("IQ2_M", 54, "超小体积"),
+    ("IQ2_S", 52, "超小体积"),
+    ("IQ1_M", 47, "极限压缩"),
+    ("IQ1_S", 45, "极限压缩"),
+    ("Q8_K_XL", 82, "8-bit 动态高精"),
+    ("Q6_K_XL", 84, "准无损动态高精"),
+    ("Q6_K_L", 83, "准无损增强"),
+    ("Q5_K_XL", 90, "进阶动态高质"),
+    ("Q5_K_L", 90, "进阶高质增强"),
     ("Q5_K_M", 90, "进阶高质"),
     ("Q5_K_S", 86, "进阶均衡"),
+    ("Q4_K_XL", 98, "动态 4-bit 均衡"),
+    ("Q4_K_L", 97, "4-bit 增强"),
+    ("Q4_K_M", 100, "推荐均衡"),
+    ("Q4_K_S", 94, "轻量均衡"),
+    ("Q3_K_XL", 71, "极限动态小体积"),
+    ("Q3_K_L", 71, "极限小体积增强"),
+    ("Q3_K_M", 70, "极限小体积"),
+    ("Q3_K_S", 67, "极限小体积"),
+    ("Q2_K_XL", 57, "超低动态体积"),
+    ("Q2_K_L", 56, "超低体积增强"),
+    ("Q2_K_S", 53, "超低体积"),
     ("Q6_K", 82, "准无损高精"),
     ("Q8_0", 80, "8-bit 高精度"),
+    ("Q8_1", 79, "8-bit 增强"),
+    ("Q5_0", 83, "经典 5-bit"),
+    ("Q5_1", 84, "经典 5-bit"),
     ("Q4_0", 76, "经典 4-bit"),
-    ("FP8", 79, "8-bit 浮点"),
-    ("NVFP4", 78, "4-bit 浮点"),
-    ("Q3_K_M", 70, "极限小体积"),
-    ("IQ3_M", 68, "极限省内存"),
-    ("PQ2_0", 75, "三值超紧凑"),
-    ("PTQ1_0", 74, "1.58-bit 极速"),
+    ("Q4_1", 77, "经典 4-bit"),
     ("Q2_K", 55, "超低体积"),
-    ("FP16", 45, "半精度原模"),
+    ("PTQ1_0", 74, "1.58-bit 极速"),
+    ("PQ2_0", 75, "三值超紧凑"),
+    ("TQ2_0", 75, "三值超紧凑"),
+    ("TQ1_0", 74, "1.58-bit 极速"),
+    ("MXFP4", 78, "4-bit 浮点"),
+    ("NVFP4", 78, "4-bit 浮点"),
+    ("FP8_E4M3FN", 79, "8-bit 浮点"),
+    ("FP8", 79, "8-bit 浮点"),
     ("BF16", 44, "BF16 原模"),
+    ("FP16", 45, "半精度原模"),
+    ("FP32", 40, "全精度原模"),
     ("F16", 45, "半精度原模"),
+    ("F32", 40, "全精度原模"),
+]
+
+
+_QUANT_REGEXES: list[tuple[re.Pattern[str], str, int, str]] = [
+    (re.compile(rf"(?<![A-Z0-9]){re.escape(q_name)}(?![A-Z0-9])"), q_name, score, badge)
+    for q_name, score, badge in sorted(_QUANT_PATTERNS, key=lambda item: len(item[0]), reverse=True)
 ]
 
 
@@ -291,7 +345,19 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[Any]] = None) -> str
     if low in _SEED_CAP_BY_REPO:
         return _SEED_CAP_BY_REPO[low]
     tset = set(_normalize_tags(tags))
-    if "svg" in low:
+    name_no_org = " ".join(tok.rsplit("/", 1)[-1] for tok in low.split())
+    is_captioner_or_prompter = any(
+        k in name_no_org
+        for k in ("captioner", "caption", "prompt-writer", "prompt_writer", "prompt-enhancer", "prompt_enhancer", "prompter", "svg2text", "svg-to-text")
+    )
+    if (
+        not is_captioner_or_prompter
+        and (
+            bool(re.search(r"(?:^|[-_.\s])svg(?:$|[-_.\s])", name_no_org))
+            or any(k in name_no_org for k in ("unlimitedsvg", "img2svg", "text2svg", "vecsvg"))
+            or bool(tset & {"text-to-svg", "image-to-svg"})
+        )
+    ):
         return "svg"
     if any(
         k in low
@@ -331,10 +397,14 @@ def infer_repo_capability(repo_id: str, tags: Optional[list[Any]] = None) -> str
 
     # 2. 名称启发式：图片生成优先于视频生成（防止 MiniMax-H3-Image 被 MiniMax-H3 视频前缀抢匹配），并排除配套 LLM 文本编码器仓库
     if not is_llm_encoder_name:
-        if is_explicit_h3_image or any(
-            k in low
+        has_flux_name = (
+            not is_captioner_or_prompter
+            and bool(re.search(r"(?:^|[-_.\s])flux(?:\.?[123])?(?:$|[-_.\s])", name_no_org))
+        )
+        if is_explicit_h3_image or has_flux_name or any(
+            k in name_no_org
             for k in (
-                "z-image", "z_image", "flux", "sdxl", "sd3", "sd-turbo", "sd_turbo",
+                "z-image", "z_image", "sdxl", "sd3", "sd-turbo", "sd_turbo",
                 "dreamshaper", "stable-diffusion", "qwen-image", "qwen_image",
                 "hunyuanimage", "hunyuan-image", "kolors", "playground-v",
                 "hidream", "hi-dream", "omnigen", "lumina-image", "lumina2",
@@ -428,14 +498,17 @@ def resolve_external_diffusion_companions(
     仅存放量化 DiT 权重而未随仓打包文本编码器与 VAE 时，自动匹配公开免鉴权的官方配套组件（跨模型共享缓存至 _shared_aux/）。
     """
     low = f"{repo_id} {sample_names}".lower()
+    repo_low = str(repo_id or "").lower()
     arch_low = str(architecture or "").lower()
     tf_low = str(tensor_family or "").lower()
+    is_h3_aux_repo = any(k in repo_low for k in ("qwen3-vl", "qwen3_vl", "qwen3vl", "clipproj"))
     # 0a. MiniMax-H3-Image 6-step PDD 图像生成 DiT（专属 2D Image VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
     is_h3_img = (
         tf_low == "minimax_h3_image"
         or (
-            any(k in low for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image"))
-            and not any(k in low for k in ("p-h3-image", "p_h3_image", "qwen3-vl", "qwen3_vl", "qwen3vl", "clipproj"))
+            not is_h3_aux_repo
+            and any(k in low for k in ("minimax-h3-image", "minimax_h3_image", "h3-image", "h3_image"))
+            and not any(k in low for k in ("p-h3-image", "p_h3_image"))
         )
     )
     if is_h3_img:
@@ -471,13 +544,15 @@ def resolve_external_diffusion_companions(
             },
         }
     # 0b. MiniMax-H3 / HyperFlow-H3 音视频联合生成 DiT（原生 Video VAE + Audio VAE + Qwen3-VL-4B + 25MB ClipProj 连接器）
+    has_h3_marker = (
+        not is_h3_aux_repo
+        and any(k in low for k in ("minimax-h3", "minimax_h3", "minimaxh3", "hyperflow-h3", "hyperflow_h3", "mmh3"))
+        and not any(k in low for k in ("h3-image", "h3_image"))
+    )
     is_h3_vid = (
         tf_low == "minimax_h3_av"
-        or arch_low == "ltx2"
-        or (
-            any(k in low for k in ("minimax-h3", "minimax_h3", "hyperflow-h3", "hyperflow_h3"))
-            and not any(k in low for k in ("h3-image", "h3_image", "qwen3-vl", "qwen3_vl", "qwen3vl", "clipproj"))
-        )
+        or (arch_low == "ltx2" and has_h3_marker)
+        or has_h3_marker
     )
     if is_h3_vid:
         return {
@@ -734,7 +809,18 @@ def resolve_external_diffusion_companions(
             "te_kind": "t5xxl",
         }
     # 5. FLUX.1 (dev / schnell / kontext) 独立量化仓库（Flux1 AE + CLIP-L + T5-XXL）
-    if any(k in low for k in ("flux.1", "flux-1", "flux1")) or ("flux" in low and not any(x in low for x in ("flux-2", "flux2", "flux.2"))):
+    sample_no_org = " ".join(tok.rsplit("/", 1)[-1] for tok in low.split())
+    is_non_dit_flux = any(
+        k in sample_no_org
+        for k in ("captioner", "caption", "prompt-writer", "prompt_writer", "prompt-enhancer", "prompt_enhancer", "prompter")
+    )
+    if not is_non_dit_flux and (
+        any(k in sample_no_org for k in ("flux.1", "flux-1", "flux1"))
+        or (
+            bool(re.search(r"(?:^|[-_.\s])flux(?:$|[-_.\s])", sample_no_org))
+            and not any(x in sample_no_org for x in ("flux-2", "flux2", "flux.2", "flux_2", "flux-3", "flux3", "flux.3", "flux_3"))
+        )
+    ):
         return {
             "vae": {
                 "repo_id": "wbruna/Z-Image-Turbo-sdcpp-GGUF",
@@ -764,10 +850,17 @@ def resolve_external_diffusion_companions(
 
 def extract_quant_label(filename: str) -> tuple[str, int, str]:
     up = filename.upper()
-    for q_name, score, badge in _QUANT_PATTERNS:
-        if q_name in up:
+    for pat, q_name, score, badge in _QUANT_REGEXES:
+        m = pat.search(up)
+        if m:
+            if not q_name.startswith("UD-") and m.start() >= 3 and up[m.start() - 3 : m.start()] == "UD-":
+                if m.start() == 3 or not up[m.start() - 4].isalnum():
+                    return f"UD-{q_name}", score, badge
             return q_name, score, badge
-    m = re.search(r"([I]?Q\d(?:_[A-Z0-9]+)*|BF16|FP16|F16|F32)", up)
+    m = re.search(
+        r"(?<![A-Z0-9])((?:UD-)?(?:I?Q|TQ|PQ)\d(?:_[A-Z0-9]+)*|BF16|FP16|FP32|F16|F32|FP8|NVFP4|MXFP4)(?![A-Z0-9])",
+        up,
+    )
     if m:
         return m.group(1), 60, ""
     return "GGUF", 50, ""

@@ -337,10 +337,16 @@ class LlamaRuntimeMixin:
                 if not isinstance(data, list):
                     raise ValueError("sessions.json root must be a list")
                 out_studio = Path(self.config_service.get_output_dir()) / "ai_studio"
+                valid_sessions: list[dict[str, Any]] = []
                 for sess in data:
                     if not isinstance(sess, dict):
                         continue
-                    for msg in sess.get("messages") or []:
+                    sid = sess.get("id")
+                    msgs = sess.get("messages")
+                    if not isinstance(sid, str) or not sid.strip() or not isinstance(msgs, list):
+                        continue
+                    sess.setdefault("title", "")
+                    for msg in msgs:
                         if not isinstance(msg, dict):
                             continue
                         for path_key in ("image_path", "video_path", "audio_path", "svg_path"):
@@ -349,7 +355,8 @@ class LlamaRuntimeMixin:
                                 rebased = out_studio / Path(ip.replace("\\", "/")).name
                                 if rebased.is_file():
                                     msg[path_key] = str(rebased)
-                return data
+                    valid_sessions.append(sess)
+                return valid_sessions
             except Exception:
                 try:
                     backup_p = p.with_name(f"{p.name}.corrupt.{int(time.time())}")
@@ -508,8 +515,13 @@ class LlamaRuntimeMixin:
 
     def _release_idle_llama_for_upgrade(self) -> None:
         with self._lock:
-            if self._active_generations > 0 or (self._tts_proc is not None and self._tts_proc.poll() is None):
-                raise RuntimeError("大模型正在生成内容，请先停止当前生成后再更新扩展")
+            if (
+                self._active_generations > 0
+                or int(getattr(self, "_active_llama_loads", 0)) > 0
+                or int(getattr(self, "_active_tts_ops", 0)) > 0
+                or (self._tts_proc is not None and self._tts_proc.poll() is None)
+            ):
+                raise RuntimeError("大模型正在加载、推理或合成语音，请先停止当前任务后再更新扩展")
             proc = self._llama_proc
             loading_proc = getattr(self, "_loading_proc", None)
             self._load_generation = int(getattr(self, "_load_generation", 0)) + 1
@@ -524,16 +536,20 @@ class LlamaRuntimeMixin:
 
     def _release_idle_sd_for_upgrade(self) -> None:
         with self._lock:
-            if self._sd_proc is not None and self._sd_proc.poll() is None:
+            if (
+                int(getattr(self, "_active_sd_ops", 0)) > 0
+                or (self._sd_proc is not None and self._sd_proc.poll() is None)
+            ):
                 raise RuntimeError("正在执行生图或视频任务，请等待或取消后再更新扩展")
 
-    def unload_model(self, *, force: bool = True, expected_id: Optional[str] = None) -> bool:
+    def _unload_model_with_gen(self, *, force: bool = True, expected_id: Optional[str] = None) -> tuple[bool, int]:
         with self._lock:
             if expected_id is not None and (self._loaded_model or {}).get("id") != expected_id:
-                return False
+                return False, int(getattr(self, "_load_generation", 0))
             if not force and self._active_generations > 0:
-                return False
-            self._load_generation = int(getattr(self, "_load_generation", 0)) + 1
+                return False, int(getattr(self, "_load_generation", 0))
+            new_gen = int(getattr(self, "_load_generation", 0)) + 1
+            self._load_generation = new_gen
             proc = self._llama_proc
             loading_proc = getattr(self, "_loading_proc", None)
             self._llama_proc = None
@@ -544,7 +560,11 @@ class LlamaRuntimeMixin:
         _terminate_proc_tree(proc)
         if loading_proc is not None and loading_proc is not proc:
             _terminate_proc_tree(loading_proc)
-        return True
+        return True, new_gen
+
+    def unload_model(self, *, force: bool = True, expected_id: Optional[str] = None) -> bool:
+        ok, _gen = self._unload_model_with_gen(force=force, expected_id=expected_id)
+        return ok
 
     def shutdown_all(self) -> None:
         with self._lock:
@@ -596,6 +616,32 @@ class LlamaRuntimeMixin:
         on_loading: Optional[Callable[[], None]] = None,
     ) -> dict[str, Any]:
         """挂载指定模型：生图/视频/语音/生曲按需单次调用；语言/多模态模型按配置参数拉起常驻 llama-server。"""
+        with self._lock:
+            self._active_llama_loads = int(getattr(self, "_active_llama_loads", 0)) + 1
+        try:
+            return self._load_model_impl(
+                model_record,
+                ctx_size=ctx_size,
+                minimum_context=minimum_context,
+                desktop_chat=desktop_chat,
+                cancel_event=cancel_event,
+                on_loading=on_loading,
+            )
+        finally:
+            with self._lock:
+                self._active_llama_loads = max(0, int(getattr(self, "_active_llama_loads", 0)) - 1)
+
+    def _load_model_impl(
+        self,
+        model_record: dict[str, Any],
+        *,
+        ctx_size: Optional[int] = None,
+        minimum_context: int = 0,
+        desktop_chat: bool = False,
+        cancel_event: Optional[threading.Event] = None,
+        on_loading: Optional[Callable[[], None]] = None,
+    ) -> dict[str, Any]:
+        """load_model 实际执行体（外层维护 _active_llama_loads 计数）。"""
         def check_cancelled() -> None:
             if cancel_event is not None and cancel_event.is_set():
                 raise InterruptedError("模型加载已取消")
@@ -627,20 +673,24 @@ class LlamaRuntimeMixin:
             )
 
         if cap in ("image_gen", "video_gen"):
-            self._resolve_engine_binary("sd_cpp")
-            self.unload_model()
-            with self._lock:
-                self._loaded_model = dict(model_record)
+            with self._get_lifecycle_lock():
+                check_cancelled()
+                self._resolve_engine_binary("sd_cpp")
+                self.unload_model()
+                with self._lock:
+                    self._loaded_model = dict(model_record)
             return {"mode": cap, "status": "已就绪（生成完成后自动释放内存）"}
 
         if cap in ("tts", "music_gen"):
-            llama_bin = self._resolve_engine_binary("llama_cpp")
-            tts_bin = llama_bin.parent / ("llama-tts.exe" if sys.platform == "win32" else "llama-tts")
-            if not tts_bin.is_file():
-                raise EngineUpgradeRequiredError("llama_cpp", "当前 llama.cpp 版本缺少语音组件 llama-tts，请在扩展管理中点击更新")
-            self.unload_model()
-            with self._lock:
-                self._loaded_model = dict(model_record)
+            with self._get_lifecycle_lock():
+                check_cancelled()
+                llama_bin = self._resolve_engine_binary("llama_cpp")
+                tts_bin = llama_bin.parent / ("llama-tts.exe" if sys.platform == "win32" else "llama-tts")
+                if not tts_bin.is_file():
+                    raise EngineUpgradeRequiredError("llama_cpp", "当前 llama.cpp 版本缺少语音组件 llama-tts，请在扩展管理中点击更新")
+                self.unload_model()
+                with self._lock:
+                    self._loaded_model = dict(model_record)
             return {"mode": cap, "status": "已就绪（合成完成后自动释放内存）"}
 
         mid = str(model_record.get("id") or "")
@@ -750,10 +800,9 @@ class LlamaRuntimeMixin:
                 on_loading()
             llama_bin = self._resolve_engine_binary("llama_cpp")
             check_cancelled()
-            if not self.unload_model(force=False):
+            unloaded_ok, load_gen = self._unload_model_with_gen(force=False)
+            if not unloaded_ok:
                 raise RuntimeError("模型仍在处理请求，请等待完成后再切换")
-            with self._lock:
-                load_gen = int(getattr(self, "_load_generation", 0))
 
             ngl_cli = str(comp.get("ngl_cli") or eff_ngl)
             requested_context = eff_ctx
@@ -850,7 +899,14 @@ class LlamaRuntimeMixin:
             check_cancelled()
             proc = subprocess.Popen(cmd, **popen_kwargs)
             with self._lock:
-                self._loading_proc = proc
+                if int(getattr(self, "_load_generation", 0)) != load_gen:
+                    stale_proc = proc
+                else:
+                    stale_proc = None
+                    self._loading_proc = proc
+            if stale_proc is not None:
+                _terminate_proc_tree(stale_proc)
+                raise InterruptedError("模型加载已取消")
 
             device_lines: list[str] = []
 
@@ -916,7 +972,14 @@ class LlamaRuntimeMixin:
                                 check_cancelled()
                                 proc = subprocess.Popen(fb_cmd, **popen_kwargs)
                                 with self._lock:
-                                    self._loading_proc = proc
+                                    if int(getattr(self, "_load_generation", 0)) != load_gen:
+                                        stale_fb_proc = proc
+                                    else:
+                                        stale_fb_proc = None
+                                        self._loading_proc = proc
+                                if stale_fb_proc is not None:
+                                    _terminate_proc_tree(stale_fb_proc)
+                                    raise InterruptedError("模型加载已取消")
                                 threading.Thread(target=_drain_stderr, args=(proc,), daemon=True, name="llama-stderr-drain-fb").start()
                                 continue
                             if "failed to load gguf split" in low_err or ("no such file or directory" in low_err and "-of-" in low_err):
@@ -1037,9 +1100,16 @@ class LlamaRuntimeMixin:
                 old = int(current["llama_context_size"])
                 allocated = int(current["llama_allocated_context"])
                 minimum = (need.minimum * allocated + old - 1) // old
+                if current.get("llama_compact_context") and minimum <= allocated:
+                    minimum = allocated + 1
                 if on_chunk:
                     on_chunk({"context_expanding": need.minimum, "thinking": "", "answer": ""})
-                self.load_model(current, minimum_context=minimum, cancel_event=cancel_event)
+                self.load_model(
+                    current,
+                    minimum_context=minimum,
+                    desktop_chat=desktop_context is not None,
+                    cancel_event=cancel_event,
+                )
             return self._stream_chat_once(messages, allow_growth=False, **params)
 
     def _stream_chat_once(
@@ -1207,13 +1277,13 @@ class LlamaRuntimeMixin:
                         if text or not direct:
                             parts.append({"type": "text", "text": text or default_q})
                         if not direct and is_latest_turn and role == "user" and img_paths and not tools and not is_svg_cap:
-                            # 历史消息可能在讨论工具权限。本轮图片由原生视觉输入提供。
+                            # 不在索引 0 插入额外 system 消息（保持 len(wire_messages) == len(messages)），改为附加到当前用户文本块
                             note = "请直接依据本轮随消息提供的图片作答，描述可见特征，不能确认的细节请说明。不要编造文件路径或工具运行结果。"
-                            if wire_messages and wire_messages[0]["role"] == "system":
-                                if isinstance(wire_messages[0]["content"], str):
-                                    wire_messages[0]["content"] += "\n" + note
+                            text_part = next((p for p in reversed(parts) if isinstance(p, dict) and p.get("type") == "text"), None)
+                            if text_part is not None:
+                                text_part["text"] = (str(text_part.get("text") or "") + "\n" + note).strip()
                             else:
-                                wire_messages.insert(0, {"role": "system", "content": note})
+                                parts.append({"type": "text", "text": note})
                         wire_messages.append({"role": role, "content": parts})
                     else:
                         wire_messages.append({"role": role, "content": text})
@@ -1262,9 +1332,12 @@ class LlamaRuntimeMixin:
             else:
                 quant_up = str(loaded_rec.get("quant") or "").upper()
                 is_low_bit_quant = any(tag in quant_up for tag in ("IQ1", "IQ2", "Q2"))
-                eff_top_k = int(loaded_meta.get("sampling_top_k") or 0) or (20 if is_low_bit_quant else 40)
-                eff_top_p = float(loaded_meta.get("sampling_top_p") or 0.0) or 0.95
-                eff_min_p = float(loaded_meta.get("sampling_min_p") or 0.0) or (0.02 if is_low_bit_quant else 0.01)
+                raw_top_k = loaded_meta.get("sampling_top_k")
+                eff_top_k = int(raw_top_k) if raw_top_k is not None and int(raw_top_k) > 0 else (20 if is_low_bit_quant else 40)
+                raw_top_p = loaded_meta.get("sampling_top_p")
+                eff_top_p = float(raw_top_p) if raw_top_p is not None and float(raw_top_p) > 0.0 else 0.95
+                raw_min_p = loaded_meta.get("sampling_min_p")
+                eff_min_p = float(raw_min_p) if raw_min_p is not None else (0.02 if is_low_bit_quant else 0.01)
 
                 payload = {
                     "model": loaded_rec.get("title", "local-gguf"),
@@ -1411,17 +1484,27 @@ class LlamaRuntimeMixin:
                                 })
                         return 200, ""
 
-                st_code, err_body = _stream_once(payload)
-                if st_code == 400 and "reasoning_budget_tokens" in payload and "reasoning_budget" in err_body:
-                    payload.pop("reasoning_budget_tokens")
-                    st_code, err_body = _stream_once(payload)
-                if st_code >= 400 and "chat_template_kwargs" in payload:
-                    fallback_payload = dict(payload)
+                active_payload = payload
+                stripped_chat_template_kwargs = False
+                stripped_reasoning_budget = False
+                used_xml_tools = False
+                xml_payload: Optional[dict[str, Any]] = None
+
+                st_code, err_body = _stream_once(active_payload)
+                if st_code == 400 and "reasoning_budget_tokens" in active_payload and "reasoning_budget" in err_body:
+                    active_payload.pop("reasoning_budget_tokens")
+                    stripped_reasoning_budget = True
+                    st_code, err_body = _stream_once(active_payload)
+                if st_code >= 400 and "chat_template_kwargs" in active_payload:
+                    fallback_payload = dict(active_payload)
                     fallback_payload.pop("chat_template_kwargs", None)
                     fallback_payload.pop("reasoning_budget_tokens", None)
-                    st_code, err_body = _stream_once(fallback_payload)
+                    stripped_chat_template_kwargs = True
+                    stripped_reasoning_budget = True
+                    active_payload = fallback_payload
+                    st_code, err_body = _stream_once(active_payload)
                 if st_code >= 400 and "tools" in payload:
-                    # 兼容社区无原生 tools Jinja 宏的 GGUF 模板：自动降级为 <tool_call> 文本协议
+                    # 兼容社区无原生 tools Jinja 宏的 GGUF 模板：基于预算裁剪后的 payload["messages"] 降级为 <tool_call> 文本协议
                     xml_payload = dict(payload)
                     xml_payload.pop("chat_template_kwargs", None)
                     xml_payload.pop("reasoning_budget_tokens", None)
@@ -1445,7 +1528,7 @@ class LlamaRuntimeMixin:
                         f"可用工具列表：{compact_defs}"
                     )
                     flat_msgs: list[dict[str, Any]] = []
-                    for wm in wire_messages:
+                    for wm in payload["messages"]:
                         if wm["role"] == "system" and not flat_msgs:
                             flat_msgs.append({"role": "system", "content": str(wm.get("content") or "") + xml_instruction})
                         elif wm["role"] == "assistant" and wm.get("tool_calls"):
@@ -1455,13 +1538,36 @@ class LlamaRuntimeMixin:
                             ]
                             flat_msgs.append({"role": "assistant", "content": ((wm.get("content") or "") + "\n" + "\n".join(tc_lines)).strip()})
                         elif wm["role"] == "tool":
-                            flat_msgs.append({"role": "user", "content": f"【工具 {wm.get('name')} 返回结果】\n{wm.get('content')}"})
+                            tool_block = f"【工具 {wm.get('name')} 返回结果】\n{wm.get('content')}"
+                            if flat_msgs and flat_msgs[-1]["role"] == "user":
+                                prev_c = flat_msgs[-1].get("content")
+                                if isinstance(prev_c, list):
+                                    flat_msgs[-1] = {
+                                        "role": "user",
+                                        "content": [*prev_c, {"type": "text", "text": "\n\n" + tool_block}],
+                                    }
+                                else:
+                                    flat_msgs[-1] = {
+                                        "role": "user",
+                                        "content": (str(prev_c or "") + "\n\n" + tool_block).strip(),
+                                    }
+                            else:
+                                flat_msgs.append({"role": "user", "content": tool_block})
                         else:
-                            flat_msgs.append(wm)
+                            flat_msgs.append(dict(wm))
                     if not flat_msgs or flat_msgs[0]["role"] != "system":
                         flat_msgs.insert(0, {"role": "system", "content": xml_instruction.strip()})
                     xml_payload["messages"] = flat_msgs
-                    st_code, err_body = _stream_once(xml_payload)
+                    if not is_svg_cap:
+                        _apply_chat_budget(
+                            client, base, xml_payload, eff_ctx_now,
+                            limit_thinking=False, ceiling=0,
+                        )
+                    stripped_chat_template_kwargs = True
+                    stripped_reasoning_budget = True
+                    used_xml_tools = True
+                    active_payload = xml_payload
+                    st_code, err_body = _stream_once(active_payload)
                 if st_code >= 400:
                     raise RuntimeError(f"本地推理请求异常 ({st_code}): {err_body}")
 
@@ -1475,9 +1581,34 @@ class LlamaRuntimeMixin:
                         previous_thinking = "\n".join(filter(None, ["".join(reasoning_buf).strip(), thought]))
                         if on_chunk:
                             on_chunk({"retry_without_thinking": True, "answer": "", "thinking": ""})
-                        retry_payload = dict(payload, chat_template_kwargs={"enable_thinking": False}, reasoning_budget_tokens=0)
-                        _apply_chat_budget(client, base, retry_payload, eff_ctx_now, limit_thinking=False)
+                        retry_payload = dict(active_payload)
+                        if not stripped_chat_template_kwargs:
+                            retry_payload["chat_template_kwargs"] = {"enable_thinking": False}
+                        else:
+                            retry_payload.pop("chat_template_kwargs", None)
+                        if not stripped_reasoning_budget:
+                            retry_payload["reasoning_budget_tokens"] = 0
+                        else:
+                            retry_payload.pop("reasoning_budget_tokens", None)
+                        if used_xml_tools:
+                            _apply_chat_budget(
+                                client, base, retry_payload, eff_ctx_now,
+                                limit_thinking=False, ceiling=0,
+                            )
+                        else:
+                            _apply_chat_budget(
+                                client, base, retry_payload, eff_ctx_now,
+                                limit_thinking=False, ceiling=0,
+                                desktop_context=desktop_context, original=messages,
+                            )
                         st_code, err_body = _stream_once(retry_payload)
+                        if st_code == 400 and "reasoning_budget_tokens" in retry_payload and "reasoning_budget" in err_body:
+                            retry_payload.pop("reasoning_budget_tokens", None)
+                            st_code, err_body = _stream_once(retry_payload)
+                        if st_code >= 400 and "chat_template_kwargs" in retry_payload:
+                            retry_payload.pop("chat_template_kwargs", None)
+                            retry_payload.pop("reasoning_budget_tokens", None)
+                            st_code, err_body = _stream_once(retry_payload)
                         if st_code >= 400:
                             raise RuntimeError(f"直接回答重试失败 ({st_code}): {err_body}")
         finally:
@@ -1524,18 +1655,31 @@ class LlamaRuntimeMixin:
         }
 
     def bind_as_default_mtools_ai(self, *, model_id: str = "") -> str:
+        from services.gguf_model_service import GgufModelService
         from services.local_ai_api_server import LocalAiApiServer
 
+        target_rec: Optional[dict[str, Any]] = None
+        if model_id:
+            target_rec = GgufModelService.instance(self.config_service).get_installed_model(model_id)
+            if target_rec is not None and str(target_rec.get("capability") or "") not in ("chat", "vision", "svg"):
+                raise ValueError(f"模型 {model_id} 不支持对话/视觉/SVG 能力，无法绑定为全局默认 AI")
+        loaded = self._loaded_model
+        if target_rec is None and isinstance(loaded, dict):
+            if str(loaded.get("capability") or "") not in ("chat", "vision", "svg"):
+                raise ValueError("当前加载的模型不支持对话/视觉/SVG 能力，无法绑定为全局默认 AI")
+            target_rec = loaded
+
         api_srv = LocalAiApiServer.instance(self.config_service)
-        if api_srv.is_running:
-            base = api_srv.base_url
-            api_key = str(api_srv.get_config().get("api_key") or "").strip() or "local-gguf"
-        else:
-            base = self.api_base_url
-            api_key = "local-gguf"
-        if not base:
-            raise RuntimeError("请先加载一款对话大模型或开启本地 API 服务，再绑定为全局本地 AI")
-        model_name = model_id or (self._loaded_model or {}).get("id") or (self._loaded_model or {}).get("title", "local-gguf")
+        if not api_srv.is_running:
+            api_srv.start()
+        base = api_srv.base_url
+        api_key = str(api_srv.get_config().get("api_key") or "").strip() or "local-gguf"
+        model_name = (
+            model_id
+            or (target_rec or {}).get("id")
+            or (target_rec or {}).get("title")
+            or "local-gguf"
+        )
         cs = self.config_service
         cs.set_config_value("ai_translate_base_url", base)
         cs.set_config_value("ai_translate_api_key", api_key)
@@ -1545,4 +1689,8 @@ class LlamaRuntimeMixin:
         cs.set_config_value("video_subtitle_ai_fix_base_url", base)
         cs.set_config_value("video_subtitle_ai_fix_api_key", api_key)
         cs.set_config_value("video_subtitle_ai_fix_model", model_name)
+
+        cs.set_config_value("asr_ai_fix_base_url", base)
+        cs.set_config_value("asr_ai_fix_api_key", api_key)
+        cs.set_config_value("asr_ai_fix_model", model_name)
         return base

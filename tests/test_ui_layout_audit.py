@@ -314,11 +314,30 @@ def test_workspace_dropdown_comfortable_menu_spacing_and_dynamic_options():
     assert dd.options[0].style is not None
     assert dd.options[0].style.visual_density == ft.VisualDensity.COMPACT
 
-    # Dynamically reassigned options also receive compact ButtonStyle & menu_width on before_update()
+    # Dynamically reassigned options also receive compact ButtonStyle, safe closed box width & menu_width on before_update()
     dd.options = [ft.dropdown.Option("long", "经由 SSH 跳板机加密转发（内网主机直连）")]
     dd.before_update()
     assert dd.options[0].style is not None
     assert dd.options[0].style.visual_density == ft.VisualDensity.COMPACT
+    assert dd.width >= 260 and dd.width <= 300
     assert dd.menu_width > 240
+
+    # Dropdowns with fixed_width=True (e.g. top-bar model selector) keep their explicit box width
+    dd_fixed = workspace_dropdown(
+        width=212,
+        fixed_width=True,
+        options=[ft.dropdown.Option("x", "Qwen/Very-Long-Community-Model-Name-Q4_K_M-GGUF")],
+    )
+    assert dd_fixed.width == 212
+    assert dd_fixed.menu_width >= 212
+
+    # Tight option labels auto-expand closed box width to prevent right-side parenthesis clipping
+    dd_fmt = workspace_dropdown(
+        label="输出格式",
+        width=136,
+        value="png",
+        options=[ft.dropdown.Option("png", "PNG (无损)"), ft.dropdown.Option("jpg", "JPG (高画质)")],
+    )
+    assert dd_fmt.width >= 147
 
 

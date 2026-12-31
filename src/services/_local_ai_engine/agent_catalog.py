@@ -120,6 +120,18 @@ def tool_brief(tid: str) -> dict[str, Any]:
 
 def search_tools(query: str, files: list[str] | None = None) -> dict[str, Any]:
     tid = canonical_id(query)
+    if tid in ("mtools_local_ai", "local_ai"):
+        from mcp_server.action_guides import get_help
+
+        guide = dict(get_help("mtools_local_ai"))
+        return {
+            "ok": True,
+            "exact_match": "mtools_local_ai",
+            "mcp_tool": "mtools_local_ai",
+            "default_action": "",
+            "atomic_tool": "mtools_local_ai",
+            "guide": guide,
+        }
     if tid in TOOL_ID_MAP:
         handler, action = TOOL_ID_MAP[tid]
         guide = dict(TOOL_GUIDES.get(tid, {}))

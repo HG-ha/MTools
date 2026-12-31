@@ -19,6 +19,7 @@ import wave
 from typing import Any, Callable, Optional, Sequence
 from services.extension_store import get_extension_store
 from ._compat import subprocess
+from .diffusion_mixin import _run_ffmpeg_cancelable
 from .media_preprocess import EngineNotInstalledError, EngineUpgradeRequiredError, prepare_reference_audio
 from .web_and_runtime_utils import _build_lib_env, _terminate_proc_tree, _enrich_record_gguf_meta
 
@@ -220,6 +221,59 @@ class AudioRuntimeMixin:
         cancel_event: Optional[threading.Event] = None,
         on_progress: Optional[Callable[[float, str], None]] = None,
     ) -> dict[str, Any]:
+        with self._lock:
+            self._active_tts_ops = int(getattr(self, "_active_tts_ops", 0)) + 1
+        try:
+            return self._generate_audio_impl(
+                model_record,
+                prompt,
+                voice=voice,
+                lang=lang,
+                speaker_file=speaker_file,
+                speaker_text=speaker_text,
+                music_tags=music_tags,
+                max_tokens=max_tokens,
+                duration_seconds=duration_seconds,
+                target_sample_rate=target_sample_rate,
+                audio_format=audio_format,
+                channels=channels,
+                speed=speed,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                repeat_penalty=repeat_penalty,
+                seed=seed,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+        finally:
+            with self._lock:
+                self._active_tts_ops = max(0, int(getattr(self, "_active_tts_ops", 0)) - 1)
+
+    def _generate_audio_impl(
+        self,
+        model_record: dict[str, Any],
+        prompt: str,
+        *,
+        voice: str = "",
+        lang: str = "",
+        speaker_file: Optional[Path] = None,
+        speaker_text: str = "",
+        music_tags: str = "",
+        max_tokens: int = 0,
+        duration_seconds: float = 0.0,
+        target_sample_rate: int = 0,
+        audio_format: str = "wav",
+        channels: int = 0,
+        speed: float = 1.0,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        repeat_penalty: Optional[float] = None,
+        seed: int = -1,
+        cancel_event: Optional[threading.Event] = None,
+        on_progress: Optional[Callable[[float, str], None]] = None,
+    ) -> dict[str, Any]:
         llama_bin = self._resolve_engine_binary("llama_cpp")
         tts_bin = llama_bin.parent / ("llama-tts.exe" if sys.platform == "win32" else "llama-tts")
         if not tts_bin.is_file():
@@ -234,7 +288,7 @@ class AudioRuntimeMixin:
             fmt = "wav"
         target_sr = max(8000, min(192000, int(target_sample_rate))) if int(target_sample_rate or 0) > 0 else 0
         target_ch = int(channels) if int(channels or 0) in (1, 2) else 0
-        spd = max(0.5, min(2.0, float(speed or 1.0)))
+        spd = max(0.5, min(2.0, float(1.0 if speed is None or speed == "" else speed)))
 
         ffmpeg_bin, ffprobe_bin = self._resolve_ffmpeg_tools()
         if ffmpeg_bin is None and (fmt != "wav" or abs(spd - 1.0) >= 0.02):
@@ -328,37 +382,38 @@ class AudioRuntimeMixin:
 
         opt_flags: list[str] = []
         speaker_tmp_dir: Optional[Path] = None
-        if cap == "music_gen":
-            # 神经音频 Codec 约 50 tokens/秒：优先显式 max_tokens，其次按用户指定秒数换算，默认 15 秒 (750 tokens)
-            if int(max_tokens or 0) > 0:
-                eff_music_tokens = int(max_tokens)
-            elif float(duration_seconds or 0.0) > 0:
-                eff_music_tokens = max(100, min(9000, int(round(float(duration_seconds) * 50.0))))
+        tail_logs: deque[str] = deque(maxlen=45)
+        try:
+            if cap == "music_gen":
+                # 神经音频 Codec 约 50 tokens/秒：优先显式 max_tokens，其次按用户指定秒数换算，默认 15 秒 (750 tokens)
+                if int(max_tokens or 0) > 0:
+                    eff_music_tokens = int(max_tokens)
+                elif float(duration_seconds or 0.0) > 0:
+                    eff_music_tokens = max(100, min(9000, int(round(float(duration_seconds) * 50.0))))
+                else:
+                    eff_music_tokens = 750
+                if "yue2" in low_id and not voice.strip():
+                    opt_flags.extend(["--tts-voice", "off"])
+                elif voice.strip():
+                    opt_flags.extend(["--tts-voice", voice.strip()])
+                if eff_music_tokens + 1536 > 4096:
+                    music_ctx = min(native_ctx, eff_music_tokens + 1536) if native_ctx > 0 else (eff_music_tokens + 1536)
+                    base_cmd.extend(["-c", str(max(4096, music_ctx))])
+                base_cmd.extend(["-n", str(eff_music_tokens)])
             else:
-                eff_music_tokens = 750
-            if "yue2" in low_id and not voice.strip():
-                opt_flags.extend(["--tts-voice", "off"])
-            elif voice.strip():
-                opt_flags.extend(["--tts-voice", voice.strip()])
-            if eff_music_tokens + 1536 > 4096:
-                music_ctx = min(native_ctx, eff_music_tokens + 1536) if native_ctx > 0 else (eff_music_tokens + 1536)
-                base_cmd.extend(["-c", str(max(4096, music_ctx))])
-            base_cmd.extend(["-n", str(eff_music_tokens)])
-        else:
-            from services.gguf_model_service import resolve_model_reference_policy
+                from services.gguf_model_service import resolve_model_reference_policy
 
-            aud_policy = resolve_model_reference_policy(model_record)
-            tts_ctx = min(native_ctx, 4096) if native_ctx > 0 else 2048
-            base_cmd.extend(["-c", str(max(512, tts_ctx))])
-            if max_tokens > 0:
-                base_cmd.extend(["-n", str(max_tokens)])
-            if speaker_file and Path(speaker_file).is_file():
-                if int(aud_policy.get("max_audios") or 0) <= 0:
-                    raise ValueError(
-                        f"当前语音模型（{model_record.get('title') or model_path.stem}）为固定音色模型，不支持上传外部参考音频克隆。"
-                    )
-                speaker_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_tts_spk_"))
-                try:
+                aud_policy = resolve_model_reference_policy(model_record)
+                tts_ctx = min(native_ctx, 4096) if native_ctx > 0 else 2048
+                base_cmd.extend(["-c", str(max(512, tts_ctx))])
+                if max_tokens > 0:
+                    base_cmd.extend(["-n", str(max_tokens)])
+                if speaker_file and Path(speaker_file).is_file():
+                    if int(aud_policy.get("max_audios") or 0) <= 0:
+                        raise ValueError(
+                            f"当前语音模型（{model_record.get('title') or model_path.stem}）为固定音色模型，不支持上传外部参考音频克隆。"
+                        )
+                    speaker_tmp_dir = Path(tempfile.mkdtemp(prefix="mtools_tts_spk_"))
                     norm_spk, _, _ = prepare_reference_audio(
                         Path(speaker_file),
                         speaker_tmp_dir,
@@ -369,198 +424,198 @@ class AudioRuntimeMixin:
                         ffmpeg_bin=ffmpeg_bin,
                         ffprobe_bin=ffprobe_bin,
                     )
-                except Exception:
-                    shutil.rmtree(speaker_tmp_dir, ignore_errors=True)
-                    raise
-                base_cmd.extend(["--tts-speaker-file", str(norm_spk)])
-                if speaker_text.strip():
-                    opt_flags.extend(["--tts-speaker-text", speaker_text.strip()])
-            elif is_kokoro:
-                if kokoro_eff_voice:
-                    base_cmd.extend(["--tts-voice", kokoro_eff_voice])
-                if kokoro_ipa_chunks:
-                    base_cmd.extend(["--tts-lang", "zh"])
-                elif lang.strip():
-                    opt_flags.extend(["--tts-lang", lang.strip()])
-            else:
-                if voice.strip():
-                    opt_flags.extend(["--tts-voice", voice.strip()])
-                if lang.strip():
-                    supp_langs = meta.get("languages") or []
-                    if not supp_langs or lang.strip().lower() in supp_langs:
+                    base_cmd.extend(["--tts-speaker-file", str(norm_spk)])
+                    if speaker_text.strip():
+                        opt_flags.extend(["--tts-speaker-text", speaker_text.strip()])
+                elif is_kokoro:
+                    if kokoro_eff_voice:
+                        base_cmd.extend(["--tts-voice", kokoro_eff_voice])
+                    if kokoro_ipa_chunks:
+                        base_cmd.extend(["--tts-lang", "zh"])
+                    elif lang.strip():
                         opt_flags.extend(["--tts-lang", lang.strip()])
+                else:
+                    if voice.strip():
+                        opt_flags.extend(["--tts-voice", voice.strip()])
+                    if lang.strip():
+                        supp_langs = meta.get("languages") or []
+                        if not supp_langs or lang.strip().lower() in supp_langs:
+                            opt_flags.extend(["--tts-lang", lang.strip()])
 
-        if on_progress:
-            on_progress(
-                0.25,
-                "正在合成完整音乐轨道…" if cap == "music_gen"
-                else ("正在提取参考音色并克隆合成语音…" if speaker_file else "正在合成自然语音…"),
-            )
+            if on_progress:
+                on_progress(
+                    0.25,
+                    "正在合成完整音乐轨道…" if cap == "music_gen"
+                    else ("正在提取参考音色并克隆合成语音…" if speaker_file else "正在合成自然语音…"),
+                )
 
-        popen_kwargs: dict[str, Any] = {
-            "stdin": subprocess.DEVNULL,
-            "stdout": subprocess.PIPE,
-            "stderr": subprocess.STDOUT,
-            "env": _build_lib_env(tts_bin),
-            "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        }
-        if sys.platform != "win32":
-            popen_kwargs["start_new_session"] = True
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.STDOUT,
+                "env": _build_lib_env(tts_bin),
+                "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            }
+            if sys.platform != "win32":
+                popen_kwargs["start_new_session"] = True
 
-        t0 = time.perf_counter()
-        tail_logs: deque[str] = deque(maxlen=45)
+            t0 = time.perf_counter()
 
-        def _run_tts_cmd_once(cmd_to_run: list[str], prog_base: float = 0.25, prog_span: float = 0.60) -> int:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("已取消音频生成")
-            tail_logs.clear()
-            proc = subprocess.Popen(cmd_to_run, **popen_kwargs)
-            with self._lock:
-                self._tts_proc = proc
-            line_q: queue.Queue[Optional[bytes]] = queue.Queue()
-
-            def _drain_stdout() -> None:
-                stream = proc.stdout
-                try:
-                    if stream is not None:
-                        for raw_line in iter(stream.readline, b""):
-                            line_q.put(raw_line)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        if stream is not None:
-                            stream.close()
-                    except Exception:
-                        pass
-                    line_q.put(None)
-
-            reader_t = None
-            if proc.stdout is not None:
-                reader_t = threading.Thread(target=_drain_stdout, daemon=True, name="tts-stdout-drain")
-                reader_t.start()
-            eof_seen = proc.stdout is None
-            inf_timeout_s = self.get_inference_timeout_s()
-            deadline = (time.monotonic() + inf_timeout_s) if inf_timeout_s > 0 else None
-            try:
-                while not eof_seen or proc.poll() is None:
-                    if cancel_event and cancel_event.is_set():
-                        _terminate_proc_tree(proc)
-                        raise InterruptedError("已取消音频生成")
-                    if deadline is not None and time.monotonic() >= deadline:
-                        _terminate_proc_tree(proc)
-                        raise TimeoutError(f"音频生成超时（超过 {int(inf_timeout_s)} 秒），已自动终止推理进程")
-                    if eof_seen:
-                        time.sleep(0.05)
-                        continue
-                    try:
-                        item = line_q.get(timeout=0.1)
-                    except queue.Empty:
-                        continue
-                    if item is None:
-                        eof_seen = True
-                        continue
-                    line = item.decode("utf-8", errors="replace").strip()
-                    if line:
-                        tail_logs.append(line)
-                        if on_progress:
-                            low_l = line.lower()
-                            if "generated " in low_l and "frames" in low_l:
-                                on_progress(min(0.92, prog_base + prog_span * 0.90), "正在解码合成波形…")
-                            elif "embeddings required" in low_l or "prompt eval" in low_l:
-                                on_progress(min(0.88, prog_base + prog_span * 0.55), "正在推理声学特征…")
-                            elif "threadpool init" in low_l:
-                                on_progress(min(0.80, prog_base + prog_span * 0.25), "引擎已就绪，正在合成语音…")
-                rc = proc.wait(timeout=10.0)
+            def _run_tts_cmd_once(cmd_to_run: list[str], prog_base: float = 0.25, prog_span: float = 0.60) -> int:
                 if cancel_event and cancel_event.is_set():
                     raise InterruptedError("已取消音频生成")
-                return int(rc or 0)
-            finally:
+                tail_logs.clear()
+                proc = subprocess.Popen(cmd_to_run, **popen_kwargs)
                 with self._lock:
-                    if self._tts_proc is proc:
-                        self._tts_proc = None
-                _terminate_proc_tree(proc)
-                if reader_t is not None and reader_t.is_alive():
-                    reader_t.join(timeout=1.0)
+                    self._tts_proc = proc
+                line_q: queue.Queue[Optional[bytes]] = queue.Queue()
 
-        def _rewrite_ngl_999(cmd_in: list[str]) -> Optional[list[str]]:
-            if ngl_tts_arg != "auto":
-                return None
-            low_out = "\n".join(tail_logs).lower()
-            if not any(
-                tok in low_out
-                for tok in ("invalid argument: auto", "invalid value 'auto'", "invalid number")
-            ):
-                return None
-            patched = list(cmd_in)
-            for i_c in range(len(patched) - 1):
-                if patched[i_c] == "-ngl" and patched[i_c + 1] == "auto":
-                    patched[i_c + 1] = "999"
-                    return patched
-            return None
-
-        try:
-            if kokoro_ipa_chunks:
-                if len(kokoro_ipa_chunks) == 1:
-                    chunk_cmd = [*base_cmd, *opt_flags, "-p", kokoro_ipa_chunks[0], "--output", str(out_wav)]
-                    rc = _run_tts_cmd_once(chunk_cmd)
-                    if rc != 0:
-                        fb_cmd = _rewrite_ngl_999(chunk_cmd)
-                        if fb_cmd is not None:
-                            out_wav.unlink(missing_ok=True)
-                            rc = _run_tts_cmd_once(fb_cmd)
-                    if rc != 0:
-                        out_wav.unlink(missing_ok=True)
-                else:
-                    chunk_dir = Path(tempfile.mkdtemp(prefix="mtools_kokoro_chunks_"))
-                    chunk_wavs: list[Path] = []
+                def _drain_stdout() -> None:
+                    stream = proc.stdout
                     try:
-                        total_c = len(kokoro_ipa_chunks)
-                        for idx, c_ipa in enumerate(kokoro_ipa_chunks):
-                            if cancel_event and cancel_event.is_set():
-                                raise InterruptedError("已取消音频生成")
-                            c_wav = chunk_dir / f"seg_{idx:03d}.wav"
-                            p_base = 0.20 + 0.65 * (idx / total_c)
-                            p_span = 0.65 / total_c
-                            if on_progress:
-                                on_progress(p_base, f"正在分段合成长语音 ({idx + 1}/{total_c})…")
-                            chunk_cmd = [*base_cmd, *opt_flags, "-p", c_ipa, "--output", str(c_wav)]
-                            rc = _run_tts_cmd_once(chunk_cmd, prog_base=p_base, prog_span=p_span)
-                            if rc != 0:
-                                fb_cmd = _rewrite_ngl_999(chunk_cmd)
-                                if fb_cmd is not None:
-                                    c_wav.unlink(missing_ok=True)
-                                    rc = _run_tts_cmd_once(fb_cmd, prog_base=p_base, prog_span=p_span)
-                            if rc == 0 and c_wav.is_file() and c_wav.stat().st_size > 128:
-                                chunk_wavs.append(c_wav)
-                            else:
-                                c_wav.unlink(missing_ok=True)
-                                break
-                        if len(chunk_wavs) == len(kokoro_ipa_chunks):
-                            concat_wav_files(chunk_wavs, out_wav)
+                        if stream is not None:
+                            for raw_line in iter(stream.readline, b""):
+                                line_q.put(raw_line)
+                    except Exception:
+                        pass
                     finally:
-                        shutil.rmtree(chunk_dir, ignore_errors=True)
-            else:
-                cmd_variants = [base_cmd + opt_flags]
-                if opt_flags:
-                    cmd_variants.append(base_cmd)
-                idx_v = 0
-                ngl_retried = False
-                while idx_v < len(cmd_variants):
-                    attempt_cmd = cmd_variants[idx_v]
-                    idx_v += 1
-                    rc = _run_tts_cmd_once(attempt_cmd)
-                    if rc == 0 and out_wav.is_file() and out_wav.stat().st_size > 128:
-                        break
-                    out_wav.unlink(missing_ok=True)
-                    if not ngl_retried:
-                        fb_cmd = _rewrite_ngl_999(attempt_cmd)
-                        if fb_cmd is not None:
-                            ngl_retried = True
-                            cmd_variants.insert(idx_v, fb_cmd)
-        except Exception:
-            out_wav.unlink(missing_ok=True)
-            raise
+                        try:
+                            if stream is not None:
+                                stream.close()
+                        except Exception:
+                            pass
+                        line_q.put(None)
+
+                reader_t = None
+                if proc.stdout is not None:
+                    reader_t = threading.Thread(target=_drain_stdout, daemon=True, name="tts-stdout-drain")
+                    reader_t.start()
+                eof_seen = proc.stdout is None
+                inf_timeout_s = self.get_inference_timeout_s()
+                deadline = (time.monotonic() + inf_timeout_s) if inf_timeout_s > 0 else None
+                try:
+                    while not eof_seen or proc.poll() is None:
+                        if cancel_event and cancel_event.is_set():
+                            _terminate_proc_tree(proc)
+                            raise InterruptedError("已取消音频生成")
+                        if deadline is not None and time.monotonic() >= deadline:
+                            _terminate_proc_tree(proc)
+                            raise TimeoutError(f"音频生成超时（超过 {int(inf_timeout_s)} 秒），已自动终止推理进程")
+                        if eof_seen:
+                            time.sleep(0.05)
+                            continue
+                        try:
+                            item = line_q.get(timeout=0.1)
+                        except queue.Empty:
+                            continue
+                        if item is None:
+                            eof_seen = True
+                            continue
+                        line = item.decode("utf-8", errors="replace").strip()
+                        if line:
+                            tail_logs.append(line)
+                            if on_progress:
+                                low_l = line.lower()
+                                if "generated " in low_l and "frames" in low_l:
+                                    on_progress(min(0.92, prog_base + prog_span * 0.90), "正在解码合成波形…")
+                                elif "embeddings required" in low_l or "prompt eval" in low_l:
+                                    on_progress(min(0.88, prog_base + prog_span * 0.55), "正在推理声学特征…")
+                                elif "threadpool init" in low_l:
+                                    on_progress(min(0.80, prog_base + prog_span * 0.25), "引擎已就绪，正在合成语音…")
+                    rc = proc.wait(timeout=10.0)
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消音频生成")
+                    return int(rc or 0)
+                finally:
+                    with self._lock:
+                        if self._tts_proc is proc:
+                            self._tts_proc = None
+                    _terminate_proc_tree(proc)
+                    if reader_t is not None and reader_t.is_alive():
+                        reader_t.join(timeout=1.0)
+
+            def _rewrite_ngl_999(cmd_in: list[str]) -> Optional[list[str]]:
+                if ngl_tts_arg != "auto":
+                    return None
+                low_out = "\n".join(tail_logs).lower()
+                if not any(
+                    tok in low_out
+                    for tok in ("invalid argument: auto", "invalid value 'auto'", "invalid number")
+                ):
+                    return None
+                patched = list(cmd_in)
+                for i_c in range(len(patched) - 1):
+                    if patched[i_c] == "-ngl" and patched[i_c + 1] == "auto":
+                        patched[i_c + 1] = "999"
+                        return patched
+                return None
+
+            try:
+                if kokoro_ipa_chunks:
+                    if len(kokoro_ipa_chunks) == 1:
+                        chunk_cmd = [*base_cmd, *opt_flags, "-p", kokoro_ipa_chunks[0], "--output", str(out_wav)]
+                        rc = _run_tts_cmd_once(chunk_cmd)
+                        if rc != 0:
+                            fb_cmd = _rewrite_ngl_999(chunk_cmd)
+                            if fb_cmd is not None:
+                                out_wav.unlink(missing_ok=True)
+                                rc = _run_tts_cmd_once(fb_cmd)
+                        if rc != 0:
+                            out_wav.unlink(missing_ok=True)
+                    else:
+                        chunk_dir = Path(tempfile.mkdtemp(prefix="mtools_kokoro_chunks_"))
+                        chunk_wavs: list[Path] = []
+                        try:
+                            total_c = len(kokoro_ipa_chunks)
+                            for idx, c_ipa in enumerate(kokoro_ipa_chunks):
+                                if cancel_event and cancel_event.is_set():
+                                    raise InterruptedError("已取消音频生成")
+                                c_wav = chunk_dir / f"seg_{idx:03d}.wav"
+                                p_base = 0.20 + 0.65 * (idx / total_c)
+                                p_span = 0.65 / total_c
+                                if on_progress:
+                                    on_progress(p_base, f"正在分段合成长语音 ({idx + 1}/{total_c})…")
+                                chunk_cmd = [*base_cmd, *opt_flags, "-p", c_ipa, "--output", str(c_wav)]
+                                rc = _run_tts_cmd_once(chunk_cmd, prog_base=p_base, prog_span=p_span)
+                                if rc != 0:
+                                    fb_cmd = _rewrite_ngl_999(chunk_cmd)
+                                    if fb_cmd is not None:
+                                        c_wav.unlink(missing_ok=True)
+                                        rc = _run_tts_cmd_once(fb_cmd, prog_base=p_base, prog_span=p_span)
+                                if rc == 0 and c_wav.is_file() and c_wav.stat().st_size > 128:
+                                    chunk_wavs.append(c_wav)
+                                else:
+                                    c_wav.unlink(missing_ok=True)
+                                    break
+                            if len(chunk_wavs) == len(kokoro_ipa_chunks):
+                                concat_wav_files(chunk_wavs, out_wav)
+                        finally:
+                            shutil.rmtree(chunk_dir, ignore_errors=True)
+                else:
+                    cmd_variants = [base_cmd + opt_flags]
+                    if opt_flags:
+                        cmd_variants.append(base_cmd)
+                    idx_v = 0
+                    ngl_retried = False
+                    while idx_v < len(cmd_variants):
+                        attempt_cmd = cmd_variants[idx_v]
+                        idx_v += 1
+                        rc = _run_tts_cmd_once(attempt_cmd)
+                        if rc == 0 and out_wav.is_file() and out_wav.stat().st_size > 128:
+                            break
+                        out_wav.unlink(missing_ok=True)
+                        if not ngl_retried:
+                            fb_cmd = _rewrite_ngl_999(attempt_cmd)
+                            if fb_cmd is not None:
+                                ngl_retried = True
+                                for j_v in range(idx_v, len(cmd_variants)):
+                                    patched_rem = _rewrite_ngl_999(cmd_variants[j_v])
+                                    if patched_rem is not None:
+                                        cmd_variants[j_v] = patched_rem
+                                cmd_variants.insert(idx_v, fb_cmd)
+            except Exception:
+                out_wav.unlink(missing_ok=True)
+                raise
         finally:
             if speaker_tmp_dir is not None:
                 shutil.rmtree(speaker_tmp_dir, ignore_errors=True)
@@ -618,15 +673,17 @@ class AudioRuntimeMixin:
 
                     try:
                         inf_timeout_s = self.get_inference_timeout_s()
-                        ff_res = subprocess.run(
+                        ff_rc, ff_err = _run_ffmpeg_cancelable(
                             ff_cmd,
-                            stdin=subprocess.DEVNULL,
-                            capture_output=True,
-                            text=True,
-                            timeout=(inf_timeout_s if inf_timeout_s > 0 else None),
-                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                            cancel_event=cancel_event,
+                            timeout=inf_timeout_s,
+                            err_label=f"音频后处理转码 ({fmt.upper()})",
                         )
-                    except (subprocess.TimeoutExpired, OSError) as exc:
+                    except InterruptedError:
+                        dst_path.unlink(missing_ok=True)
+                        out_wav.unlink(missing_ok=True)
+                        raise
+                    except (TimeoutError, OSError) as exc:
                         dst_path.unlink(missing_ok=True)
                         out_wav.unlink(missing_ok=True)
                         raise RuntimeError(f"音频后处理转码失败 ({fmt.upper()}): {exc}") from exc
@@ -634,10 +691,10 @@ class AudioRuntimeMixin:
                         dst_path.unlink(missing_ok=True)
                         out_wav.unlink(missing_ok=True)
                         raise InterruptedError("已取消音频生成")
-                    if ff_res.returncode != 0 or not dst_path.is_file() or dst_path.stat().st_size <= 64:
+                    if ff_rc != 0 or not dst_path.is_file() or dst_path.stat().st_size <= 64:
                         dst_path.unlink(missing_ok=True)
                         out_wav.unlink(missing_ok=True)
-                        err_txt = (ff_res.stderr or ff_res.stdout or "").strip()[-240:]
+                        err_txt = (ff_err or "").strip()[-240:]
                         raise RuntimeError(f"音频后处理转码失败 ({fmt.upper()}): {err_txt or 'FFmpeg 返回非零状态'}")
                     if fmt == "wav":
                         dst_path.replace(out_wav)

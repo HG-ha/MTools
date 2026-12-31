@@ -84,6 +84,7 @@ class _BubbleKey(NamedTuple):
     player: tuple
     dark: bool
     can_retry: bool
+    files: tuple = ()
 
 
 class LocalAiConversationBubblesMixin:
@@ -474,12 +475,34 @@ class LocalAiConversationBubblesMixin:
         dark = self._is_dark_mode()
         # 常规消息写入后保持不变，队列占位及空答重试按钮会原地变更。
         visible = msgs[start:end]
+        def _bubble_file_flags(m: dict[str, Any]) -> tuple:
+            ip = str(m.get("image_path") or "")
+            vp = str(m.get("video_path") or "")
+            ap = str(m.get("audio_path") or "")
+            sp = str(m.get("svg_path") or "")
+            v_thumb = False
+            if vp and Path(vp).is_file():
+                vp_obj = Path(vp)
+                v_thumb = (
+                    vp_obj.with_name(f"{vp_obj.name}.preview.png").is_file()
+                    or vp_obj.with_suffix(".preview.png").is_file()
+                )
+            return (
+                bool(ip and Path(ip).is_file()),
+                bool(vp and Path(vp).is_file()),
+                bool(ap and Path(ap).is_file()),
+                bool(sp and Path(sp).is_file()),
+                bool(m.get("svg_deleted")),
+                v_thumb,
+            )
+
         keys = [
             _BubbleKey(
                 id(m), m.get("content", ""), (m.get("queue_state"), m.get("queue_error"), m.get("metrics")),
                 m.get("image_path", ""), (m.get("video_path"), m.get("audio_path")), dark,
                 bool(m.get("thinking") and not m.get("content") and m is msgs[-1] and not self._is_generating
                      and self._active_capability() in ("chat", "vision")),
+                _bubble_file_flags(m),
             )
             for m in visible
         ]
@@ -765,7 +788,7 @@ class LocalAiConversationBubblesMixin:
                         "kind": "generated_image",
                     })
                 svg_code = str(m.get("svg_code") or "")
-                if svg_code:
+                if svg_code and not m.get("svg_deleted"):
                     svg_p = str(m.get("svg_path") or "")
                     preview_src: Any = svg_p if (svg_p and Path(svg_p).is_file()) else svg_code.encode("utf-8")
                     gallery.append({
@@ -1103,7 +1126,7 @@ class LocalAiConversationBubblesMixin:
                     padding=ft.Padding.symmetric(horizontal=6, vertical=3),
                     border_radius=5,
                     ink=True,
-                    on_click=lambda _, u=s.get("url", ""): webbrowser.open(u) if u else None,
+                    on_click=lambda _, u=s.get("url", ""): webbrowser.open(u) if str(u or "").startswith(("http://", "https://")) else None,
                 )
                 for i, s in enumerate(web_sources, start=1)
             ]
@@ -1255,10 +1278,17 @@ class LocalAiConversationBubblesMixin:
         elif hit_limit and display_ans_txt and not msg.get("svg_truncated"):
             body_items.append(ft.Text("已达输出或上下文上限，以下回复可能不完整。", size=12, color=ft.Colors.TERTIARY))
         if display_ans_txt:
+            def _on_tap_md_link(ev) -> None:
+                url = str(getattr(ev, "data", "") or "").strip()
+                if url.startswith(("http://", "https://")):
+                    webbrowser.open(url)
+
             body_items.append(
                 ft.Markdown(
                     display_ans_txt,
                     selectable=True,
+                    auto_follow_links=False,
+                    on_tap_link=_on_tap_md_link,
                     extension_set=ft.MarkdownExtensionSet.GITHUB_WEB,
                     code_theme=ft.MarkdownCodeTheme.ATOM_ONE_DARK if self._is_dark_mode() else ft.MarkdownCodeTheme.ATOM_ONE_LIGHT,
                 )
@@ -1387,34 +1417,55 @@ class LocalAiConversationBubblesMixin:
                 else:
                     import threading
 
-                    def _bg_extract_bubble_thumb(vp: Path = vid_p, tp: Path = new_thumb) -> None:
-                        try:
-                            import os
-                            import cv2
+                    in_flight = getattr(self, "_bubble_thumb_inflight", None)
+                    if not isinstance(in_flight, set):
+                        in_flight = set()
+                        self._bubble_thumb_inflight = in_flight
+                    thumb_key = str(new_thumb)
+                    if thumb_key not in in_flight:
+                        in_flight.add(thumb_key)
 
-                            cap_v = cv2.VideoCapture(str(vp))
+                        def _bg_extract_bubble_thumb(vp: Path = vid_p, tp: Path = new_thumb, tk: str = thumb_key) -> None:
                             try:
-                                if not cap_v.isOpened():
-                                    return
-                                total_f = int(cap_v.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
-                                if total_f > 2:
-                                    cap_v.set(cv2.CAP_PROP_POS_FRAMES, total_f // 2)
-                                ok_f, frame_bgr = cap_v.read()
-                            finally:
-                                cap_v.release()
-                            if ok_f and frame_bgr is not None:
-                                ok_e, buf = cv2.imencode(".png", frame_bgr)
-                                if ok_e:
-                                    tmp_p = tp.with_name(f"{tp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
-                                    try:
-                                        tmp_p.write_bytes(buf.tobytes())
-                                        os.replace(tmp_p, tp)
-                                    except Exception:
-                                        tmp_p.unlink(missing_ok=True)
-                        except Exception:
-                            pass
+                                import os
+                                import cv2
 
-                    threading.Thread(target=_bg_extract_bubble_thumb, daemon=True, name="bubble-vid-thumb").start()
+                                cap_v = cv2.VideoCapture(str(vp))
+                                try:
+                                    if not cap_v.isOpened():
+                                        return
+                                    total_f = int(cap_v.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+                                    if total_f > 2:
+                                        cap_v.set(cv2.CAP_PROP_POS_FRAMES, total_f // 2)
+                                    ok_f, frame_bgr = cap_v.read()
+                                finally:
+                                    cap_v.release()
+                                if ok_f and frame_bgr is not None:
+                                    ok_e, buf = cv2.imencode(".png", frame_bgr)
+                                    if ok_e:
+                                        tmp_p = tp.with_name(f"{tp.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                                        try:
+                                            tmp_p.write_bytes(buf.tobytes())
+                                            os.replace(tmp_p, tp)
+                                        except Exception:
+                                            tmp_p.unlink(missing_ok=True)
+                                            return
+
+                                        def _refresh_thumb_ui() -> None:
+                                            if getattr(self, "_active_mode", "") == "studio":
+                                                self._conv_render_sig = None
+                                                self._render_current_conversation()
+                                                self._safe_update(self.messages_col)
+
+                                        run_ui = getattr(self, "_run_on_ui", None)
+                                        if callable(run_ui):
+                                            run_ui(_refresh_thumb_ui)
+                            except Exception:
+                                pass
+                            finally:
+                                in_flight.discard(tk)
+
+                        threading.Thread(target=_bg_extract_bubble_thumb, daemon=True, name="bubble-vid-thumb").start()
 
             vid_controls: list[ft.Control] = [
                 build_inline_video_player(
@@ -1653,15 +1704,25 @@ class LocalAiConversationBubblesMixin:
                 )
             body_items.append(ft.Column(file_cards, spacing=5, tight=True))
 
-        if svg_code:
+        if svg_code and msg.get("svg_deleted"):
+            body_items.append(
+                ft.Container(
+                    bgcolor=ft.Colors.SURFACE_CONTAINER_LOW,
+                    border=ft.Border.all(1, ft.Colors.OUTLINE_VARIANT),
+                    border_radius=8,
+                    padding=ft.Padding.symmetric(horizontal=10, vertical=8),
+                    content=ft.Row(
+                        [
+                            ft.Icon(ft.Icons.BROKEN_IMAGE_OUTLINED, size=16, color=ft.Colors.ON_SURFACE_VARIANT),
+                            ft.Text("SVG 矢量文件已从媒体库删除", size=11.5, color=ft.Colors.ON_SURFACE_VARIANT),
+                        ],
+                        spacing=6,
+                        tight=True,
+                    ),
+                )
+            )
+        elif svg_code:
             svg_path = str(msg.get("svg_path") or "")
-            if not (svg_path and Path(svg_path).is_file()):
-                try:
-                    svg_path = self.engine_service.save_svg_artifact(svg_code)
-                    if svg_path:
-                        msg["svg_path"] = svg_path
-                except Exception:
-                    svg_path = ""
             preview_src: Any = svg_path if (svg_path and Path(svg_path).is_file()) else svg_code.encode("utf-8")
             svg_meta_txt = _inspect_svg_preview_meta(svg_code)
 
@@ -1953,15 +2014,23 @@ class LocalAiConversationBubblesMixin:
         src = Path(src_path)
         if not src.is_file():
             return
+        ext = src.suffix.lstrip(".").lower() or "png"
         dst = await save_file(
             self._saved_page,
             dialog_title="保存生成的图片",
             file_name=src.name,
-            allowed_extensions=["png"],
+            allowed_extensions=[ext],
         )
         if dst:
-            shutil.copy2(src, dst)
-            self._toast(f"已保存至 {dst}")
+            out = Path(dst)
+            if not out.suffix:
+                out = Path(f"{dst}.{ext}")
+            try:
+                if src.resolve() != out.resolve():
+                    shutil.copy2(src, out)
+            except shutil.SameFileError:
+                pass
+            self._toast(f"已保存至 {out}")
 
     async def _save_generated_audio_as(self, src_path: str) -> None:
         src = Path(src_path)
@@ -1975,8 +2044,14 @@ class LocalAiConversationBubblesMixin:
             allowed_extensions=[ext],
         )
         if dst:
-            out = Path(dst if dst.lower().endswith(f".{ext}") else f"{dst}.{ext}")
-            shutil.copy2(src, out)
+            out = Path(dst)
+            if out.suffix.lower() not in {".wav", ".mp3", ".flac", ".m4a", ".ogg", ".aac"}:
+                out = Path(f"{dst}.{ext}")
+            try:
+                if src.resolve() != out.resolve():
+                    shutil.copy2(src, out)
+            except shutil.SameFileError:
+                pass
             self._toast(f"已保存至 {out}")
 
     async def _save_svg_as(self, svg_code: str) -> None:

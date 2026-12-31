@@ -176,6 +176,8 @@ class LocalAiView(
 
         self._build_ui()
         self._bound_gen_queue: Optional[LocalAiGenQueueService] = None
+        self._bound_gen_queue_snap_cb: Any = None
+        self._bound_gen_queue_done_cb: Any = None
         self._bound_gguf_service: Optional[GgufModelService] = self.gguf_service
         self._bound_gguf_service.add_task_listener(self._on_global_download_task_update)
         self._bind_gen_queue_listeners()
@@ -199,12 +201,12 @@ class LocalAiView(
     def _run_on_ui(self, fn) -> None:
         """确保跨线程回调在 Flet asyncio 事件循环上执行（测试 mock 页面无 loop 时直接同步执行）。"""
         try:
+            import asyncio
+
             sess = getattr(self._saved_page, "session", None)
             conn = getattr(sess, "connection", None) if sess is not None else None
             loop = getattr(conn, "loop", None) if conn is not None else None
-            if loop is not None and loop.is_running():
-                import asyncio
-
+            if isinstance(loop, asyncio.AbstractEventLoop) and loop.is_running():
                 try:
                     running_loop = asyncio.get_running_loop()
                 except RuntimeError:
@@ -220,18 +222,66 @@ class LocalAiView(
 
     def did_mount(self) -> None:
         super().did_mount()
+        if getattr(self, "_bound_gguf_service", None) is None:
+            cur_gguf = self.gguf_service
+            cur_gguf.add_task_listener(self._on_global_download_task_update)
+            self._bound_gguf_service = cur_gguf
+        if getattr(self, "_bound_gen_queue", None) is None:
+            self._bind_gen_queue_listeners()
         self._scroll_messages_to_bottom(animate=False, settle=True)
+
+    def _unbind_gen_queue_listeners(self, q: Optional[LocalAiGenQueueService] = None) -> None:
+        target = q if q is not None else getattr(self, "_bound_gen_queue", None)
+        snap_cb = getattr(self, "_bound_gen_queue_snap_cb", None)
+        done_cb = getattr(self, "_bound_gen_queue_done_cb", None)
+        if target is not None:
+            target.remove_listener(snap_cb or self._on_gen_queue_snapshot)
+            target.remove_complete_listener(done_cb or self._on_gen_queue_task_complete)
+        if q is None or q is getattr(self, "_bound_gen_queue", None):
+            self._bound_gen_queue = None
+            self._bound_gen_queue_snap_cb = None
+            self._bound_gen_queue_done_cb = None
+
+    def will_unmount(self) -> None:
+        if hasattr(self, "_cancel_market_search_timer"):
+            self._cancel_market_search_timer()
+        elif self._search_debounce_timer is not None:
+            try:
+                self._search_debounce_timer.cancel()
+            except Exception:
+                pass
+            self._search_debounce_timer = None
+        old_gguf = getattr(self, "_bound_gguf_service", None)
+        if old_gguf is not None and hasattr(old_gguf, "remove_task_listener"):
+            old_gguf.remove_task_listener(self._on_global_download_task_update)
+        self._bound_gguf_service = None
+        self._unbind_gen_queue_listeners()
+        super().will_unmount()
 
     def _bind_gen_queue_listeners(self) -> None:
         """切换 data_dir 时先解绑旧队列监听，再绑定至当前目录实例，避免重复回调与引用泄漏。"""
         old_q = getattr(self, "_bound_gen_queue", None)
         cur_q = self.gen_queue
-        if old_q is not None and old_q is not cur_q:
-            old_q.remove_listener(self._on_gen_queue_snapshot)
-            old_q.remove_complete_listener(self._on_gen_queue_task_complete)
-        cur_q.add_listener(self._on_gen_queue_snapshot)
-        cur_q.add_complete_listener(self._on_gen_queue_task_complete)
+        if old_q is cur_q and getattr(self, "_bound_gen_queue_snap_cb", None) is not None:
+            return
+        if old_q is not None:
+            self._unbind_gen_queue_listeners(old_q)
+
+        def _snap_cb(tasks: list[Any], _src: LocalAiGenQueueService = cur_q) -> None:
+            if getattr(self, "_bound_gen_queue", None) is not _src:
+                return
+            self._on_gen_queue_snapshot(tasks, _source_queue=_src)
+
+        def _done_cb(task: Any, _src: LocalAiGenQueueService = cur_q) -> None:
+            if getattr(self, "_bound_gen_queue", None) is not _src:
+                return
+            self._on_gen_queue_task_complete(task, _source_queue=_src)
+
+        cur_q.add_listener(_snap_cb)
+        cur_q.add_complete_listener(_done_cb)
         self._bound_gen_queue = cur_q
+        self._bound_gen_queue_snap_cb = _snap_cb
+        self._bound_gen_queue_done_cb = _done_cb
 
     @property
     def ext_store(self):
@@ -242,9 +292,19 @@ class LocalAiView(
         cur_dir = Path(self.config_service.get_data_dir()).resolve()
         if cur_dir == self._last_data_dir:
             return
+        if hasattr(self, "_cancel_market_search_timer"):
+            self._cancel_market_search_timer()
+        elif self._search_debounce_timer is not None:
+            try:
+                self._search_debounce_timer.cancel()
+            except Exception:
+                pass
+            self._search_debounce_timer = None
+        self._market_probe_gen += 1
         old_q = getattr(self, "_bound_gen_queue", None)
         old_gguf = getattr(self, "_bound_gguf_service", None)
         if old_q is not None:
+            self._unbind_gen_queue_listeners(old_q)
             try:
                 old_q.set_paused(True)
             except Exception:
@@ -263,10 +323,21 @@ class LocalAiView(
         self._installed_dl_refs.clear()
         self._market_dl_refs.clear()
         self._market_mem_cache.clear()
+        self._market_known_pool.clear()
         self._market_inspected_cache.clear()
         self._market_card_cache.clear()
         self._market_warmed_sorts.clear()
         self._market_disk_loaded = False
+        self._inspected_repo_data = None
+        self._inspecting_repo_id = ""
+        if isinstance(getattr(self, "_mcp_probed_tools", None), dict):
+            self._mcp_probed_tools.clear()
+        if isinstance(getattr(self, "_mcp_probe_errors", None), dict):
+            self._mcp_probe_errors.clear()
+        if isinstance(getattr(self, "_mcp_probing_ids", None), set):
+            self._mcp_probing_ids.clear()
+        if hasattr(self, "_selected_mcp_id"):
+            self._selected_mcp_id = ""
         # 清理与旧 data_dir 绑定的队列缓存、媒体列表与待发附件
         if hasattr(self, "_gen_queue_last_pill_sig"):
             self._gen_queue_last_pill_sig = None

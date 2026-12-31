@@ -246,12 +246,20 @@ class ExtensionStoreTests(unittest.TestCase):
         self.store.root.mkdir(parents=True, exist_ok=True)
         dest_zip = self.store.root / 'llama-test.zip'
         msgs = []
+        import hashlib
+
         with (
             patch.object(LocalGithubAccelProxy, 'instance', return_value=SimpleNamespace(proxy_url='')),
             patch('utils.network_utils.check_needs_proxy', return_value=True),
             patch('services.extension_store.httpx.Client', FakeClient),
         ):
-            self.store._download_with_fallback(raw_dl, dest_zip, lambda r, m: msgs.append(m), 'b8100')
+            self.store._download_with_fallback(
+                raw_dl,
+                dest_zip,
+                lambda r, m: msgs.append(m),
+                'b8100',
+                expected_sha256=hashlib.sha256(real_zip).hexdigest(),
+            )
 
         self.assertTrue(dest_zip.is_file())
         self.assertEqual(dest_zip.read_bytes(), real_zip)
