@@ -262,7 +262,7 @@ class PortScannerView(ft.Container):
                             multiline=True,
                             read_only=True,
                             text_size=13,
-                            border=ft.InputBorder.NONE,
+                            border=ft.NoInputBorder(),
                             text_style=ft.TextStyle(font_family=MONO_FONT_FAMILY),
                             cursor_color=ft.Colors.PRIMARY,
                         ),

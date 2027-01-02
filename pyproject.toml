@@ -1,6 +1,6 @@
 [project]
 name = "MTools"
-version = "0.2.38"
+version = "0.2.39"
 description = "Multi-functional desktop application with media processing, encoding conversion, and more"
 readme = "README.md"
 license = {text = "MIT"}
@@ -74,7 +74,7 @@ product = "MTools"
 company = "MTools"
 
 # copyright text to display in about app dialogs
-copyright = "Copyright (C) 2025 by MTools Developer"
+copyright = "Copyright (C) 2025-2027 by MTools Developer"
 
 [tool.flet.app]
 path = "src"

@@ -110,40 +110,6 @@ class AISubtitleFixService:
         self.api_key = api_key
         self.model = model
 
-    def set_glossary(self, glossary_or_text: Any) -> None:
-        """设置翻译术语词典（支持原始多行文本或 [(原文, 期望译文), ...] 列表）。"""
-        if isinstance(glossary_or_text, str):
-            self.glossary = parse_glossary_text(glossary_or_text)
-        elif isinstance(glossary_or_text, list):
-            self.glossary = [(str(k).strip(), str(v).strip()) for k, v in glossary_or_text if str(k).strip() and str(v).strip()]
-        else:
-            self.glossary = []
-
-    def _build_glossary_prompt_block(self, text: str) -> str:
-        if not self.glossary or not text:
-            return ""
-        text_lower = text.lower()
-        matched = [(src, dst) for src, dst in self.glossary if src.lower() in text_lower]
-        if not matched:
-            return ""
-        rules = "\n".join(f"- {src} -> {dst}" for src, dst in matched[:60])
-        return f"\n术语词典约束（遇到以下专有名词/术语请严格采用指定译法）：\n{rules}\n"
-
-    def _enforce_glossary_post(self, source_text: str, translated_text: str) -> str:
-        """若原文命中词典且译文中仍残留未译出的原词，则兜底替换为期望译文。"""
-        if not self.glossary or not source_text or not translated_text:
-            return translated_text
-        out = translated_text
-        src_lower = source_text.lower()
-        for src_term, dst_term in self.glossary:
-            if src_term.lower() in src_lower and dst_term not in out and src_term.lower() != dst_term.lower():
-                is_ascii_word = all(ch.isascii() and (ch.isalnum() or ch in ("_", "-", " ")) for ch in src_term)
-                if is_ascii_word and src_term[0].isalnum() and src_term[-1].isalnum():
-                    out = re.sub(rf"\b{re.escape(src_term)}\b", lambda _m, d=dst_term: d, out, flags=re.IGNORECASE)
-                else:
-                    out = out.replace(src_term, dst_term)
-        return out
-
     # ── 配置 ──────────────────────────────────────────────────────
     def set_config(
         self,

@@ -568,24 +568,31 @@ def test_pptx_generation_parsing_notes_media_and_epub_reader(tmp_path: Path) -> 
     gen = PptxEpubService.generate_pptx_from_markdown(outline, pptx_file)
     assert gen["slides_count"] == 2
 
-    # 向该 PPTX 追加一个内嵌图片与第 2 页演讲者备注以测试完整解析链路
+    # 向该 PPTX 写入内嵌图片与第 2 页演讲者备注（重写压缩包以替换同名 rels）以测试完整解析链路
     fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-    with zipfile.ZipFile(pptx_file, "a") as zf:
-        zf.writestr("ppt/media/arch_diagram.png", fake_png)
-        zf.writestr(
-            "ppt/slides/_rels/slide2.xml.rels",
+    new_entries = {
+        "ppt/media/arch_diagram.png": fake_png,
+        "ppt/slides/_rels/slide2.xml.rels": (
             """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/notesSlide" Target="../notesSlides/notesSlide2.xml"/>
-</Relationships>""",
-        )
-        zf.writestr(
-            "ppt/notesSlides/notesSlide2.xml",
+</Relationships>"""
+        ),
+        "ppt/notesSlides/notesSlide2.xml": (
             """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <p:notes xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main">
   <p:cSld><p:spTree><p:sp><p:txBody><a:p><a:r><a:t>重点强调零依赖优势</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:cSld>
-</p:notes>""",
-        )
+</p:notes>"""
+        ),
+    }
+    rebuilt_pptx = tmp_path / "review_rebuilt.pptx"
+    with zipfile.ZipFile(pptx_file, "r") as src_zf, zipfile.ZipFile(rebuilt_pptx, "w", zipfile.ZIP_DEFLATED) as dst_zf:
+        for info in src_zf.infolist():
+            if info.filename not in new_entries:
+                dst_zf.writestr(info, src_zf.read(info.filename))
+        for name, data in new_entries.items():
+            dst_zf.writestr(name, data)
+    rebuilt_pptx.replace(pptx_file)
 
     parsed_pptx = PptxEpubService.inspect_document(pptx_file)
     assert parsed_pptx["sections_count"] == 2

@@ -587,7 +587,7 @@ class MarkdownViewerView(ft.Container):
                     font_family=MONO_FONT_FAMILY,
                     height=1.5,
                 ),
-                border=ft.InputBorder.NONE,
+                border=ft.NoInputBorder(),
                 cursor_color=ft.Colors.PRIMARY,
                 cursor_width=2,
                 selection_color=ft.Colors.with_opacity(0.3, ft.Colors.PRIMARY),

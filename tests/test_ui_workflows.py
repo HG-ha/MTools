@@ -57,7 +57,7 @@ class TestPage:
         return asyncio.run(task(*args))
 
 
-class TestConfig:
+class _TestConfig:
     def __init__(self, directory):
         self.directory = directory
 
@@ -83,7 +83,7 @@ class UIWorkflowTests(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.directory = Path(self.tmp.name)
         self.page = TestPage()
-        self.config = TestConfig(self.directory)
+        self.config = _TestConfig(self.directory)
         self.image_service = ImageService(self.config)
         self.image_path = self.directory / "sample.jpg"
         exif = Image.Exif()
@@ -399,7 +399,7 @@ class UIWorkflowTests(unittest.TestCase):
         self.assertEqual(view.current_info['width'], 80)
 
     def test_theme_selection_keeps_title_bar_neutral(self):
-        class ColorConfig(TestConfig):
+        class ColorConfig(_TestConfig):
             values = {"theme_color": "#4779BF", "show_weather": False}
 
             def get_config_value(self, key, default=None):

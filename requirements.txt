@@ -1,15 +1,15 @@
 # ============================================
 # MTools 项目依赖清单
 # ============================================
-# 
+#
 # 推荐使用 uv 来管理依赖（更快更可靠）：
 #   uv sync
 #
 # 如果使用传统 pip：
 #   pip install -r requirements.txt
 #
-# 注意：本文件从 pyproject.toml 同步
-# 主要依赖配置请编辑 pyproject.toml
+# 注意：本文件与 pyproject.toml 精确锁定的版本保持同步。
+# 主要依赖配置请编辑 pyproject.toml。
 # ============================================
 
 flet==1.0.5
@@ -20,13 +20,11 @@ chardet==5.2.0
 opencv-python-headless==4.11.0.86
 numpy==1.26.4
 
-# ONNX Runtime - AI 功能 GPU 加速
-# 使用平台标记自动选择合适的版本
-onnxruntime-directml==1.24.4 ; sys_platform == 'win32'  # Windows DirectML GPU 加速
-onnxruntime>=1.26.0 ; sys_platform == 'linux'  # Linux (可手动改为 onnxruntime-gpu)
-onnxruntime>=1.26.0 ; sys_platform == 'darwin' and platform_machine != 'x86_64'  # Apple Silicon，关闭 KleidiAI 内存增长路径
-onnxruntime>=1.22.0,<1.24.0 ; sys_platform == 'darwin' and platform_machine == 'x86_64'  # 保留 Intel Mac 可用的 wheel
-# 完整加速独立环境，无需用户手动配置cuda和cudnn，直接使用onnxruntime-gpu[cuda,cudnn]==1.16.1即可，但是会导致依赖包体积增大，不推荐使用
+# ONNX Runtime - Windows 用 DirectML (GPU), 其他平台用 CPU
+# CUDA 构建时由 prepare_cuda_variant.py 替换为 onnxruntime-gpu
+onnxruntime-directml==1.24.4 ; sys_platform == 'win32'
+onnxruntime==1.32.0 ; sys_platform != 'win32' and (sys_platform != 'darwin' or platform_machine != 'x86_64')
+onnxruntime>=1.22.0,<1.24.0 ; sys_platform == 'darwin' and platform_machine == 'x86_64'
 
 websockets==13.1  # Flet 1.0.5 的 Web 组件需要 >=13
 qrcode[pil]==7.4.2
@@ -43,14 +41,20 @@ croniter==5.0.1  # Cron表达式解析
 tomli-w==1.1.0  # TOML 写入支持（Python 3.11+ 内置 tomllib 只支持读取）
 pystray==0.19.5
 psutil==6.1.1  # 系统和进程工具（用于自动更新）
-pywin32>=311 ; sys_platform == 'win32'  # Windows 专用（全局热键、COM等）
-cryptography>=44.0.0  # 配置加密存储（flet.security 依赖）
-flet-gpt-markdown  # Markdown LaTeX 渲染扩展（本地扩展包，uv 通过 [tool.uv.sources] 解析路径）
-pypdf>=5.0.0,<7  # 纯 Python PDF 处理
-mammoth>=1.8.0,<2  # 纯 Python DOCX 转 HTML/Markdown
-edge-tts>=7.0.0  # Microsoft Edge 在线神经网络语音合成
-pymysql>=1.1.1,<2  # 纯 Python MySQL / MariaDB 驱动
-pg8000>=1.31.0,<2  # 纯 Python PostgreSQL 驱动
-redis>=5.0.0,<6  # Redis 客户端
-openpyxl>=3.1.5,<4  # 纯 Python Excel (.xlsx) 读写
+pywin32==312 ; sys_platform == 'win32'  # Windows 专用
+wmi==1.5.1 ; sys_platform == 'win32'
+pyobjc-framework-Cocoa==12.1 ; sys_platform == 'darwin'  # macOS 屏幕区域选择
+pyobjc-framework-Quartz==12.1 ; sys_platform == 'darwin'
+pynput==1.8.2 ; sys_platform == 'darwin'  # macOS 全局热键
+flet-dropzone==0.4.0  # 原生拖放支持（需要 flet build）
+cryptography==51.0.1  # 配置加密存储（flet.security 依赖）
+flet-gpt-markdown @ file:./extensions/flet-gpt-markdown  # 本地扩展包（uv 通过 [tool.uv.sources] 解析）
+mcp==2.3.0
+pypdf==6.21.4
+mammoth==1.13.1
+edge-tts==7.4.2
+pymysql==1.2.4
+pg8000==1.31.8
+redis==5.3.1
+openpyxl==3.1.5
 # windnd 已移除 - 使用内置的窗口子类化方式实现拖放

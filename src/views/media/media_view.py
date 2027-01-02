@@ -192,11 +192,6 @@ class MediaView(ft.Container):
         if hasattr(self._page, '_main_view') and self._page._main_view.recommendations_view:
             self._page._main_view.recommendations_view.refresh()
     
-    def _show_snackbar(self, message: str) -> None:
-        """显示提示消息。"""
-        snackbar = ft.SnackBar(content=ft.Text(message), duration=2000)
-        self._page.show_dialog(snackbar)
-    
     def _create_card(self, icon, title, description, gradient_colors, on_click, tool_id):
         """创建带置顶功能的卡片，外层包裹 Dropzone 支持拖放。"""
         card = FeatureCard(
