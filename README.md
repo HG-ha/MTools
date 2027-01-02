@@ -2,9 +2,9 @@
 >
 > 跨平台的 Agent 原生安全工作台，支持自主 Agent、多智能体协作、实时流量分析与全平台逆向，可由 Claude Code、Codex、Cursor 等本地 Agent 驱动。
 >
-> **创作工具推荐 · [FilmOS Studio](https://app.filmos.com/r/HE1CzUFc1Ds)**
+> **创作工具推荐 · [FilmOS Studio](https://app.filmos.com/)**
 >
-> 面向影视与短视频创作者的 AI / Agent 驱动模块化制作工作台，提供无限画布、脚本分镜、素材生成与 3D 预演一体化流水线（支持桌面端与 Web 端，含 MCP 集成）。
+> 面向影视与短视频创作者的 AI / Agent 驱动模块化制作工作台，提供无限画布、脚本分镜、素材生成与 3D 预演一体化流水线（支持桌面端与 Web 端，含 MCP 集成）。专属邀请码：4FZW4HRB，注册即获得500积分
 
 ---
 
